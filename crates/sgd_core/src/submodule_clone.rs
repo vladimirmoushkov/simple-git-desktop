@@ -162,9 +162,11 @@ impl Created {
         // inside is removed itself, never followed)
         for tree in self.trees.iter().rev() {
             if !through_a_link(tree) && !is_link_at(tree) {
-                let _ = std::fs::remove_dir_all(tree);
+                // (another program can hold a file of it for a moment)
+                crate::network::remove_clone(tree);
             }
         }
+        left.retain(|path| Path::new(path).symlink_metadata().is_ok());
         let mut dirs = self.dirs;
         dirs.sort();
         dirs.dedup();
@@ -363,6 +365,8 @@ impl Git {
         let io = |what: &str, error: std::io::Error| git_error(format!("fatal: {what}: {error}"), 128);
         let mut stage_dir: Option<PathBuf> = None;
         let mut initializing = false;
+        let _patience = crate::held_file::patience();
+        let before = |step: &str| drop(crate::native_write::failpoint(step));
         let outcome = (|| -> Result<()> {
             if reuse {
                 refuse_used_by_another(&gitdir, folder)?;
@@ -430,8 +434,11 @@ impl Git {
                     crate::submodule_unfinished::mark_initializing(&stage.join(".git"))
                         .map_err(|error| io("could not prepare a clone", error))?;
                 }
-                std::fs::rename(stage.join(".git"), &gitdir)
-                    .map_err(|error| io("could not move the repository into place", error))?;
+                before("submodule:move");
+                let made = stage.join(".git");
+                crate::held_file::move_folder(&made, &gitdir)
+                    .map_err(|error| io("could not move the repository into place", error))
+                    .map_err(|error| crate::held_file::told_new(&made, error))?;
                 initializing = place.recorded.is_some();
                 created.adopt_tree(&gitdir);
                 crate::submodule_unfinished::unmark(&stage);
@@ -487,6 +494,7 @@ impl Git {
                         })
                         .map_err(|error| crate::submodule_native::unable_to_check_out(error, recorded, place.path));
                 }
+                before("submodule:detached");
                 repo.set_head_detached(recorded)
                     .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
             } else if let Some(branch) = place.branch {
@@ -502,14 +510,18 @@ impl Git {
                     ));
                 };
                 let commit = repo.find_commit(tip).map_err(fatal)?;
+                before("submodule:branch");
                 repo.branch(branch, &commit, true).map_err(fatal)?;
                 let mut config = repo.config().map_err(fatal)?;
+                before("submodule:settings");
                 config.set_str(&format!("branch.{branch}.remote"), "origin").map_err(fatal)?;
                 config.set_str(&format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")).map_err(fatal)?;
+                before("submodule:head");
                 repo.set_head(&format!("refs/heads/{branch}")).map_err(fatal)?;
             }
             self.check_out_new_files(folder, &repo, progress, cancel, created)
-        })();
+        })()
+        .map_err(|error| crate::held_file::told_new(&gitdir, error));
         if let Some(stage) = stage_dir {
             crate::network::remove_clone(&stage.join(".git"));
             crate::submodule_unfinished::unmark(&stage);
@@ -656,11 +668,21 @@ impl Git {
                 )
                 .context(error);
             }
-            error
+            unable_to_fetch(error, folder.path())
         })?;
         // (what is read next is read through the folder)
         folder.check()
     }
+}
+
+/// The failed fetch in the submodule at `path`, with a line that says in which one: what the server or the connection said
+/// names only the address. A question to the person, a refusal and the end of the operation go on as they are.
+fn unable_to_fetch(error: anyhow::Error, path: &str) -> anyhow::Error {
+    if crate::lfs::bring::is_a_question(&error) || crate::network_refused(&error).is_some() {
+        return error;
+    }
+    let Some(git) = error.downcast_ref::<crate::process::GitError>() else { return error };
+    git_error(format!("{error:#}\nUnable to fetch in submodule path '{path}'"), git.exit_code)
 }
 
 pub(crate) fn missing_commit(path: &str, commit: Oid) -> anyhow::Error {

@@ -139,6 +139,7 @@ mod tracked;
 mod trailer_block;
 mod transport;
 mod unpushed;
+mod worktree_place;
 mod write_guard;
 mod written;
 

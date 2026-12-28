@@ -787,7 +787,7 @@ fn a_moved_folder_that_is_not_proved_or_not_free_is_refused_with_nothing_changed
     let moved = |root: &Path| std::fs::rename(root.join("wts/one"), root.join("wts/two")).unwrap();
     type Change<'a> = &'a dyn Fn(&Path);
     let not_there = "choose the folder where it is now";
-    let cases: [(&str, Change, &str, &str); 9] = [
+    let cases: [(&str, Change, &str, &str); 8] = [
         ("nothing at the target", &moved, "wts/none", not_there),
         (
             "a folder of somebody else",
@@ -829,15 +829,6 @@ fn a_moved_folder_that_is_not_proved_or_not_free_is_refused_with_nothing_changed
             not_there,
         ),
         ("another worktree", &moved, "wts/other", not_there),
-        (
-            "it names it by a relative path",
-            &|root| {
-                moved(root);
-                std::fs::write(root.join("wts/two/.git"), "gitdir: ../../repo/.git/worktrees/one\n").unwrap();
-            },
-            "wts/two",
-            not_there,
-        ),
         (
             "another worktree is registered there",
             &|root| {

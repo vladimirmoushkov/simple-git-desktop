@@ -1653,7 +1653,7 @@ pub(crate) fn abort_cherry_pick(
     })?;
     run.end_pick("abort")?;
     run.notices.extend(super::state_files::end_sequence(&git_dir, super::state_files::ABORT));
-    run.notices.extend(super::submodules_left::note_between(&run.repo, was, target));
+    run.notices.extend(super::submodules_left::notes_between(&run.repo, was, target));
     Ok(run.notices)
 }
 

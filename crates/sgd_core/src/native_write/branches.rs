@@ -113,10 +113,11 @@ fn symbolic_line(ids: Format, new_branch: &str) -> Vec<u8> {
     format!("{} ref:refs/heads/{new_branch} HEAD\n", ids.zero_hex()).into_bytes()
 }
 
-/// What Git clears after it moves HEAD: the message and mode of a merge that was never
-/// committed, a squash message, the recorded resolutions' pointer and the `AUTO_MERGE` tree. `ORIG_HEAD`, `FETCH_HEAD`
-/// and `COMMIT_EDITMSG` stay. A merge, cherry-pick or revert in progress has already stopped the move.
-pub(super) fn clear_branch_state(git_dir: &Path) {
+/// What Git clears after it moves HEAD, or puts the files back to it for a stash: the message and mode of a merge that was
+/// never committed, a squash message, the recorded resolutions' pointer, the names of a stop and the `AUTO_MERGE` tree.
+/// `ORIG_HEAD`, `FETCH_HEAD` and `COMMIT_EDITMSG` stay. A merge, cherry-pick or revert in progress has already stopped the
+/// move.
+pub(crate) fn clear_branch_state(git_dir: &Path) {
     for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS", "SQUASH_MSG"] {
         let _ = std::fs::remove_file(git_dir.join(name));
     }
@@ -1659,7 +1660,7 @@ pub(crate) fn switch_branch_in_round(
     let mut kept_notices = applied.notices;
     kept_notices.extend(request.reading.notices());
     kept_notices.extend(leave_branch_state(git, &repo, &mut hooks, cancel));
-    kept_notices.extend(super::submodules_left::note(&repo, &changes));
+    kept_notices.extend(super::submodules_left::notes(&repo, &changes));
     let _ = hooks.run(
         "post-checkout",
         &[head.commit().unwrap_or(zero_beside(target_id)).to_string(), target_id.to_string(), "1".into()],

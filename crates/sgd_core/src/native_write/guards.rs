@@ -266,10 +266,6 @@ pub enum UsesOf {
     Head,
 }
 
-fn text(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-}
-
 fn same_folder(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
@@ -389,8 +385,7 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
         ids.retain(|entry| entry.path().is_dir());
         ids.sort_by_key(|e| e.file_name());
         for entry in ids {
-            let path = text(&entry.path().join("gitdir"))
-                .map(|g| PathBuf::from(g.trim_end_matches(".git").trim_end_matches(['/', '\\'])));
+            let path = crate::worktree_place::of(&entry.path()).map(|place| place.folder);
             places.push((entry.file_name().to_string_lossy().into_owned(), entry.path(), path));
         }
     }

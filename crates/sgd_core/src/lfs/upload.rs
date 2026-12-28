@@ -12,7 +12,7 @@ use super::bring::lfsconfig_of;
 use super::endpoint::{self, Place};
 use super::fetch::MOST_AT_ONCE;
 use super::folder::{self, Folder};
-use super::http::Client;
+use super::http::{Client, SignedIn};
 use super::locks;
 use super::net::Net;
 use super::outgoing::{self, Outgoing};
@@ -81,7 +81,8 @@ struct Lacks {
 
 #[derive(Debug)]
 enum To {
-    Server(Reached, Asked),
+    /// With what the question was signed in with: the contents go there with the same.
+    Server(Reached, Box<SignedIn>, Asked),
     /// The address of the folder.
     Folder(String, Vec<Outgoing>),
 }
@@ -89,7 +90,7 @@ enum To {
 impl To {
     fn files(&self) -> Vec<&Outgoing> {
         match self {
-            To::Server(_, asked) => asked.wanted.iter().map(|one| &one.file).collect(),
+            To::Server(.., asked) => asked.wanted.iter().map(|one| &one.file).collect(),
             To::Folder(_, wanted) => wanted.iter().collect(),
         }
     }
@@ -193,7 +194,8 @@ impl Uploads {
                 cancel.check()?;
                 let Some(mut asked) = asked? else { return Ok(()) };
                 let (refused, lacking) = (std::mem::take(&mut asked.refused), std::mem::take(&mut asked.lacking));
-                (client.host().to_string(), refused, lacking, To::Server(reached, asked))
+                let (host, signed_in) = (client.host(), Box::new(client.signed_in_with()));
+                (host, refused, lacking, To::Server(reached, signed_in, asked))
             }
             // (nobody locks a file there, and git-lfs pushes whatever `lfs.locksverify` says)
             Place::Folder(_) if is_done => return Ok(()),
@@ -303,11 +305,12 @@ fn upload(
     let store = Store::of(repo.commondir());
     let Lacks { to, remote, reference } = lacks;
     let (host, sent) = match to {
-        To::Server(reached, asked) => {
+        To::Server(reached, signed_in, asked) => {
             let open = || Ok(Repository::open(&location.git_directory)?.config()?);
             let at_once = settings::transfers_at_once(&config).unwrap_or(MOST_AT_ONCE);
             let net = Net::new(git, cancel);
             let client = Client::new(git, &open, &remote, &reached.endpoint, &net)?.that_sends().signed_in(&reached);
+            let client = client.goes_on_from(*signed_in);
             let host = client.host().to_string();
             // (a stranger's file chose this server: the person sees where the files go)
             let phase = match reached.endpoint.asked_by_repository {

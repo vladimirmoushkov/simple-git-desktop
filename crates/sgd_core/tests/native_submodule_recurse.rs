@@ -106,7 +106,13 @@ fn looks(repo: &Path) -> [String; 4] {
 
 /// The write in three repositories: by Git with the setting (which must do as `wanted` says), by Git without it, and by the
 /// engine with it. The engine's ends as the second; its notices.
-fn beside_git(what: &str, before: Step, args: &[&str], ours: Ours, wanted: Gits) -> anyhow::Result<Vec<String>> {
+fn beside_git(
+    what: &str,
+    before: impl Fn(&Path),
+    args: &[&str],
+    ours: Ours,
+    wanted: Gits,
+) -> anyhow::Result<Vec<String>> {
     let sandbox = Sandbox::new("recurse");
     let [on, off, engine] = ["on", "off", "engine"].map(|name| {
         let repo = scene(&sandbox, name, &["sub"]);
@@ -166,18 +172,26 @@ fn a_switch_names_the_submodules_that_git_would_have_moved() {
         ("in the patterns", |repo| only(repo, "submodule.active", "s*"), "old", Moves),
         ("not in the patterns", |repo| only(repo, "submodule.active", "other"), "old", Leaves),
         ("update = none", |repo| run_all(repo, "config submodule.sub.update none"), "old", Moves),
+        ("gone there, and in use here again", |repo| back_from_without(repo), "main", Moves),
+        ("gone there, and not in use", |repo| (back_from_without(repo), only(repo, "", "")).1, "main", Leaves),
+        ("not checked out, and in the patterns", |repo| not_there_in_patterns(repo), "old", Moves),
     ];
     for (what, before, to, wanted) in rows {
         let ours: Ours = match to {
             "far" => |git, here| switch(git, here, "far"),
             "side" => |git, here| switch(git, here, "side"),
+            "main" => |git, here| switch(git, here, "main"),
             _ => |git, here| switch(git, here, "old"),
         };
         let notices = beside_git(what, before, &["switch", "--quiet", to], ours, wanted).unwrap();
         assert_eq!(notices.len(), usize::from(wanted != Leaves), "{what}: {notices:?}");
         let words = match what {
             "a word that says neither" => "bad boolean config value 'perhaps' for 'submodule.sub.active'",
-            _ => "the submodule 'sub' was not moved",
+            "gone there, and in use here again" | "not checked out, and in the patterns" => {
+                "the submodule 'sub' is not checked out; \"Initialize\" checks it out"
+            }
+            "update = none" => "\"Check out recorded\" does not move 'sub' while its update setting is none",
+            _ => "\"Check out recorded\" moves it",
         };
         assert!(notices.iter().all(|note| note.contains(words)), "{what}: {notices:?}");
     }
@@ -218,6 +232,18 @@ fn a_few_of_many_submodules_are_named_and_without_the_setting_none() {
     assert_eq!(switch(&git, &here, "main").unwrap(), Vec::<String>::new());
 }
 
+/// On `without`, the submodule's folder gone and its repository kept: what a switch with the setting on leaves.
+fn back_from_without(repo: &Path) {
+    gone_on_another(repo);
+    run_all(repo, "-c submodule.recurse=true switch --quiet without");
+    assert!(!repo.join("sub").exists());
+}
+
+fn not_there_in_patterns(repo: &Path) {
+    run_all(repo, "submodule --quiet deinit --force sub");
+    run_all(repo, "config submodule.active .");
+}
+
 /// `main`, beside a branch `without` that has no submodule.
 fn gone_on_another(repo: &Path) {
     run(repo, &["switch", "--quiet", "--create", "without", "main"]);
@@ -227,13 +253,24 @@ fn gone_on_another(repo: &Path) {
     run_all(repo, "submodule --quiet update --init");
 }
 
-/// Git takes the folder away with the setting. Without it, and in the engine, it stays and shows as new, which is said.
+/// Git takes the folder away with the setting, or refuses where it holds work. Without it, and in the engine, it stays and
+/// shows as new, which is said.
 #[test]
 fn a_submodule_that_the_other_branch_does_not_have_stays_and_is_named() {
     const STAYS: [&str; 1] = ["sub was left in place: it is a submodule, and it holds files"];
     let ours: Ours = |git, here| switch(git, here, "without");
     let notices = beside_git("gone", gone_on_another, &["switch", "--quiet", "without"], ours, Moves).unwrap();
     assert_eq!(notices, STAYS);
+    let rows: [(&str, Step, Gits); 3] = [
+        ("gone, a changed file", |repo| std::fs::write(repo.join("sub/f"), "mine\n").unwrap(), Refuses),
+        ("gone, a commit of its own", |repo| own_commit(repo, "mine\n"), Refuses),
+        ("gone, not in use", |repo| run_all(repo, "config submodule.sub.active false"), Leaves),
+    ];
+    for (what, then, wanted) in rows {
+        let before = |repo: &Path| (gone_on_another(repo), then(repo)).1;
+        let notices = beside_git(what, before, &["switch", "--quiet", "without"], ours, wanted).unwrap();
+        assert_eq!(notices, STAYS, "{what}");
+    }
     let sandbox = Sandbox::new("recurse_gone");
     let off = scene(&sandbox, "off", &["sub"]);
     gone_on_another(&off);
@@ -383,4 +420,210 @@ fn a_changed_submodule_does_not_stop_the_way_back_and_keeps_its_changes() {
 fn changed_in(repo: &Path, before: Step) {
     before(repo);
     std::fs::write(repo.join("sub/f"), "mine\n").unwrap();
+}
+
+// ---- pull -----------------------------------------------------------------------------------------------------------
+
+/// A server whose submodule `sub` is at "one", and three clones of it: for Git with the setting, for Git without it, and for
+/// the engine with it.
+struct Pulled {
+    sandbox: Sandbox,
+    server: PathBuf,
+    clones: [PathBuf; 3],
+}
+
+impl Pulled {
+    fn new(recursed: bool) -> Pulled {
+        allow_folders();
+        let sandbox = Sandbox::new("recurse_pull");
+        let library = sandbox.init("library");
+        sandbox.write(&library, "f", "one\n");
+        sandbox.commit(&library, "one");
+        let server = sandbox.init("server");
+        sandbox.write(&server, "x", "x\n");
+        let slashed = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        run(&server, &["submodule", "--quiet", "add", &slashed(&library), "sub"]);
+        sandbox.commit(&server, "a submodule");
+        let clones = ["on", "off", "engine"].map(|name| {
+            let clone = sandbox.path(&[name]);
+            let mut args = vec!["clone", "--quiet"];
+            args.extend(recursed.then_some("--recurse-submodules"));
+            let (from, to) = (slashed(&server), slashed(&clone));
+            args.extend([from.as_str(), to.as_str()]);
+            run(&sandbox.root, &args);
+            run_all(&clone, "submodule --quiet update --init");
+            clone
+        });
+        turned_on(&clones[0]);
+        turned_on(&clones[2]);
+        Pulled { sandbox, server, clones }
+    }
+
+    /// The submodule's next commit, which only its own remote has; the server records it.
+    fn moves(&self) {
+        let library = self.sandbox.path(&["library"]);
+        self.sandbox.write(&library, "f", "two\n");
+        let two = self.sandbox.commit(&library, "two");
+        run_all(&self.server.join("sub"), "fetch --quiet");
+        run(&self.server.join("sub"), &["checkout", "--quiet", two.trim()]);
+        self.sandbox.commit(&self.server, "moves sub");
+    }
+}
+
+const PULL: [&str; 4] = ["pull", "--quiet", "--ff-only", "--no-rebase"];
+
+fn pull(git: &Git, repo: &Path) -> Vec<String> {
+    git.pull_noticing(&git.open(repo).unwrap(), None, &Cancel::new(), None).unwrap()
+}
+
+/// The pull goes on, ends as Git's without the setting, and says what Git would have done to the submodules. (Where the
+/// submodule holds changes Git's pull is done, too, and ends with an error about the submodule.)
+#[test]
+fn a_pull_names_the_submodules_that_git_would_have_moved() {
+    type Before = fn(&Pulled, &Path);
+    const MOVES: &str = "the submodule 'sub' was not moved to the commit recorded here";
+    let rows: [(&str, bool, Before, bool, Option<&str>); 8] = [
+        ("moved", false, |_, _| (), true, Some(MOVES)),
+        (
+            "a changed file in it",
+            false,
+            |_, repo| std::fs::write(repo.join("sub/f"), "mine\n").unwrap(),
+            false,
+            Some(MOVES),
+        ),
+        (
+            "on a branch of its own",
+            false,
+            |_, repo| run_all(&repo.join("sub"), "switch --quiet --create work"),
+            true,
+            Some(MOVES),
+        ),
+        ("not in use", false, |_, repo| run_all(repo, "config submodule.sub.active false"), false, None),
+        ("not checked out", false, |_, repo| run_all(repo, "submodule --quiet deinit --force sub"), false, None),
+        (
+            "not checked out, and in the patterns",
+            true,
+            |_, repo| run_all(repo, "submodule --quiet deinit --force sub"),
+            true,
+            Some("the submodule 'sub' is not checked out"),
+        ),
+        ("in a clone made with it", true, |_, _| (), true, Some(MOVES)),
+        ("update = none", false, |_, repo| run_all(repo, "config submodule.sub.update none"), true, Some(MOVES)),
+    ];
+    for (what, recursed, before, moves, words) in rows {
+        let scene = Pulled::new(recursed);
+        scene.clones.iter().for_each(|repo| before(&scene, repo));
+        scene.moves();
+        let [on, off, engine] = &scene.clones;
+        asked(on, &PULL);
+        assert!(asked(off, &PULL), "{what}");
+        assert_eq!(looks(on)[0] != looks(off)[0], moves, "{what}: with the setting {:?}", looks(on));
+        let notices = pull(&common::native([]), engine);
+        assert_eq!(looks(engine), looks(off), "{what}: {notices:?}");
+        assert_eq!(notices.len(), usize::from(words.is_some()), "{what}: {notices:?}");
+        assert!(words.is_none_or(|words| notices[0].contains(words)), "{what}: {notices:?}");
+    }
+}
+
+/// Without a value the setting is on, as every boolean of Git. A word that says neither stops Git's switch and its pull; the
+/// engine's switch goes on and says it, and its pull stops, too, before it has fetched.
+#[test]
+fn the_setting_without_a_value_is_on_and_one_that_can_not_be_read_is_named() {
+    let git = common::native([]);
+    for (text, is_on) in [("[submodule]\n\trecurse\n", true), ("[submodule]\n\trecurse = perhaps\n", false)] {
+        let scene = Pulled::new(false);
+        let [on, off, engine] = &scene.clones;
+        run_all(engine, "branch old");
+        for repo in [on, engine] {
+            run_all(repo, "config --unset submodule.recurse");
+            let config = repo.join(".git/config");
+            std::fs::write(&config, std::fs::read_to_string(&config).unwrap() + text).unwrap();
+        }
+        scene.moves();
+        let before = looks(engine);
+        assert_eq!(asked(on, &PULL), is_on, "{text}");
+        assert!(asked(off, &PULL));
+        let here = git.open(engine).unwrap();
+        let pulled = git.pull_noticing(&here, None, &Cancel::new(), None);
+        if is_on {
+            assert!(pulled.unwrap()[0].contains("\"Check out recorded\" moves it"));
+            assert_eq!(looks(engine), looks(off));
+            continue;
+        }
+        let error = format!("{:#}", pulled.unwrap_err());
+        assert!(error.contains("bad boolean config value 'perhaps' for 'submodule.recurse'"), "{error}");
+        assert_eq!(looks(engine), before);
+        let config = engine.join(".git/config");
+        let unreadable = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, unreadable.replace(text, "")).unwrap();
+        assert!(asked(engine, &PULL));
+        std::fs::write(&config, unreadable).unwrap();
+        assert_eq!(
+            switch(&git, &here, "old").unwrap(),
+            [
+                "the submodules were left where they are. fatal: bad boolean config value 'perhaps' for 'submodule.recurse'"
+            ]
+        );
+    }
+}
+
+/// Where the notice points to: the recorded commit is only with the submodule's remote, and is fetched then. When that is not
+/// to be had, it says so, and the submodule stays as it is. (Git's pull has fetched it by itself, with the setting or without.)
+#[test]
+fn after_a_pull_the_recorded_commit_is_fetched_and_checked_out() {
+    let git = common::native([]);
+    let scene = Pulled::new(false);
+    scene.moves();
+    let [on, off, engine] = &scene.clones;
+    assert!(asked(on, &PULL) && asked(off, &PULL));
+    let here = git.open(engine).unwrap();
+    assert_eq!(pull(&git, engine).len(), 1);
+    let recorded = run(engine, &["rev-parse", ":sub"]);
+    let has = |repo: &Path| asked(&repo.join("sub"), &["cat-file", "-e", recorded.trim()]);
+    assert_eq!((has(on), has(off)), (true, true));
+    let has_it = || has(engine);
+    assert!(!has_it(), "only its remote has the commit");
+
+    let [library, away] = ["library", "away"].map(|name| scene.sandbox.path(&[name]));
+    std::fs::rename(&library, &away).unwrap();
+    let before = looks(engine);
+    let error = git.check_out_recorded_submodules(&here, &["sub".to_string()], None, &Cancel::new()).unwrap_err();
+    let said = format!("{error:#}");
+    assert!(said.contains("library") && said.ends_with("\nUnable to fetch in submodule path 'sub'"), "{said}");
+    assert_eq!(looks(engine), before);
+
+    std::fs::rename(&away, &library).unwrap();
+    git.check_out_recorded_submodules(&here, &["sub".to_string()], None, &Cancel::new()).unwrap();
+    assert!(has_it());
+    assert_eq!(looks(engine)[..2], ["two\n".to_string(), "two\n".to_string()]);
+    assert_eq!(run(engine, &["status", "--porcelain"]), "", "the submodule is where it is recorded");
+}
+
+/// A submodule that the pull brings is checked out by Git in a clone made with `--recurse-submodules`; one that it takes away
+/// stays with the setting, too.
+#[test]
+fn a_pull_that_brings_a_submodule_or_takes_one_away_says_so() {
+    let git = common::native([]);
+    let scene = Pulled::new(true);
+    let library = scene.sandbox.path(&["library"]).to_string_lossy().replace('\\', "/");
+    run(&scene.server, &["submodule", "--quiet", "add", &library, "new"]);
+    scene.sandbox.commit(&scene.server, "a new one");
+    let [on, off, engine] = &scene.clones;
+    assert!(asked(on, &PULL) && asked(off, &PULL));
+    let there = |repo: &Path| repo.join("new/f").exists();
+    assert_eq!((there(on), there(off)), (true, false));
+    let notices = pull(&git, engine);
+    assert_eq!(
+        notices,
+        ["submodule.recurse is on, but the submodule 'new' is not checked out; \"Initialize\" checks it out"]
+    );
+    assert_eq!(looks(engine), looks(off));
+    git.initialize_submodules(&git.open(engine).unwrap(), &["new".to_string()], None, &Cancel::new()).unwrap();
+    assert_eq!(run(engine, &["submodule", "status"]), run(on, &["submodule", "status"]));
+
+    run(&scene.server, &["rm", "--quiet", "sub"]);
+    scene.sandbox.commit(&scene.server, "gone");
+    assert!(asked(on, &PULL) && asked(off, &PULL));
+    assert_eq!(pull(&git, engine), ["sub was left in place: it is a submodule, and it holds files"]);
+    assert_eq!([on, off, engine].map(|repo| repo.join("sub/f").exists()), [true; 3]);
 }

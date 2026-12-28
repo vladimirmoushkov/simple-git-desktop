@@ -38,6 +38,10 @@ struct Shared {
     /// The last object of the question with this number (from 1, since `asked` was emptied) is refused.
     refuses_in_question: usize,
     asks_for_a_sign_in: bool,
+    /// The addresses of the contents ask for one as well, which the answers do not say, and each content is to be confirmed.
+    contents_ask_for_a_sign_in: bool,
+    /// What such an address took: the method and the content.
+    signed_in: Vec<(String, String)>,
     /// The path of each request, and for a question its ids and the branch.
     asked: Vec<(String, String)>,
     /// The length of each content that came.
@@ -112,6 +116,20 @@ fn serve(stream: TcpStream, port: u16, shared: &Mutex<Shared>) -> Option<()> {
                 format!("HTTP/1.1 {status}\r\nContent-Type: {TYPE}\r\n{extra}Content-Length: {}\r\n\r\n", body.len());
             to.write_all(head.as_bytes()).and_then(|()| to.write_all(body.as_bytes())).ok()
         };
+        if method == "PUT" || path.starts_with("/verify/") {
+            let mut shared = shared.lock().unwrap();
+            if shared.contents_ask_for_a_sign_in {
+                if headers.get("authorization").map(String::as_str) != Some(PAIR) {
+                    answer("401 No", "WWW-Authenticate: Basic realm=\"x\"\r\n", "{\"message\":\"sign in\"}")?;
+                    continue;
+                }
+                shared.signed_in.push((method.clone(), path.rsplit('/').next()?.to_string()));
+            }
+        }
+        if path.starts_with("/verify/") {
+            answer("200 OK", "", "")?;
+            continue;
+        }
         if method == "PUT" {
             let meanwhile = {
                 let mut shared = shared.lock().unwrap();
@@ -169,10 +187,14 @@ fn serve(stream: TcpStream, port: u16, shared: &Mutex<Shared>) -> Option<()> {
                 format!("{{\"oid\":\"{oid}\",\"error\":{{\"code\":422,\"message\":\"not in this shop\"}}}}")
             }
             true => format!("{{\"oid\":\"{oid}\",\"size\":{}}}", size(oid)),
-            false => format!(
-                "{{\"oid\":\"{oid}\",\"size\":{},\"actions\":{{\"upload\":{{\"href\":\"http://127.0.0.1:{port}/up/{oid}\"}}}}}}",
-                size(oid)
-            ),
+            false => {
+                let to = |action: &str, place: &str| {
+                    format!("\"{action}\":{{\"href\":\"http://127.0.0.1:{port}/{place}/{oid}\"}}")
+                };
+                let mut actions = vec![to("upload", "up")];
+                actions.extend(shared.contents_ask_for_a_sign_in.then(|| to("verify", "verify")));
+                format!("{{\"oid\":\"{oid}\",\"size\":{},\"actions\":{{{}}}}}", size(oid), actions.join(","))
+            }
         };
         let objects: Vec<String> = ids.iter().map(one).collect();
         answer("200 OK", "", &format!("{{\"transfer\":\"basic\",\"objects\":[{}]}}", objects.join(",")))?;
@@ -1132,6 +1154,76 @@ fn a_server_that_asks_for_a_sign_in_gets_one_before_anything_is_pushed() {
     git.set_session_credential(&asks.url, "ann", "not-a-real-password");
     push(&git, &at.folder).unwrap();
     assert_eq!(case.server.lengths(), [1002]);
+}
+
+/// Gives `ann` and her password to who asks Git for a sign-in, and keeps nothing.
+const HELPER: &str = "credential.helper=!f() { echo username=ann; echo password=not-a-real-password; }; f";
+
+/// The server asks for a sign-in at the addresses of the contents too, and its answers do not give one for there.
+#[test]
+fn a_content_goes_with_the_sign_in_where_git_lfs_sends_it_along() {
+    let case = case("lfs_upload_signed_in");
+    let mut seen = Vec::new();
+    for who in ["theirs", "ours"] {
+        let at = case.place(who);
+        case.commit(&at, 1002);
+        case.commit(&at, 1003);
+        case.server.with(|shared| {
+            (shared.asks_for_a_sign_in, shared.contents_ask_for_a_sign_in) = (true, true);
+            shared.objects.clear();
+            shared.signed_in.clear();
+        });
+        if who == "theirs" {
+            uploads_with_git_lfs(&at.folder);
+            run(&at.folder, &["-c", HELPER, "push", "--quiet", "origin", "main"]);
+        } else {
+            let git = engine();
+            git.set_session_credential(&case.server.url("lfs"), "ann", "not-a-real-password");
+            push(&git, &at.folder).unwrap_or_else(|error| panic!("{error:#}"));
+        }
+        let mut signed_in = case.server.with(|shared| std::mem::take(&mut shared.signed_in));
+        signed_in.sort();
+        assert_eq!(run(&at.folder, &["rev-parse", "HEAD"]), run(&at.remote, &["rev-parse", "main"]), "{who}");
+        seen.push((signed_in, case.server.lengths()));
+    }
+    assert_eq!(seen[0], seen[1]);
+    let of = |method: &str| seen[0].0.iter().filter(|(known, _)| known == method).count();
+    assert_eq!((of("PUT"), of("POST"), &seen[0].1[..]), (2, 2, &[1002, 1003][..]), "the premise");
+}
+
+/// The server takes the sign-in for the question and not for the content: said once, and nobody is asked for another. (git-lfs
+/// 3.8.1 sends the content again without an end.)
+#[test]
+fn a_sign_in_that_a_content_is_refused_with_is_named() {
+    let case = alone("lfs_upload_not_signed_in");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    case.server.with(|shared| {
+        (shared.asks_for_a_sign_in, shared.contents_ask_for_a_sign_in) = (true, true);
+        shared.refuses.insert(1002, 401);
+    });
+    git.set_session_credential(&case.server.url("lfs"), "ann", "not-a-real-password");
+    let error = push(&git, &at.folder).unwrap_err();
+    assert!(sgd_core::needs_sign_in(&error).is_none(), "{error:#}");
+    let said = stops(&git, &at, &["1002.bin", "HTTP 401", "did not accept the sign-in", "Nothing was pushed"]);
+    assert!(!said.contains("not-a-real") && !said.contains("ann"), "{said}");
+    // (once in each of the two pushes)
+    assert_eq!(case.server.with(|shared| std::mem::take(&mut shared.sent)), [1002, 1002]);
+}
+
+/// The question needs no sign-in, and the address of the content asks for one. (git-lfs 3.8.1 signs in there.)
+#[test]
+fn a_server_that_asks_for_a_sign_in_only_at_the_content_gets_nothing_and_is_named() {
+    let case = alone("lfs_upload_asks_there");
+    let git = engine();
+    let at = case.place("ours");
+    case.commit(&at, 1002);
+    case.server.with(|shared| shared.contents_ask_for_a_sign_in = true);
+    git.set_session_credential(&case.server.url("lfs"), "ann", "not-a-real-password");
+    let there = "asks for a sign-in at the address of the content itself";
+    stops(&git, &at, &["1002.bin", "HTTP 401", there, "at the question for the large files", "Nothing was pushed"]);
+    assert_eq!(case.server.lengths(), [0; 0]);
 }
 
 fn oid_of(at: &Place, path: &str) -> String {

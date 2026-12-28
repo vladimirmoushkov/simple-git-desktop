@@ -92,6 +92,11 @@ impl SubmoduleFolder {
         Ok(SubmoduleFolder { top: top.to_path_buf(), whole, path: path.to_string(), folder })
     }
 
+    /// As its own superproject has it.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
     /// Refuses a link that is there now.
     pub(crate) fn check(&self) -> Result<()> {
         match self.stands()? {

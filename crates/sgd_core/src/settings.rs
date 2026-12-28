@@ -123,14 +123,20 @@ impl Git {
             None => git2::Config::open_default(),
         }
         .map_err(|error| {
-            unsupported_error("read the author", format!("the configuration cannot be read ({})", error.message()))
+            unsupported_error(
+                "read the author",
+                format!("the configuration cannot be read ({})", crate::config_value::said(&error)),
+            )
         })?;
         if let Some(decline) = crate::native::unreadable_include(&config) {
             return Err(unsupported_error("read the author", decline.reason().to_string()));
         }
         let mut found: [Option<(i32, String, &'static str)>; 2] = [None, None];
         let mut entries = config.entries(Some("^user\\.(name|email)$")).map_err(|error| {
-            unsupported_error("read the author", format!("the configuration cannot be read ({})", error.message()))
+            unsupported_error(
+                "read the author",
+                format!("the configuration cannot be read ({})", crate::config_value::said(&error)),
+            )
         })?;
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { continue };

@@ -74,7 +74,7 @@ pub mod staging;
 pub(crate) mod stand;
 pub(crate) mod state_files;
 pub mod stopped_switch;
-mod submodules_left;
+pub(crate) mod submodules_left;
 pub(crate) mod template;
 pub mod worktree_guard;
 pub(crate) mod worktree_lfs;

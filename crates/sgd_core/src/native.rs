@@ -721,7 +721,7 @@ pub(crate) fn unfollowed_condition(config: &git2::Config) -> Option<String> {
                 None => continue,
             },
         };
-        let file = entry.origin_path_bytes().map_or_else(Default::default, String::from_utf8_lossy);
+        let file = crate::config_value::file_of(entry).unwrap_or_default();
         return Some(format!(
             "the configuration file \"{file}\" has includeIf \"{condition}\", a condition that Simple Git Desktop {what}"
         ));

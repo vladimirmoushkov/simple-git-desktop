@@ -348,7 +348,7 @@ pub struct HookSet {
 /// `core.hooksPath` as Git reads it: `None` when it is not set. The error says why its folder
 /// cannot be told; hooks may be there that Git runs, so no write goes on without them.
 pub(crate) fn configured_folder(git: &Git, repo: &Repository) -> std::result::Result<Option<PathBuf>, String> {
-    let config = repo.config().map_err(|error| error.message().to_string())?;
+    let config = repo.config().map_err(|error| crate::config_value::said(&error))?;
     let entry = match config.get_entry("core.hookspath") {
         Ok(entry) => entry,
         Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),

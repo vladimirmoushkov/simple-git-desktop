@@ -610,6 +610,128 @@ fn the_labels_of_a_merge_go_with_its_other_files() {
     }
 }
 
+/// What a stop leaves in the Git folder is gone when it is over, whichever way out the person takes in the app: the same
+/// files as when Git ends it, `MERGE_LABELS` included, which only Git 2.98.0 writes. With `SGD_GIT_NEWER=<a Git 2.98.0>`
+/// that Git makes the stop and ends its half; without it the file is put beside a stop of the Git at hand, which leaves it
+/// alone.
+#[test]
+fn a_stop_that_is_over_leaves_the_files_that_git_leaves() {
+    type End = fn(&Path) -> anyhow::Result<()>;
+    fn ours(d: &Path) -> (sgd_core::Git, sgd_core::RepositoryLocation) {
+        (native_dated(T0 + 40), location(d))
+    }
+    fn newest_stash(d: &Path) -> sgd_core::StashEntry {
+        native().stashes(&location(d)).unwrap().remove(0)
+    }
+    let abort: End = abort_pick;
+    let skip: End = |d| ours(d).0.skip_cherry_pick(&location(d), None, &Cancel::new()).map(drop);
+    let go_on: End = |d| ours(d).0.continue_cherry_pick(&location(d), None, &Cancel::new()).map(drop);
+    let commit: End = |d| ours(d).0.commit(&location(d), "resolved", None, None, &Cancel::new());
+    let push: End = |d| ours(d).0.stash(&location(d), None, false, &Cancel::new()).map(drop);
+    let push_all: End = |d| ours(d).0.stash(&location(d), None, true, &Cancel::new()).map(drop);
+    let switch: End = |d| ours(d).0.switch(&location(d), "aside", None, &Cancel::new());
+    let create: End = |d| ours(d).0.create_branch(&location(d), "new");
+    let again: End = |d| ours(d).0.apply_stash(&location(d), &newest_stash(d), false, &Cancel::new()).map(drop);
+    let forget: End = |d| ours(d).0.drop_stash(&location(d), &newest_stash(d), &Cancel::new());
+    let take: End =
+        |d| ours(d).0.take_conflict_side(&location(d), "a.txt", sgd_core::ConflictSide::Ours, &Cancel::new());
+    let by_git = |d: &Path, arguments: &[&str]| {
+        let mut git = common::newer_command().unwrap_or_else(common::command);
+        git.current_dir(d).env("GIT_EDITOR", "true").args(arguments).output().unwrap()
+    };
+    const COMMIT: &[&str] = &["commit", "-q", "-m", "resolved"];
+    // what the person makes of the file in conflict before it ends
+    const OPEN: Option<&str> = None;
+    const RESOLVED: Option<&str> = Some("1\nresolved\n3\n");
+    const AS_HEAD: Option<&str> = Some("1\nlater\n3\n");
+    #[derive(Clone, Copy, PartialEq)]
+    enum Then {
+        Over,
+        AsBefore,
+        StopsAgain,
+    }
+    use Then::*;
+    // what stops, the file, how Git goes on, how the app does, and what is true then
+    type Case<'a> = (&'a [&'a str], Option<&'a str>, &'a [&'a str], End, Then);
+    let cases: [Case; 25] = [
+        (&["cherry-pick", "side"], OPEN, &["cherry-pick", "--abort"], abort, Over),
+        (&["cherry-pick", "side"], RESOLVED, &["cherry-pick", "--abort"], abort, Over),
+        (&["cherry-pick", "side"], OPEN, &["cherry-pick", "--skip"], skip, Over),
+        (&["cherry-pick", "side"], RESOLVED, &["cherry-pick", "--continue"], go_on, Over),
+        (&["cherry-pick", "side"], RESOLVED, COMMIT, commit, Over),
+        (&["cherry-pick", "clean", "side"], OPEN, &["cherry-pick", "--abort"], abort, Over),
+        (&["cherry-pick", "clean", "side"], OPEN, &["cherry-pick", "--skip"], skip, Over),
+        (&["cherry-pick", "clean", "side"], RESOLVED, &["cherry-pick", "--continue"], go_on, Over),
+        (&["cherry-pick", "side", "clean"], OPEN, &["cherry-pick", "--abort"], abort, Over),
+        (&["cherry-pick", "side", "clean"], OPEN, &["cherry-pick", "--skip"], skip, Over),
+        (&["cherry-pick", "side", "clean"], RESOLVED, &["cherry-pick", "--continue"], go_on, Over),
+        (&["cherry-pick", "side", "clean"], RESOLVED, COMMIT, commit, Over),
+        (&["merge", "side"], OPEN, &["merge", "--abort"], |d| abort_merge(d, &count(d)).map(drop), Over),
+        (&["merge", "side"], RESOLVED, COMMIT, commit, Over),
+        // (a revert the app neither makes nor ends: it refuses the commit)
+        // (nothing shows a stash as in progress: every operation is a way out)
+        (&["stash", "apply"], RESOLVED, COMMIT, commit, Over),
+        (&["stash", "apply"], RESOLVED, &["stash", "-q"], push, Over),
+        (&["stash", "apply"], RESOLVED, &["stash", "-q", "-u"], push_all, Over),
+        (&["stash", "apply"], AS_HEAD, &["switch", "-q", "aside"], switch, Over),
+        (&["stash", "apply"], RESOLVED, &["switch", "-q", "-c", "new"], create, Over),
+        (&["stash", "pop"], RESOLVED, COMMIT, commit, Over),
+        (&["stash", "pop"], RESOLVED, &["stash", "-q"], push, Over),
+        // (these end nothing: the files stay, or there is a new stop)
+        (&["stash", "apply"], OPEN, &["checkout", "-q", "--ours", "a.txt"], take, AsBefore),
+        (&["stash", "apply"], OPEN, &["stash", "drop", "-q"], forget, AsBefore),
+        (&["stash", "apply"], AS_HEAD, &["stash", "apply", "-q"], again, StopsAgain),
+        (&["stash", "apply"], AS_HEAD, &["stash", "-q"], push, AsBefore),
+    ];
+    let left = |d: &Path| {
+        let names = STATE.iter().chain(&["sequencer"]).filter(|name| git_dir(d).join(name).exists());
+        names.filter(|name| **name != "ORIG_HEAD").copied().collect::<Vec<_>>()
+    };
+    let is_newer = common::newer_command().is_some();
+    let mut wrong = Vec::new();
+    for (stops, made_of_it, end, app, then) in cases {
+        let what = format!("{stops:?}, the file {made_of_it:?}, {end:?}");
+        let sb = Sandbox::new("over");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            two_branches(d);
+            git_ok(d, &["switch", "-q", "-c", "clean", "side~1"]);
+            write(d, "clean.txt", "clean\n");
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + 25, &["commit", "-q", "-m", "clean"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            write(d, "a.txt", "1\nstash\n3\n");
+            git_dated_ok(d, T0 + 26, &["stash", "-q"]);
+            write(d, "a.txt", "1\nlater\n3\n");
+            git_dated_ok(d, T0 + 27, &["commit", "-q", "-am", "later"]);
+            git_ok(d, &["branch", "-q", "aside"]);
+            assert!(!by_git(d, stops).status.success(), "{what}: it did not stop");
+            if !is_newer {
+                write(&git_dir(d), "MERGE_LABELS", "base\nours\ntheirs\n");
+            }
+            assert!(git_dir(d).join("MERGE_LABELS").exists(), "{what}: the premise");
+            if let Some(text) = made_of_it {
+                write(d, "a.txt", text);
+                git_ok(d, &["add", "a.txt"]);
+            }
+        });
+        let before = left(&pair.native);
+        let gits = by_git(&pair.git, end);
+        let mut theirs = left(&pair.git);
+        // (Git 2.56.1 does not know the file, and the engine writes none)
+        theirs.retain(|name| *name != "MERGE_LABELS" || if is_newer { then != StopsAgain } else { then == AsBefore });
+        theirs.sort();
+        let ended = app(&pair.native).map_err(|error| format!("{error:#}"));
+        let mut ours = left(&pair.native);
+        ours.sort();
+        println!("EVIDENCE|{what}|{before:?}|Git {:?}, {theirs:?}|the app {ended:?}, {ours:?}", gits.status.code());
+        if gits.status.success() == (then == StopsAgain) || ended.is_err() || theirs != ours {
+            wrong.push(format!("{what}: Git {gits:?} leaves {theirs:?}, the app {ended:?} {ours:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The names of an earlier stop, as Git 2.98.0 leaves them, never stand beside a stop that the engine writes down: not at any
 /// step on the way, so not after a kill either. As with Git 2.98.0 a cherry-pick or a stash without a conflict leaves them,
 /// and so does a merge that is refused. With `SGD_GIT_NEWER=<a Git 2.98.0>` that Git then makes the conflict again.

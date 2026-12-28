@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use super::command;
-use sgd_core::{Commit, CommitFile, DiffKind, DiffRequest, GitCommitRange, PatchLine, PatchLineKind};
+use sgd_core::{Change, Commit, CommitFile, DiffKind, DiffRequest, GitCommitRange, PatchLine, PatchLineKind};
 use std::path::Path;
 
 /// The bytes `git <args>` prints in `directory`; what it says on failing.
@@ -281,4 +281,66 @@ pub fn patch_lines(patch: &[u8]) -> Vec<PatchLine> {
 /// The lines Git shows for `request`.
 pub fn patch(request: &DiffRequest) -> Result<Vec<PatchLine>, String> {
     diff(request, true).map(|bytes| patch_lines(&bytes))
+}
+
+/// The rows of `git status --porcelain=v2`, every untracked file on its own, without writing the index. What changed
+/// inside a submodule is left out unless a setting of the checkout has an `ignore` rule, where Git's own answer is read
+/// in full (the workspace status does the same). `status.renames` is left to the checkout: the engine follows it too.
+pub fn status_changes(directory: &Path) -> Result<Vec<Change>, String> {
+    let rule = ["--get-regexp", r"^(diff\.ignoresubmodules|submodule\..*\.ignore)$"];
+    let has_rule = |file: &[&str]| answer(directory, &[&["config"], file, &rule[..]].concat()).is_ok();
+    let mut args = vec!["--no-optional-locks", "status", "--porcelain=v2", "--untracked-files=all", "-z"];
+    if !has_rule(&[]) && !(directory.join(".gitmodules").is_file() && has_rule(&["--file", ".gitmodules"])) {
+        args.push("--ignore-submodules=dirty");
+    }
+    let fields = fields(&answer(directory, &args)?);
+    let mut fields = fields.iter();
+    let mut changes = Vec::new();
+    while let Some(record) = fields.next() {
+        let kind = record.chars().next().unwrap_or(' ');
+        if kind == '?' {
+            changes.push(Change {
+                path: record[2..].to_string(),
+                old_path: None,
+                index_code: '?',
+                worktree_code: '?',
+                is_untracked: true,
+                is_unmerged: false,
+                is_submodule: false,
+                changed_inside: false,
+                commit_moved: false,
+                head_object: None,
+                index_object: None,
+            });
+            continue;
+        }
+        // "1 XY sub mH mI mW hH hI path"; "2 ... score path" and the old path next; "u XY sub m1 m2 m3 mW h1 h2 h3 path"
+        let count = match kind {
+            '1' => 9,
+            '2' => 10,
+            'u' => 11,
+            _ => return Err(format!("an unexpected status record: {record}")),
+        };
+        let parts: Vec<&str> = record.splitn(count, ' ').collect();
+        let codes: Vec<char> = parts[1].chars().collect();
+        let inside: Vec<char> = parts[2].chars().collect();
+        let is_submodule = inside[0] == 'S';
+        let object = |at: usize| {
+            (is_submodule && kind == '1' && parts[at].bytes().any(|byte| byte != b'0')).then(|| parts[at].to_string())
+        };
+        changes.push(Change {
+            path: parts[count - 1].to_string(),
+            old_path: if kind == '2' { fields.next().cloned() } else { None },
+            index_code: codes[0],
+            worktree_code: codes[1],
+            is_untracked: false,
+            is_unmerged: kind == 'u',
+            is_submodule,
+            changed_inside: is_submodule && (inside[2] == 'M' || inside[3] == 'U'),
+            commit_moved: is_submodule && inside[1] == 'C',
+            head_object: object(6),
+            index_object: object(7),
+        });
+    }
+    Ok(changes)
 }

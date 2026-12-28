@@ -355,12 +355,17 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         let is_whole = now == "as after" || last == "done" && then == "as after";
         // (killed after the stash was made and before its record: the second try makes the same stash again)
         let is_twice = name.starts_with("stash") && last == "done" && newest_stash_is_there_twice(&scene.fixture.repo);
+        // (the merge is made: the prepared message alone stays, as with Git, and the second try has nothing to do)
+        let is_only_its_message = name == "merge_branch"
+            && step == "state-file:MERGE_MSG"
+            && last == "done"
+            && then == "other: +MERGE_MSG of side";
         let is_told = TOLD.iter().any(|(write, words)| *write == name && last.contains(words));
         let wrong = !stays_in_the_way.is_empty()
             || !lost.is_empty()
             || !checked.trim().is_empty()
             || !still.is_empty()
-            || !(is_whole || is_twice || is_told);
+            || !(is_whole || is_twice || is_only_its_message || is_told);
         report.push(format!(
             "{} {name} | {step} | {now} | locks {locked:?} | lost {lost:?} | fsck {:?} | again: {again} | {then} | locks {still:?} | {stays_in_the_way:?}",
             if wrong { "!" } else { " " },

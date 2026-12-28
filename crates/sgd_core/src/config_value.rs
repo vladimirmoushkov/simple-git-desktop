@@ -12,6 +12,7 @@
 //! not.
 
 use crate::Git;
+use crate::paths::as_the_system_writes;
 use git2::{Config, ConfigEntry, ErrorCode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +97,7 @@ pub(crate) struct Setting {
     pub middle: Option<Vec<u8>>,
     /// None: the setting has no value.
     pub value: Option<Vec<u8>>,
-    /// For a message: the file it is in. None: that is not known, or its name is not text.
+    /// For a message: the file it is in ([`file_of`]).
     pub file: Option<String>,
 }
 
@@ -107,7 +108,7 @@ impl Setting {
             name: shown(entry.name_bytes()),
             middle: middle.map(<[u8]>::to_vec),
             value: entry.has_value().then(|| entry.value_bytes().to_vec()),
-            file: entry.origin_path_bytes().and_then(|file| std::str::from_utf8(file).ok()).map(String::from),
+            file: file_of(entry),
         }
     }
 
@@ -190,9 +191,25 @@ pub(crate) fn without_sign_in(text: &str) -> String {
     }
 }
 
+/// For a message: the file that this entry is in, as the system writes its name. None: that is not known.
+pub(crate) fn file_of(entry: &ConfigEntry<'_>) -> Option<String> {
+    entry.origin_path_bytes().map(|file| as_the_system_writes(&String::from_utf8_lossy(file)))
+}
+
+/// `text`, and where libgit2 says in which file of settings the mistake is, the name as `written` makes it:
+/// `failed to parse config file: missing ']' in section header (in C:\Users\Ann/.gitconfig:3)`.
+fn with_its_file(text: String, written: impl Fn(&str) -> String) -> String {
+    match text.split_once(" (in ") {
+        Some((what, place)) if what.starts_with("failed to parse config file: ") => {
+            format!("{what} (in {}", written(place))
+        }
+        _ => text,
+    }
+}
+
 /// libgit2's own words, which can have an address in them (a rule, a remote's name, a file), without its sign-in.
 pub(crate) fn said(error: &git2::Error) -> String {
-    let text = without_sign_in(error.message());
+    let text = with_its_file(without_sign_in(error.message()), as_the_system_writes);
     // (of a lock file that is there it says the name, and leaves the place of the reason empty)
     match text.trim_end().strip_suffix(':') {
         Some(text) if error.code() == ErrorCode::Locked => format!(
@@ -385,6 +402,28 @@ mod tests {
         std::fs::write(folder.join("config"), content).unwrap();
         check(&Config::open(&folder.join("config")).unwrap());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_message_names_the_file_of_a_setting_as_the_system_writes_it() {
+        with_config("file", b"[a]\n\tb = c\n", |config| {
+            let file = config.get_entry("a.b").map(|entry| file_of(&entry)).unwrap().unwrap();
+            assert!(std::path::Path::new(&file).is_file(), "{file}");
+            assert!(file.ends_with(if cfg!(windows) { r"\config" } else { "/config" }), "{file}");
+            assert!(!cfg!(windows) || !file.contains('/'), "{file}");
+        });
+        // libgit2's own words about a mistake in one
+        let windows = |text: &str| with_its_file(text.to_string(), |file| file.replace('/', r"\"));
+        let mistake = "failed to parse config file: missing ']' in section header (in ";
+        for (file, named) in [
+            (r"C:\Users\Ann/.gitconfig:3)", r"C:\Users\Ann\.gitconfig:3)"),
+            ("D:/a (in b)/.git/config:3, column 7)", r"D:\a (in b)\.git\config:3, column 7)"),
+        ] {
+            assert_eq!(windows(&format!("{mistake}{file}")), format!("{mistake}{named}"));
+        }
+        for other in ["could not find 'a/b' (in the index)", "failed to parse config file: a/b"] {
+            assert_eq!(windows(other), other);
+        }
     }
 
     #[test]

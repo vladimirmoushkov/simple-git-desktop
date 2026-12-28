@@ -2512,11 +2512,16 @@ impl Git {
                     git_error(format!("Could not create the destination {}. {error}", path.display()), -1)
                 })?;
             }
-            std::fs::rename(stage.join(".git"), path.join(".git")).map_err(|error| {
+            let _ = crate::native_write::failpoint("clone:move");
+            crate::held_file::move_folder(&stage.join(".git"), &path.join(".git")).map_err(|error| {
+                if !existed {
+                    let _ = std::fs::remove_dir(path);
+                }
                 git_error(format!("Could not move the cloned repository into {}. {error}", path.display()), -1)
             })?;
             Ok(())
-        })();
+        })()
+        .map_err(|error| crate::held_file::told_new(&stage.join(".git"), error));
         if outcome.is_err() && stage.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
             crate::network::remove_clone(&stage.join(".git"));
         }
@@ -2700,10 +2705,14 @@ impl Git {
         let CloneOptions { progress, cancel, profile, from_user, follow_format } = *options;
         let address = clone_address(remote, base);
         let _sharing = crate::native_write::sharing::enter();
+        let _patience = crate::held_file::patience();
+        // (where a test holds a file)
+        let before = |step: &str| drop(crate::native_write::failpoint(step));
         {
             let failed = |error: git2::Error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128);
             let mut made = git2::RepositoryInitOptions::new();
             crate::native_write::template::Template::chosen(self, base)?.prepare(&stage.join(".git"), &mut made)?;
+            before("clone:repository");
             let repo = Repository::init_opts(stage, &made).map_err(failed)?;
             crate::native_write::sharing::new_repository(repo.path(), "clone a repository")?;
             // (hooks that cannot be run are refused before the connection)
@@ -2711,6 +2720,7 @@ impl Git {
                 HookSet::locate(self, &repo, "clone")?
                     .ensure_runnable("clone", &crate::native_write::first_hooks::HOOKS)?;
             }
+            before("clone:remote");
             repo.remote("origin", &address).map_err(failed)?;
             // A folder says its format before the connection, and the repository is opened with it below: libgit2 makes its
             // reader of the list a shallow history begins at when it opens one, for the names it has then. (A server that
@@ -2721,6 +2731,7 @@ impl Git {
                     .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                 let source = local_path(&instead_of(&config, &address).refused()?);
                 if source.and_then(|path| crate::other_repository::format_of_source(&path)) == Some(Format::Sha256) {
+                    before("clone:format");
                     repo.set_empty_object_format(Format::Sha256.to_git2())
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                 }
@@ -2763,16 +2774,19 @@ impl Git {
             match chosen {
                 Some((branch, oid)) => {
                     let name = format!("refs/heads/{branch}");
+                    before("clone:branch");
                     repo.reference(&name, oid, false, &reason)
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                     let mut config = repo
                         .config()
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+                    before("clone:settings");
                     for (key, value) in [("remote", "origin".to_string()), ("merge", name.clone())] {
                         config
                             .set_str(&format!("branch.{branch}.{key}"), &value)
                             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                     }
+                    before("clone:head");
                     repo.set_head(&name)
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                     // `refs/remotes/origin/HEAD` points at the remote's default branch, as `git clone` sets it
@@ -2782,6 +2796,7 @@ impl Git {
                         || crate::network_packed::read_packed(repo.commondir(), Format::of_id(oid), &tracking)?
                             .is_some()
                     {
+                        before("clone:origin-head");
                         repo.reference_symbolic("refs/remotes/origin/HEAD", &tracking, true, &reason)
                             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                         logs.push("refs/remotes/origin/HEAD".to_string());
@@ -2812,6 +2827,7 @@ impl Git {
                     let mut config = repo
                         .config()
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+                    before("clone:settings");
                     for (key, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
                         config
                             .set_str(&format!("branch.{branch}.{key}"), &value)
@@ -2840,6 +2856,7 @@ impl Git {
                     let mut config = repo
                         .config()
                         .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+                    before("clone:settings");
                     for (key, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
                         config
                             .set_str(&format!("branch.{branch}.{key}"), &value)
@@ -2849,8 +2866,10 @@ impl Git {
                 match guess {
                     Some((branch, oid)) => {
                         let name = format!("refs/heads/{branch}");
+                        before("clone:branch");
                         repo.reference(&name, oid, false, &reason)
                             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+                        before("clone:head");
                         repo.set_head(&name)
                             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
                         logged = Some((oid, vec!["HEAD".to_string(), name]));
@@ -2859,6 +2878,7 @@ impl Git {
                 }
             }
         }
+        before("clone:logs");
         match logged {
             Some((oid, names)) => crate::network_refs::write_clone_logs(repo, &reason, oid, &names, packed_head)
                 .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?,
@@ -2896,6 +2916,7 @@ impl Git {
             return Err(refusal);
         }
         self.clone_by_fetch(remote, base, stage, options)
+            .map_err(|error| crate::held_file::told_new(&stage.join(".git"), error))
     }
 }
 

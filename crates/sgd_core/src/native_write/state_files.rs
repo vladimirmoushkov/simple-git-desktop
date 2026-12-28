@@ -17,15 +17,16 @@ struct Stays {
 type Left = Vec<Stays>;
 
 /// The files of a cherry-pick of one commit, or of the commit where several stopped.
-const OF_A_PICK: [&str; 4] = ["CHERRY_PICK_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_HEAD"];
+const OF_A_PICK: [&str; 5] = ["CHERRY_PICK_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_HEAD", LABELS];
 
 /// What is over, as the sentences say it.
 pub(super) const PICK: &str = "cherry-pick";
 pub(super) const ABORT: &str = "abort of the cherry-pick";
 pub(super) const SKIP: &str = "skip of the commit";
 
-/// The names that the two sides and the base of a stop have, which Git 2.98.0 writes at the markers when it makes the
-/// conflict again (`git checkout -m`). Git 2.56.1 and the engine write none.
+/// The names that the two sides and the base of a stop have, which Git 2.98.0 writes with every stop, for the markers when
+/// it makes the conflict again (`git checkout -m`). Git 2.56.1 and the engine write none. The file goes with the others
+/// (test `a_stop_that_is_over_leaves_the_files_that_git_leaves`).
 const LABELS: &str = "MERGE_LABELS";
 
 /// `MERGE_HEAD` first: the others show nothing without it.

@@ -30260,6 +30260,93 @@ index d2f95a75c..ce2cb321a 100644
  
 ```
 
+### 126. win32/posix_w32.c (a thread can wait longer for held files)
+
+Windows: a file that another program holds open and does not share is asked for ten times, some 0.1 to 0.2 seconds in all. A virus scanner
+that looks at a new file can take longer, and the call that makes a repository or writes several of its files then ends half-way.
+This app's own reads and writes wait a second for such a file. `git_win32_set_patience` gives the calling thread the same: a number of
+milliseconds that the pauses of `p_open`, `p_creat`, `p_unlink` and `p_rename` use up. As long as something is left of it a failed
+try does not count; when it is used up, the ten tries count as before. So it is one second for everything that the thread
+does meanwhile, not for each file. The function gives back what was left, and a thread that never calls it has 0: nothing changes for it.
+
+The engine sets it in `held_file::patience`, whose guard puts it back to 0 on every way out, and which changes nothing inside another
+one. It is there for:
+
+| what is made | what libgit2 writes |
+|---|---|
+| a clone (`clone_by_fetch`) | the folder with its first settings and `HEAD`, the remote, the format of the objects, the first branch, its settings, `HEAD`, `refs/remotes/origin/HEAD`, the logs |
+| the clone of a submodule (`place_submodule`) | the same, then the recorded commit in `HEAD`, or the chosen branch, its settings and `HEAD` |
+| a new repository (`init_with`) | the folder with its first settings and `HEAD` |
+
+All of these are plain calls that write on the thread that asks. Threads that libgit2 or the engine starts, for a checkout or for
+making a pack's deltas, have their own number, which is 0: they wait as before.
+
+An access that is denied for good (a folder where a file should be, a missing right) looks the same to Windows as one that
+ends soon, so it costs the second too, once.
+
+Tests (Windows): `cargo test -p sgd_core --test native_held_clone` holds the file of each of these writes for 0.3 seconds, and for longer
+than anything waits. `cargo test -p sgd_core --lib held_file` has the guard.
+
+```diff
+diff --git a/libgit2/src/util/win32/posix_w32.c b/libgit2/src/util/win32/posix_w32.c
+index ce2cb321..53f4364b 100644
+--- a/libgit2/src/util/win32/posix_w32.c
++++ b/libgit2/src/util/win32/posix_w32.c
+@@ -44,6 +44,42 @@ unsigned long git_win32__createfile_sharemode =
+  FILE_SHARE_READ | FILE_SHARE_WRITE;
+ int git_win32__retries = 10;
+ 
++/*
++ * Simple Git Desktop: README.md, patch 126. How long this thread still waits
++ * for files that another program holds, in milliseconds, before the tries
++ * above count. All its calls use up the same time.
++ */
++#ifdef _MSC_VER
++static __declspec(thread) unsigned int patience;
++#else
++static __thread unsigned int patience;
++#endif
++
++unsigned int git_win32_set_patience(unsigned int milliseconds);
++
++unsigned int git_win32_set_patience(unsigned int milliseconds)
++{
++	unsigned int before = patience;
++
++	patience = milliseconds;
++	return before;
++}
++
++/* Waits a moment. True when the patience paid for it: the try does not count. */
++static bool wait_a_moment(void)
++{
++	uint64_t begun = git_time_monotonic(), took;
++
++	Sleep(5);
++	took = git_time_monotonic() - begun;
++
++	if (!patience)
++		return false;
++
++	patience -= (unsigned int)min(max(took, 5), patience);
++	return true;
++}
++
+ GIT_INLINE(void) set_errno(void)
+ {
+ 	switch (GetLastError()) {
+@@ -176,7 +212,8 @@ GIT_INLINE(bool) last_error_retryable(void)
+ 					continue;                                        \
+ 				return __ret;                                        \
+ 			}                                                        \
+-			Sleep(5);                                                \
++			if (wait_a_moment())                                     \
++				__retry++;                                           \
+ 		}                                                            \
+ 		/* Simple Git Desktop: README.md, patch 125 */               \
+ 		errno = EACCES;                                              \
+```
+
 ## Upgrading libgit2-sys
 
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out

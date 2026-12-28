@@ -157,14 +157,17 @@ impl Modules {
         let mut modules = Modules::default();
         let config = match std::fs::symlink_metadata(file) {
             Ok(_) => Config::open(file).map_err(|error| {
-                git_error(format!("fatal: unable to read {}: {}", file.display(), error.message()), 128)
+                git_error(
+                    format!("fatal: unable to read {}: {}", file.display(), crate::config_value::said(&error)),
+                    128,
+                )
             })?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(modules),
             Err(error) => return Err(git_error(format!("fatal: unable to read {}: {error}", file.display()), 128)),
         };
         let mut entries = config
             .entries(Some("^submodule\\."))
-            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { continue };
             let key = String::from_utf8_lossy(entry.name_bytes()).into_owned();

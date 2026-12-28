@@ -146,8 +146,12 @@
 
 ### Fixed
 
+- Worktrees that Git made with relative paths (`worktree.useRelativePaths`, or `git worktree add --relative-paths`) are in the list of worktrees, and can be locked, moved and removed. Before, the list left them out without a word, and a message about a branch in use there named the path as it stands in Git's file.
+- A stash made after a merge to one commit (`git merge --squash`) or after a stash that did not fit takes the leftover message and the other leftover files away, as Git does; before, the next `git commit` in a terminal offered the old message. A pull that moves the branch does the same for what a merge left. When a cherry-pick ends, `MERGE_LABELS`, a file that newer Git versions write (seen with 2.98.0), goes too.
 - Submodules in a clone made with `git clone --recurse-submodules` can be initialized, updated, synchronized and added. The setting `submodule.active`, which Git writes into such a clone, is now followed; before, each of these commands was refused. On Windows, a path pattern in it with a `\` is refused by name; write `/` there.
-- With `submodule.recurse` on, a switch, and the abort of a cherry-pick of several commits, say which submodules were not moved to the commits recorded there and that "Check out recorded" does it. Git moves them too; before, the app left them without a word.
+- With `submodule.recurse` on, a switch, a pull, and the abort of a cherry-pick of several commits, say which submodules were not moved to the commits recorded there and that "Check out recorded" does it, and which are new there and not checked out. Git moves them and checks them out; before, the app left them without a word.
+- A pull is no longer refused because `submodule.recurse` is on, and `merge.autostash` stops it only when you have changes to tracked files. The message then says that the new commits were fetched and that nothing was merged.
+- Messages that name a file of Git settings write its path as Windows does (`C:\Program Files\Git\etc\gitconfig`), no longer with both kinds of slashes.
 - When a push arrived and this repository could not note it afterwards (`origin/main` is locked, or the disk is full), the message says so, and that a fetch puts it right. Before, the push ended without a word and its commits went on being shown as not pushed. A branch that was published without its upstream being saved is told the same way and is no longer a failed push.
 - Rewriting the remote branch ends well when the remote has the new commits already, as with Git. After a push that arrived without this repository noting or hearing it, the next try was refused ("stale info"), as if somebody else had pushed.
 - "Turn off Git's speed-ups" changes both settings or neither. When the second could not be written, the first was off already and the message did not say so.
@@ -199,6 +203,8 @@
 - A merge of two branches that were merged into each other many times reads each commit once, and no longer again for each of their common ancestors.
 - A push no longer reads the whole old history of the server's branches before it sees which commits are new. A commit in that old part that is missing or damaged here no longer stops the push, as with Git.
 - A push into a folder no longer lists all branches of the folder a second time at its end.
+- A push of Git LFS files sends the sign-in along to the address of a file too, where the Git LFS server asks for it there. Before, such a server answered "HTTP 401" and nothing was pushed.
+- A Git LFS server that asks for a sign-in only at the address of a file, and not before, is named as that. The app offers no sign-in there yet; the message said only "HTTP 401".
 - When a push looks for Git LFS files, it no longer reads every file of a repository's first commit, or of the last commit that a shallow repository has, where the remote already has that commit.
 - Of two worktrees whose folders differ only in capitals (`wt` and `WT`, with `core.ignorecase` on), removing, moving, locking or unlocking one no longer takes the other.
 - On Windows and macOS, a branch that was checked out under other capitals (`topic` for `Topic`) counts as in use: it can no longer be deleted or checked out a second time.
@@ -226,6 +232,7 @@
 - Windows: with the built-in engine, a branch or tag that is only in `packed-refs` could count as not there while another program held that file, and the status went on without it. The file is waited for now, and one that stays held is named.
 - Windows and macOS: with the built-in engine, a branch whose file is damaged could be shown at an older commit, which `packed-refs` still had for its name. It is left out now, as Git does, and the count of commits that would be lost stops at it and names it.
 - Windows: with the built-in engine, a clone, or adding a submodule with a branch, could end without the address of its remote in its settings when a virus scanner or another program held the new settings file at the wrong moment. Now the settings stay whole, and if the file cannot be read, the clone ends with an error and leaves nothing behind.
+- Windows: with the built-in engine, a clone, a new submodule and a new repository wait up to a second when a virus scanner or another program holds one of their new files. They failed after a tenth of a second or two. A file that stays held is named, and what was made is removed, with the empty folder that the clone was to go to.
 - Windows: while another program keeps the index or `packed-refs` open, a repository opens with its branch and without changes, and says why. A refresh at such a moment leaves the lists as they were.
 - While another program is using the repository, the lists stay as they are and the app reads again by itself after a few seconds, until it succeeds.
 - macOS: with the built-in engine, "Another program is using this repository" no longer stays when no program does. macOS can keep the name of a lock file after two programs wanted it at the same moment, and then Git and the app were refused until the file was replaced. The app proves that nobody holds the lock, clears the name and tries once more.

@@ -811,7 +811,7 @@ impl MergeAttributes<'_> {
         let reader = repo.workdir().map(|_| {
             let files = crate::config_context::active_attribute_files();
             let file = |own: bool| files.iter().find(|(_, of)| *of == own).map(|(file, _)| file.clone());
-            let config = repo.config().map_err(|error| error.message().to_string())?;
+            let config = repo.config().map_err(|error| crate::config_value::said(&error))?;
             Attributes::for_repository(repo, &config, file(false), file(true))
                 .map_err(|decline| decline.reason().to_string())
         });

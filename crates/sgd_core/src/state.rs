@@ -416,7 +416,6 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -431,8 +430,8 @@ mod tests {
     }
 
     fn git() -> Git {
-        // Never started: the write lock starts no process.
-        Git::with_executable(PathBuf::from("git"))
+        // The write lock starts no process.
+        Git::native(Vec::new())
     }
 
     #[test]

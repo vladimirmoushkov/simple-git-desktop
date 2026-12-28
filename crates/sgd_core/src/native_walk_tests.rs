@@ -449,8 +449,8 @@ fn the_walk_and_git_give_the_same_status() {
             let ours = read_status_stoppable(&ours, &location, &|| false);
             full += FULL_SCANS.get() - before;
             // (Git last: it may write the index anew)
-            let oracle = common::git();
-            let theirs = oracle.status_command(&oracle.open(&repo).unwrap());
+            let theirs = common::oracle::status_changes(&repo)
+                .map(|changes| crate::RepositoryStatus { changes, ..Default::default() });
             #[cfg(unix)]
             if repo.join("lib").symlink_metadata().is_ok_and(|found| found.is_dir()) {
                 use std::os::unix::fs::PermissionsExt;
@@ -463,7 +463,7 @@ fn the_walk_and_git_give_the_same_status() {
                     *reasons.entry(reason).or_insert(0) += 1;
                     continue;
                 }
-                (Ok(_), Err(error)) => panic!("seed {seed}: {done:?}: Git has no answer: {error:#}"),
+                (Ok(_), Err(error)) => panic!("seed {seed}: {done:?}: Git has no answer: {error}"),
             };
             let unread: BTreeSet<&str> = ours.unread.iter().map(|unread| unread.path.as_str()).collect();
             left_out += unread.len();

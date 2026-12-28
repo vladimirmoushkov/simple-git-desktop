@@ -201,7 +201,7 @@ impl Value {
         Value {
             name: entry.name_bytes().to_vec(),
             text: entry.has_value().then(|| entry.value_bytes().to_vec()),
-            file: entry.origin_path_bytes().map(|file| String::from_utf8_lossy(file).into_owned()),
+            file: crate::config_value::file_of(entry),
         }
     }
 

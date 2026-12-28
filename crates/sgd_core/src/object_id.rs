@@ -81,7 +81,7 @@ pub(crate) fn format_from_an_include(own: &git2::Config) -> Result<Option<String
             meant[at] = value.clone();
         }
         read[at] = value;
-        files[at] = entry.origin_path_bytes().map(|path| String::from_utf8_lossy(path).into_owned());
+        files[at] = crate::config_value::file_of(entry);
     })?;
     let Some(at) = (0..NAMES.len()).find(|&at| read[at] != meant[at]) else { return Ok(None) };
     Ok(Some(format!(

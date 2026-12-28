@@ -15,6 +15,17 @@ pub(crate) fn full_path(path: impl AsRef<Path>) -> PathBuf {
     }
 }
 
+/// A path in a message, written as this system writes it. libgit2 puts a name behind the folder it was given with a `/`, also
+/// on Windows: `C:\Program Files\Git\etc/gitconfig`.
+pub(crate) fn as_the_system_writes(path: &str) -> String {
+    written_for(cfg!(windows), path)
+}
+
+fn written_for(is_windows: bool, path: &str) -> String {
+    // (elsewhere a `\` is a letter of the name)
+    if is_windows { path.replace('/', "\\") } else { path.to_string() }
+}
+
 /// The path without the separators at its end. One that is not text keeps its bytes.
 pub(crate) fn trim_separators(path: &Path) -> PathBuf {
     match path.to_str() {
@@ -46,5 +57,26 @@ pub(crate) fn name_bytes(name: &std::ffi::OsStr) -> Option<Vec<u8>> {
     #[cfg(not(unix))]
     {
         name.to_str().map(|name| name.as_bytes().to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_in_a_message_has_the_separators_of_the_system() {
+        for (path, on_windows) in [
+            (r"C:\Program Files\Git\etc/gitconfig", r"C:\Program Files\Git\etc\gitconfig"),
+            (r"C:\Users\Ann/.gitconfig", r"C:\Users\Ann\.gitconfig"),
+            ("D:/work/app/.git/config", r"D:\work\app\.git\config"),
+            ("//server/share/app/.git/config", r"\\server\share\app\.git\config"),
+            (r"C:\Users\Ann\more", r"C:\Users\Ann\more"),
+            ("", ""),
+        ] {
+            assert_eq!(written_for(true, path), on_windows);
+            assert_eq!(written_for(false, path), path);
+            assert_eq!(as_the_system_writes(path), if cfg!(windows) { on_windows } else { path });
+        }
     }
 }

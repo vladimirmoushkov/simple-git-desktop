@@ -49,9 +49,8 @@ fn a_format_that_only_an_included_file_names_is_refused_at_open() {
             Ok(_) => failures.push(format!("{args:?}, {more:?}: opened")),
             Err(error) => {
                 let error = format!("{error:#}");
-                if !error.contains(named)
-                    || (named.contains(" is set in ") && !error.contains("/.git/more, a file that"))
-                {
+                let file = if cfg!(windows) { r"\.git\more, a file that" } else { "/.git/more, a file that" };
+                if !error.contains(named) || (named.contains(" is set in ") && !error.contains(file)) {
                     failures.push(format!("{args:?}, {more:?}: {error}"));
                 }
             }

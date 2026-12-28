@@ -26,9 +26,7 @@ fn describe(status: &RepositoryStatus) -> String {
 }
 
 fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
-    let oracle = common::git();
-    let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_recursive(&location).expect("git status");
+    let want = common::oracle::recursive_status(checkout).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got =
@@ -221,11 +219,7 @@ fn concurrent_status_reads_of_one_checkout_all_answer_as_git_does() {
     std::thread::sleep(std::time::Duration::from_millis(60));
     sandbox.write_bytes(&path, "assets/other.bin", &big(7, 5_000));
     sandbox.write(&path, "untracked.txt", "u\n");
-    let want = {
-        let oracle = common::git();
-        let location = oracle.open(&path).expect("open (oracle)");
-        describe(&oracle.status_recursive(&location).expect("git status"))
-    };
+    let want = { describe(&common::oracle::recursive_status(&path).expect("git status")) };
     let built_in = native();
     let location = built_in.open(&path).expect("open");
     let answers: Vec<String> = std::thread::scope(|scope| {

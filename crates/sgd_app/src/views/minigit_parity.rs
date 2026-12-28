@@ -39,11 +39,7 @@ impl Real {
         // by its full path where the run names one: `git` on `PATH` may be a stand-in that fails (CI's tripwire job)
         let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|path| !path.is_empty()) {
             Some(chosen) => PathBuf::from(chosen),
-            None => sgd_core::Git::find()
-                .expect("Git is required for this test")
-                .executable()
-                .expect("a command Git")
-                .to_path_buf(),
+            None => PathBuf::from("git"),
         };
         Real { folder: minigit::Sandbox::new(name), git, clock: std::cell::Cell::new(1_767_603_600) }
     }

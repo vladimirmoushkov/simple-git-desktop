@@ -2,7 +2,8 @@
 //!
 //! A push that works with Git has to work here, so a hook that calls git-lfs runs as Git runs it and its exit code
 //! decides. Where nobody would upload the content, the engine does ([`super::upload`]): there is no hook, Git ignores it (it
-//! is not executable), or neither it nor what it starts names git-lfs. This is a guess from the text of the hook.
+//! is not executable), the settings switch it off, or neither it nor what it starts names git-lfs. This is a guess from the
+//! text of the hook.
 
 use crate::Git;
 use crate::native_write::hooks::{HookSet, configured_folder};
@@ -15,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub(crate) enum Missing {
     NoHook,
     NotExecutable,
+    /// `hook.pre-push.enabled` says no: a hook that would call git-lfs may be there, and does not run.
+    SwitchedOff,
     /// The hook does not call git-lfs, as far as can be seen.
     OtherHook,
     /// The hook starts lefthook, which may keep to itself that git-lfs failed.
@@ -85,6 +88,9 @@ const LEFTHOOK_FILES: [&str; 30] = [
 ///
 /// A hook of the configuration counts as well as the file: all of them run.
 pub(crate) fn missing(git: &Git, repo: &Repository, hooks: &HookSet) -> Option<Missing> {
+    if hooks.is_off("pre-push") {
+        return Some(Missing::SwitchedOff);
+    }
     let commands = hooks.commands("pre-push");
     let starts_lfs = |command: &&[u8]| {
         let files = paths_in(command).into_iter().map(|name| hooks.working_directory().join(name));
@@ -300,5 +306,28 @@ mod tests {
             assert!(found.contains(&wanted), "{wanted}: {found:?}");
         }
         assert!(!found.contains(&"other/file"));
+    }
+
+    /// The reason is the setting, not the file, which may be as executable as it likes.
+    #[test]
+    fn a_hook_that_is_switched_off_is_not_said_to_be_another_one() {
+        let home = crate::index_tests::common::Sandbox::new("lfs_hook_off");
+        crate::index_tests::common::git_executable();
+        let git = Git::native(Vec::new());
+        let repo = Repository::init(home.path(&["repo"])).unwrap();
+        let file = repo.path().join("hooks").join("pre-push");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let reason = || missing(&git, &repo, &HookSet::locate(&git, &repo, "push").unwrap());
+        let mut config = repo.config().unwrap();
+        for enabled in [true, false] {
+            config.set_bool("hook.pre-push.enabled", enabled).unwrap();
+            let off = (!enabled).then_some(Missing::SwitchedOff);
+            crate::index_tests::common::write_hook(&file, "#!/bin/sh\ngit lfs pre-push \"$@\"\n").unwrap();
+            assert_eq!(reason(), off);
+            crate::index_tests::common::write_hook(&file, "#!/bin/sh\nnpm test\n").unwrap();
+            assert_eq!(reason(), off.or(Some(Missing::OtherHook)));
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(reason(), off.or(Some(Missing::NoHook)));
+        }
     }
 }

@@ -586,6 +586,10 @@ fn every_other_write_is_disabled_with_the_reason(cx: &mut TestAppContext, other:
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // comparing branches only reads, so it stays offered where writes are not
+    for (states, _) in &sides {
+        assert!(states[0][repository::COMPARE_BRANCHES].0);
+    }
 
     let sha1: BTreeSet<&str> = sides[0].1.values().flatten().copied().collect();
     assert!(sha1.contains(repository::DELETE_BRANCH) && sha1.contains(repository::MOVE_WORKTREE), "{sha1:?}");

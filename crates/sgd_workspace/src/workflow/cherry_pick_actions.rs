@@ -189,8 +189,10 @@ impl CherryPickActions {
     ) -> Self {
         let history = workspace.read(cx).history().clone();
         let changes = workspace.read(cx).changes().clone();
+        let compare = workspace.read(cx).compare().clone();
         let subscriptions = vec![
             cx.observe(&history, |this, _, cx| this.refresh_start(cx)),
+            cx.observe(&compare, |this, _, cx| this.refresh_start(cx)),
             cx.subscribe(&banner, |this, _, _, cx| this.refresh_banner(cx)),
             cx.subscribe(&changes, |this, _, _, cx| this.refresh_banner(cx)),
         ];
@@ -618,6 +620,9 @@ impl CherryPickActions {
                 if !same {
                     return;
                 }
+                // (the page "Compare branches" would cover the rows)
+                let compare = workspace.read(cx).compare().clone();
+                compare.update(cx, |compare, cx| compare.close(cx));
                 if !history.update(cx, |history, cx| history.show_commits(&created, cx)) {
                     return;
                 }
@@ -1043,12 +1048,19 @@ impl CherryPickActions {
         let mut handlers: Vec<(&str, CommandHandler)> = Vec::new();
 
         {
-            let (when, reason) = (history.clone(), history.clone());
+            // (the page "Compare branches" covers the commits it would act on)
+            let compare = workspace.read(cx).compare().clone();
+            let (when, reason) = ((history.clone(), compare.clone()), (history.clone(), compare));
             handlers.push((
                 ids::START,
                 task(&actions, Self::start)
-                    .when(move |cx| when.read(cx).cherry_pick().allowed)
-                    .disabled_reason(move |cx| Some(reason.read(cx).cherry_pick().reason.clone())),
+                    .when(move |cx| when.0.read(cx).cherry_pick().allowed && !when.1.read(cx).is_open())
+                    .disabled_reason(move |cx| {
+                        Some(match reason.1.read(cx).is_open() {
+                            true => "Leave “Compare branches” first".to_string(),
+                            false => reason.0.read(cx).cherry_pick().reason.clone(),
+                        })
+                    }),
             ));
         }
         {

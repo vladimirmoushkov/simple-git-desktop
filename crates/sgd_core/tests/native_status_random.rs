@@ -45,7 +45,7 @@ fn describe(status: &RepositoryStatus) -> String {
 }
 
 fn native_git() -> Git {
-    let git = common::git();
+    let git = common::native([]);
     git.set_read_options(ReadOptions { status: ReadRoute::Native, ..ReadOptions::default() });
     git
 }
@@ -360,7 +360,7 @@ fn random_edits_give_the_full_scans_and_gits_status_after_every_step() {
             }
             let history = || done.join("\n");
             assert_eq!(full, ours, "seed {seed:#x}, step {n}: incremental against full; the steps:\n{}", history());
-            let theirs = git.status_command(&location).expect("git status");
+            let theirs = common::oracle::workspace_status(&repo).expect("git status");
             assert_eq!(
                 describe(&theirs),
                 describe(&full),

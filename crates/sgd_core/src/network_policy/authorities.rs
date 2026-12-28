@@ -273,10 +273,10 @@ mod tests {
     #[test]
     fn the_refusal_names_the_file_and_where_it_is_set() {
         let made = Installed::new("words");
-        let config = made.folder.join("config").to_string_lossy().replace('\\', "/");
+        let config = made.folder.join("config").display().to_string();
         let said = made.refusal("[http]\n\tsslCAInfo = /company/ca.pem\n", &[], true).unwrap();
         assert_eq!(
-            said.replace('\\', "/"),
+            said,
             format!(
                 "http.sslCAInfo names a certificate file of its own (/company/ca.pem, set in {config}). Simple Git Desktop checks \
                  servers against the certificates of Windows only. Nothing was sent. For your company's authority: add it to the \

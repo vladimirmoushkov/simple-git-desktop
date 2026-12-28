@@ -96,6 +96,58 @@ pub enum CredentialsReason {
     NothingStored,
     /// A sign-in was sent and the server refused it.
     Rejected,
+    /// A clone: the server answered 404 to a request that carried a sign-in.
+    NotShown,
+    /// A clone: the server answered 403 to a request that carried a sign-in.
+    NotAllowed,
+}
+
+impl CredentialsReason {
+    /// The sign-in that was sent is good, but does not open this repository.
+    pub fn is_for_another_account(self) -> bool {
+        matches!(self, CredentialsReason::NotShown | CredentialsReason::NotAllowed)
+    }
+}
+
+/// Where the sign-in of a question would be kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CredentialsPlace {
+    /// Saved for the server.
+    #[default]
+    Server,
+    /// A clone: for the server, or for the repository alone. `fixed`: only the latter is possible.
+    /// `offered`: there is a store to save in.
+    Choice { repository: String, fixed: bool, offered: bool },
+    /// The repository is kept apart.
+    Repository { repository: String },
+}
+
+impl CredentialsPlace {
+    /// The repository that the sign-in can be, or is, kept for alone.
+    pub fn repository(&self) -> Option<&str> {
+        match self {
+            CredentialsPlace::Server => None,
+            CredentialsPlace::Choice { repository, .. } | CredentialsPlace::Repository { repository } => {
+                Some(repository)
+            }
+        }
+    }
+}
+
+/// What a question of the engine says beside the reason.
+#[derive(Debug, Clone, Default)]
+pub struct CredentialsExtras {
+    pub place: CredentialsPlace,
+    /// The accounts saved for the server (a clone whose address names nobody), without the one that was just sent for
+    /// `NotShown` and `NotAllowed`.
+    pub other_accounts: Vec<String>,
+    /// A sentence about a credential helper of the Git settings that is not run.
+    pub helper_note: Option<String>,
+    /// What the operation says when the person gives no other sign-in.
+    pub failure: Option<String>,
+    pub in_a_clone: bool,
+    /// The engine's own question, for the answer.
+    pub need: Option<EngineToken>,
 }
 
 /// An HTTPS server wants a user name and a password or token.
@@ -114,6 +166,7 @@ pub struct CredentialsPrompt {
     pub large_files: Option<LargeFilesServer>,
     /// A header the person set that was not sent to this server: the engine's sentence, which never holds the header.
     pub header_kept_back: Option<String>,
+    pub extras: CredentialsExtras,
 }
 
 /// Which server asks for the large files.
@@ -200,6 +253,8 @@ pub enum SignInAnswer {
         username: String,
         secret: Secret,
         save: bool,
+        /// For the repository alone, and not for the server.
+        only_here: bool,
     },
     ApproveWindowsAccount,
     TrustCertificate,

@@ -767,7 +767,8 @@ impl Git {
     /// is committed. For `Restorable` and `IndexChanged`.
     pub fn finish_interrupted_merge(&self, location: &RepositoryLocation, seen: &InterruptedMerge) -> Result<()> {
         self.in_write_lock(location, WriteKind::Merge, &Cancel::new(), None, || {
-            restore(&super::open_for_write(self, location, OP)?, OP, seen)
+            let repo = super::open_for_write(self, location, OP)?;
+            restore(&repo, OP, seen)
         })
     }
 

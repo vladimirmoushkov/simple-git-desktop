@@ -9,6 +9,14 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn open(repo: &Path) -> (Git, RepositoryLocation) {
+    let git = common::native([]);
+    let location = git.open(repo).expect("open");
+    (git, location)
+}
+
+/// As [`open`], over a command Git: the built-in engine refuses to apply this stash, by name.
+/// (command route: goes with it)
+fn open_on_the_route(repo: &Path) -> (sgd_core::Git, RepositoryLocation) {
     let git = common::git();
     let location = git.open(repo).expect("open");
     (git, location)
@@ -205,7 +213,7 @@ fn apply_without_the_staged_state_when_git_cannot_restore_the_index() {
     sandbox.write(&repo, "f.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
     common::run(&repo, &["add", "f.txt"]);
     sandbox.write(&repo, "f.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n10\n");
-    let (git, location) = open(&repo);
+    let (git, location) = open_on_the_route(&repo);
     assert!(git.stash(&location, Some("Staged line one"), true, &Cancel::new()).unwrap().created);
     // Line 4 changes in HEAD: the staged patch's context no longer matches, a three-way merge still applies cleanly.
     sandbox.write(&repo, "f.txt", "1\n2\n3\nFOUR\n5\n6\n7\n8\n9\n10\n");
@@ -342,7 +350,7 @@ fn stashes_are_shared_by_every_worktree_and_the_stamp_follows_them() {
     sandbox.commit(&repo, "change");
     let linked = sandbox.path(&["linked"]);
     common::run(&repo, &["worktree", "add", "--quiet", "-b", "feature/linked", linked.to_str().unwrap()]);
-    let git = common::git();
+    let git = common::native([]);
     let main = git.open(&repo).unwrap();
     let other = git.open(&linked).unwrap();
     let stamp = git.read_stash_stamp(&main);

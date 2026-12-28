@@ -636,6 +636,9 @@ pub struct RepositoryStamp {
     pub configuration: i64,
     pub worktrees: i64,
     pub fetch_head: i64,
+    /// How much of the history is here (Git's file `shallow`): a fetch can bring the rest without moving a reference. No
+    /// component of [`RepositoryChanges`] tells it.
+    pub shallow: i64,
 }
 
 impl RepositoryStamp {

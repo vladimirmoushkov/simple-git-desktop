@@ -28,12 +28,17 @@ fn commit_handle<'a>(
     let zulu = date_zulu(git).or_decline("the way this Git prints dates is not known")?;
     let lease =
         git.engine().open(git, location.command_directory(), location).or_decline("the repository cannot be opened")?;
-    if !can_read_objects(lease.repository(), location, true) {
-        return Err(Decline::new(
-            "the repository has replace refs or grafts, which libgit2 does not apply as Git does",
-        ));
-    }
+    refuse_replaced(lease.repository(), location)?;
     Ok((lease, zulu))
+}
+
+fn refuse_replaced(repo: &Repository, location: &RepositoryLocation) -> Result<(), Decline> {
+    match can_read_objects(repo, location, true) {
+        true => Ok(()),
+        false => {
+            Err(Decline::new("the repository has replace refs or grafts, which libgit2 does not apply as Git does"))
+        }
+    }
 }
 
 fn format_of(repo: &Repository) -> Result<Format, Decline> {
@@ -52,16 +57,29 @@ pub(crate) fn read_messages(
     let ids = format_of(repo)?;
     let mut found = Vec::with_capacity(commits.len());
     for id in commits {
-        let Some(commit) = ids.parse(id).ok().and_then(|id| repo.find_commit(id).ok()) else {
-            found.push(None);
-            continue;
-        };
-        let charset = charset_of(&commit).or_decline("a commit message is in a character set that is not converted")?;
-        let text = decode_text(charset, commit.message_bytes())
-            .or_decline("a commit message is in a character set that is not converted")?;
-        found.push(Some(text.trim_end_matches(['\r', '\n']).to_string()));
+        let commit = ids.parse(id).ok().and_then(|id| repo.find_commit(id).ok());
+        found.push(commit.as_ref().map(text_of).transpose()?);
     }
     Ok(found)
+}
+
+/// As [`read_messages`], for one commit of the repository that a write has open.
+pub(crate) fn message_of(
+    git: &Git,
+    repo: &Repository,
+    location: &RepositoryLocation,
+    commit: &git2::Commit<'_>,
+) -> Result<String, Decline> {
+    git.standard_attribute_files_reason()?;
+    refuse_replaced(repo, location)?;
+    text_of(commit)
+}
+
+fn text_of(commit: &git2::Commit<'_>) -> Result<String, Decline> {
+    const UNKNOWN: &str = "a commit message is in a character set that is not converted";
+    let charset = charset_of(commit).or_decline(UNKNOWN)?;
+    let text = decode_text(charset, commit.message_bytes()).or_decline(UNKNOWN)?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// `git log --no-walk` of one commit named by `id` (an abbreviation, a name): None when it names no commit.

@@ -6,12 +6,15 @@
 use gpui::{
     Context, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px,
 };
+use sgd_workspace::commands::repository_commands;
 use sgd_workspace::workflow::HistoryBranch;
 
-use super::HistoryTab;
+use super::{HistoryTab, command_stop};
+use crate::controls::a11y::AccessibleExt as _;
 use crate::controls::{DropItem, Dropdown};
-use crate::kit::{ic, tip};
+use crate::kit::{ic, icon_button, tip};
 use crate::palette::Palette;
+use crate::views::command::{self, BindCommand as _};
 use crate::views::title_bar::layout::text_width;
 
 const PICKER_TIP: &str = "Show another branch's history to cherry-pick its commits to the checked-out branch";
@@ -95,6 +98,27 @@ impl HistoryTab {
                     .child(crate::kit::probe("history:other-branch-note"))
                     .children((!note.is_empty()).then(|| crate::controls::a11y::text("other-branch-note", note))),
             )
+            .child(command_stop(
+                icon_button(
+                    "history-compare",
+                    ic::BRANCH,
+                    14.,
+                    22.,
+                    palette.text_muted,
+                    palette.row_hover,
+                    palette.text,
+                    4.,
+                )
+                .ml_auto()
+                .relative()
+                .child(crate::kit::probe("history:compare"))
+                .bind_command(repository_commands::COMPARE_BRANCHES, cx)
+                .a11y(command::command(repository_commands::COMPARE_BRANCHES, cx).a11y()),
+                &self.compare_stop,
+                repository_commands::COMPARE_BRANCHES,
+                window,
+                cx,
+            ))
     }
 }
 

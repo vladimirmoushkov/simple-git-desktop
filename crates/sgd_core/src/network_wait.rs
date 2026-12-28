@@ -29,6 +29,8 @@ const PUSH_SENT: c_int = 6;
 const PUSH_KEEP: c_int = 7;
 const PUSH_CLOSED: c_int = 8;
 const PUSH_ALONE: c_int = 9;
+const LEAST_TLS: c_int = 10;
+const NO_TLS: c_int = 11;
 
 /// What the server may have got of the request that carries a push.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,10 @@ struct Waiting {
     push_keep: Option<c_int>,
     /// The push goes on a connection that had no request before it.
     push_alone: bool,
+    /// The oldest version of TLS that a connection may have, as libgit2 counts them (13 is 1.3); 0: as libgit2 has it, 1.2.
+    least_tls: c_int,
+    /// The last connection failed because the server and this computer found no version of TLS for both.
+    no_tls: bool,
 }
 
 thread_local! {
@@ -88,12 +94,20 @@ extern "C" fn answer(what: c_int, value: c_int) -> c_int {
                 }
                 PUSH_ALONE => Some(c_int::from(now.push_alone)),
                 PUSH_KEEP => Some(now.push_keep.unwrap_or(value)),
+                LEAST_TLS => {
+                    now.no_tls = false;
+                    Some(now.least_tls.max(value))
+                }
+                NO_TLS => {
+                    now.no_tls = true;
+                    Some(0)
+                }
                 _ => Some(0),
             }
         })
         .ok()
         .flatten()
-        .unwrap_or(if matches!(what, LIMIT | PUSH_KEEP) { value } else { 0 })
+        .unwrap_or(if matches!(what, LIMIT | PUSH_KEEP | LEAST_TLS) { value } else { 0 })
 }
 
 /// How long the server may be silent now, for a wait that is not libgit2's (the pipes of the person's own ssh program): the
@@ -131,6 +145,8 @@ pub(crate) fn begin(cancel: &Cancel, work_limit: Option<std::time::Duration>) ->
             push: PushRequest::Nothing,
             push_keep: None,
             push_alone: false,
+            least_tls: 0,
+            no_tls: false,
         });
     });
     Waits { id, _here: std::marker::PhantomData }
@@ -156,6 +172,16 @@ impl Waits {
 
     pub(crate) fn push_goes_alone(&self) {
         self.with(|one| one.push_alone = true);
+    }
+
+    /// The connections of this operation have TLS 1.`minor` or later.
+    pub(crate) fn least_tls(&self, minor: u8) {
+        self.with(|one| one.least_tls = 10 + c_int::from(minor));
+    }
+
+    /// The last connection failed because the server and this computer found no version of TLS for both.
+    pub(crate) fn no_tls(&self) -> bool {
+        self.with(|one| one.no_tls).unwrap_or(false)
     }
 }
 
@@ -217,6 +243,27 @@ mod tests {
         assert_eq!(outer.push_request(), PushRequest::Closed);
         answer(PUSH_NOTHING, 0);
         assert_eq!(outer.push_request(), PushRequest::Nothing);
+    }
+
+    #[test]
+    fn an_older_tls_is_allowed_by_nobody_s_setting() {
+        assert_eq!(answer(LEAST_TLS, 12), 12, "nobody connects");
+        let outer = begin(&Cancel::new(), None);
+        assert_eq!(answer(LEAST_TLS, 12), 12, "nothing is set");
+        outer.least_tls(1);
+        assert_eq!(answer(LEAST_TLS, 12), 12, "libgit2's own limit stays");
+        outer.least_tls(3);
+        assert_eq!((answer(LEAST_TLS, 12), outer.no_tls()), (13, false));
+        answer(NO_TLS, 0);
+        assert!(outer.no_tls());
+        assert_eq!((answer(LEAST_TLS, 12), outer.no_tls()), (13, false), "another connection");
+        answer(NO_TLS, 0);
+        let inner = begin(&Cancel::new(), None);
+        assert_eq!(
+            (answer(LEAST_TLS, 12), inner.no_tls(), outer.no_tls()),
+            (12, false, true),
+            "a connection of its own"
+        );
     }
 
     #[test]

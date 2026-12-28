@@ -211,6 +211,80 @@ fn a_redirect_without_encryption_is_refused_by_name() {
     assert_eq!(case.sent().len(), 1);
 }
 
+/// `http.followRedirects` counts for the large files too, by the address that is asked at that moment, and no server is asked
+/// whose key `http.pinnedPubkey` pins. (git-lfs follows a redirect all the same.)
+#[test]
+fn what_a_person_allows_no_server_holds_for_the_large_files() {
+    let (object, next) = ("https://home.test/o/1?signature=abc", "https://home.test/p/1");
+    let refusal = |setting: &str, sent: usize| {
+        let case = Case::new(
+            "allows-no-server",
+            vec![(BATCH, moved(next)), (object, moved(next)), (next, always((200, vec![], "x")))],
+        );
+        let (key, value) = setting.split_once(" = ").unwrap();
+        let config = case.config(&[(key, value)]);
+        let said = match Client::new(&case.git, &config, "origin", &case.endpoint, &case.table) {
+            Err(error) => format!("{error:#}"),
+            Ok(client) if key.contains("/o/") || key.contains("store") => {
+                let href = if key.contains("store") { "https://store.test/o/1" } else { object };
+                match client.object(&action(href, vec![]), 0, 1) {
+                    Err(Trouble::Final(error)) => format!("{error:#}"),
+                    Err(other) => panic!("{setting}: {other:?}"),
+                    Ok(_) => panic!("{setting}: the object came"),
+                }
+            }
+            Ok(client) => text_of(client.batch("{}").unwrap_err()),
+        };
+        assert!(said.contains(key) && !said.contains("signature"), "{setting}: {said}");
+        assert_eq!(case.sent().len(), sent, "{setting}");
+        said
+    };
+    for setting in ["http.followRedirects = false", "http.https://home.test/.followRedirects = 0"] {
+        assert!(refusal(setting, 1).contains("home.test redirected the request"), "{setting}");
+    }
+    refusal("http.https://home.test/o/.followRedirects = false", 1);
+    refusal("http.followRedirects = perhaps", 0);
+    // (a pin for any address of a server is one for the server)
+    for pin in [
+        "http",
+        "http.https://home.test/r.git",
+        "http.https://home.test/another/path/",
+        "http.https://HOME.test:443/",
+        "http.https://*.test/x",
+        "http.https://store.test/",
+        "http.https://store.test/another/path/",
+    ] {
+        refusal(&format!("{pin}.pinnedPubkey = sha256//x"), 0);
+    }
+}
+
+/// A server that a redirect or an answer leads to is not asked either when a pin is for any address of it. A pin for another
+/// server, another port or another scheme is no reason to refuse.
+#[test]
+fn a_pinned_key_counts_for_the_whole_server_and_for_no_other() {
+    let there = "https://store.test:8443/b";
+    for (pin, reaches) in [
+        ("https://store.test:8443/another/path/", false),
+        ("https://*.test:8443/", false),
+        ("https://ann@store.test:8443/x", false),
+        ("https://store.test/", true),
+        ("http://store.test:8443/", true),
+        ("https://other.test:8443/", true),
+        ("https://home.test:8443/", true),
+        ("https://a.store.test:8443/", true),
+    ] {
+        let case = Case::new("pin-of-server", vec![(BATCH, moved(there)), (there, signed_in())]);
+        let config = case.config(&[(&format!("http.{pin}.pinnedPubkey"), "sha256//x")]);
+        let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+        let said = text_of(client.batch("{}").unwrap_err());
+        assert_eq!(said.contains("pinnedPubkey allows only a server with"), !reaches, "{pin}: {said}");
+        assert_eq!(case.sent().len(), if reaches { 2 } else { 1 }, "{pin}");
+        let object = client.object(&action(there, vec![]), 0, 1);
+        assert_eq!(object.is_ok(), reaches, "{pin}");
+        assert_eq!(case.sent().len(), if reaches { 3 } else { 1 }, "{pin}");
+    }
+}
+
 #[test]
 fn another_server_with_the_objects_gets_only_what_the_answer_gives_for_it() {
     let store = "https://store.test/o/1?signature=abc";
@@ -741,4 +815,178 @@ fn a_sign_in_from_ssh_is_in_no_message() {
     let said = text_of(client.batch("{}").unwrap_err());
     assert!(said.contains("without encryption") && !said.contains(TOKEN), "{said}");
     assert_eq!(case.sent().len(), 1);
+}
+
+/// A store that nobody may look into any more.
+#[derive(Debug)]
+struct Closed;
+
+impl CredentialStore for Closed {
+    fn find(&self, _: &str) -> Result<Option<StoredCredential>, String> {
+        panic!("the store was asked again")
+    }
+
+    fn names(&self, _: &str) -> Result<Vec<(String, String)>, String> {
+        panic!("the store was asked again")
+    }
+
+    fn read(&self, _: &str, _: &str) -> Result<Option<StoredCredential>, String> {
+        panic!("the store was asked again")
+    }
+}
+
+const AS_BASIC: &str = "Basic YW5uOm5vdC1hLXJlYWwtcGFzc3dvcmQ=";
+
+/// What the first client of an upload signed in with, and nobody can be asked for it again.
+fn asked_first(case: &Case, config: Settings<'_>) -> SignedIn {
+    case.git.set_credential_store(std::sync::Arc::new(Saved(&["https://home.test"])));
+    let client = Client::new(&case.git, config, "origin", &case.endpoint, &case.table).unwrap().that_sends();
+    assert!(client.batch("{}").is_ok());
+    case.git.set_credential_store(std::sync::Arc::new(Closed));
+    case.table.sent.lock().unwrap().clear();
+    client.signed_in_with()
+}
+
+/// The addresses that an answer can name, and what each of them gets.
+#[test]
+fn the_client_that_sends_has_the_sign_in_of_the_one_that_asked_and_only_for_that_server() {
+    use super::pointer::Pointer;
+    const HERE: &str = "https://home.test/up/1";
+    const AWAY: &str = "https://home.test/away";
+    const PORT: &str = "https://home.test:8443/up/1";
+    const STORE: &str = "https://store.test/up/1";
+    let done = || always((200, vec![], ""));
+    let answers = vec![(BATCH, signed_in()), (HERE, done()), (AWAY, moved(STORE)), (PORT, done()), (STORE, done())];
+    let case = Case::new("goes-on", answers);
+    let config = case.config(&[]);
+    let first = asked_first(&case, &config);
+    let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+    let client = client.that_sends().goes_on_from(first);
+    let object = Pointer { oid: "ab".repeat(32), size: 0, extended: false };
+    let given = || vec![header("authorization", "Bearer given")];
+    let theirs = |href| Action { authenticated: true, ..action(href, vec![]) };
+    for (action, wanted) in [
+        (action(HERE, vec![]), &[Some(AS_BASIC)][..]),
+        // what the answer says about it goes first
+        (action(HERE, given()), &[Some("Bearer given")]),
+        (theirs(HERE), &[None]),
+        // other servers, one of them after a redirect
+        (action(PORT, vec![]), &[None]),
+        (action(STORE, vec![]), &[None]),
+        (action(STORE, given()), &[Some("Bearer given")]),
+        (action(AWAY, vec![]), &[Some(AS_BASIC), None]),
+    ] {
+        for way in ["put", "verify", "object"] {
+            let answer = match way {
+                "put" => client.put(&action, 0, &|| Ok(Box::new(std::io::empty()))),
+                "verify" => client.verify(&action, &object),
+                _ => client.object(&action, 0, 1),
+            };
+            assert_eq!(answer.unwrap().status, 200, "{way} {}", action.href);
+            let sent = std::mem::take(&mut *case.table.sent.lock().unwrap());
+            let sent: Vec<_> = sent.iter().map(|(_, headers)| authorization(headers)).collect();
+            assert_eq!(sent, wanted, "{way} {}, authenticated: {}", action.href, action.authenticated);
+        }
+    }
+    // (the next question goes with it at once)
+    assert!(client.batch("{}").is_ok());
+    assert_eq!(case.sent().iter().map(|(_, headers)| authorization(headers)).collect::<Vec<_>>(), [Some(AS_BASIC)]);
+}
+
+#[test]
+fn what_one_server_accepted_is_nothing_to_the_client_of_another() {
+    let other = "https://home.test:8443/r.git/info/lfs/objects/batch";
+    let (here, there) = ("https://home.test/up/1", "https://home.test:8443/up/1");
+    let refuses = || always((403, vec![], ""));
+    let answers = vec![(BATCH, signed_in()), (other, refuses()), (here, refuses()), (there, refuses())];
+    let mut case = Case::new("goes-on-elsewhere", answers);
+    let config = case.config(&[]);
+    let first = asked_first(&case, &config);
+    case.endpoint.url = "https://home.test:8443/r.git/info/lfs".to_string();
+    case.endpoint.origin = "https://home.test:8443".to_string();
+    let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+    let client = client.that_sends().goes_on_from(first);
+    assert!(client.batch("{}").is_err());
+    for href in [here, there] {
+        client.put(&action(href, vec![]), 0, &|| Ok(Box::new(std::io::empty()))).unwrap();
+    }
+    let sent = case.sent();
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|(_, headers)| authorization(headers).is_none()), "{sent:?}");
+}
+
+/// The server took the sign-in for the question and does not take it for the content. That is said; nothing else is tried,
+/// neither there nor in the store, and the sign-in still counts for the questions.
+#[test]
+fn a_sign_in_that_is_refused_for_the_content_is_named_and_not_shown() {
+    let up = "https://home.test/up/1";
+    let echo = "{\"message\":\"bad: YW5uOm5vdC1hLXJlYWwtcGFzc3dvcmQ=\"}";
+    let refuses = always((401, vec![header("WWW-Authenticate", "Basic realm=\"x\"")], echo));
+    let case = Case::new("goes-on-refused", vec![(BATCH, signed_in()), (up, refuses)]);
+    let config = case.config(&[]);
+    let first = asked_first(&case, &config);
+    let shown = format!("{first:?}");
+    assert!(!shown.contains("ann") && !shown.contains(PASSWORD), "{shown}");
+    let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+    let client = client.that_sends().goes_on_from(first);
+    let answer = client.put(&action(up, vec![]), 0, &|| Ok(Box::new(std::io::empty()))).unwrap();
+    let said = with_note("HTTP 401", &answer);
+    assert_eq!((answer.status, said.as_str()), (401, "HTTP 401; it did not accept the sign-in that it was sent"));
+    assert_eq!(case.sent().len(), 1);
+    // (a server that repeats what it was sent, in its answer about one object)
+    let reason = client.reason(403, "bad: YW5uOm5vdC1hLXJlYWwtcGFzc3dvcmQ=".to_string());
+    assert!(!reason.contains("YW5u"), "{reason}");
+    assert!(client.batch("{}").is_ok());
+}
+
+/// The question needed no sign-in, and the address of the content asks for one. Only our server at its own address is meant,
+/// and only where nothing was sent there.
+#[test]
+fn a_server_that_asks_for_a_sign_in_only_at_the_content_is_named() {
+    const HERE: &str = "https://home.test/up/1";
+    const PORT: &str = "https://home.test:8443/up/1";
+    const AWAY: &str = "https://home.test/away";
+    let asks = || always((401, vec![header("WWW-Authenticate", "Basic realm=\"x\"")], ""));
+    let empty = (200, vec![header("Content-Type", "application/vnd.git-lfs+json")], "{\"objects\":[]}");
+    let case =
+        Case::new("only-there", vec![(BATCH, always(empty)), (HERE, asks()), (PORT, asks()), (AWAY, moved(PORT))]);
+    case.git.set_credential_store(std::sync::Arc::new(Closed));
+    let config = case.config(&[]);
+    let client = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+    assert!(client.batch("{}").is_ok());
+    let first = client.signed_in_with();
+    let next = Client::new(&case.git, &config, "origin", &case.endpoint, &case.table).unwrap();
+    let next = next.that_sends().goes_on_from(first);
+    let own = || vec![header("X-Key", "given")];
+    for (action, is_named) in [
+        (action(HERE, vec![]), true),
+        (action(HERE, own()), false),
+        (action(PORT, vec![]), false),
+        (action(AWAY, vec![]), false),
+    ] {
+        case.table.sent.lock().unwrap().clear();
+        let down = client.object(&action, 0, 1).unwrap();
+        let up = next.put(&action, 0, &|| Ok(Box::new(std::io::empty()))).unwrap();
+        for answer in [down, up] {
+            let said = with_note("HTTP 401", &answer);
+            assert_eq!(said.contains("asks for a sign-in at the address of the content itself"), is_named, "{said}");
+            assert!(is_named || said == "HTTP 401", "{said}");
+        }
+        assert!(case.sent().iter().all(|(_, headers)| authorization(headers).is_none()));
+    }
+}
+
+/// The server's own sign-in over SSH counts, also for the client that goes on.
+#[test]
+fn a_sign_in_over_ssh_comes_before_the_one_that_was_accepted() {
+    let up = "https://home.test/up/1";
+    let case = Case::new("goes-on-ssh", vec![(BATCH, signed_in()), (up, always((200, vec![], "")))]);
+    let config = case.config(&[]);
+    let first = asked_first(&case, &config);
+    let (reached, given) = (over_ssh(&case.endpoint, &[TOKEN]), format!("RemoteAuth {TOKEN}"));
+    let client = Client::new(&case.git, &config, "origin", &reached.endpoint, &case.table).unwrap();
+    let client = client.that_sends().signed_in(&reached).goes_on_from(first);
+    client.put(&action(up, vec![]), 0, &|| Ok(Box::new(std::io::empty()))).unwrap();
+    let sent = case.sent();
+    assert_eq!((sent.len(), authorization(&sent[0].1)), (1, Some(given.as_str())));
 }

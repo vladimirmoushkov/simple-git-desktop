@@ -65,6 +65,7 @@ fn commit_cleanup_settings_follow_git() {
         ("verbatim", "subject  \n\n\n\nbody  "),
         ("whitespace", "subject  \n\n\n\nbody  "),
         ("default", "subject  \n\n\n\nbody  "),
+        ("scissors", "subject  \n\n\n\nbody  "),
     ] {
         let sb = Sandbox::new(&format!("commit_cleanup_{setting}"));
         let pair = Pair::new(&sb);
@@ -268,10 +269,9 @@ fn unmerged_files_are_refused_like_git() {
 
 #[test]
 fn unsupported_settings_are_refused_naming_the_setting_and_nothing_changes() {
-    let cases: [(&str, &str, &str); 4] = [
+    let cases: [(&str, &str, &str); 3] = [
         ("commit.gpgSign", "perhaps", "commit.gpgSign"),
         ("i18n.commitEncoding", "ISO-8859-1", "i18n.commitEncoding"),
-        ("commit.cleanup", "scissors", "commit.cleanup"),
         ("user.signingKey", "", ""),
     ];
     for (i, (key, value, named)) in cases.iter().enumerate() {
@@ -408,7 +408,7 @@ fn the_message_is_recorded_as_git_records_it() {
         "subject\n\u{a7} ------------------------ >8 ------------------------\nbelow\n",
     ];
     for (c, comment) in ["", "\u{a7}", "//", "x y", ";"].iter().enumerate() {
-        for cleanup in ["default", "whitespace", "strip", "verbatim"] {
+        for cleanup in ["default", "whitespace", "strip", "verbatim", "scissors"] {
             let sb = Sandbox::new(&format!("commit_recorded_{cleanup}_{c}"));
             let pair = Pair::new(&sb);
             pair.both(|d| {
@@ -462,7 +462,7 @@ fn the_message_file_holds_the_cleaned_message_like_git_does() {
         "one\ntwo\nthree",
         "tab\tseparated  \t\n",
     ];
-    for cleanup in ["default", "strip", "verbatim"] {
+    for cleanup in ["default", "strip", "verbatim", "scissors"] {
         for (i, message) in messages.iter().enumerate() {
             let sb = Sandbox::new(&format!("commit_editmsg_{cleanup}_{i}"));
             let pair = Pair::new(&sb);

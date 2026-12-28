@@ -489,6 +489,22 @@ pub(crate) fn check_committer(git: &crate::Git, config: &git2::Config) -> Result
     Ok(())
 }
 
+/// The name and the address that the logs of a folder get for a push into it. `config`: the settings of the folder, which
+/// `receive-pack` reads, not those of the repository that pushes. No name is no error, also with `user.useConfigOnly`.
+pub(crate) fn committer_of_a_push(git: &crate::Git, config: &git2::Config) -> Result<(String, String)> {
+    use crate::native_write::identity::{Role, part};
+    let set = |found: Option<String>| found.filter(|text| !text.is_empty());
+    let name = set(part(git, config, Role::Committer, "name")?);
+    let email = set(part(git, config, Role::Committer, "email")?);
+    Ok(match (name, email) {
+        (Some(name), Some(email)) => (name, email),
+        (name, email) => {
+            let account = account_ident();
+            (name.unwrap_or(account.0), email.unwrap_or(account.1))
+        }
+    })
+}
+
 /// The rule of `committer`, with its inputs given: `env` reads a variable, `account` gives the name and address of the
 /// account the program runs as (read only when nothing else says).
 fn choose_ident(

@@ -44,6 +44,42 @@ unsigned long git_win32__createfile_sharemode =
  FILE_SHARE_READ | FILE_SHARE_WRITE;
 int git_win32__retries = 10;
 
+/*
+ * Simple Git Desktop: README.md, patch 126. How long this thread still waits
+ * for files that another program holds, in milliseconds, before the tries
+ * above count. All its calls use up the same time.
+ */
+#ifdef _MSC_VER
+static __declspec(thread) unsigned int patience;
+#else
+static __thread unsigned int patience;
+#endif
+
+unsigned int git_win32_set_patience(unsigned int milliseconds);
+
+unsigned int git_win32_set_patience(unsigned int milliseconds)
+{
+	unsigned int before = patience;
+
+	patience = milliseconds;
+	return before;
+}
+
+/* Waits a moment. True when the patience paid for it: the try does not count. */
+static bool wait_a_moment(void)
+{
+	uint64_t begun = git_time_monotonic(), took;
+
+	Sleep(5);
+	took = git_time_monotonic() - begun;
+
+	if (!patience)
+		return false;
+
+	patience -= (unsigned int)min(max(took, 5), patience);
+	return true;
+}
+
 GIT_INLINE(void) set_errno(void)
 {
 	switch (GetLastError()) {
@@ -176,7 +212,8 @@ GIT_INLINE(bool) last_error_retryable(void)
 					continue;                                        \
 				return __ret;                                        \
 			}                                                        \
-			Sleep(5);                                                \
+			if (wait_a_moment())                                     \
+				__retry++;                                           \
 		}                                                            \
 		/* Simple Git Desktop: README.md, patch 125 */               \
 		errno = EACCES;                                              \

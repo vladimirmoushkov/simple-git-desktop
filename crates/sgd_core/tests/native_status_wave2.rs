@@ -46,9 +46,7 @@ fn attempt(directory: &Path, args: &[&str]) -> bool {
 
 /// The built-in status of `checkout` must equal Git's, with no program started.
 fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
-    let oracle = common::git();
-    let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_command(&location).expect("git status");
+    let want = common::oracle::workspace_status(checkout).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got =
@@ -258,9 +256,7 @@ fn a_rule_that_shows_everything_gives_the_whole_status_git_gives() {
     let (path, _origin) = submodule_fixture(&sandbox);
     run(&path, &["config", "submodule.sub.ignore", "none"]);
     let same = |what: &str| {
-        let oracle = common::git();
-        let location = oracle.open(&path).expect("open (oracle)");
-        let want = oracle.status_recursive(&location).expect("git status");
+        let want = common::oracle::recursive_status(&path).expect("git status");
         let built_in = native();
         let location = built_in.open(&path).expect("open");
         let got = built_in.status(&location).unwrap_or_else(|error| panic!("{what}: {error:#}"));

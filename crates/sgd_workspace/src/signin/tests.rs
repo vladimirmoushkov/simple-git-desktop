@@ -58,6 +58,7 @@ fn credentials(reason: CredentialsReason) -> SignInRequest {
         username_locked: false,
         large_files: None,
         header_kept_back: None,
+        extras: Default::default(),
     })
 }
 
@@ -78,6 +79,7 @@ fn credentials_prompt(url: &str, username: Option<&str>, reason: CredentialsReas
         username_locked: false,
         large_files: None,
         header_kept_back: None,
+        extras: Default::default(),
     }
 }
 
@@ -255,6 +257,7 @@ async fn the_save_box_is_offered_only_when_the_engine_can_save(cx: &mut TestAppC
                 username_locked: false,
                 large_files: None,
                 header_kept_back: None,
+                extras: Default::default(),
             },
             true,
             os,
@@ -519,6 +522,7 @@ async fn an_accept_needs_the_fields_a_sign_in_needs(cx: &mut TestAppContext) {
                 username_locked: false,
                 large_files: None,
                 header_kept_back: None,
+                extras: Default::default(),
             },
             false,
             OsFamily::Windows,
@@ -630,7 +634,12 @@ async fn no_secret_in_anything_that_can_be_printed(cx: &mut TestAppContext) {
     let mut printed = vec![title, message, save_label];
     printed.push(format!(
         "{:?}",
-        SignInAnswer::Credentials { username: "ada".into(), secret: Secret::from_text(PASSWORD), save: true }
+        SignInAnswer::Credentials {
+            username: "ada".into(),
+            secret: Secret::from_text(PASSWORD),
+            save: true,
+            only_here: false
+        }
     ));
     printed.push(format!("{:?}", SignInAnswer::Passphrase(Secret::from_text(PASSWORD))));
     printed.push(format!("{:?}", SignInAnswer::SshAnswer(Secret::from_text(PASSWORD))));
@@ -1145,6 +1154,10 @@ fn the_engines_reason_for_large_files_reaches_the_prompt() {
             password_allowed: false,
             large_files: from,
             header_kept_back: Some("Not sent.".into()),
+            place: Default::default(),
+            other_accounts: Vec::new(),
+            helper_not_used: None,
+            failure: None,
         };
         let Some(SignInRequest::Credentials(prompt)) = engine.classify(&anyhow::Error::new(need)) else {
             panic!("no question for {from:?}");
@@ -1180,4 +1193,243 @@ fn the_http_warning_of_large_files_does_not_speak_of_the_remotes_address() {
         let said = warning(&prompt);
         assert!(said.ends_with("Sign in only if you trust the network."), "{said}");
     }
+}
+
+fn for_another_account(reason: CredentialsReason, locked: bool) -> CredentialsPrompt {
+    let mut prompt = credentials_prompt("https://git.example.com/team/repo.git", Some("ann"), reason);
+    prompt.username_locked = locked;
+    prompt.saved_refused = true;
+    prompt.extras.in_a_clone = true;
+    prompt.extras.place = CredentialsPlace::Choice { repository: prompt.url.clone(), fixed: false, offered: true };
+    prompt.extras.failure = Some("fatal: unable to access 'https://git.example.com/team/repo.git': not there".into());
+    prompt
+}
+
+#[test]
+fn what_is_asked_after_a_404_or_a_403() {
+    let dialog = cx_new_credentials(for_another_account(CredentialsReason::NotShown, false));
+    assert_eq!(
+        dialog.message(),
+        "git.example.com says that there is no repository at this address, or that ann may not see it. Check the \
+         address. To use another account, sign in here."
+    );
+    assert!(dialog.is_refusal());
+    assert_eq!(dialog.username(), "", "the name that was sent does not open it");
+    assert_eq!(dialog.notes(), Vec::<String>::new());
+    let dialog = cx_new_credentials(for_another_account(CredentialsReason::NotAllowed, false));
+    assert_eq!(
+        dialog.message(),
+        "git.example.com does not let ann read this repository. To use another account, or a token with more rights, \
+         sign in here."
+    );
+    for reason in [CredentialsReason::NotShown, CredentialsReason::NotAllowed] {
+        let dialog = cx_new_credentials(for_another_account(reason, true));
+        assert!(dialog.message().ends_with(
+            "To use another token of ann, enter it here. For another account, change the name in the address."
+        ));
+        assert_eq!(dialog.username(), "ann");
+        assert!(dialog.username_locked());
+    }
+    let mut prompt = for_another_account(CredentialsReason::NotShown, false);
+    prompt.extras.other_accounts = ["bob@corp.example", "cid", "dee", "eve", "fay"].map(String::from).to_vec();
+    assert_eq!(
+        cx_new_credentials(prompt).notes(),
+        ["Also saved for git.example.com: bob@corp.example, cid, dee and 2 more. To use one of them, put its name in \
+          the address: https://bob%40corp.example@git.example.com/…"]
+    );
+}
+
+#[test]
+fn the_first_question_of_a_clone_says_more_and_another_one_does_not() {
+    let mut prompt = credentials_prompt("https://git.example.com/r.git", None, CredentialsReason::NothingStored);
+    prompt.extras.helper_note = Some("Your Git settings name a credential helper.".into());
+    assert_eq!(cx_new_credentials(prompt.clone()).notes(), Vec::<String>::new(), "not a clone");
+    prompt.extras.in_a_clone = true;
+    assert_eq!(
+        cx_new_credentials(prompt.clone()).notes(),
+        [
+            "Some servers ask this too when there is no repository at the address.",
+            "Your Git settings name a credential helper."
+        ]
+    );
+    prompt.reason = CredentialsReason::Rejected;
+    assert_eq!(cx_new_credentials(prompt).notes(), Vec::<String>::new());
+}
+
+#[test]
+fn another_account_that_is_saved_is_said_while_the_name_is_typed() {
+    let mut prompt = credentials_prompt("https://git.example.com/r.git", None, CredentialsReason::NothingStored);
+    prompt.extras.in_a_clone = true;
+    prompt.extras.other_accounts = vec!["ann".into()];
+    let mut dialog = cx_new_credentials(prompt);
+    assert_eq!(dialog.account_note(), None, "no name typed");
+    dialog.set_username("bob");
+    assert_eq!(
+        dialog.account_note().as_deref(),
+        Some("The sign-in of ann stays saved. This repository will use the account you enter.")
+    );
+    assert_eq!(dialog.save_label(), "Save in the desktop's password store");
+    dialog.set_username("ann");
+    assert_eq!(dialog.account_note(), None);
+    assert_eq!(dialog.save_label(), "Replace the sign-in of ann saved in the desktop's password store");
+    // after a 404 the one that was sent is saved too
+    let mut dialog = cx_new_credentials(for_another_account(CredentialsReason::NotShown, false));
+    dialog.set_username("bob");
+    assert!(dialog.account_note().is_some_and(|note| note.starts_with("The sign-in of ann stays saved.")));
+    let dialog = cx_new_credentials(for_another_account(CredentialsReason::NotShown, true));
+    assert_eq!(dialog.account_note(), None, "the address names the account");
+}
+
+#[gpui::test]
+async fn cancel_after_a_404_tells_the_failure_and_cancels_nothing(cx: &mut TestAppContext) {
+    let h = harness(cx, true);
+    let prompt = for_another_account(CredentialsReason::NotShown, false);
+    let failure = prompt.extras.failure.clone().unwrap();
+    let task = h.start(cx, || true, move |_| fail(SignInRequest::Credentials(prompt.clone())));
+    let dialog = h.current(cx);
+    cx.update(|cx| dialog.cancel(cx));
+    let error = task.await.unwrap_err();
+    assert_eq!(error.to_string(), failure);
+    assert!(!is_cancelled(&error) && !h.cancel.is_cancelled());
+}
+
+#[gpui::test]
+async fn what_was_typed_is_ended_however_the_operation_ends(cx: &mut TestAppContext) {
+    let h = harness(cx, true);
+    let prompt = for_another_account(CredentialsReason::NotShown, false);
+    let task = h.start(cx, || true, move |_| fail(SignInRequest::Credentials(prompt.clone())));
+    for name in ["bob", "cid"] {
+        let dialog = h.current(cx);
+        let model = dialog.downcast::<CredentialsDialog>().unwrap();
+        model.update(cx, |dialog, _| {
+            dialog.set_username(name);
+            dialog.set_secret(Secret::from_text(PASSWORD));
+        });
+        cx.update(|cx| dialog.accept(cx));
+    }
+    let dialog = h.current(cx);
+    cx.update(|cx| dialog.cancel(cx));
+    assert!(task.await.is_err());
+    // the answer that the next one took the place of, then the last one: both with "did not succeed"
+    assert_eq!(h.engine.save_calls.lock().unwrap().clone(), [false, false]);
+}
+
+#[test]
+fn the_box_for_this_repository_only() {
+    let mut prompt = credentials_prompt("https://git.example.com/team/r.git", None, CredentialsReason::NothingStored);
+    prompt.extras.in_a_clone = true;
+    prompt.extras.other_accounts = vec!["ann".into()];
+    let choice = |fixed, offered| CredentialsPlace::Choice { repository: prompt.url.clone(), fixed, offered };
+    let mut offered = prompt.clone();
+    offered.extras.place = choice(false, true);
+    let mut dialog = cx_new_credentials(offered);
+    assert!(dialog.offers_only_here() && !dialog.only_here(), "off at first");
+    assert_eq!(dialog.only_here_hint(), "Other repositories on git.example.com use it too.");
+    dialog.set_username("ann");
+    dialog.set_only_here(true);
+    assert_eq!(
+        dialog.only_here_hint(),
+        "Other repositories on git.example.com go on without it. Its submodules and large files on git.example.com use it."
+    );
+    assert_eq!(dialog.save_label(), "Save in the desktop's password store", "the server's sign-in of ann stays");
+    dialog.set_save(false);
+    assert!(!dialog.offers_only_here() && !dialog.only_here(), "shown only while the sign-in is saved");
+
+    let mut fixed = prompt.clone();
+    fixed.extras.place = choice(true, true);
+    let mut dialog = cx_new_credentials(fixed);
+    assert!(dialog.only_here() && dialog.only_here_fixed());
+    dialog.set_only_here(false);
+    assert!(dialog.only_here());
+
+    let mut away = prompt.clone();
+    away.extras.place = choice(false, false);
+    assert!(!cx_new_credentials(away).offers_only_here());
+    assert!(!cx_new_credentials(prompt.clone()).offers_only_here(), "not a clone's choice");
+
+    let mut kept = prompt.clone();
+    kept.extras.place = CredentialsPlace::Repository { repository: kept.url.clone() };
+    let dialog = cx_new_credentials(kept.clone());
+    assert!(!dialog.offers_only_here());
+    assert_eq!(dialog.save_label(), "Save in the desktop's password store for this repository");
+    kept.reason = CredentialsReason::Rejected;
+    kept.saved_refused = true;
+    assert_eq!(
+        cx_new_credentials(kept).save_label(),
+        "Replace the sign-in saved in the desktop's password store for this repository"
+    );
+}
+
+/// "Replace" is said only where the saved sign-in is written over: not for another account, and not for this repository only.
+#[test]
+fn the_save_box_says_replace_only_where_it_does() {
+    let mut prompt = credentials_prompt("https://git.example.com/r.git", Some("ann"), CredentialsReason::Rejected);
+    prompt.saved_refused = true;
+    prompt.extras.in_a_clone = true;
+    prompt.extras.other_accounts = vec!["ann".into()];
+    prompt.extras.place = CredentialsPlace::Choice { repository: prompt.url.clone(), fixed: false, offered: true };
+    let mut dialog = cx_new_credentials(prompt.clone());
+    assert_eq!(dialog.save_label(), "Replace the sign-in of ann saved in the desktop's password store");
+    dialog.set_only_here(true);
+    assert_eq!(dialog.save_label(), "Save in the desktop's password store");
+    dialog.set_only_here(false);
+    dialog.set_username("bob");
+    assert_eq!(dialog.save_label(), "Save in the desktop's password store", "ann's stays");
+    // (the address names the account)
+    prompt.username_locked = true;
+    prompt.extras.other_accounts.clear();
+    let mut dialog = cx_new_credentials(prompt);
+    assert_eq!(dialog.save_label(), "Replace the sign-in saved in the desktop's password store");
+    dialog.set_only_here(true);
+    assert_eq!(dialog.save_label(), "Save in the desktop's password store");
+}
+
+/// Where the address can't name the account and the sign-in is not saved for this repository, nothing keeps the repository to
+/// it: the dialog doesn't promise that.
+#[test]
+fn an_account_that_nothing_will_remember_is_not_promised() {
+    let mut prompt = credentials_prompt("https://git.example.com/r.git", None, CredentialsReason::NothingStored);
+    prompt.extras.in_a_clone = true;
+    prompt.extras.other_accounts = vec!["ann".into()];
+    prompt.extras.place = CredentialsPlace::Choice { repository: prompt.url.clone(), fixed: true, offered: true };
+    let mut dialog = cx_new_credentials(prompt);
+    dialog.set_username("bob");
+    let promised = "The sign-in of ann stays saved. This repository will use the account you enter.";
+    assert_eq!(dialog.account_note().as_deref(), Some(promised));
+    dialog.set_save(false);
+    assert_eq!(dialog.account_note().as_deref(), Some("The sign-in of ann stays saved."));
+}
+
+/// One operation can ask about two servers, such as the remote's and that of its large files: each answer is kept and ended
+/// with the operation.
+#[gpui::test]
+async fn answers_for_two_servers_are_both_saved(cx: &mut TestAppContext) {
+    let h = harness(cx, true);
+    let mut first = credentials_prompt("https://git.example.com/r.git", None, CredentialsReason::NothingStored);
+    first.extras.place = CredentialsPlace::Choice { repository: first.url.clone(), fixed: false, offered: true };
+    let second = credentials_prompt("https://files.example.org/r.git", None, CredentialsReason::NothingStored);
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let task = h.start(cx, || true, {
+        let (first, second, asked) = (first.clone(), second.clone(), asked.clone());
+        move |_| {
+            asked.set(asked.get() + 1);
+            match asked.get() {
+                1 => fail(SignInRequest::Credentials(first.clone())),
+                2 => fail(SignInRequest::Credentials(second.clone())),
+                _ => Ok(1),
+            }
+        }
+    });
+    for name in ["ann", "bob"] {
+        let dialog = h.current(cx);
+        let model = dialog.downcast::<CredentialsDialog>().unwrap();
+        model.update(cx, |dialog, _| {
+            dialog.set_username(name);
+            dialog.set_secret(Secret::from_text(PASSWORD));
+        });
+        cx.update(|cx| dialog.accept(cx));
+    }
+    assert_eq!(task.await.unwrap(), 1);
+    assert_eq!(h.engine.save_calls.lock().unwrap().clone(), [true, true]);
+    assert_eq!(h.engine.saved(), [(first.url, "ann".to_string()), (second.url, "bob".to_string())]);
 }

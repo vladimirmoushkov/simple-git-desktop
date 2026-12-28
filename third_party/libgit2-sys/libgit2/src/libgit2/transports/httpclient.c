@@ -1248,6 +1248,14 @@ static int server_connect(git_http_client *client)
 	if (error < 0)
 		goto done;
 
+	/*
+	 * Simple Git Desktop: README.md, patch 128. The limit is for the server:
+	 * the connection to a proxy has none, as in Git.
+	 */
+	if (client->server.stream->limit_tls &&
+	    (error = client->server.stream->limit_tls(client->server.stream)) < 0)
+		goto done;
+
 	cert_cb = client->opts.server_certificate_check_cb;
 	cert_payload = client->opts.server_certificate_check_payload;
 

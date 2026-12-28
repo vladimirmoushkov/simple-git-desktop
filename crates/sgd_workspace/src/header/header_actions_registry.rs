@@ -184,8 +184,9 @@ impl HeaderActions {
             if !shown.await {
                 return;
             }
-            let (cloned, checked, offered) = dialog.read_with(cx, |dialog, _| {
-                (dialog.cloned_path.clone(), dialog.speed_up_checked(), dialog.speed_up_offered())
+            let (cloned, notice, checked, offered) = dialog.read_with(cx, |dialog, _| {
+                let (cloned, notice) = (dialog.cloned_path.clone(), dialog.cloned_notice.clone());
+                (cloned, notice, dialog.speed_up_checked(), dialog.speed_up_offered())
             });
             let Some(cloned) = cloned else { return };
             this.update(cx, |this, cx| {
@@ -196,7 +197,7 @@ impl HeaderActions {
                 }
                 this.open_after_add(
                     &cloned,
-                    Some("Repository cloned".into()),
+                    notice,
                     if checked { SpeedUpAfterOpen::Chosen } else { SpeedUpAfterOpen::None },
                     cx,
                 );
@@ -369,36 +370,32 @@ impl HeaderActions {
                             )
                         });
                     }
+                    // A sign-in that could not be saved, and files the checkout left as they are stored (Git LFS, filters,
+                    // encodings), are said beside the result, never as a failure.
+                    let mut said: Vec<String> = flow.take_warnings().into_iter().take(1).collect();
+                    said.extend(notes);
+                    let with_what_is_said = |done: String| match said.is_empty() {
+                        true => done,
+                        false => format!("{}. {}", done.trim_end_matches('.'), said.join(" ")),
+                    };
+                    let opened = with_what_is_said("Repository cloned".to_string());
                     // Handed to the dialog to open; one that is gone has no one who wants it opened.
                     let kept = dialog
                         .update(cx, |dialog, _| {
                             let open = !dialog.dialog().is_closed();
                             if open {
                                 dialog.cloned_path = Some(destination.to_string_lossy().into_owned());
+                                dialog.cloned_notice = Some(opened.clone());
                             }
                             open
                         })
                         .unwrap_or(false);
                     let done = if kept {
-                        "Repository cloned".to_string()
+                        opened
                     } else {
-                        format!("Repository cloned to {}. It was not opened.", destination.display())
+                        with_what_is_said(format!("Repository cloned to {}. It was not opened.", destination.display()))
                     };
-                    operations
-                        .update(cx, |tracker, cx| tracker.complete(id, Some(done.clone().into()), Vec::new(), cx));
-                    // A sign-in that could not be saved, and files the checkout left as they are stored (Git LFS, filters,
-                    // encodings), are said beside the result, never as a failure.
-                    let mut said: Vec<String> = flow.take_warnings().into_iter().take(1).collect();
-                    said.extend(notes);
-                    if !said.is_empty() {
-                        operations.update(cx, |tracker, cx| {
-                            tracker.show_notice(
-                                Some(format!("{}. {}", done.trim_end_matches('.'), said.join(" ")).into()),
-                                Vec::new(),
-                                cx,
-                            )
-                        });
-                    }
+                    operations.update(cx, |tracker, cx| tracker.complete(id, Some(done.into()), Vec::new(), cx));
                     Ok(kept)
                 }
                 Err(error) if sgd_core::is_cancelled(&error) && started.is_cancelled() => {

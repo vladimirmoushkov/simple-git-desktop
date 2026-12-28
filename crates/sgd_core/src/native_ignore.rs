@@ -1109,8 +1109,8 @@ impl IgnoreSetup {
             let ids =
                 git.format_at(&location.git_directory).or_decline("the format of the object ids cannot be read")?;
             let index = git.engine().indexes.read(&index_path, ids).or_decline("the index cannot be read")?;
-            if index.has_extension("link") || index.has_extension("sdir") {
-                return Err(Decline::new("the index is a split or sparse index"));
+            if let Some(why) = crate::native_write::kind_not_read(&index) {
+                return Err(Decline::new(why));
             }
             Some(index)
         } else {

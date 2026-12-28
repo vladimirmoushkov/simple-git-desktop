@@ -352,9 +352,13 @@ fn the_dialog_applies_oldest_first_with_x_and_leaves_out_what_is_there(cx: &mut 
         ("Show".to_string(), Some("Select the 2 new commits in History".to_string()))
     );
     assert!(h.history.read_with(cx, |history, _| history.is_other_branch()));
-    let operations = h.operations.clone();
+    // "Show" can stand over the page "Compare branches", which may be opened while the cherry-pick runs: it closes the
+    // page, so that the rows are seen. (Opening the page here takes the notice away, so the button is taken before.)
+    h.controller.update(cx, |controller, cx| controller.open_compare(None, cx));
+    let compare = h.controller.read_with(cx, |controller, _| controller.compare().clone());
+    assert!(compare.read_with(cx, |compare, _| compare.is_open()));
     let window = cx.add_empty_window();
-    window.update(|window, cx| operations.update(cx, |tracker, cx| tracker.run_notice_action("Show", window, cx)));
+    window.update(|window, cx| (actions[0].run)(window, cx));
     assert_eq!(h.notice(cx), None);
     assert!(pump(cx, |cx| h.history.read_with(cx, |history, _| {
         !history.is_other_branch() && history.selection_count() == 2 && !history.is_loading_commits()
@@ -363,6 +367,7 @@ fn the_dialog_applies_oldest_first_with_x_and_leaves_out_what_is_there(cx: &mut 
         history.selected_in_list_order().iter().map(|row| row.subject.to_string()).collect()
     });
     assert_eq!(selected, ["Add g.txt", "Log the sensor that timed out"]);
+    assert!(!compare.read_with(cx, |compare, _| compare.is_open()), "the page still covers the rows");
     assert_eq!(h.controller.read_with(cx, |controller, _| controller.view()), WorkspaceView::History);
 }
 
@@ -445,8 +450,7 @@ fn staging_without_a_commit_says_so_on_the_button_and_stages_the_changes(cx: &mu
     let sandbox = Sandbox::new("cp_nocommit");
     let checkout = repository(&sandbox, "nocommit");
     let head = id(&checkout, "HEAD");
-    // The command route (the built-in engine is compared with Git itself in t5d_pick.rs).
-    let h = Harness::open_with_command_git(cx, &checkout);
+    let h = Harness::open(cx, &checkout);
     show_branch(&h, cx, "main", true);
     select(&h, cx, &["Add g.txt", "Log the sensor that timed out"]);
 
@@ -962,6 +966,28 @@ fn the_start_command_is_off_in_this_checkouts_own_history_and_says_why(cx: &mut 
     assert_eq!(command_text(&h, cx, ids::SKIP).1, "No cherry-pick is in progress");
     assert_eq!(command_text(&h, cx, ids::USE_OURS).1, "Select a file with a conflict");
     assert_eq!(command_text(&h, cx, ids::USE_OURS).0, "Use this checkout's version");
+}
+
+/// While "Compare branches" covers History, the shortcut does not act on the commits that are selected behind it.
+#[gpui::test]
+fn the_start_command_is_off_while_the_commits_are_covered(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_covered");
+    let checkout = repository(&sandbox, "covered");
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Add g.txt"]);
+    assert!(command_text(&h, cx, ids::START).2);
+    h.controller.update(cx, |controller, cx| controller.open_compare(None, cx));
+    h.when_idle(cx);
+    let (_, tooltip, enabled, _) = command_text(&h, cx, ids::START);
+    assert_eq!((tooltip.as_str(), enabled), ("Leave “Compare branches” first", false));
+    assert!(!execute(&h, cx, ids::START));
+
+    let compare = h.controller.read_with(cx, |controller, _| controller.compare().clone());
+    compare.update(cx, |compare, cx| compare.close(cx));
+    h.wait_commits(cx);
+    wait_marks(&h, cx);
+    assert!(command_text(&h, cx, ids::START).2, "{:?}", command_text(&h, cx, ids::START));
 }
 
 // C#: CherryPickGitTests.Parent_two_with_ordinary_commits_is_refused_in_the_dialog.

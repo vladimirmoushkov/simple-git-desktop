@@ -64,7 +64,7 @@ fn first_checkout(d: &Path) -> Result<worktree_writer::Applied, worktree_writer:
         reading: sgd_core::native_write::worktree_guard::Reading::new(&sgd_core::Cancel::new()),
     };
     let token = prove_move(&request, &repo, &index).expect("the proof passes");
-    worktree_writer::apply(token, &mut index)
+    worktree_writer::apply(token, &repo, &mut index)
 }
 
 #[test]

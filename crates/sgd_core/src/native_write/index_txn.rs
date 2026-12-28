@@ -35,6 +35,7 @@ use anyhow::Result;
 use git2::{Error, ErrorClass, ErrorCode, Index, IndexEntry, IndexTime, Oid, Repository};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const ASSUME_VALID: u16 = 0x8000;
@@ -198,8 +199,9 @@ pub type BlobIdOf<'a> = dyn FnMut(&Repository, &Index, &[u8], Vec<u8>, &IndexEnt
 pub type AsItIs<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
 
 pub struct IndexTxn {
-    /// A repository handle of its own, whose index is the locked copy.
-    pub repo: Repository,
+    /// The repository of the write, whose index is the locked copy as long as this lives.
+    pub repo: Rc<Repository>,
+    lent: Lent,
     pub(crate) ids: Format,
     pub index: Index,
     pub settings: Settings,
@@ -232,6 +234,16 @@ pub struct IndexTxn {
     in_place: InPlace,
     /// The file held what was read before the lock, every byte of it.
     as_seen: bool,
+}
+
+/// The repository has the locked copy for its index. Afterwards it reads the file again when it is asked for one: the copy is
+/// gone by then.
+struct Lent(Rc<Repository>);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        self.0.forget_index();
+    }
 }
 
 /// Whether a transaction writes the index into its private copy when it begins.
@@ -369,7 +381,7 @@ fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// The index as it was read before its lock is taken. A proof that is made with it and the transaction that follows
-/// ([`IndexTxn::begin_seen`]) share the one reading: under the lock the file is compared with these bytes, and read anew
+/// ([`IndexTxn::begin_in`]) share the one reading: under the lock the file is compared with these bytes, and read anew
 /// when one of them differs.
 pub(crate) struct SeenIndex {
     /// None: there is no such file.
@@ -456,45 +468,45 @@ fn read_whole(target: &Path, ids: Format, operation: &str) -> Result<Option<(Vec
 impl IndexTxn {
     /// Takes `index.lock` of the checkout at `dir` and opens its index from a private copy. `operation` names the
     /// write in the errors ("commit"). A lock somebody else holds is `LockHeld`; nothing is changed then.
+    ///
+    /// It opens the repository, with all its settings: for a checkout that was just made. A write that has its repository
+    /// already gives it to [`IndexTxn::begin_in`].
     pub fn begin(dir: &Path, operation: &str) -> Result<IndexTxn> {
-        IndexTxn::begin_seen(dir, operation, None)
-    }
-
-    /// [`IndexTxn::begin`] with the index as it was `seen` a moment ago, which saves the first of two readings.
-    pub(crate) fn begin_seen(dir: &Path, operation: &str, seen: Option<SeenIndex>) -> Result<IndexTxn> {
         // The checkout is opened by the folder it really is in: a junction or a folder link in its path would make
         // every file made below (`index.lock`, the private copy) fail as "exists" on systems that answer so, and
         // libgit2's own lock files the same.
         let dir = super::resolved_folder(dir);
         let repo =
             Repository::open(&dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
-        // (a checkout that this write has just made, or that of a submodule, was not opened by `open_for_write`)
-        if !super::sharing::knows(&repo) {
-            let config = repo.config().map_err(|e| super::fatal(&e))?;
-            super::sharing::read(&repo, &config, operation)?;
-        }
-        IndexTxn::begin_with(repo, operation, seen, FirstCopy::Made)
+        IndexTxn::begin_with(Rc::new(repo), operation, None, FirstCopy::Made)
     }
 
-    /// [`IndexTxn::begin`] with a handle that this write has opened already (by the folder the checkout really is in, as
-    /// `open_for_write` does), so that the configuration is not read again. What it holds of the index is not used.
-    pub(crate) fn begin_in(repo: Repository, operation: &str) -> Result<IndexTxn> {
-        IndexTxn::begin_with(repo, operation, None, FirstCopy::Made)
+    /// [`IndexTxn::begin`] with the repository of this write (opened by the folder the checkout really is in, as
+    /// `open_for_write` does): the settings are those the write began with. What it holds of the index is not used, and until
+    /// the transaction ends its index is the locked copy. `seen`: the index as it was read a moment ago, which saves the first
+    /// of two readings.
+    pub(crate) fn begin_in(repo: &Rc<Repository>, operation: &str, seen: Option<SeenIndex>) -> Result<IndexTxn> {
+        IndexTxn::begin_with(Rc::clone(repo), operation, seen, FirstCopy::Made)
     }
 
     /// [`IndexTxn::begin_in`] for a write that changes no file of the checkout. The index is copied to the disk only when it is
     /// written: without room for it nothing has changed by then. (A write that moves files has to know that before the first.)
-    pub(crate) fn begin_index_only(repo: Repository, operation: &str) -> Result<IndexTxn> {
-        IndexTxn::begin_with(repo, operation, None, FirstCopy::LeftOut)
+    pub(crate) fn begin_index_only(repo: &Rc<Repository>, operation: &str) -> Result<IndexTxn> {
+        IndexTxn::begin_with(Rc::clone(repo), operation, None, FirstCopy::LeftOut)
     }
 
     fn begin_with(
-        repo: Repository,
+        repo: Rc<Repository>,
         operation: &str,
         seen: Option<SeenIndex>,
         first_copy: FirstCopy,
     ) -> Result<IndexTxn> {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // (a checkout that this write has just made, or that of a submodule, was not opened by `open_for_write`)
+        if !super::sharing::knows(&repo) {
+            let config = repo.config().map_err(|e| super::fatal(&e))?;
+            super::sharing::read(&repo, &config, operation)?;
+        }
         let ids = super::format_of(&repo)?;
         let git_dir = repo.path().to_path_buf();
         let target = git_dir.join("index");
@@ -577,10 +589,12 @@ impl IndexTxn {
         }
         .map_err(|e| unreadable(&e))?;
         repo.set_index(&mut index).map_err(|e| unreadable(&e))?;
+        let lent = Lent(Rc::clone(&repo));
         mark("copy opened");
         let settings = Settings::read(&repo);
         let mut txn = IndexTxn {
             repo,
+            lent,
             ids,
             index,
             settings,
@@ -1101,12 +1115,12 @@ impl IndexTxn {
         token: Token,
         progress: Option<&dyn Fn(usize, usize)>,
     ) -> Result<Applied, Stopped> {
-        self.moved(|_, index| worktree_writer::apply_with_progress(token, index, progress))
+        self.moved(|repo, index| worktree_writer::apply_with_progress(token, repo, index, progress))
     }
 
     /// [`IndexTxn::move_files`] that puts what it creates into `made` while it runs.
     pub(crate) fn move_files_recording(&mut self, token: Token, made: &MadeList) -> Result<Applied, Stopped> {
-        self.moved(|_, index| worktree_writer::apply_recording(token, index, made))
+        self.moved(|repo, index| worktree_writer::apply_recording(token, repo, index, made))
     }
 
     /// (`work` gets the transaction's repository, so that a writer need not open one of its own)
@@ -1186,20 +1200,20 @@ impl IndexTxn {
         self.write_if_changed(false)
     }
 
-    /// [`IndexTxn::commit_if_changed`], and the handle back, with the index as it is in its place now, and the bytes of
-    /// that file.
-    pub(crate) fn commit_if_changed_in(mut self) -> Result<(bool, Repository, Option<Vec<u8>>), Error> {
+    /// [`IndexTxn::commit_if_changed`], and the repository has the index as it is in its place now, with the bytes of that
+    /// file.
+    pub(crate) fn commit_if_changed_in(mut self) -> Result<(bool, Option<Vec<u8>>), Error> {
         let rewritten = self.write_if_changed(true)?;
-        self.end().map(|(repo, bytes)| (rewritten, repo, bytes))
+        self.end().map(|bytes| (rewritten, bytes))
     }
 
     /// [`IndexTxn::commit_if_changed`], and the index as it was left, for the next write of the same operation. It is what the
     /// file holds now; whoever uses it compares the file with it first ([`SeenIndex::is_still_there`]).
     pub(super) fn commit_and_keep(mut self) -> Result<(bool, Option<SeenIndex>), Error> {
         let rewritten = self.write_if_changed(true)?;
-        let IndexTxn { repo, ids, index, guard, in_place, before, .. } = self;
-        // (the handle lets go of the index before the lock is released)
-        drop(repo);
+        let IndexTxn { lent, ids, index, guard, in_place, before, .. } = self;
+        // (the repository lets go of the index before the lock is released)
+        drop(lent);
         drop(guard);
         let kept = !matches!(in_place, InPlace::Unknown) && before.is_some();
         let kept = kept.then_some(SeenIndex { bytes: before, index, trees_proved: false });
@@ -1210,15 +1224,15 @@ impl IndexTxn {
         Ok((rewritten, kept))
     }
 
-    /// Ends the transaction with nothing written; the handle back, with the index as it is in its place.
-    pub(crate) fn into_handle(self) -> Result<Repository, Error> {
-        self.end().map(|(repo, _)| repo)
+    /// Ends the transaction with nothing written. The repository has the index as it is in its place.
+    pub(crate) fn leave(self) -> Result<(), Error> {
+        self.end().map(drop)
     }
 
-    /// The handle with the index as it is in its place, and that file's bytes. The index in memory is taken for it only when
+    /// Gives the repository the index as it is in its place; that file's bytes. The index in memory is taken for it only when
     /// the write left it there.
-    fn end(self) -> Result<(Repository, Option<Vec<u8>>), Error> {
-        let IndexTxn { repo, ids, target, mut index, guard, in_place, before, .. } = self;
+    fn end(self) -> Result<Option<Vec<u8>>, Error> {
+        let IndexTxn { repo, lent, ids, target, mut index, guard, in_place, before, .. } = self;
         let known = match in_place {
             InPlace::Unknown => false,
             InPlace::Written => index.set_path(&target, true).is_ok(),
@@ -1231,10 +1245,11 @@ impl IndexTxn {
         if !known {
             index = ids.open_index(&target)?;
         }
+        drop(lent);
         repo.set_index(&mut index)?;
         drop(index);
         drop(guard);
-        Ok((repo, before))
+        Ok(before)
     }
 
     /// Writes the trees of the index as it is now and returns the whole one's id (`index_tree`).
@@ -1876,7 +1891,7 @@ mod smudge_tests {
                 std::fs::write(&at, &now).unwrap();
                 set_time(&at, time);
             })));
-            let txn = IndexTxn::begin_seen(&top, "test", seen);
+            let txn = IndexTxn::begin_in(&Rc::new(Repository::open(&top).unwrap()), "test", seen);
             set_before_lock_hook(None);
             assert_eq!(txn.is_ok(), readable);
             if let Ok(txn) = txn {
@@ -1892,12 +1907,12 @@ mod smudge_tests {
         let none = SeenIndex::read(&Repository::open(&top).unwrap(), "test").unwrap();
         assert!(none.index().is_empty());
         std::fs::write(&path, &second).unwrap();
-        let txn = IndexTxn::begin_seen(&top, "test", Some(none)).unwrap();
+        let txn = IndexTxn::begin_in(&Rc::new(Repository::open(&top).unwrap()), "test", Some(none)).unwrap();
         assert_eq!(txn.index.get_path(Path::new("a.txt"), 0).unwrap().id, other);
         drop(txn);
         let seen = SeenIndex::read(&Repository::open(&top).unwrap(), "test").unwrap();
         std::fs::remove_file(&path).unwrap();
-        let txn = IndexTxn::begin_seen(&top, "test", Some(seen)).unwrap();
+        let txn = IndexTxn::begin_in(&Rc::new(Repository::open(&top).unwrap()), "test", Some(seen)).unwrap();
         assert!(txn.index.is_empty() && txn.before.is_none());
         drop(txn);
         let _ = std::fs::remove_dir_all(&top);
@@ -2079,7 +2094,8 @@ mod smudge_tests {
                     if before_the_end {
                         put();
                     }
-                    let (repo, _) = txn.end().unwrap();
+                    let repo = Rc::clone(&txn.repo);
+                    txn.end().unwrap();
                     let mut index = repo.index().unwrap();
                     let id = |index: &Index| index.get_path(Path::new("a.txt"), 0).unwrap().id;
                     if !before_the_end {
@@ -2406,7 +2422,7 @@ mod smudge_tests {
             names
         };
         let before = std::fs::read(git_dir.join("index")).unwrap();
-        let mut txn = IndexTxn::begin_index_only(Repository::open(&top).unwrap(), "test").unwrap();
+        let mut txn = IndexTxn::begin_index_only(&Rc::new(Repository::open(&top).unwrap()), "test").unwrap();
         assert_eq!(names(), ["index", "index.lock"]);
         txn.index.write().unwrap();
         assert_eq!((size_of(&txn, "a.txt"), size_of(&txn, "b.txt")), (4, 4));
@@ -2415,7 +2431,7 @@ mod smudge_tests {
         assert_eq!(names(), ["index"]);
         assert_eq!(std::fs::read(git_dir.join("index")).unwrap(), before);
         // and the write itself marks what has changed behind the index's back
-        let mut txn = IndexTxn::begin_index_only(Repository::open(&top).unwrap(), "test").unwrap();
+        let mut txn = IndexTxn::begin_index_only(&Rc::new(Repository::open(&top).unwrap()), "test").unwrap();
         txn.index.remove_path(Path::new("b.txt")).unwrap();
         assert!(txn.commit_if_changed().unwrap());
         let index = Repository::open(&top).unwrap().index().unwrap();

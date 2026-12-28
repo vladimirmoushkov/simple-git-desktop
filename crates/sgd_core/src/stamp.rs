@@ -267,11 +267,9 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
                 worktrees.add(&file_stamp_of(&entry.join(name)));
             }
             // A worktree whose folder disappeared becomes "prunable".
-            let gitdir = entry.join("gitdir");
-            if gitdir.is_file() {
-                let folder = std::fs::read(&gitdir).ok().and_then(|bytes| crate::paths::from_bytes(bytes.trim_ascii()));
-                worktrees.add(match folder {
-                    Some(path) if path.is_file() => "present",
+            if entry.join("gitdir").is_file() {
+                worktrees.add(match crate::worktree_place::of(&entry) {
+                    Some(place) if place.dot_git.is_file() => "present",
                     Some(_) => "missing",
                     None => "?",
                 });
@@ -281,6 +279,8 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
 
     let mut fetch = Fnv::new();
     fetch.add(&file_stamp_of(&git.join("FETCH_HEAD"))).add(&file_stamp_of(&common.join("FETCH_HEAD")));
+    let mut shallow = Fnv::new();
+    shallow.add(&file_stamp_of(&common.join("shallow")));
     let mut head = Fnv::new();
     add_head(&mut head, git);
     let mut index = Fnv::new();
@@ -292,6 +292,7 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
         configuration: configuration.value(),
         worktrees: worktrees.value(),
         fetch_head: fetch.value(),
+        shallow: shallow.value(),
     }
 }
 

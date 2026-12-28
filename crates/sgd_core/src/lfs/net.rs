@@ -9,7 +9,7 @@ use super::http::{Body, Headers, Http, Method, Request, Response, Route, Trouble
 use crate::network_auth::origin_of;
 use crate::network_certificates::{Judged, judge};
 use crate::network_error::refused;
-use crate::network_policy::{percent_decode, proxy::ProxyChoice};
+use crate::network_policy::{percent_decode, protections::no_common_tls, proxy::ProxyChoice};
 use crate::process::git_error;
 use crate::{Cancel, Git};
 use base64::Engine as _;
@@ -119,7 +119,7 @@ impl Ways {
         self.is_over.load(Ordering::SeqCst)
     }
 
-    /// Whoever waits for an answer or a body looks at `is_over` himself: that closing a connection ends a read of it is not
+    /// Whoever waits for an answer or a body has to look at `is_over`: that closing a connection ends a read of it is not
     /// so on every system.
     fn end(&self) {
         // (under the lock: no new one is made between the two)
@@ -185,9 +185,11 @@ impl Net {
         Ok(system.insert(Arc::new(made)).clone())
     }
 
-    fn config(&self, verifier: Arc<dyn ServerCertVerifier>) -> Result<Arc<ClientConfig>, Trouble> {
+    /// `least`: the version 1.x of TLS that is the oldest allowed one. (There is none before 1.2 here.)
+    fn config(&self, verifier: Arc<dyn ServerCertVerifier>, least: u8) -> Result<Arc<ClientConfig>, Trouble> {
+        let versions = if least > 2 { &[&rustls::version::TLS13][..] } else { rustls::DEFAULT_VERSIONS };
         let builder = ClientConfig::builder_with_provider(self.provider.clone())
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .map_err(|_| final_error("TLS is not available"))?;
         Ok(Arc::new(builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth()))
     }
@@ -199,13 +201,12 @@ impl Net {
         let host = bare_host(uri);
         let port = uri.port_u16().unwrap_or(if is_https(uri) { 443 } else { 80 });
         let tls = match is_https(uri) {
-            true => Some(self.config(Arc::new(Verifier {
-                git: self.git.clone(),
-                host,
-                port,
-                system: self.system()?,
-                accepted: Mutex::default(),
-            }))?),
+            true => {
+                let (system, accepted) = (self.system()?, Mutex::default());
+                let verifier = Verifier { git: self.git.clone(), host, port, system, accepted };
+                let least = route.least_tls.as_ref().map_or(0, |least| least.minor);
+                Some(self.config(Arc::new(verifier), least)?)
+            }
             false => None,
         };
         let proxy = match &route.proxy {
@@ -247,7 +248,7 @@ impl Net {
         let tls = match scheme == "https" {
             true => {
                 let verifier = ProxyVerifier { host: place.to_string(), system: self.system()? };
-                Some(self.config(Arc::new(verifier))?)
+                Some(self.config(Arc::new(verifier), 0)?)
             }
             false => None,
         };
@@ -259,12 +260,19 @@ impl Net {
         Ok(Proxy { uri, place: place.to_string(), tls, authorization })
     }
 
-    fn told(&self, url: &str, error: &ureq::Error) -> Trouble {
+    fn told(&self, route: &Route, url: &str, error: &ureq::Error) -> Trouble {
         if self.ways.is_over() {
             return Trouble::Cancelled;
         }
         if let Some(refused) = Refused::inside(error) {
             return Trouble::Final(refused.said(url));
+        }
+        if is_for_want_of_a_version(error) {
+            return final_error(&format!(
+                "no secure connection to {} could be made. {}",
+                host_of(url),
+                no_common_tls(route.least_tls.as_ref())
+            ));
         }
         match error {
             ureq::Error::Timeout(_) => Trouble::Silent,
@@ -277,6 +285,26 @@ impl Net {
             _ => final_error(&format!("{} could not be asked", host_of(url))),
         }
     }
+}
+
+/// The server has no version of TLS that is allowed here: it says so, or it answers with an older one.
+fn is_for_want_of_a_version(error: &ureq::Error) -> bool {
+    use rustls::{AlertDescription, Error, PeerIncompatible};
+    let error = match error {
+        ureq::Error::Io(error) => error.get_ref().and_then(|cause| cause.downcast_ref::<Error>()),
+        ureq::Error::Rustls(error) => Some(error),
+        _ => None,
+    };
+    matches!(
+        error,
+        Some(
+            Error::AlertReceived(AlertDescription::ProtocolVersion)
+                | Error::PeerIncompatible(
+                    PeerIncompatible::ServerDoesNotSupportTls12Or13
+                        | PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
+                )
+        )
+    )
 }
 
 impl Refused {
@@ -410,7 +438,7 @@ impl Http for Net {
                 Err(RecvTimeoutError::Disconnected) => return Err(Trouble::Lost),
             }
         };
-        let answer = answer.map_err(|error| self.told(request.url, &error))?;
+        let answer = answer.map_err(|error| self.told(route, request.url, &error))?;
         let (head, pieces, back) = answer;
         let headers: Headers = (head.headers.iter())
             .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))

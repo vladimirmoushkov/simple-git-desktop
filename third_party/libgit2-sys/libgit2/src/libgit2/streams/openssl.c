@@ -250,6 +250,7 @@ typedef struct {
 	git_cert_x509 cert_info;
 	int io_error; /* Simple Git Desktop: what `io` failed with last */
 	bool no_wait; /* Simple Git Desktop: read only what is there */
+	bool is_limited; /* Simple Git Desktop: by the person's setting (patch 128) */
 } openssl_stream;
 
 static int bio_create(BIO *b)
@@ -666,6 +667,24 @@ static int openssl_failed(openssl_stream *st, int ret)
 	return ssl_set_error(st->ssl, ret);
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 128. Tells it when the handshake ended for
+ * want of a version of TLS that both sides take.
+ */
+static void openssl_tell_version(openssl_stream *st)
+{
+#ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+	unsigned long e = ERR_peek_error();
+
+	if (st->is_limited && ERR_GET_LIB(e) == ERR_LIB_SSL &&
+	    (ERR_GET_REASON(e) == SSL_R_UNSUPPORTED_PROTOCOL ||
+	     ERR_GET_REASON(e) == SSL_R_TLSV1_ALERT_PROTOCOL_VERSION))
+		git_server_wait__tell(GIT_SERVER_WAIT_NO_TLS);
+#else
+	GIT_UNUSED(st);
+#endif
+}
+
 static int openssl_connect(git_stream *stream)
 {
 	int ret;
@@ -688,8 +707,10 @@ static int openssl_connect(git_stream *stream)
 
 	st->io_error = 0;
 
-	if ((ret = SSL_connect(st->ssl)) <= 0)
+	if ((ret = SSL_connect(st->ssl)) <= 0) {
+		openssl_tell_version(st);
 		return openssl_failed(st, ret);
+	}
 
 	st->connected = true;
 
@@ -835,6 +856,22 @@ static int openssl_has_answer(git_stream *stream)
 
 	return ret > 0;
 }
+
+/* Simple Git Desktop: README.md, patch 128 */
+static int openssl_limit_tls(git_stream *stream)
+{
+	openssl_stream *st = (openssl_stream *) stream;
+
+	st->is_limited = 1;
+
+	if (git_server_wait__ask(GIT_SERVER_WAIT_LEAST_TLS, 12) > 12 &&
+	    !SSL_set_min_proto_version(st->ssl, TLS1_3_VERSION)) {
+		git_error_set(GIT_ERROR_SSL, "TLS 1.3 is asked for and is not available");
+		return -1;
+	}
+
+	return 0;
+}
 #endif
 
 static void openssl_free(git_stream *stream)
@@ -891,6 +928,7 @@ static int openssl_stream_wrap(
 #ifndef GIT_HTTPS_OPENSSL_DYNAMIC
 	st->parent.is_quiet = openssl_is_quiet;
 	st->parent.has_answer = openssl_has_answer;
+	st->parent.limit_tls = openssl_limit_tls;
 #endif
 
 	*out = (git_stream *) st;

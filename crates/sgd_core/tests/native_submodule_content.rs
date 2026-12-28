@@ -34,18 +34,18 @@ fn the_built_in_status_reports_submodule_content_as_the_command_route_does() {
             sandbox.write(&sup, ".gitmodules", &text);
         }
         dirty(&sandbox, &sup);
-        let (command, native) = engines(&sandbox, "");
-        let expected = command.status_command(&open(&command, &sup)).unwrap();
+        let (gits, native) = engines(&sandbox, "");
+        let expected = gits.status(&sup);
         let actual = native.status(&open(&native, &sup)).unwrap();
         if actual.submodule_content != expected.submodule_content {
             failures.push(format!(
-                "{label}: submodule_content is {}, the command route says {}",
+                "{label}: submodule_content is {}, Git says {}",
                 actual.submodule_content, expected.submodule_content
             ));
         }
         if label == "no rule" && changes_of(&actual) != changes_of(&expected) {
             failures.push(format!(
-                "{label}: rows differ\n  native  {:?}\n  command {:?}",
+                "{label}: rows differ\n  native  {:?}\n  Git     {:?}",
                 changes_of(&actual),
                 changes_of(&expected)
             ));
@@ -188,7 +188,7 @@ fn a_submodule_outside_that_is_checked_out_is_listed_with_its_edits() {
             run(&sup, &["submodule", "--quiet", "init"]);
             act(&sandbox, &sup);
             leave_out(&sandbox, &sup, PATH, value);
-            let (command, native) = engines(&sandbox, "");
+            let (gits, native) = engines(&sandbox, "");
             let location = open(&native, &sup);
             let mut wrong = |what: &str, ours: String, git: String| {
                 if ours != git {
@@ -196,7 +196,7 @@ fn a_submodule_outside_that_is_checked_out_is_listed_with_its_edits() {
                 }
             };
             let status = native.status(&location).unwrap();
-            let expected = command.status_command(&open(&command, &sup)).unwrap();
+            let expected = gits.status(&sup);
             wrong("the rows", format!("{:?}", changes_of(&status)), format!("{:?}", changes_of(&expected)));
             wrong("what is not read", format!("{:?}", status.unread), "[]".into());
             let entries = native.list_submodules(&location).unwrap();
@@ -236,7 +236,7 @@ fn a_status_from_the_journal_follows_a_submodule_outside() {
     let sandbox = Sandbox::new("native_submodule_outside_journal");
     let sup = superproject(&sandbox);
     leave_out(&sandbox, &sup, PATH, "");
-    let (command, native) = engines(&sandbox, "");
+    let (gits, native) = engines(&sandbox, "");
     let location = open(&native, &sup);
     native.status_since(&location, &WatchJournal { since: u64::MAX, now: 0, paths: None }).unwrap();
     let mut position = 0;
@@ -246,7 +246,7 @@ fn a_status_from_the_journal_follows_a_submodule_outside() {
         let ours = native.status_since(&location, &journal).unwrap();
         assert_eq!(native.last_route("status"), Some("incremental"), "{what}");
         assert_eq!(ours.unread, [], "{what}");
-        let theirs = command.status_command(&open(&command, &sup)).unwrap();
+        let theirs = gits.status(&sup);
         assert_eq!(changes_of(&ours), changes_of(&theirs), "{what}");
         assert_eq!(ours.changes.iter().any(|change| change.path == PATH), listed, "{what}");
     };

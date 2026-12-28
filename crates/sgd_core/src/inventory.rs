@@ -436,18 +436,19 @@ fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Option<Nat
     let mut there = true;
     match std::fs::read(gitdir) {
         Ok(recorded) => {
-            let recorded = recorded.trim_ascii_end();
-            let folder = recorded.strip_suffix(b"/.git").unwrap_or(recorded);
-            match (crate::paths::from_bytes(recorded), crate::paths::from_bytes(folder)) {
-                // A relative path (extensions.relativeWorktrees) is not followed: that worktree only is left out.
-                (Some(recorded), _) if !recorded.is_absolute() => return None,
-                (Some(recorded), Some(folder)) => {
-                    there = recorded.exists();
-                    path = full_path(folder);
-                }
-                _ => {}
+            // (an empty file: Git leaves that one out)
+            if recorded.is_empty() {
+                return None;
             }
-            if std::str::from_utf8(recorded).is_err() {
+            match crate::worktree_place::recorded(entry, &recorded) {
+                Some(place) => {
+                    there = place.dot_git.exists();
+                    path = full_path(place.folder);
+                }
+                // (a line without a path names nothing that is there)
+                None => there = !recorded.trim_ascii().is_empty(),
+            }
+            if std::str::from_utf8(&recorded).is_err() {
                 unknown = Some("the path of its folder is not UTF-8 text, which this app cannot work with yet".into());
             }
         }

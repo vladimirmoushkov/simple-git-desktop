@@ -5,6 +5,7 @@ Serves bare repositories under --root through `git http-backend` (CGI), on 127.0
 so the Git processes it starts are not counted against the code under test.
 
   python -I http_backend_server.py --git <git> --root <dir> [--user U --password P] [--plain-status CODE]
+                                   [--second-user U --second-password P --only-user U --otherwise CODE] [--lfs]
                                    [--tls-cert C --tls-key K]
                                    [--log FILE] [--rewrite-hex FROMHEX:TOHEX ...]
 
@@ -41,6 +42,7 @@ chunks, and without either. --end-of list|rest: only these.
 import argparse
 import base64
 import hashlib
+import json
 import os
 import re
 import socket
@@ -120,7 +122,13 @@ class Handler(BaseHTTPRequestHandler):
             user, _, password = base64.b64decode(header[6:]).decode("utf-8").partition(":")
         except Exception:
             return False
-        return user == ARGS.user and password == ARGS.password
+        accounts = [(ARGS.user, ARGS.password)]
+        if ARGS.second_user:
+            accounts.append((ARGS.second_user, ARGS.second_password))
+        if (user, password) not in accounts:
+            return False
+        self.account = user
+        return True
 
     # (how many pushes came: for what happens to the first ones only)
     pushes = 0
@@ -273,6 +281,14 @@ class Handler(BaseHTTPRequestHandler):
         if ARGS.hang_post and self.command == "POST":
             time.sleep(3600)
         authed = "auth" if self.headers.get("Authorization") else "anon"
+        if self.headers.get("Authorization") and self._authorized() and ARGS.user:
+            log(f"{self.command} {parts.path} {self.account}", ".users")
+        if ARGS.only_user and self._authorized() and self.account != ARGS.only_user:
+            log(f"{self.command} {self.path} {ARGS.otherwise} {authed}")
+            self.send_response(ARGS.otherwise)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if ARGS.plain_status and self._authorized():
             log(f"{self.command} {self.path} {ARGS.plain_status} {authed}")
             self.send_response(ARGS.plain_status)
@@ -288,6 +304,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if ARGS.lfs and ("/info/lfs/" in parts.path or parts.path.startswith("/lfs-object/")):
+            return self._large_file(parts.path, body)
         refused = ARGS.push_status or (push and len(body) > 4 and ARGS.pack_status)
         if refused and parts.path.endswith("/git-receive-pack"):
             if push:
@@ -392,7 +410,46 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.connection.settimeout(ARGS.idle_ms / 1000)
 
-    do_GET = do_POST = do_HEAD = _handle
+    def _large_file(self, path, body):
+        """A Git LFS server with its objects in <root>/lfs: the batch request and the objects themselves."""
+        folder = os.path.join(ARGS.root, "lfs")
+        os.makedirs(folder, exist_ok=True)
+        status, kind, answer = 200, "application/vnd.git-lfs+json", b""
+        if path.startswith("/lfs-object/"):
+            oid = os.path.basename(path)
+            kind = "application/octet-stream"
+            if self.command == "PUT":
+                with open(os.path.join(folder, oid), "wb") as f:
+                    f.write(body)
+            else:
+                with open(os.path.join(folder, oid), "rb") as f:
+                    answer = f.read()
+        elif path.endswith("/objects/batch"):
+            asked = json.loads(body)
+            objects = []
+            for one in asked["objects"]:
+                entry = {"oid": one["oid"], "size": one["size"]}
+                there = os.path.exists(os.path.join(folder, one["oid"]))
+                href = {"href": f"http://127.0.0.1:{self.server.server_address[1]}/lfs-object/{one['oid']}"}
+                if asked["operation"] == "download":
+                    entry["actions"] = {"download": href}
+                elif not there:
+                    # as most servers do: the answer says what to send the object with
+                    href["header"] = {"Authorization": self.headers.get("Authorization", "")}
+                    entry["authenticated"] = True
+                    entry["actions"] = {"upload": href}
+                objects.append(entry)
+            answer = json.dumps({"transfer": "basic", "objects": objects}).encode()
+        else:
+            status = 404
+        log(f"{self.command} {path} {status} {'auth' if self.headers.get('Authorization') else 'anon'}")
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+
+    do_GET = do_POST = do_HEAD = do_PUT = _handle
 
 
 def watch_parent():
@@ -425,8 +482,14 @@ def main():
     p.add_argument("--root", required=True)
     p.add_argument("--user")
     p.add_argument("--password", default="")
+    p.add_argument("--second-user", help="another account that is let in")
+    p.add_argument("--second-password", default="")
+    p.add_argument("--only-user", help="the one account that may read; the others get --otherwise")
+    p.add_argument("--otherwise", type=int, default=404)
+    p.add_argument("--lfs", action="store_true", help="serve Git LFS below every .../info/lfs/")
     p.add_argument("--tls-cert")
     p.add_argument("--tls-key")
+    p.add_argument("--tls-version", help="the only version of TLS that the server speaks, such as 1.1")
     p.add_argument("--log")
     p.add_argument("--close-silently", action="store_true")
     p.add_argument("--close-late", type=float, default=0, help="milliseconds between the last answer and the close")
@@ -482,6 +545,11 @@ def main():
     if ARGS.tls_cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(ARGS.tls_cert, ARGS.tls_key)
+        if ARGS.tls_version:
+            # (OpenSSL 3 signs nothing for the old versions on its usual level)
+            context.set_ciphers("ALL:@SECLEVEL=0")
+            only = ssl.TLSVersion["TLSv" + ARGS.tls_version.replace(".", "_").removesuffix("_0")]
+            context.minimum_version = context.maximum_version = only
         server.socket = context.wrap_socket(server.socket, server_side=True)
     print(f"READY {server.server_address[1]}", flush=True)
     try:

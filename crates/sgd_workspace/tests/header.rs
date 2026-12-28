@@ -522,6 +522,51 @@ fn a_detached_head_fetches_and_the_branch_chip_names_the_commit(cx: &mut TestApp
     assert!(!header.can_execute(cx, ids::MERGE_BRANCH));
 }
 
+#[gpui::test]
+fn a_branch_row_compares_with_the_current_branch(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("row-compare");
+    let main = init(&sandbox, "row-compare");
+    cli(&main, &["branch", "other"]);
+    cli(&main, &["switch", "--quiet", "-c", "topic"]);
+    let header = Header::opened(cx, &main);
+    let rows = header.branch_rows(cx);
+    for row in &rows {
+        let offered = row.item.actions.iter().any(|action| action.command == ids::COMPARE_BRANCHES);
+        assert_eq!(offered, !row.item.is_current, "{}", row.item.title);
+    }
+    let current = header.branch_row(cx, "topic");
+    assert!(!header.row_action(cx, ids::COMPARE_BRANCHES, RowTarget::Branch(current)));
+    let row = header.branch_row(cx, "other");
+    assert!(header.row_action(cx, ids::COMPARE_BRANCHES, RowTarget::Branch(row)));
+    header.settle(cx);
+    let compare = header.controller.read_with(cx, |controller, _| controller.compare().clone());
+    compare.read_with(cx, |compare, _| {
+        assert!(compare.is_open());
+        assert_eq!((compare.side_name(true), compare.side_name(false)), ("topic".into(), "other".into()));
+    });
+}
+
+#[gpui::test]
+fn compare_is_offered_during_a_write_and_not_on_an_unborn_branch(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("compare-offered");
+    let main = init(&sandbox, "compare-offered");
+    let header = Header::opened(cx, &main);
+    let write = header
+        .operations
+        .update(cx, |operations, cx| operations.start("Writing…", OperationOptions::WRITE, cx).expect("free"));
+    assert!(!header.can_execute(cx, ids::NEW_WORKTREE));
+    assert!(header.can_execute(cx, ids::COMPARE_BRANCHES));
+    header.operations.update(cx, |operations, cx| operations.complete(write.id(), None, Vec::new(), cx));
+
+    let unborn = sandbox.init("unborn");
+    let header = Header::opened(cx, &unborn);
+    assert!(!header.can_execute(cx, ids::COMPARE_BRANCHES));
+    let said = header
+        .commands
+        .read_with(cx, |registry, _| registry.get(ids::COMPARE_BRANCHES).map(|command| command.tooltip().to_string()));
+    assert_eq!(said.as_deref(), Some("This branch has no commits yet"));
+}
+
 // ---------------------------------------------------------------------------------------------- routing
 
 #[gpui::test]
@@ -1058,6 +1103,29 @@ fn clone_runs_in_the_dialog_opens_the_clone_and_a_cancelled_clone_leaves_nothing
     assert!(recent.iter().any(|entry| name_of(Path::new(&entry.main_path)) == "copy"), "{recent:?}");
 }
 
+/// What there is to say about a clone beside its success (files left as stored, a sign-in that could not be saved) is still
+/// said when the repository is open.
+#[gpui::test]
+fn what_a_clone_has_to_say_stays_when_it_is_opened(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("clone_says");
+    let (origin, source) = published(&sandbox, "cloneme");
+    commit(&sandbox, &source, "note.enc", "text\n", "a note");
+    commit(&sandbox, &source, ".gitattributes", "*.enc working-tree-encoding=ISO-8859-1\n", "its encoding");
+    run(&source, &["push", "--quiet", "origin", "main"]);
+    let copy = sandbox.path(&["copy"]);
+    let header = Header::new(cx);
+    assert!(header.execute(cx, ids::CLONE));
+    let dialog = header.dialog::<CloneDialog>(cx);
+    let (url, destination) = dialog.read_with(cx, |d, _| (d.url, d.destination));
+    header.set_text(cx, &dialog, url, &text_of(&origin));
+    header.set_text(cx, &dialog, destination, &text_of(&copy));
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    header.wait_for_checkout(cx, &copy);
+    let notice = header.notice(cx).unwrap_or_default();
+    assert!(notice.starts_with("Repository cloned. ") && notice.contains("note.enc"), "{notice}");
+}
+
 #[gpui::test]
 fn cancelling_a_clone_preserves_a_destination_created_after_dialog_validation(cx: &mut TestAppContext) {
     let (_server, silent) = silent_server();
@@ -1107,6 +1175,66 @@ fn answering_server(status: &'static str) -> (Arc<AtomicBool>, String) {
         }
     });
     (asked, url)
+}
+
+/// A server that asks for a sign-in and has nothing for whoever gives one.
+fn server_that_has_nothing_for_you() -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/a.git", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut asked = [0; 4096];
+            let length = stream.read(&mut asked).unwrap_or(0);
+            let signed = String::from_utf8_lossy(&asked[..length]).contains("Authorization:");
+            let status =
+                if signed { "404 Not Found" } else { "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"" };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    url
+}
+
+/// After a 404 the sign-in dialog asks again; Cancel there leaves the Clone dialog open with what the server said, so
+/// that the address can be corrected.
+#[gpui::test]
+fn cancel_after_a_404_leaves_the_clone_dialog_with_the_failure(cx: &mut TestAppContext) {
+    let url = server_that_has_nothing_for_you();
+    let sandbox = Sandbox::new("clone_dialog_404");
+    let (header, _git) = Header::new_on(cx, true);
+    // the sign-in dialog of this id, once it is on top (the clone runs on behind it, so nothing settles meanwhile)
+    let asking = |cx: &mut TestAppContext, before: Option<gpui::EntityId>| {
+        header
+            .current_dialog(cx)
+            .and_then(|dialog| dialog.downcast::<sgd_workspace::signin::CredentialsDialog>())
+            .filter(|dialog| Some(dialog.entity_id()) != before)
+    };
+    clone_until(cx, &header, &url, &sandbox.path(&["copy"]), |cx| asking(cx, None).is_some());
+    let asked = asking(cx, None).unwrap();
+    asked.update(cx, |dialog, _| {
+        dialog.set_username("ann");
+        dialog.set_secret(sgd_workspace::secret::Secret::from_text("not-a-real-password"));
+        dialog.set_save(false);
+    });
+    let first = asked.entity_id();
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    assert!(pump(cx, |cx| asking(cx, Some(first)).is_some()), "it did not ask again");
+    let again = asking(cx, Some(first)).unwrap();
+    again.read_with(cx, |dialog, _| {
+        assert!(dialog.message().contains("or that ann may not see it"), "{}", dialog.message());
+        assert_eq!(dialog.username(), "");
+    });
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.cancel(cx));
+    header.settle(cx);
+    let clone = header.dialog::<CloneDialog>(cx);
+    let shown = clone.read_with(cx, |dialog, _| {
+        assert!(!dialog.dialog().is_closed());
+        dialog.dialog().error.as_ref().map(ToString::to_string).unwrap_or_default()
+    });
+    assert!(shown.contains("says there is no repository at this address, or that ann may not see it"), "{shown}");
+    assert!(!sandbox.path(&["copy"]).exists());
 }
 
 /// Accepts the Clone dialog and runs the executor task by task until `until` holds, so that the dialog can be
@@ -1944,34 +2072,11 @@ fn later(cx: &mut TestAppContext, header: &Header, seconds: u64) {
     header.settle(cx);
 }
 
-/// Whether this program runs where names that differ only in capitals are one, as on the disks of Windows and macOS.
-/// On Linux `row` is run once more in such a folder (`sgd_core`'s `one_name.c`), and false is answered here.
-fn on_a_disk_that_ignores_capitals(row: &str) -> bool {
-    if !cfg!(target_os = "linux") || std::env::var_os("SGD_ONE_NAME").is_some() {
-        return true;
-    }
-    let sandbox = Sandbox::new("one-name");
-    let library = sandbox.path(&["one_name.so"]);
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sgd_core/tests/common/one_name.c");
-    let mut compiler = std::process::Command::new("cc");
-    compiler.args(["-shared", "-fPIC", "-w", "-o"]).arg(&library).arg(source).arg("-ldl");
-    let built = compiler.output().expect("a C compiler builds the disk that ignores capitals");
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-    let place = sandbox.path(&["disk"]);
-    std::fs::create_dir_all(&place).unwrap();
-    let mut program = std::process::Command::new(std::env::current_exe().expect("this program"));
-    program.env("LD_PRELOAD", &library).env("SGD_ONE_NAME", &place).env("TMPDIR", &place);
-    let output = program.args(["--exact", row, "--nocapture"]).output().expect("start this program again");
-    let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
-    assert!(output.status.success() && said.contains("test result: ok. 1 passed"), "{said}");
-    false
-}
-
 /// `HEAD` says `topic` for the packed branch `Topic`: the core refuses a commit until HEAD has the stored name, so the
 /// current entry of the branch list keeps its switch, and only that one.
 #[gpui::test]
 fn a_current_branch_that_head_spells_otherwise_can_be_switched_to(cx: &mut TestAppContext) {
-    if !on_a_disk_that_ignores_capitals("a_current_branch_that_head_spells_otherwise_can_be_switched_to") {
+    if !common::on_a_disk_that_ignores_capitals("a_current_branch_that_head_spells_otherwise_can_be_switched_to") {
         return;
     }
     let sandbox = Sandbox::new("spelled");

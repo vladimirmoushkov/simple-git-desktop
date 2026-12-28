@@ -41,6 +41,11 @@ impl Git {
     /// PatchReadOptions.Complete)`: a small text file's working or commit patch is made in-process when every guard
     /// holds (`native_patch`), byte-identical to Git's output; otherwise `git diff`.
     pub fn patch(&self, location: &RepositoryLocation, request: &DiffRequest) -> Result<Vec<PatchLine>> {
+        self.patch_as_said(location, request)
+            .map_err(|error| crate::partial_clone::told_read(location, "the patch of a file", error))
+    }
+
+    fn patch_as_said(&self, location: &RepositoryLocation, request: &DiffRequest) -> Result<Vec<PatchLine>> {
         let mut declined = None;
         if self.read_options().patch != native::ReadRoute::Command {
             match native_patch::try_patch(self, location, request) {
@@ -85,6 +90,17 @@ impl Git {
     /// diff` (`export_diff`) for a command Git. The caller owns the destination: it writes to a temporary file and
     /// moves it over the target only on success.
     pub fn export_patch(
+        &self,
+        location: &RepositoryLocation,
+        request: &DiffRequest,
+        destination: &mut dyn std::io::Write,
+        cancel: Option<&Cancel>,
+    ) -> Result<()> {
+        self.export_patch_as_said(location, request, destination, cancel)
+            .map_err(|error| crate::partial_clone::told_read(location, "the patch of a file", error))
+    }
+
+    fn export_patch_as_said(
         &self,
         location: &RepositoryLocation,
         request: &DiffRequest,

@@ -6,7 +6,7 @@ mod common;
 #[path = "common/formats.rs"]
 mod formats;
 
-use common::{run, run_input};
+use common::{oracle, run, run_input};
 use formats::{Fixture, Kind};
 use sgd_core::*;
 use std::fmt::Debug;
@@ -14,55 +14,24 @@ use std::path::{Path, PathBuf};
 
 const KINDS: [Kind; 4] = Kind::ALL;
 
-/// The two engines and what they did not agree on.
+/// The engine's answers that Git did not give.
 struct Twins {
     ours: Git,
-    theirs: Git,
     context: String,
     compared: usize,
     wrong: Vec<String>,
 }
 
-fn theirs() -> Git {
-    let git = common::git();
-    git.set_read_options(ReadOptions {
-        status: ReadRoute::Command,
-        history: ReadRoute::Command,
-        commit_files: ReadRoute::Command,
-        patch: ReadRoute::Command,
-        sync_tips: ReadRoute::Command,
-        stash: ReadRoute::Command,
-        inventory: ReadRoute::Command,
-        cache_unpushed: false,
-        ..ReadOptions::default()
-    });
-    git
-}
-
 impl Twins {
     fn new(context: impl Into<String>) -> Twins {
-        let (ours, theirs) = (common::native([]), theirs());
-        Twins { ours, theirs, context: context.into(), compared: 0, wrong: Vec::new() }
+        Twins { ours: common::native([]), context: context.into(), compared: 0, wrong: Vec::new() }
     }
 
-    /// The request, answered by both.
-    fn ask<T: Debug>(&mut self, what: impl AsRef<str>, read: impl Fn(&Git) -> anyhow::Result<T>) {
-        let theirs = read(&self.theirs).map(|answer| format!("{answer:#?}"));
-        let ours = read(&self.ours).map(|answer| format!("{answer:#?}"));
-        match (ours, theirs) {
-            (Ok(ours), Ok(theirs)) => self.equal(what, ours, theirs),
-            (ours, theirs) => {
-                let text = |answer: anyhow::Result<String>| {
-                    answer.map_or_else(|e| format!("error: {e:#}"), |_| "an answer".into())
-                };
-                self.wrong.push(format!(
-                    "{}, {}: ours {} | Git's {}",
-                    self.context,
-                    what.as_ref(),
-                    text(ours),
-                    text(theirs)
-                ));
-            }
+    /// The engine's answer against the one made from Git's.
+    fn ask<T: Debug>(&mut self, what: impl AsRef<str>, read: impl Fn(&Git) -> anyhow::Result<T>, gits: T) {
+        match read(&self.ours) {
+            Ok(ours) => self.equal(what, format!("{ours:#?}"), format!("{gits:#?}")),
+            Err(error) => self.wrong.push(format!("{}, {}: ours {error:#}", self.context, what.as_ref())),
         }
     }
 
@@ -157,11 +126,14 @@ fn the_history_is_gits_however_the_objects_are_stored() {
             let at = place(repo);
             let mut twins = Twins::new(format!("{kind:?}, {store}"));
             let cancel = Cancel::new();
+            let mut lacked = 0;
             for branch in ["main", "side", "feature/größe", "odd-names", "picked"] {
                 let tip = id(repo, &format!("refs/heads/{branch}"));
                 for (page, size) in [(0, 50), (0, 3), (1, 3), (2, 3), (3, 3)] {
-                    twins
-                        .ask(format!("{branch}, page {page} of {size}"), |git| git.history_page(&at, &tip, page, size));
+                    let gits = oracle::page(repo, &[&tip], page, size);
+                    assert!(page > 0 || !gits.items.is_empty(), "{branch} has commits");
+                    let read = |git: &Git| git.history_page(&at, &tip, page, size);
+                    twins.ask(format!("{branch}, page {page} of {size}"), read, gits);
                 }
                 let ours = twins.ours.history_page(&at, &tip, 0, 50).map(|page| page.items).unwrap_or_default();
                 twins.equal(
@@ -169,25 +141,49 @@ fn the_history_is_gits_however_the_objects_are_stored() {
                     format!("{:#?}", ours.iter().map(|commit| commit.id.clone()).collect::<Vec<_>>()),
                     format!("{:#?}", lines(&run(repo, &["rev-list", &tip]))),
                 );
-                twins.ask(format!("search in {branch}"), |git| git.history_search_page(&at, &tip, "file", 0, 50));
-                twins.ask(format!("commits of {branch}"), |git| git.count_commits(&at, &tip));
-                twins.ask(format!("what main lacks of {branch}"), |git| {
-                    let found = git.list_missing_commits(&at, Some(&id(repo, "main")), &tip, &cancel)?;
-                    Ok((sorted(found.missing.into_iter().collect()), found.complete))
-                });
+                // History-search patterns from the engine (history_arguments): to be written out at the removal.
+                let words = common::git().history_arguments(&at, &tip, Some("file")).expect("the search");
+                let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                let search = |git: &Git| git.history_search_page(&at, &tip, "file", 0, 50);
+                twins.ask(format!("search in {branch}"), search, oracle::page(repo, &words, 0, 50));
+                let count = oracle::count(repo, &[&tip]).expect("a branch") as u64;
+                twins.ask(format!("commits of {branch}"), |git| git.count_commits(&at, &tip), count);
+                let lacking = oracle::missing(repo, Some(&id(repo, "main")), &tip);
+                lacked += lacking.len();
+                twins.ask(
+                    format!("what main lacks of {branch}"),
+                    |git| {
+                        let found = git.list_missing_commits(&at, Some(&id(repo, "main")), &tip, &cancel)?;
+                        Ok((sorted(found.missing.into_iter().collect()), found.complete))
+                    },
+                    (lacking.into_iter().collect(), true),
+                );
                 for local_only in [false, true] {
-                    twins.ask(format!("pending tip of {branch}, {local_only}"), |git| {
-                        git.read_pending_tip(&at, &tip, local_only, &cancel)
-                    });
+                    let mut args = vec!["--max-count=1", tip.as_str()];
+                    if local_only {
+                        args.extend(["--not", "--remotes"]);
+                    }
+                    let read = |git: &Git| git.read_pending_tip(&at, &tip, local_only, &cancel);
+                    let gits = oracle::log(repo, &args).expect("log").pop();
+                    assert!(local_only || gits.is_some(), "{branch} has a tip");
+                    twins.ask(format!("pending tip of {branch}, {local_only}"), read, gits);
                 }
             }
+            assert!(lacked > 0, "main lacks nothing of any branch");
             let main = [id(repo, "main"), id(repo, "main~1"), id(repo, "side")];
-            twins.ask("messages", |git| git.read_messages(&at, &main, &cancel));
+            let messages = oracle::messages(repo, &main).expect("the messages");
+            twins.ask("messages", |git| git.read_messages(&at, &main, &cancel), messages);
+            assert!(oracle::outgoing(repo, 50).count > 0, "main has nothing to push");
             for limit in [2, 50] {
-                twins.ask(format!("incoming, {limit}"), |git| git.list_incoming_commits(&at, limit));
-                twins.ask(format!("outgoing, {limit}"), |git| git.list_outgoing_commits(&at, limit));
-                twins.ask(format!("unpublished, {limit}"), |git| git.list_unpublished_commits(&at, limit));
-                twins.ask(format!("not pushed, {limit}"), |git| git.list_unpushed_commits(&at, limit));
+                let gits = oracle::incoming(repo, limit);
+                twins.ask(format!("incoming, {limit}"), |git| git.list_incoming_commits(&at, limit), gits);
+                let gits = oracle::outgoing(repo, limit);
+                twins.ask(format!("outgoing, {limit}"), |git| git.list_outgoing_commits(&at, limit), gits);
+                // (without an upstream of its own: what no remote has)
+                let gits = GitCommitRange { upstream: None, ..oracle::unpublished(repo, limit) };
+                twins.ask(format!("unpublished, {limit}"), |git| git.list_unpublished_commits(&at, limit), gits);
+                let gits = std::sync::Arc::new(oracle::unpushed(repo, limit));
+                twins.ask(format!("not pushed, {limit}"), |git| git.list_unpushed_commits(&at, limit), gits);
             }
             twins.finish(60);
         }
@@ -217,8 +213,9 @@ fn the_files_and_patches_of_a_commit_are_gits() {
                 }
                 for parent in parents {
                     let read = |git: &Git| git.commit_files(&at, &commit, parent.as_deref());
-                    twins.ask(format!("files of {commit}"), read);
-                    for file in read(&twins.theirs).unwrap() {
+                    let files = oracle::commit_files(repo, &commit, parent.as_deref()).expect("Git's files");
+                    twins.ask(format!("files of {commit}"), read, files.clone());
+                    for file in files {
                         let request = DiffRequest {
                             old_path: file.old_path.clone(),
                             commit: Some(commit.clone()),
@@ -237,15 +234,44 @@ fn the_files_and_patches_of_a_commit_are_gits() {
 /// The patch as shown, as exported, and the text of its two sides.
 fn patches(twins: &mut Twins, at: &RepositoryLocation, request: &DiffRequest) {
     let what = format!("{:?} {} {:?}", request.kind, request.path, request.commit);
-    twins.ask(format!("patch: {what}"), |git| git.patch(at, request));
-    twins.ask(format!("exported: {what}"), |git| {
-        let mut text = Vec::new();
-        git.export_patch(at, request, &mut text, None)?;
-        Ok(String::from_utf8_lossy(&text).into_owned())
-    });
+    let gits = oracle::patch(request).expect("Git's patch");
+    twins.ask(format!("patch: {what}"), |git| git.patch(at, request), gits);
+    let exported = oracle::diff(request, false).expect("Git's patch");
+    twins.ask(
+        format!("exported: {what}"),
+        |git| {
+            let mut text = Vec::new();
+            git.export_patch(at, request, &mut text, None)?;
+            Ok(String::from_utf8_lossy(&text).into_owned())
+        },
+        String::from_utf8_lossy(&exported).into_owned(),
+    );
     for new_side in [false, true] {
-        twins.ask(format!("side {new_side}: {what}"), |git| git.side_text(at, request, new_side));
+        let gits = side_of_git(request, new_side);
+        twins.ask(format!("side {new_side}: {what}"), |git| git.side_text(at, request, new_side), gits);
     }
+}
+
+/// The text of one side: the file of the working folder, else the blob Git names; None where there is none or it is
+/// no text.
+fn side_of_git(request: &DiffRequest, new_side: bool) -> Option<String> {
+    let path = request.old_path.as_deref().filter(|_| !new_side).unwrap_or(&request.path);
+    let bytes = match (request.kind, new_side) {
+        (DiffKind::Worktree | DiffKind::Untracked | DiffKind::Conflict, true) => {
+            std::fs::read(request.directory.join(path)).ok()
+        }
+        (kind, _) => {
+            let revision = match kind {
+                DiffKind::Untracked => None,
+                DiffKind::Worktree => Some(""),
+                DiffKind::Index => Some(if new_side { "" } else { "HEAD" }),
+                DiffKind::Conflict => Some("HEAD"),
+                DiffKind::Commit => if new_side { &request.commit } else { &request.parent }.as_deref(),
+            };
+            revision.and_then(|at| oracle::blob(&request.directory, &format!("{at}:{path}"), 2 * 1024 * 1024))
+        }
+    };
+    bytes.and_then(|bytes| oracle::text(&bytes))
 }
 
 /// Six thousand objects and names of four digits: many ids need a longer one to be told apart, in each kind of store.
@@ -283,10 +309,10 @@ fn a_short_id_is_as_long_as_git_makes_it() {
                     parent: Some(id(repo, &format!("{commit}^"))),
                     ..request(&at, DiffKind::Commit, "file.txt")
                 };
-                let text = twins.theirs.patch(&at, &request).unwrap();
+                let text = oracle::patch(&request).unwrap();
                 let line = text.iter().find(|line| line.text.starts_with("index ")).unwrap();
                 longer += usize::from(line.text.len() > "index 1234..1234 100644".len());
-                twins.ask(&line.text, |git| git.patch(&at, &request));
+                twins.ask(&line.text, |git| git.patch(&at, &request), text.clone());
             }
             assert!(longer > 3, "hardly an id of the fixture needs more than four digits");
             twins.finish(59);
@@ -296,8 +322,8 @@ fn a_short_id_is_as_long_as_git_makes_it() {
 
 fn status_of(twins: &mut Twins, at: &RepositoryLocation, what: &str) {
     let rows = |status: RepositoryStatus| RepositoryStatus { notes: Vec::new(), ..status };
-    twins.ask(format!("status: {what}"), |git| git.status(at).map(rows));
-    assert_ne!(twins.theirs.last_route("status"), Some("native"));
+    let gits = oracle::workspace_status(at.worktree_path.as_deref().unwrap()).expect("Git's status");
+    twins.ask(format!("status: {what}"), |git| git.status(at).map(rows), rows(gits));
 }
 
 #[test]
@@ -320,7 +346,10 @@ fn the_status_is_gits() {
             patches(&mut twins, &at, &request(&at, kind, path));
         }
         let stopped = place(&fixture.stopped);
-        twins.ask("conflict", |git| git.patch(&stopped, &request(&stopped, DiffKind::Conflict, "shared.txt")));
+        let conflict = request(&stopped, DiffKind::Conflict, "shared.txt");
+        let gits = oracle::patch(&conflict).expect("Git's patch");
+        assert!(!gits.is_empty(), "the conflict shows nothing");
+        twins.ask("conflict", |git| git.patch(&stopped, &conflict), gits);
 
         run(repo, &["mv", "data.bin", "moved.bin"]);
         sandbox.write(repo, "added.txt", "a file\n");
@@ -349,7 +378,7 @@ fn the_status_is_gits() {
         sandbox.write(repo, "src/code.txt", "all of it\n");
         let ours = twins.ours.status_since(&at, &journal(0, 1, Some(vec!["src/code.txt".to_string()]))).unwrap();
         assert_eq!(twins.ours.last_route("status"), Some("incremental"), "{kind:?}");
-        let theirs = twins.theirs.status(&at).unwrap();
+        let theirs = oracle::workspace_status(repo).unwrap();
         twins.equal("from a journal", format!("{:#?}", ours.changes), format!("{:#?}", theirs.changes));
 
         run(&fixture.detached, &["sparse-checkout", "set", "--no-cone", "/src/"]);
@@ -375,27 +404,85 @@ fn branches_worktrees_stashes_and_logs_are_gits() {
     for kind in KINDS {
         let fixture = formats::make(kind, "reads_lists");
         let mut twins = Twins::new(format!("{kind:?}"));
+        let mut picks = 0;
         for checkout in fixture.checkouts() {
             let at = place(checkout);
             let name = checkout.file_name().unwrap().to_string_lossy().into_owned();
-            twins.ask(format!("branches, {name}"), |git| git.branches(&at));
-            twins.ask(format!("worktrees, {name}"), |git| git.worktrees(&at));
-            twins.ask(format!("branch tips, {name}"), |git| git.list_branch_tips(&at));
-            twins.ask(format!("the tip, {name}"), |git| git.resolve_tip(&at));
-            twins.ask(format!("sync tips, {name}"), |git| git.read_sync_tips(&at));
-            twins.ask(format!("cherry-pick, {name}"), |git| git.read_cherry_pick_state(&at));
-            twins.ask(format!("inventory, {name}"), |git| {
-                let found = git.read_inventory(&at, None)?;
-                Ok((found.branches, found.worktrees, found.remotes))
+            let branches = oracle::branches(checkout);
+            assert!(!branches.is_empty(), "Git lists no branch");
+            twins.ask(format!("branches, {name}"), |git| git.branches(&at), branches.clone());
+            let worktrees = oracle::worktrees(checkout);
+            twins.ask(format!("worktrees, {name}"), |git| git.worktrees(&at), worktrees.clone());
+            twins.ask(format!("branch tips, {name}"), |git| git.list_branch_tips(&at), oracle::branch_tips(checkout));
+            twins.ask(format!("the tip, {name}"), |git| git.resolve_tip(&at), oracle::id(checkout, "HEAD"));
+            twins.ask(format!("sync tips, {name}"), |git| git.read_sync_tips(&at), oracle::sync_tips(checkout));
+            let pick = oracle::cherry_pick(checkout).map(|pick| {
+                let origin = pick.record_origin;
+                (pick.pick_head, pick.current, pick.remaining, pick.applied, pick.original_head, origin)
             });
+            picks += usize::from(pick.is_some());
+            let read = |git: &Git| {
+                Ok(git.read_cherry_pick_state(&at)?.map(|pick| {
+                    let origin = pick.record_origin;
+                    (pick.pick_head, pick.current, pick.remaining, pick.applied, pick.original_head, origin)
+                }))
+            };
+            twins.ask(format!("cherry-pick, {name}"), read, pick);
+            let inventory = (branches, worktrees, oracle::remote_names(checkout));
+            let read = |git: &Git| {
+                let found = git.read_inventory(&at, None)?;
+                Ok((found.branches.to_vec(), found.worktrees.to_vec(), found.remotes.to_vec()))
+            };
+            twins.ask(format!("inventory, {name}"), read, inventory);
         }
+        assert_eq!(picks, 1, "one checkout has a cherry-pick that stopped");
         let at = place(&fixture.repo);
-        twins.ask("the stashes", |git| git.stashes(&at));
-        let stashes = twins.theirs.stashes(&at).unwrap();
-        assert_eq!(stashes.len(), 2);
-        for stash in &stashes {
-            twins.ask(format!("the files of stash {}", stash.index), |git| git.stash_changes(&at, stash));
-            for file in twins.theirs.stash_changes(&at, stash).unwrap() {
+        let listed = oracle::stashes(&fixture.repo);
+        assert_eq!(listed.len(), 2);
+        let listed: Vec<_> = listed
+            .into_iter()
+            .map(|(id, subject, created)| {
+                let parents = oracle::log(&fixture.repo, &["--no-walk", &id]).expect("log").remove(0).parents;
+                (id, subject, created, parents)
+            })
+            .collect();
+        let read = |git: &Git| {
+            let found = git.stashes(&at)?;
+            Ok(found.into_iter().map(|one| (one.id, one.subject, one.created, one.parents)).collect::<Vec<_>>())
+        };
+        twins.ask("the stashes", read, listed);
+        for stash in &twins.ours.stashes(&at).unwrap() {
+            let base = &stash.parents[0];
+            let mut files: Vec<StashFile> = oracle::commit_files(&fixture.repo, &stash.id, Some(base))
+                .expect("Git's files")
+                .into_iter()
+                .map(|file| StashFile {
+                    path: file.path,
+                    old_path: file.old_path,
+                    code: file.code,
+                    is_untracked: false,
+                    is_submodule: false,
+                    hidden_by_git: false,
+                })
+                .collect();
+            if let Some(untracked) = stash.parents.get(2) {
+                let added = oracle::commit_files(&fixture.repo, untracked, None).expect("Git's files");
+                files.extend(added.into_iter().map(|file| StashFile {
+                    path: file.path,
+                    old_path: None,
+                    code: 'A',
+                    is_untracked: true,
+                    is_submodule: false,
+                    hidden_by_git: false,
+                }));
+            }
+            assert!(!files.is_empty());
+            twins.ask(
+                format!("the files of stash {}", stash.index),
+                |git| git.stash_changes(&at, stash),
+                files.clone(),
+            );
+            for file in files {
                 patches(&mut twins, &at, &Git::stash_diff_request(&at, stash, &file));
             }
         }
@@ -468,20 +555,28 @@ fn submodules_and_repositories_of_another_format_are_read_as_git_does() {
         let cancel = Cancel::new();
         status_of(&mut twins, &at, "outside");
         status_of(&mut twins, &place(&entry.directory), "inside");
-        twins.ask("changes inside", |git| git.count_changes_inside(&entry.checkout().unwrap(), 10, &cancel));
+        let library = &entry.directory;
+        let changes = oracle::changes_inside(library);
+        assert!(changes > 0, "the untracked file is not listed");
+        let checkout = entry.checkout().unwrap();
+        twins.ask("changes inside", |git| git.count_changes_inside(&checkout, 10, &cancel), changes);
         let head = entry.head.clone().unwrap();
-        twins.ask("the two commits", |git| {
-            git.compare_submodule_commits(&entry.directory, &entry.recorded, &head, 10, &cancel)
-        });
-        twins
-            .ask("the distance", |git| git.count_submodule_distance(&entry.directory, &entry.recorded, &head, &cancel));
-        twins.ask("commits nothing keeps", |git| git.count_unreferenced_commits(&entry, &cancel));
+        let commits = oracle::submodule_commits(library, &entry.recorded, &head, 10);
+        if !commits.from_missing {
+            assert_eq!((commits.ahead, commits.behind), (2, 1));
+        }
+        let read = |git: &Git| git.compare_submodule_commits(library, &entry.recorded, &head, 10, &cancel);
+        twins.ask("the two commits", read, commits);
+        let read = |git: &Git| git.count_submodule_distance(library, &entry.recorded, &head, &cancel);
+        twins.ask("the distance", read, oracle::distance(library, &entry.recorded, &head));
+        // (the submodule is on a branch: nothing is lost)
+        twins.ask("commits nothing keeps", |git| git.count_unreferenced_commits(&entry, &cancel), Some(0));
         // a commit the submodule does not have, with an id of the outer repository
         let other = id(&fixture.repo, "HEAD");
-        twins.ask("a commit that is not there", |git| {
-            git.compare_submodule_commits(&entry.directory, &other, &head, 10, &cancel)
-        });
-        twins.ask("the distance from it", |git| git.count_submodule_distance(&entry.directory, &other, &head, &cancel));
+        let read = |git: &Git| git.compare_submodule_commits(library, &other, &head, 10, &cancel);
+        twins.ask("a commit that is not there", read, oracle::submodule_commits(library, &other, &head, 10));
+        let read = |git: &Git| git.count_submodule_distance(library, &other, &head, &cancel);
+        twins.ask("the distance from it", read, oracle::distance(library, &other, &head));
         if inner.is_sha256() == outer.is_sha256() {
             patches(&mut twins, &at, &request(&at, DiffKind::Worktree, "library"));
             let listed = twins.ours.list_submodules(&at).expect("the submodules");
@@ -585,8 +680,11 @@ fn what_changed_in_a_submodule_is_gits() {
                 continue;
             }
             let checkout = entry.checkout().unwrap();
-            twins.ask(format!("{state}: any change"), |git| git.has_changes_inside(&checkout, &Cancel::new()));
-            twins.ask(format!("{state}: changes"), |git| git.count_changes_inside(&checkout, 50, &Cancel::new()));
+            let changes = oracle::changes_inside(library);
+            let any = |git: &Git| git.has_changes_inside(&checkout, &Cancel::new());
+            twins.ask(format!("{state}: any change"), any, changes > 0);
+            let count = |git: &Git| git.count_changes_inside(&checkout, 50, &Cancel::new());
+            twins.ask(format!("{state}: changes"), count, changes.min(50));
             let listed = |folder: &Path| {
                 let mut lines =
                     git_lines(folder, &["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"]);
@@ -771,7 +869,8 @@ fn a_submodule_is_dirty_when_git_calls_it_so() {
         for (state, dirty, change) in &states {
             change();
             let pointer = request(&at, DiffKind::Worktree, "library");
-            twins.ask(*state, |git| git.patch(&at, &pointer));
+            let gits = oracle::patch(&pointer).expect("Git's patch");
+            twins.ask(*state, |git| git.patch(&at, &pointer), gits);
             let said = format!("{:?}", twins.ours.patch(&at, &pointer).unwrap());
             assert_eq!(said.contains("-dirty"), *dirty, "{kind:?}, {state}: {said}");
             run(&library, &["config", "core.fileMode", if cfg!(unix) { "true" } else { "false" }]);
@@ -955,10 +1054,11 @@ fn ignored_paths_filters_remotes_and_the_identity_are_gits() {
         run(repo, &["config", "diff.doc.textconv", "cat"]);
         for path in ["a.big", "a.doc", "a.plain", "src/code.txt", "notes.txt"] {
             sandbox.write(repo, path, "text\n");
-            twins.ask(format!("lines of {path}"), |git| git.line_staging_blocker(&at, path));
+            let gits = oracle::line_blocker(repo, path).is_some();
+            assert_eq!(gits, ["a.big", "a.doc"].contains(&path), "Git's own rules of {path}");
+            let read = |git: &Git| Ok(git.line_staging_blocker(&at, path)?.is_some());
+            twins.ask(format!("lines of {path}"), read, gits);
         }
-        assert!(twins.ours.line_staging_blocker(&at, "a.big").unwrap().is_some(), "the filter is not seen");
-
         for step in 0..3 {
             if step == 1 {
                 run(repo, &["remote", "set-url", "origin", "https://example.invalid/team/orchard.git"]);
@@ -969,10 +1069,21 @@ fn ignored_paths_filters_remotes_and_the_identity_are_gits() {
                 run(repo, &["config", "user.name", "Größe"]);
                 run(repo, &["config", "user.email", "g@example.invalid"]);
             }
-            twins.ask(format!("remotes {step}"), |git| git.list_remotes(&at));
-            twins.ask(format!("identity {step}"), |git| git.identity(&at));
+            let names = oracle::remote_names(repo);
+            assert!(!names.is_empty(), "no remote");
+            twins.ask(format!("remotes {step}"), |git| git.list_remotes(&at), names);
+            let identity = oracle::identity(repo);
+            assert!(step < 2 || identity.as_ref().is_some_and(|who| who.name == "Größe"), "{identity:?}");
+            twins.ask(format!("identity {step}"), |git| git.identity(&at), identity);
+            // The app's rule (Git has no such command): an HTTPS address of the branch's remote, else of `origin`,
+            // without the user and `.git`; none for a folder, which is what `origin` is at first.
+            let origin = (step > 0).then(|| "https://example.invalid/team/orchard".to_string());
             for branch in [None, Some("main"), Some("side"), Some("no-such-branch")] {
-                twins.ask(format!("page of {branch:?} {step}"), |git| git.get_remote_page(&at, branch));
+                let page = match branch {
+                    Some("side") if step == 2 => Some("https://example.invalid/other".to_string()),
+                    _ => origin.clone(),
+                };
+                twins.ask(format!("page of {branch:?} {step}"), |git| git.get_remote_page(&at, branch), page);
             }
         }
         twins.finish(35);
@@ -989,11 +1100,12 @@ fn a_refused_status_and_the_other_ways_to_ask_are_gits() {
         let mut twins = Twins::new(format!("{kind:?}"));
         let stamp = twins.ours.read_repository_stamp(&at);
         let found = twins.ours.try_read_inventory(&at, &stamp).expect("the inventory");
-        let theirs = twins.theirs.read_inventory(&at, None).unwrap();
+        let branches = oracle::branches(repo);
+        assert!(!branches.is_empty(), "Git lists no branch");
         twins.equal(
             "the inventory in-process",
-            format!("{:#?}", (found.branches, found.worktrees, found.remotes)),
-            format!("{:#?}", (theirs.branches, theirs.worktrees, theirs.remotes)),
+            format!("{:#?}", (found.branches.to_vec(), found.worktrees.to_vec(), found.remotes.to_vec())),
+            format!("{:#?}", (branches, oracle::worktrees(repo), oracle::remote_names(repo))),
         );
         // two reads that only a Git program answers: refused, with either format
         assert!(twins.ours.status_recursive(&at).is_err());
@@ -1008,7 +1120,7 @@ fn a_refused_status_and_the_other_ways_to_ask_are_gits() {
             if twins.ours.status(&at).is_ok() {
                 continue; // (an index with conflicts stays whole)
             }
-            let theirs = twins.theirs.status(&at).unwrap();
+            let theirs = oracle::workspace_status(checkout).unwrap();
             let theirs = (theirs.head, theirs.branch, theirs.upstream, theirs.ahead, theirs.behind, theirs.operation);
             let journal = WatchJournal { since: 0, now: 1, paths: Some(vec!["side.txt".to_string()]) };
             for ours in [twins.ours.status_or_refusal(&at), twins.ours.status_since_or_refusal(&at, &journal)] {
@@ -1023,12 +1135,13 @@ fn a_refused_status_and_the_other_ways_to_ask_are_gits() {
         formats::init(kind, &origin, &["--bare"]);
         run(repo, &["remote", "set-url", "origin", origin.to_str().unwrap()]);
         run(repo, &["push", "--quiet", "origin", "+main~1:refs/heads/main"]);
-        for (branch, commit) in [("main", "main"), ("side", "side")] {
-            let commit = id(repo, commit);
-            twins.ask(format!("a rewrite of {branch}"), |git| {
-                // (one is allowed, the other is too far from its upstream)
-                Ok(git.prepare_remote_rewrite(&at, branch, &commit, &Cancel::new()).map_err(|error| error.to_string()))
-            });
+        // one is allowed, the other is too far from its upstream
+        for (branch, allowed) in [("main", true), ("side", false)] {
+            let commit = id(repo, branch);
+            let gits = oracle::rewrite(repo, branch, &commit);
+            assert_eq!(gits.is_some(), allowed, "{branch}");
+            let read = |git: &Git| Ok(git.prepare_remote_rewrite(&at, branch, &commit, &Cancel::new()).ok());
+            twins.ask(format!("a rewrite of {branch}"), read, gits);
         }
         twins.finish(5);
     }

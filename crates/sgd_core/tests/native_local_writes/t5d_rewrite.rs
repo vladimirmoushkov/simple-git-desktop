@@ -469,6 +469,20 @@ fn squash_the_newest_commits_matches_git() {
     assert_squash("squash newest", &pair, &|d| ids(d, "HEAD~2..HEAD"), "squashed\n\nbody", None);
 }
 
+/// The message of a squash is taken as it is given, whatever `commit.cleanup` says, and an undo makes none.
+#[test]
+fn squash_and_undo_are_the_same_with_a_cleanup_setting() {
+    let sb = Sandbox::new("t5d_squash_cleanup");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        git_ok(d, &["config", "commit.cleanup", "scissors"]);
+        more_commits(d, 4);
+    });
+    let message = "squashed\n\n# kept\n# ------------------------ >8 ------------------------\nbelow";
+    assert_squash("squash with scissors", &pair, &|d| ids(d, "HEAD~2..HEAD"), message, None);
+    assert_undo("undo with scissors", &pair, "main", T0 + 960);
+}
+
 #[test]
 fn squash_in_the_middle_replays_what_comes_after() {
     let sb = Sandbox::new("t5d_squash_middle");

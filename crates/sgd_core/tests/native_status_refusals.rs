@@ -25,9 +25,7 @@ fn describe(status: &RepositoryStatus) -> String {
 }
 
 fn oracle_status(checkout: &Path) -> RepositoryStatus {
-    let oracle = common::git();
-    let location = oracle.open(checkout).expect("open (oracle)");
-    oracle.status_command(&location).expect("git status")
+    common::oracle::workspace_status(checkout).expect("git status")
 }
 
 fn native_status(checkout: &Path) -> RepositoryStatus {
@@ -199,9 +197,9 @@ fn a_shallow_clone_is_read_and_so_is_its_stash_list() {
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
-/// A symbolic local branch and a worktree whose recorded path is relative are left out of the lists, nothing else.
+/// A symbolic local branch is left out of the lists, nothing else: a worktree whose recorded path is relative is there too.
 #[test]
-fn a_symbolic_branch_and_a_relative_worktree_are_skipped_alone() {
+fn a_symbolic_branch_is_skipped_alone_and_a_relative_worktree_is_listed() {
     let sandbox = Sandbox::new("g2_inventory_skips");
     let path = repo(&sandbox, &[("a.txt", "one\n")]);
     run(&path, &["branch", "feature"]);
@@ -211,15 +209,19 @@ fn a_symbolic_branch_and_a_relative_worktree_are_skipped_alone() {
     let other = sandbox.path(&["other"]);
     run(&path, &["worktree", "add", "--quiet", "-b", "second", other.to_str().unwrap()]);
     let gitdir = path.join(".git/worktrees/other/gitdir");
-    std::fs::write(&gitdir, "../../../other/.git\n").unwrap();
+    std::fs::write(&gitdir, "../../../../other/.git\n").unwrap();
     let built_in = native();
     let location = built_in.open(&path).expect("open");
     let inventory = built_in.read_inventory(&location, None).expect("the inventory");
     let branches: Vec<&str> = inventory.branches.iter().map(|b| b.name.as_str()).collect();
     assert!(branches.contains(&"main") || branches.contains(&"master"), "{branches:?}");
     assert!(branches.contains(&"feature") && !branches.contains(&"alias"), "{branches:?}");
-    let worktrees = inventory.worktrees.len();
-    assert_eq!(worktrees, 2, "the main worktree and the one with an absolute path: {:?}", inventory.worktrees);
+    let gits = run(&path, &["worktree", "list", "--porcelain"]);
+    let gits = gits.lines().filter_map(|line| line.strip_prefix("worktree ")).map(PathBuf::from);
+    let real = |folders: Vec<PathBuf>| folders.iter().map(|folder| folder.canonicalize().unwrap()).collect::<Vec<_>>();
+    let listed = real(inventory.worktrees.iter().map(|tree| tree.path.clone()).collect());
+    assert_eq!(listed, real(gits.collect()));
+    assert_eq!(listed.len(), 3, "{listed:?}");
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 

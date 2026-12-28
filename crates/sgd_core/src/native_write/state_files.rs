@@ -17,19 +17,25 @@ struct Stays {
 type Left = Vec<Stays>;
 
 /// The files of a cherry-pick of one commit, or of the commit where several stopped.
-const OF_A_PICK: [&str; 4] = ["CHERRY_PICK_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_HEAD"];
+const OF_A_PICK: [&str; 6] = ["CHERRY_PICK_HEAD", NOTES, "MERGE_MSG", "MERGE_MODE", "MERGE_HEAD", LABELS];
 
 /// What is over, as the sentences say it.
 pub(super) const PICK: &str = "cherry-pick";
 pub(super) const ABORT: &str = "abort of the cherry-pick";
 pub(super) const SKIP: &str = "skip of the commit";
 
-/// The names that the two sides and the base of a stop have, which Git 2.98.0 writes at the markers when it makes the
-/// conflict again (`git checkout -m`). Git 2.56.1 and the engine write none.
+/// The names that the two sides and the base of a stop have, which Git 2.98.0 writes with every stop, for the markers when
+/// it makes the conflict again (`git checkout -m`). Git 2.56.1 and the engine write none. The file goes with the others
+/// (test `a_stop_that_is_over_leaves_the_files_that_git_leaves`).
 const LABELS: &str = "MERGE_LABELS";
 
+/// Git's notes of the conflicts of a stop, where `rerere` is on. Its next commit takes what the files hold then for the
+/// resolutions and uses them without a question the next time: after an abort, HEAD's text in place of what is picked. Git
+/// takes the file away with the others, whoever holds its lock (test `a_stop_with_notes_of_conflicts_leaves_none`).
+const NOTES: &str = "MERGE_RR";
+
 /// `MERGE_HEAD` first: the others show nothing without it.
-const OF_A_MERGE: [&str; 5] = ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", LABELS];
+const OF_A_MERGE: [&str; 5] = ["MERGE_HEAD", NOTES, "MERGE_MSG", "MERGE_MODE", LABELS];
 
 /// `todo` first: without it nothing shows as in progress. Then `abort-safety`: without it an Abort takes HEAD for moved and
 /// takes back none of the commits that were made; it needs `head`, which therefore goes only after `todo` (test `what_stays_of_a_finished_pick_is_named_and_abort_keeps_the_commits`).
@@ -196,6 +202,11 @@ fn notice(what: &str, git_dir: &Path, left: Left) -> Option<String> {
              clears the display; the commits stay"
         ),
         "MERGE_MSG" | "SQUASH_MSG" => "so its text is offered for the next commit".to_string(),
+        NOTES => {
+            "so Git could take what the files in conflict hold later for their resolution, and use that again without \
+                  a question. Close the program that has it open and run `git rerere clear` in a terminal"
+                .to_string()
+        }
         name if name.starts_with("sequencer") => format!(
             "so Git in a terminal cannot cherry-pick several commits until you delete the folder {}",
             sequencer_folder(git_dir)

@@ -632,7 +632,7 @@ pub(crate) fn apply_commit(
     let staged = with_index && b_tree != i_tree;
 
     let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
-    let mut txn = IndexTxn::begin(&workdir, OP)?;
+    let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
     if txn.index.has_conflicts() {
         return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));
     }
@@ -838,8 +838,8 @@ pub(crate) fn apply_commit(
     }
     let mut conflicts: Vec<String> = Vec::new();
     let mut conflict_stages: Vec<MergedEntry> = Vec::new();
+    let rerere = if conflicting { Some(merge_state::conflict_settings(&txn.repo, OP)?) } else { None };
     let merged = if conflicting {
-        merge_state::refuse_conflict_settings(&txn.repo, OP)?;
         let labels = Labels::for_stash(b_tree == c_tree);
         let worked = worked_tree(&txn.repo, &computed, &labels, merge_state::conflict_style(&txn.repo), OP)?;
         conflicts = worked.conflicted;
@@ -1116,7 +1116,8 @@ pub(crate) fn apply_commit(
     index_changed(&mut hooks, true);
     worktree_writer::forget_record(location.git_directory.as_path());
     notices.extend(request.reading.of_the_download());
-    if conflicting {
+    if let Some(rerere) = rerere {
+        notices.extend(rerere.is_left_out(&repo, &conflicts));
         return Ok(StashApplyResult { index_restored: !staged, conflicts, dropped: false, notices });
     }
     // (the person did not ask for these files to come, and a later switch does not take them away while they are changed)

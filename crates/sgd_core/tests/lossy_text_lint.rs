@@ -56,8 +56,9 @@ const OPENED: &str = "a folder of the opened repository, which is text (the chec
 const COMMAND: &str = "the command route only, which the built-in engine does not take";
 const WINDOWS: &str = "Windows only (or nothing is done with it elsewhere): a name there is UTF-16";
 
-const KEYWORD: &str =
-    "a word, a number or yes/no: not text is no valid value either (Git stops, here the default is used)";
+/// (Not for a setting that protects or refuses: [`PROTECTING`].)
+const KEYWORD: &str = "a word, a number or yes/no that protects nothing: not text is no valid value either (Git stops, here \
+                       the default is used)";
 const PRESENCE: &str = "asks whether it is set, whatever the value is";
 const BYTES: &str = "the value's bytes are looked at, or the path keeps them";
 const ERROR: &str = "an error that is not \"not found\" goes to the caller";
@@ -69,8 +70,9 @@ const LOSSY: &[Place] = &[
     ("attribute_lines.rs", "state", 1, "open LOW, core: the name of a diff driver in the configuration"),
     ("cherry_pick.rs", "sequencer_files", 1, "ids and options; the subjects and the message are shown"),
     ("config_context.rs", "include_directory", 1, TEXT),
+    ("config_value.rs", "file_of", 1, SHOWN),
     ("config_value.rs", "shown", 1, SHOWN),
-    ("ignored_submodules.rs", "of", 2, SHOWN),
+    ("ignored_submodules.rs", "of", 1, SHOWN),
     ("ignored_submodules.rs", "word", 1, SHOWN),
     ("index.rs", "expand_sparse_dirs", 1, "`invalid_text` goes with it and is asked before a decision"),
     ("index.rs", "parse", 3, "`invalid_text` goes with it and is asked before a decision"),
@@ -79,7 +81,6 @@ const LOSSY: &[Place] = &[
     ("inventory.rs", "read_worktrees", 1, OPENED),
     ("inventory.rs", "real_path", 1, OPENED),
     ("kept_commits.rs", "named", 1, SHOWN),
-    ("lfs/folder.rs", "of_address", 1, "the folder is named in a message only"),
     ("lfs/only_here.rs", "only_here", 1, "named in a question or a refusal only"),
     ("lfs/outgoing.rs", "tree", 1, "named in the refusal of a push only"),
     ("lfs/owner.rs", "system", 2, ASCII),
@@ -99,7 +100,7 @@ const LOSSY: &[Place] = &[
     ("native.rs", "read_status_from", 1, OPENED),
     ("native.rs", "same_path", 1, OPENED),
     ("native.rs", "text", 1, SHOWN),
-    ("native.rs", "unfollowed_condition", 2, SHOWN),
+    ("native.rs", "unfollowed_condition", 1, SHOWN),
     ("native_conflict_side.rs", "refuse_other_capitals", 1, SHOWN),
     ("native_conflict_side.rs", "take", 1, SHOWN),
     (
@@ -160,6 +161,7 @@ const LOSSY: &[Place] = &[
     ),
     ("native_worktrees.rs", "refuse_unmakeable_name", 2, WINDOWS),
     ("native_worktrees.rs", "moved_worktree_folder", 1, TEXT),
+    ("native_worktrees.rs", "point", 1, SHOWN),
     ("native_worktrees.rs", "relocate", 4, "`written_path` refuses such a destination first; two are shown only"),
     ("native_worktrees.rs", "undo", 1, SHOWN),
     ("native_worktrees.rs", "unlock", 1, TEXT),
@@ -298,15 +300,15 @@ const LOSSY: &[Place] = &[
     ("network_native.rs", "native_clone_once", 1, SHOWN),
     ("network_native.rs", "native_unusable_remotes", 1, SHOWN),
     ("network_native.rs", "on_sideband", 1, SHOWN),
-    ("network_native.rs", "relative_to_worktree", 1, OPENED),
-    ("network_native.rs", "push", 1, SHOWN),
+    ("network_native.rs", "connected_address", 1, OPENED),
     ("network_native.rs", "remote_heads", 2, "`valid_text` goes with it and is asked before a reference is written"),
     ("network_native.rs", "submodule_changed_by", 1, SHOWN),
     ("network_packed.rs", "parse", 1, ASCII),
-    ("network_policy.rs", "check_local_push_target", 3, ASCII),
+    ("network_policy.rs", "check_local_push_target", 2, ASCII),
     ("network_policy.rs", "check_values_present", 1, "compared with ASCII words, and shown"),
     ("network_policy.rs", "checked_out_in", 1, SHOWN),
     ("network_policy.rs", "local_path", 1, WINDOWS),
+    ("network_policy.rs", "shown_folder", 1, SHOWN),
     ("network_policy/proxy.rs", "is_this_computer", 1, ASCII),
     ("network_refs.rs", "known_names", 1, "only adds names that could be confused, where capitals are folded"),
     ("network_refs.rs", "of", 1, ASCII),
@@ -324,7 +326,6 @@ const LOSSY: &[Place] = &[
     ("network_ssh.rs", "read_known_hosts", 1, ASCII),
     ("network_ssh_program.rs", "said", 1, SHOWN),
     ("network_stage.rs", "sweep_with", 3, ASCII),
-    ("object_id.rs", "format_from_an_include", 1, "the included file in the refusal at open: shown to a person only"),
     ("operations.rs", "same_directory", 2, OPENED),
     ("parse.rs", "in_progress", 1, ASCII),
     ("patchformat.rs", "abbreviate", 1, ASCII),
@@ -342,9 +343,8 @@ const LOSSY: &[Place] = &[
     ("process.rs", "spawn", 1, COMMAND),
     ("process.rs", "stream", 1, COMMAND),
     ("process.rs", "windows_root", 2, COMMAND),
-    ("reads.rs", "status", 1, OPENED),
-    ("reads.rs", "status_native", 1, OPENED),
-    ("reads.rs", "status_since", 1, OPENED),
+    ("reads.rs", "read_status", 1, OPENED),
+    ("reads.rs", "scan_key", 1, OPENED),
     ("reads.rs", "use_native_status", 1, OPENED),
     ("ref_store/own_names.rs", "list", 1, SHOWN),
     ("ref_store/packed_order.rs", "refuse", 1, SHOWN),
@@ -484,7 +484,6 @@ const SETTINGS: &[Place] = &[
     ("native_worktree_remove.rs", "remove_clean", 1, KEYWORD),
     ("native_worktrees.rs", "add", 1, KEYWORD),
     ("native_worktrees.rs", "context", 1, KEYWORD),
-    ("native_worktrees.rs", "refuse_unreproduced", 1, KEYWORD),
     ("native_write/branches.rs", "finish_interrupted_rename", 1, KEYWORD),
     ("native_write/branches.rs", "rename_branch", 1, KEYWORD),
     (
@@ -520,7 +519,6 @@ const SETTINGS: &[Place] = &[
         1,
         "the rename limits: what is no number counts as not set, as for libgit2",
     ),
-    ("native_write/merge_compute.rs", "config_flag", 1, KEYWORD),
     ("native_write/merge_compute.rs", "configured", 1, OWN),
     (
         "native_write/merge_compute.rs",
@@ -528,14 +526,11 @@ const SETTINGS: &[Place] = &[
         2,
         "a value that is not text becomes an unknown word, which is refused",
     ),
-    ("native_write/merge_compute.rs", "read_settings", 1, KEYWORD),
     ("native_write/merge_compute.rs", "refuse_case_collisions", 1, KEYWORD),
     ("native_write/merge_compute.rs", "refuse_changed_case_collisions", 1, KEYWORD),
     ("native_write/merge_compute.rs", "scan_attributes", 1, BYTES),
     ("native_write/signing.rs", "of", 2, "Windows only, or the home folder: without it a path with `~` is refused"),
-    ("native_write/merge_state.rs", "setting", 1, KEYWORD),
     ("native_write/path_removal.rs", "relative_deletes", 1, OWN),
-    ("native_write/path_rules.rs", "from_config", 2, KEYWORD),
     ("native_write/pick.rs", "open", 1, KEYWORD),
     ("native_write/pick.rs", "started_with", 1, "a value that is not text is refused by the file's name"),
     ("native_write/pick.rs", "step", 2, KEYWORD),
@@ -586,7 +581,7 @@ const SETTINGS: &[Place] = &[
         2,
         "the token is the app's own hexadecimal text, the hint a word of OpenSSH's; any other token or hint gets no answer",
     ),
-    ("stamp.rs", "read_stamp", 6, "a fingerprint, no setting"),
+    ("stamp.rs", "read_stamp", 7, "a fingerprint, no setting"),
     ("submodule_native.rs", "native_update_remote", 1, "`refuse_what_is_not_text` refuses it by name first"),
     ("submodule_native.rs", "strategy_of", 1, "`refuse_what_is_not_text` refuses it by name first"),
     ("submodule_native.rs", "update_one", 1, "`refuse_what_is_not_text` refuses it by name first"),
@@ -596,6 +591,60 @@ const SETTINGS: &[Place] = &[
         3,
         "the command route; for the built-in engine `config_context` refuses a variable that is not text",
     ),
+];
+
+/// Settings that check, protect or refuse. Read by words of one's own, a spelling that Git counts as "on" (no value, `2`)
+/// switches the check off without a word. They are read by [`READS_AS_GIT`], or listed in [`PROTECTIONS`].
+const PROTECTING: &[&str] = &[
+    "commit.gpgsign",
+    "core.hookspath",
+    "core.protecthfs",
+    "core.protectntfs",
+    "core.safecrlf",
+    "fetch.fsckobjects",
+    "gpg.mintrustlevel",
+    "http.pinnedpubkey",
+    "http.sslverify",
+    "http.sslversion",
+    "lfs.locksverify",
+    "locksverify",
+    "merge.verifysignatures",
+    "pinnedpubkey",
+    "protocol.allow",
+    "push.gpgsign",
+    "push.recursesubmodules",
+    "rerere.enabled",
+    "sslverify",
+    "sslversion",
+    "submodule.recurse",
+    "transfer.credentialsinurl",
+    "transfer.fsckobjects",
+];
+
+/// `config_value`'s own functions, and those that go through them.
+const READS_AS_GIT: &[&str] = &["flag_or_word", "http_settings", "is_on", "lfs_settings"];
+
+const SAID: &str = "named in a refusal";
+const LFSCONFIG: &str = "in `.lfsconfig`, which git-lfs reads in its own way";
+
+const PROTECTIONS: &[Place] = &[
+    ("lfs/settings.rs", "may_verify_locks", 1, LFSCONFIG),
+    ("lfs/settings.rs", "verifies_locks", 1, LFSCONFIG),
+    ("native_write/guards.rs", "unsupported_commit_setting", 2, "what git2 can't read is refused by name"),
+    ("native_write/hooks.rs", "configured_folder", 1, NAMED),
+    (
+        "native_write/signing.rs",
+        "prepare",
+        2,
+        "every line is read by `any_of`, and one that Git does not know is refused",
+    ),
+    ("network_policy.rs", "check_protocol_allowed_as", 1, SAID),
+    ("network_policy.rs", "check_transfer_settings", 2, SAID),
+    ("network_policy.rs", "submodule_recurse_counts", 1, "a name for the reader, two lines below"),
+    ("network_policy/protections.rs", "check_passwords", 1, "a name for the reader, below"),
+    ("network_policy/protections.rs", "check_signed_push", 1, "a name for the reader, below"),
+    ("network_policy/receive.rs", "read", 1, "a name for the message; its values are read as Git reads them, above"),
+    ("revisions.rs", "squash_commits_with", 1, COMMAND),
 ];
 
 const OURS: &str = "a file this engine writes, as text; one that cannot be read is as one that is not ours";
@@ -626,7 +675,6 @@ const FILES: &[Place] = &[
         1,
         "no marker of ours then: the removal is not taken for a pending one",
     ),
-    ("native_worktrees.rs", "registered", 1, "compared with a name that is text, which one that is not never is"),
     (
         "native_write/branches.rs",
         "finish_interrupted_rename",
@@ -640,7 +688,6 @@ const FILES: &[Place] = &[
         "compared with a name that is text, which one that is not never is",
     ),
     ("native_write/branches.rs", "leave_branch_state", 1, IDS),
-    ("native_write/guards.rs", "text", 1, SHOWN),
     ("native_write/half_made.rs", "record_of", 1, "as without a record: the person is asked who makes it"),
     ("native_write/lock_owner.rs", "local_stable_volume", 1, "no: a lock is then not taken over"),
     ("native_write/lock_owner.rs", "lock_is_owners", 1, OURS),
@@ -679,6 +726,8 @@ enum Shape {
     Value,
     /// The entry is asked whether it has one.
     Asked,
+    /// The name of a setting that protects, given to anything but the reader or a message.
+    Protection,
 }
 
 #[test]
@@ -689,6 +738,11 @@ fn every_lossy_conversion_has_been_judged() {
 #[test]
 fn every_setting_is_read_through_the_reader_or_judged() {
     judge(Shape::Setting, SETTINGS, "settings and variables read outside config_value.rs");
+}
+
+#[test]
+fn every_setting_that_protects_is_read_as_git_reads_it_or_judged() {
+    judge(Shape::Protection, PROTECTIONS, "settings that protect, named outside the reader");
 }
 
 #[test]
@@ -784,6 +838,7 @@ fn is_place(shape: Shape, before: &str, word: &str, rest: &str) -> bool {
                     || word == "value" && entries.iter().any(|sign| before.contains(sign) || rest.contains(sign)))
         }
         Shape::Asked => word == "has_value",
+        Shape::Protection => false, // (a name between quotation marks: see `places`)
         Shape::File => READERS.contains(&word) && after.starts_with('(') && !goes_to_the_caller(after),
         Shape::Lossy => CONVERSIONS.contains(&word) && (word != "display" || after.starts_with('(')),
         Shape::Setting => {
@@ -877,6 +932,17 @@ fn places(text: &str, shape: Shape) -> Vec<(usize, String)> {
     while at < bytes.len() {
         let rest = &text[at..];
         if let Some(length) = comment(rest).or_else(|| literal(rest)) {
+            if shape == Shape::Protection
+                && test_body.is_none()
+                && PROTECTING.contains(&rest[..length].trim_matches('"').to_ascii_lowercase().as_str())
+                && !open.iter().rev().take_while(|open| !open.brace).any(|open| {
+                    let name = open.call.rsplit("::").next().unwrap_or_default();
+                    open.call.contains("config_value::") || READS_AS_GIT.contains(&name) || MESSAGES.contains(&name)
+                })
+            {
+                let inside = open.iter().rev().find_map(|open| open.function.clone());
+                found.push((text[..at].matches('\n').count() + 1, inside.unwrap_or_default()));
+            }
             at += length;
             path.clear();
             last.clear();
@@ -1001,6 +1067,17 @@ fn the_lint_finds_each_kind_of_place() {
     assert_eq!(places(value, Shape::Value).len(), 2);
     assert_eq!(places("fn a(stamp: Stamp) { stamp.value(); }", Shape::Value), Vec::new());
     assert_eq!(places("fn a(e: &ConfigEntry) { if e.has_value() { } }", Shape::Asked).len(), 1);
+    for (body, count) in [
+        (r#"if setting(&c, "merge.verifysignatures").is_some_and(|v| is_true(&v)) { }"#, 1),
+        (r#"c.get_bool("commit.gpgSign").unwrap_or(false)"#, 1),
+        (r#"const KEY: &str = "http.sslVerify"; for key in ["core.protectNTFS"] { }"#, 2),
+        (r#"config_value::flag(&c, "submodule.recurse").refused()?"#, 0),
+        (r#"config_value::any_of(&c, &[MORE, "submodule.recurse"])?; is_on(&c, "merge.verifysignatures", OP)?"#, 0),
+        (r#"refused(OP, "merge.verifysignatures".to_string()); // "commit.gpgsign""#, 0),
+        (r#"c.get_bool("merge.stat")"#, 0),
+    ] {
+        assert_eq!(places(&format!("fn a() {{ {body}\n}}"), Shape::Protection).len(), count, "{body}");
+    }
     for bad in [
         "fn a() { let name = String::from_utf8_lossy(&bytes); }",
         "fn a() { let name = path.to_string_lossy(); }",

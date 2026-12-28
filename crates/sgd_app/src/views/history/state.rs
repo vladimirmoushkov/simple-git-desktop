@@ -37,10 +37,12 @@ pub(super) fn state_overlay(id: &'static str, state: &Entity<ViewState>, palette
                 .text_size(px(12.))
                 .text_color(palette.text_muted)
                 .text_center()
+                .relative()
+                .child(crate::kit::probe(format!("message:{id}")))
                 .child(message),
         )
         .children(action.map(|(label, action)| {
             Button::new((id, 1usize), label).kind(ButtonKind::Secondary).on_press(move |window, cx| action(window, cx))
         }));
-    Some(div().absolute().size_full().flex().items_center().justify_center().child(column))
+    Some(div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(column))
 }

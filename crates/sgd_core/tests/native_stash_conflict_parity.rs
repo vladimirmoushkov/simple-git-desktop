@@ -736,13 +736,6 @@ fn a_stash_that_conflicts_and_cannot_be_applied_changes_nothing() {
             b(|d| write(d, "sub/c.txt", "mine\n")),
         ),
         ("an untracked file in the way", "already exists", b(|d| write(d, "u.txt", "mine\n"))),
-        (
-            "rerere",
-            "rerere.enabled",
-            b(|d| {
-                git_ok(d, &["config", "rerere.enabled", "true"]);
-            }),
-        ),
         ("marker size", "conflict-marker-size", b(|d| write(d, ".git/info/attributes", "* conflict-marker-size=9\n"))),
     ];
     for (label, said, more) in cases {

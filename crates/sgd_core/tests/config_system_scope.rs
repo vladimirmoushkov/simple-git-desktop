@@ -37,14 +37,13 @@ pub fn crlf_checkout(sandbox: &Sandbox, native: &Git) -> (PathBuf, RepositoryLoc
     (repo, location)
 }
 
-pub fn oracle_status(system_file: Option<&Path>, repo: &Path, location: &RepositoryLocation) -> Vec<String> {
-    let variables: Vec<(String, String)> = match system_file {
-        Some(file) => vec![("GIT_CONFIG_SYSTEM".into(), file.display().to_string())],
-        None => vec![("GIT_CONFIG_NOSYSTEM".into(), "1".into())],
+pub fn oracle_status(system_file: Option<&Path>, repo: &Path) -> Vec<String> {
+    let file = system_file.map(|file| file.display().to_string());
+    let variables = match &file {
+        Some(file) => vec![("GIT_CONFIG_SYSTEM", file.as_str()), ("GIT_CONFIG_NOSYSTEM", "0")],
+        None => vec![("GIT_CONFIG_NOSYSTEM", "1")],
     };
-    let git = Git::with_environment(common::git_executable(), variables);
-    let _ = repo;
-    summary(&git.status_command(location).expect("oracle status"))
+    summary(&common::oracle::status_in(repo, &variables, true).expect("oracle status"))
 }
 
 #[test]
@@ -64,8 +63,8 @@ fn without_a_system_file_crlf_files_differ_from_git_with_the_installations_autoc
 
     let ours = summary(&native.status(&location).expect("native status"));
 
-    let git_without_system = oracle_status(None, &repo, &location);
-    let git_with_installation = oracle_status(Some(&installation), &repo, &location);
+    let git_without_system = oracle_status(None, &repo);
+    let git_with_installation = oracle_status(Some(&installation), &repo);
 
     // Measured: with the installation's `core.autocrlf=true` Git calls this checkout clean; without any system file
     // (Git's own answer, and the built-in engine's) every CRLF file is modified.

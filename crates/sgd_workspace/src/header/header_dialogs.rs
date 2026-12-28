@@ -80,6 +80,8 @@ pub struct CloneDialog {
     pub run: Option<CloneRun>,
     /// The folder of the finished clone (set by `run`).
     pub cloned_path: Option<String>,
+    /// What is said when that folder is opened (set with it).
+    pub cloned_notice: Option<String>,
 }
 
 dialog_events!(CloneDialog);
@@ -126,6 +128,7 @@ impl CloneDialog {
             authentication,
             run: None,
             cloned_path: None,
+            cloned_notice: None,
         }
     }
 

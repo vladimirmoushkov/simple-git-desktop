@@ -202,10 +202,9 @@ fn unfollowed_condition(
 /// repositories are so, and the few files are read much faster than libgit2 makes a configuration of them. A file that cannot
 /// be read says nothing.
 fn includes_nothing(common: &Path, outside: &[PathBuf]) -> bool {
-    const WORD: &[u8] = b"include";
     let own = [common.join("config"), common.join("config.worktree")];
     own.iter().chain(outside).all(|file| match crate::held_file::read(file) {
-        Ok(text) => !text.windows(WORD.len()).any(|word| word[0] | 0x20 == b'i' && word.eq_ignore_ascii_case(WORD)),
+        Ok(text) => !crate::object_id::has_word(&text, b"include"),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     })
 }

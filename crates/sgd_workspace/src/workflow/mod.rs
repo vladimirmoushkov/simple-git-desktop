@@ -12,6 +12,7 @@ mod cherry_pick_rules;
 mod commit_editor_dialog;
 mod commit_identity;
 mod commit_markdown;
+mod compare_workflow;
 mod comparison_workflow;
 mod conflict_kind;
 mod draft_store;
@@ -46,6 +47,7 @@ pub use cherry_pick_rules::{CherryPickPlan, CherryPickRules, MissingCommits};
 pub use commit_editor_dialog::CommitEditorDialog;
 pub use commit_identity::{CommitIdentity, ComposerIdentity};
 pub use commit_markdown::{CommitMarkdown, MarkdownBlock, MarkdownBlockKind, MarkdownRun};
+pub use compare_workflow::{COMPARE_PLACEHOLDER, CompareEvent, CompareSide, CompareView, CompareWorkflow};
 pub use comparison_workflow::{ComparisonDocument, ComparisonEvent, ComparisonWorkflow, Timings};
 pub use conflict_kind::ConflictKind;
 #[cfg(any(test, feature = "test-support"))]

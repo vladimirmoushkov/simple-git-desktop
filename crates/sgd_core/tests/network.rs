@@ -32,7 +32,7 @@ fn other_clone_pushes(sandbox: &Sandbox, remote: &Path, name: &str) -> String {
 fn fetch_brings_the_remote_tips_and_a_pull_fast_forwards() {
     let sandbox = Sandbox::new("fetch_brings_the_remote_tips_and_a_pull_fast_forwards");
     let (remote, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
 
     let tip = other_clone_pushes(&sandbox, &remote, "b.txt");
@@ -50,7 +50,7 @@ fn fetch_brings_the_remote_tips_and_a_pull_fast_forwards() {
 fn a_pull_that_is_not_a_fast_forward_is_refused_and_changes_nothing() {
     let sandbox = Sandbox::new("a_pull_that_is_not_a_fast_forward_is_refused_and_changes_nothing");
     let (remote, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
     other_clone_pushes(&sandbox, &remote, "b.txt");
     sandbox.write(&local, "local.txt", "l\n");
@@ -65,7 +65,7 @@ fn a_pull_that_is_not_a_fast_forward_is_refused_and_changes_nothing() {
 fn push_publishes_the_branch_and_the_first_push_sets_the_upstream() {
     let sandbox = Sandbox::new("push_publishes_the_branch_and_the_first_push_sets_the_upstream");
     let (remote, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
 
     sandbox.write(&local, "b.txt", "b\n");
@@ -88,7 +88,7 @@ fn push_publishes_the_branch_and_the_first_push_sets_the_upstream() {
 fn clone_creates_the_checkout_and_refuses_an_existing_one() {
     let sandbox = Sandbox::new("clone_creates_the_checkout_and_refuses_an_existing_one");
     let (remote, _) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let target = sandbox.path(&["clone"]);
 
     let location = git.clone_repository(remote.to_str().unwrap(), &target, &Cancel::new(), None).unwrap();
@@ -101,7 +101,7 @@ fn clone_creates_the_checkout_and_refuses_an_existing_one() {
 fn remotes_are_listed_and_the_remote_page_is_derived_from_the_url() {
     let sandbox = Sandbox::new("remotes_are_listed_and_the_remote_page_is_derived_from_the_url");
     let (_, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
     common::run(&local, &["remote", "add", "github", "git@github.com:example/project.git"]);
     common::run(&local, &["remote", "add", "web", "https://user:secret@example.com/team/repo.git"]);
@@ -139,7 +139,7 @@ fn an_authentication_profile_that_cannot_work_is_refused_before_git_runs() {
 fn check_remote_reaches_a_remote_and_reports_one_that_is_missing() {
     let sandbox = Sandbox::new("check_remote_reaches_a_remote_and_reports_one_that_is_missing");
     let (_remote, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
     git.check_remote(&location, "origin", &Cancel::new(), None).unwrap();
 
@@ -155,7 +155,7 @@ fn check_remote_reaches_a_remote_and_reports_one_that_is_missing() {
 fn check_remote_stops_when_cancelled_first() {
     let sandbox = Sandbox::new("check_remote_stops_when_cancelled_first");
     let (_remote, local) = setup(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
     let cancel = Cancel::new();
     cancel.cancel();

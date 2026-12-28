@@ -35,8 +35,8 @@ use sgd_core::{
 
 use super::submodule_scan::SubmoduleScanEvent;
 use super::{
-    ChangesWorkflow, CheckoutWatch, HistoryEvent, HistoryWorkflow, StartupRead, StashEvent, StashWorkflow,
-    SubmoduleScan, SubmodulesEvent, SubmodulesWorkflow,
+    ChangesWorkflow, CheckoutWatch, CompareEvent, CompareSide, CompareWorkflow, HistoryEvent, HistoryWorkflow,
+    StartupRead, StashEvent, StashWorkflow, SubmoduleScan, SubmodulesEvent, SubmodulesWorkflow,
 };
 use crate::comparison::ComparisonService;
 use crate::operations::{OperationError, OperationEvent, OperationHandle, OperationOptions, OperationTracker};
@@ -281,6 +281,9 @@ pub struct WorkspaceController {
     changes: Entity<ChangesWorkflow>,
     history: Entity<HistoryWorkflow>,
     stashes: Entity<StashWorkflow>,
+    compare: Entity<CompareWorkflow>,
+    /// Of Changes, the stash pane, History and "Compare branches" (see `all_comparisons`).
+    all_comparisons: [Entity<super::ComparisonWorkflow>; 4],
     submodule_scan: Entity<SubmoduleScan>,
     submodule_list: Entity<SubmodulesWorkflow>,
     watch: Arc<CheckoutWatch>,
@@ -345,6 +348,30 @@ impl WorkspaceController {
             let (operations, changes, comparisons) = (operations.clone(), changes.clone(), comparisons.clone());
             cx.new(|cx| StashWorkflow::new(operations, changes, comparisons, cx))
         };
+        let compare = {
+            let (operations, comparisons) = (operations.clone(), comparisons.clone());
+            let busy_readings = busy_readings.clone();
+            cx.new(|cx| CompareWorkflow::new(operations, comparisons, busy_readings, cx))
+        };
+        cx.subscribe(&compare, |this, compare, event: &CompareEvent, cx| match event {
+            // History was left for the page: it is shown again when the page closes.
+            CompareEvent::PageChanged => {
+                let open = compare.read(cx).is_open();
+                if !open && this.view == WorkspaceView::History && this.session.is_some() {
+                    this.history.update(cx, |history, cx| history.enter(cx));
+                }
+                cx.notify();
+            }
+            CompareEvent::ReadBusy => this.read_again_later(cx),
+            _ => {}
+        })
+        .detach();
+        let all_comparisons = [
+            changes.read(cx).comparison().clone(),
+            stashes.read(cx).comparison().clone(),
+            history.read(cx).comparison().clone(),
+            compare.read(cx).comparison().clone(),
+        ];
         let watch = CheckoutWatch::new(watcher);
         watch.on_packs_change({
             let git = git.clone();
@@ -419,6 +446,8 @@ impl WorkspaceController {
             changes,
             history,
             stashes,
+            compare,
+            all_comparisons,
             submodule_scan,
             submodule_list,
             watch,
@@ -474,6 +503,30 @@ impl WorkspaceController {
         &self.stashes
     }
 
+    /// The page "Compare branches", which covers History.
+    pub fn compare(&self) -> &Entity<CompareWorkflow> {
+        &self.compare
+    }
+
+    /// Opens "Compare branches" in the History tab: the checked-out branch against `two` (None: the one whose history is
+    /// shown, else the usual one).
+    pub fn open_compare(&mut self, two: Option<CompareSide>, cx: &mut Context<Self>) {
+        if !self.session.as_ref().is_some_and(|session| session.status.head.is_some()) {
+            return;
+        }
+        let mut two = two;
+        if self.view == WorkspaceView::History {
+            if two.is_none() && !self.compare.read(cx).is_open() {
+                let history = self.history.read(cx);
+                two = history.shown_branch().filter(|_| history.is_other_branch()).map(CompareSide::of);
+            }
+            self.history.update(cx, |history, cx| history.leave(cx));
+        } else {
+            self.switch_view(WorkspaceView::History, true, cx);
+        }
+        self.compare.update(cx, |compare, cx| compare.open(two, cx));
+    }
+
     /// "Changed inside" of the open checkout's submodules, read after each status (the Changes rows' captions).
     /// C#: `Submodules`.
     pub fn submodules(&self) -> &Entity<SubmoduleScan> {
@@ -496,14 +549,24 @@ impl WorkspaceController {
         self.refreshes_skipped
     }
 
-    /// The comparison the user sees: History's, the open stash's (the stash pane covers the Changes lists), or the
-    /// Changes comparison (C#: `ActiveComparison`).
+    /// Every comparison of the workspace: that of Changes, of the stash pane, of History and of "Compare branches".
+    /// What belongs to all of them goes through this list, and `active_comparison` picks from it: a new page with a
+    /// comparison is added here and is then known everywhere.
+    pub fn all_comparisons(&self) -> &[Entity<super::ComparisonWorkflow>; 4] {
+        &self.all_comparisons
+    }
+
+    /// The comparison the user sees: History's, or that of "Compare branches" while the page covers it; the open
+    /// stash's (the stash pane covers the Changes lists), or the Changes comparison (C#: `ActiveComparison`).
     pub fn active_comparison(&self, cx: &gpui::App) -> Entity<super::ComparisonWorkflow> {
-        match self.view {
-            WorkspaceView::History => self.history.read(cx).comparison().clone(),
-            WorkspaceView::Changes if self.stashes.read(cx).is_open() => self.stashes.read(cx).comparison().clone(),
-            WorkspaceView::Changes => self.changes.read(cx).comparison().clone(),
-        }
+        let [changes, stash, history, compare] = &self.all_comparisons;
+        let shown = match self.view {
+            WorkspaceView::History if self.compare.read(cx).is_open() => compare,
+            WorkspaceView::History => history,
+            WorkspaceView::Changes if self.stashes.read(cx).is_open() => stash,
+            WorkspaceView::Changes => changes,
+        };
+        shown.clone()
     }
 
     /// Why `write` is not offered in the open repository (the built-in engine only reads it), or `None`.
@@ -861,6 +924,7 @@ impl WorkspaceController {
             history.set_session(Some(session.clone()), cx);
         });
         self.stashes.update(cx, |stashes, cx| stashes.opened(Some(session.clone()), cx));
+        self.compare.update(cx, |compare, cx| compare.opened(Some(session.clone()), cx));
         let current = self.changes.read(cx).unstaged().clone();
         self.submodule_list.update(cx, |list, cx| list.apply(session.clone(), entries, current, cx));
         self.merge_inside(&session, &mut unstaged, &mut staged, cx);
@@ -1046,10 +1110,18 @@ impl WorkspaceController {
         self.show_unread_notice(&next.status, cx);
         // F5 reads every submodule again; an automatic refresh reads only those that may have changed.
         self.submodule_scan.update(cx, |scanner, cx| scanner.scan(&next, !background, Some(scan), cx));
+        let comparing = self.compare.read(cx).is_open();
         self.history.update(cx, |history, cx| {
             history.set_session(Some(next.clone()), cx);
-            if !changes_view {
+            if !changes_view && !comparing {
                 history.enter(cx);
+            }
+        });
+        self.compare.update(cx, |compare, cx| {
+            if changes_view {
+                compare.refreshed_while_hidden(next.clone(), !background);
+            } else {
+                compare.enter(next.clone(), !background, cx);
             }
         });
         cx.emit(WorkspaceEvent::Refreshed { changed });
@@ -1143,6 +1215,7 @@ impl WorkspaceController {
             history.set_session(None, cx);
         });
         self.stashes.update(cx, |stashes, cx| stashes.opened(None, cx));
+        self.compare.update(cx, |compare, cx| compare.opened(None, cx));
         self.submodule_scan.update(cx, |scan, cx| scan.reset(None, cx));
         self.submodule_list.update(cx, |list, cx| list.reset(cx));
         self.watch.stop();
@@ -1153,6 +1226,12 @@ impl WorkspaceController {
     }
 
     pub fn set_view(&mut self, view: WorkspaceView, cx: &mut Context<Self>) {
+        let comparing = self.compare.read(cx).is_open();
+        self.switch_view(view, comparing, cx);
+    }
+
+    /// `comparing`: History is covered by "Compare branches", or is about to be.
+    fn switch_view(&mut self, view: WorkspaceView, comparing: bool, cx: &mut Context<Self>) {
         // A bare repository has no working files, so no Changes view (PARITY §1).
         if view == self.view
             || view == WorkspaceView::Changes && self.session.as_ref().is_some_and(|session| session.location.is_bare)
@@ -1171,9 +1250,14 @@ impl WorkspaceController {
             comparison.update(cx, |comparison, cx| comparison.suspend(ChangesWorkflow::COMPARISON_PLACEHOLDER, cx));
             let comparison = self.stashes.read(cx).comparison().clone();
             comparison.update(cx, |comparison, cx| comparison.suspend(StashWorkflow::FILE_PLACEHOLDER, cx));
-            self.history.update(cx, |history, cx| history.enter(cx));
+            match (comparing, self.session.clone()) {
+                (false, _) => self.history.update(cx, |history, cx| history.enter(cx)),
+                (true, Some(session)) => self.compare.update(cx, |compare, cx| compare.enter(session, false, cx)),
+                (true, None) => {}
+            }
         } else {
             self.history.update(cx, |history, cx| history.leave(cx));
+            self.compare.update(cx, |compare, cx| compare.leave(cx));
             if self.stashes.read(cx).is_open() {
                 self.stashes.update(cx, |stashes, cx| stashes.reveal(cx));
             } else {

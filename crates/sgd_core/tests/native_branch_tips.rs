@@ -33,19 +33,13 @@ fn branch_tips_branches_and_worktrees_equal_gits_answers() {
 
     let built_in = native();
     let location = built_in.open(&path).expect("open");
-    let oracle = common::git();
-    let oracle_location = oracle.open(&path).expect("open");
-
     let tips = built_in.list_branch_tips(&location).expect("native tips");
-    let expected = oracle.list_branch_tips(&oracle_location).expect("command tips");
+    let expected = common::oracle::branch_tips(&path);
     assert_eq!(tips, expected);
     assert!(tips.iter().any(|tip| tip.is_remote && tip.name == "origin/release/1.0"));
     assert!(tips.iter().any(|tip| !tip.is_remote && tip.name == "zeta" && tip.worktree_path.is_some()));
 
-    assert_eq!(built_in.branches(&location).expect("branches"), oracle.branches(&oracle_location).expect("branches"));
-    assert_eq!(
-        built_in.worktrees(&location).expect("worktrees"),
-        oracle.worktrees(&oracle_location).expect("worktrees")
-    );
+    assert_eq!(built_in.branches(&location).expect("branches"), common::oracle::branches(&path));
+    assert_eq!(built_in.worktrees(&location).expect("worktrees"), common::oracle::worktrees(&path));
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }

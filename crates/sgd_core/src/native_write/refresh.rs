@@ -23,7 +23,7 @@ use super::index_txn::{IndexTxn, LookAgain, file_is_executable, stat_entry};
 use super::leading_link::leading_link;
 use super::staging::ConversionNames;
 use super::worktree_guard::content_id;
-use super::worktree_writer::{Reader, Stat, parallel_chunked, parallel_lent, stat_of};
+use super::worktree_writer::{Stat, parallel_chunked, parallel_lent, stat_of};
 use crate::Git;
 use crate::native_patch::convert::Plan;
 use crate::object_id::Format;
@@ -306,17 +306,17 @@ fn compare(
                 .map_err(|why| Error::from_str(&why))?,
         };
         let symlinks = rules.symlinks;
+        let objects = super::Objects::of(&txn.repo);
         let answers = parallel_lent(
             to_read.iter().map(|(_, stat, ..)| u64::from(stat.size)).sum(),
             &to_read,
             &never,
-            Some(Some(Reader::Lent(&txn.repo))),
-            || Reader::open(&workdir),
-            |repo, (entry, before, _, plan)| {
+            Some(txn.repo.odb().ok()),
+            || objects.open().ok(),
+            |odb, (entry, before, _, plan)| {
                 let path = name_of(entry);
-                let id = repo
-                    .as_ref()
-                    .map(|repo| content_id(repo, &converter, &workdir, path, &entry.into(), *plan, symlinks));
+                let id =
+                    odb.as_ref().map(|odb| content_id(odb, &converter, &workdir, path, &entry.into(), *plan, symlinks));
                 let after = std::fs::symlink_metadata(workdir.join(path)).ok()?;
                 // (a file that was saved meanwhile is not known)
                 (stat_of(&after) == *before).then_some(matches!(id, Some(Ok(id)) if id == entry.id))

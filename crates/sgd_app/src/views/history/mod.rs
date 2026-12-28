@@ -20,6 +20,9 @@
 
 mod branch_row;
 mod commit_list;
+mod compare_pane;
+#[cfg(any(test, feature = "selfcheck"))]
+mod compare_tests;
 mod files;
 mod search;
 mod selection_bar;
@@ -34,7 +37,9 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use sgd_workspace::commands::history_commands;
-use sgd_workspace::workflow::{CommitItem, FileItem, HistoryWorkflow};
+use sgd_workspace::workflow::{CommitItem, CompareWorkflow, FileItem, HistoryWorkflow};
+
+use self::compare_pane::ComparePane;
 
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::{CommandMenu, Dropdown, DropdownEvent, focus_stop};
@@ -62,6 +67,8 @@ pub struct HistoryTab {
     file_filter: Entity<TextInput>,
     branch_picker: Entity<Dropdown>,
     parent_picker: Entity<Dropdown>,
+    pub(super) compare_pane: Entity<ComparePane>,
+    compare: Entity<CompareWorkflow>,
     commit_menu: Entity<CommandMenu>,
     file_menu: Entity<CommandMenu>,
     commits_scroll: UniformListScrollHandle,
@@ -74,6 +81,8 @@ pub struct HistoryTab {
     files_focus: FocusHandle,
     /// The pager's two buttons and "Copy commit ID", each a tab stop.
     stops: [FocusHandle; 3],
+    /// The branch row's "Compare branches…".
+    compare_stop: FocusHandle,
     /// The selection bar's button and its ×.
     selection_stops: [FocusHandle; 2],
     /// The row a Shift-click extends from (the last plain or Ctrl-click).
@@ -89,6 +98,7 @@ pub struct HistoryTab {
 impl HistoryTab {
     pub fn new(
         history: Entity<HistoryWorkflow>,
+        compare: Entity<CompareWorkflow>,
         selection_shown: SelectionShown,
         focus: FocusHandle,
         cx: &mut Context<Self>,
@@ -114,7 +124,9 @@ impl HistoryTab {
                 history.files().clone(),
             )
         };
+        let compare_pane = cx.new(|cx| ComparePane::new(compare.clone(), selection_shown.clone(), focus.clone(), cx));
         let mut subscriptions = vec![
+            redraw_on(&compare, cx),
             redraw_on(&history, cx),
             redraw_on(&commits_state, cx),
             redraw_on(&files_state, cx),
@@ -190,6 +202,8 @@ impl HistoryTab {
             subscriptions.push(redraw_on(&registry, cx));
         }
         HistoryTab {
+            compare_pane,
+            compare,
             history,
             search,
             file_filter,
@@ -204,6 +218,7 @@ impl HistoryTab {
             files_focus: cx.focus_handle(),
             stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             selection_stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            compare_stop: cx.focus_handle().tab_stop(true),
             anchor: None,
             suppress_scroll: false,
             last_shown,
@@ -220,7 +235,20 @@ impl HistoryTab {
     /// The commits list has no place of its own in the Tab order (it is the sidebar's focus): Tab reaches it after
     /// this, the search box.
     pub fn list_anchor(&self, cx: &gpui::App) -> FocusHandle {
+        if self.comparing(cx) {
+            return self.compare_pane.read(cx).list_anchor(cx);
+        }
         self.search.read(cx).focus_handle(cx)
+    }
+
+    /// The page "Compare branches" covers History.
+    pub fn comparing(&self, cx: &gpui::App) -> bool {
+        self.compare.read(cx).is_open()
+    }
+
+    /// The keys of the page "Compare branches".
+    pub fn handle_key(&mut self, event: &gpui::KeyDownEvent, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.comparing(cx) && self.compare_pane.update(cx, |pane, cx| pane.handle_key(event, window, cx))
     }
 
     /// Primary+F: the search box takes the keyboard.
@@ -267,6 +295,10 @@ impl HistoryTab {
 
     /// Up and down: the next or previous commit.
     pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.comparing(cx) {
+            self.compare_pane.update(cx, |pane, cx| pane.move_selection(delta, cx));
+            return;
+        }
         let history = self.history.read(cx);
         let commits = history.commits().clone();
         if commits.is_empty() {
@@ -285,6 +317,9 @@ impl HistoryTab {
 
     /// Shift+Up and Shift+Down: the selection grows (or shrinks) by a commit from its anchor.
     pub fn extend_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.comparing(cx) {
+            return;
+        }
         let history = self.history.read(cx);
         let commits = history.commits().clone();
         let Some(shown) =
@@ -326,6 +361,9 @@ fn command_stop(
 
 impl Render for HistoryTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.comparing(cx) {
+            return probe_scope(cx.entity_id(), div().size_full().child(self.compare_pane.clone()));
+        }
         let palette = *Palette::get(cx);
         // What updates a child entity first (the pickers, the filter), then what only reads.
         let branch_row = self.branch_row(&palette, window, cx);
@@ -369,7 +407,7 @@ impl Render for HistoryTab {
                         let row = files.get(index)?;
                         let selected = shown.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, row));
                         let marks = (selected, framed);
-                        Some(files::commit_file_row(index, files.len(), row, marks, tooltips, &palette, cx))
+                        Some(files::commit_file_row("file", index, files.len(), row, marks, tooltips, &palette, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -390,6 +428,7 @@ impl Render for HistoryTab {
                 grow(div().relative().min_h(px(132.)).overflow_hidden(), 3.)
                     .id("commits-panel")
                     .a11y(A11y::list("Commits", count))
+                    .child(kit::probe("history:commits-panel"))
                     .child(commit_list)
                     .children(commits_bar)
                     .children(commits_state),

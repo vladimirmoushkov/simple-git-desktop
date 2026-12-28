@@ -47,6 +47,12 @@ pub(crate) fn is_true(value: &str) -> bool {
     ["1", "true", "yes", "on"].iter().any(|yes| value.eq_ignore_ascii_case(yes))
 }
 
+/// The same for `lfs.locksverify` in `.lfsconfig`, where git-lfs takes `t` and `T` too (measured; of the words above it takes
+/// `1`, `true`, `True` and `TRUE` there: with the others this asks for the locks where git-lfs does not).
+fn asks_for_locks(value: &str) -> bool {
+    is_true(value) || matches!(value, "t" | "T")
+}
+
 /// `lfs.storage`: the store is elsewhere, which is not followed yet.
 pub(crate) fn other_store(config: &Config) -> Option<&'static str> {
     (!matches!(config_value::setting(config, "lfs.storage"), Ok(None))).then_some("lfs.storage")
@@ -78,7 +84,7 @@ pub(crate) fn may_verify_locks(config: &Config, lfsconfig: Option<&[u8]>) -> boo
     own.is_ok_and(|all| all.iter().any(|set| set.flag().is_ok_and(|set| set) || set.flag().is_err()))
         || lfsconfig
             .and_then(|text| config_text::value_of(text, "lfs.locksverify").ok().flatten())
-            .is_some_and(|value| is_true(&value))
+            .is_some_and(|value| asks_for_locks(&value))
 }
 
 /// The setting by which git-lfs stops a push of files that somebody else has locked (`lfs.locksverify`), when it says yes.
@@ -88,7 +94,7 @@ pub(crate) fn verifies_locks(config: &Config, lfsconfig: Option<&[u8]>, url: &st
         return set.flag().refused();
     }
     let of_repository = lfsconfig.and_then(|text| config_text::value_of(text, "lfs.locksverify").ok().flatten());
-    Ok(of_repository.is_some_and(|value| is_true(&value)))
+    Ok(of_repository.is_some_and(|value| asks_for_locks(&value)))
 }
 
 /// `lfs.sshtransfer` of `always`: git-lfs then asks for no sign-in over SSH, and sends no large file in another way.

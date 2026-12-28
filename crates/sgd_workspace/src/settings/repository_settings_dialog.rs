@@ -19,8 +19,8 @@ use std::path::Path;
 
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
 use sgd_core::{
-    Cancel, Git, GitError, GitSpeedUpState, Linked, NativeRefreshState, Remote, RepositoryLocation, WriteKind,
-    is_cancelled,
+    Cancel, Git, GitError, GitSpeedUpState, Linked, NativeRefreshState, Remote, RepositoryLocation, RepositorySignIn,
+    WriteKind, is_cancelled, repository_key,
 };
 
 use super::remote_authentication::{AuthenticationRules, RemoteAuthenticationStore, RemoteUrls, RepositoryPreferences};
@@ -33,6 +33,7 @@ use super::{
 use crate::dialogs::{Accepting, DialogEvent, DialogModel, DialogState, cancel_off_ui};
 use crate::operations::{OperationError, OperationHandle, OperationOptions, PROGRESS_DELAY};
 use crate::platform::OsFamily;
+use crate::signin::dialogs::password_store_name;
 
 /// The Repository settings checkbox. What it turns on is said once, by `speed_up_hint` under it.
 /// C#: `SpeedUpFeature.SettingLabel`.
@@ -122,6 +123,10 @@ pub struct RepositorySettingsDialog {
     is_loading_accounts: bool,
     saved_remote: Option<Remote>,
     saved_authentication: Option<GitAuthentication>,
+    /// What the repository says about the sign-in of the selected remote, as read with it.
+    sign_in: RepositorySignIn,
+    /// The box "Use a sign-in of its own for this repository", as shown.
+    own_sign_in: bool,
     is_ready: bool,
     status: Option<String>,
     status_is_error: bool,
@@ -192,6 +197,8 @@ impl RepositorySettingsDialog {
             is_loading_accounts: false,
             saved_remote: None,
             saved_authentication: None,
+            sign_in: RepositorySignIn::default(),
+            own_sign_in: false,
             is_ready: false,
             status: None,
             status_is_error: false,
@@ -384,6 +391,75 @@ impl RepositorySettingsDialog {
         self.authentication.read(cx).uses_https_account() && RemoteUrls::is_github_https(self.real_url())
     }
 
+    /// What the sign-in of this repository alone would be saved under, without the scheme: by the saved address as the
+    /// configuration rewrites it, or by the address as typed.
+    fn own_sign_in_key(&self) -> Option<String> {
+        let typed = match &self.saved_remote {
+            Some(saved) if saved.url == self.real_url() => self.sign_in.key.clone(),
+            _ => repository_key(self.real_url()),
+        };
+        typed.map(|key| key.split_once("://").map_or(key.clone(), |(_, rest)| rest.to_string()))
+    }
+
+    /// The box for a sign-in of this repository's own is offered beside the HTTPS account, and wherever it is on.
+    pub fn offers_own_sign_in(&self, cx: &App) -> bool {
+        self.git.as_ref().is_some_and(Git::is_native)
+            && (self.show_account(cx) || self.sign_in.apart)
+            && self.own_sign_in_key().is_some()
+    }
+
+    pub fn own_sign_in(&self) -> bool {
+        self.own_sign_in
+    }
+
+    pub fn set_own_sign_in(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.can_edit_remote() {
+            self.own_sign_in = on;
+            self.state.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn own_sign_in_hint(&self) -> String {
+        let key = self.own_sign_in_key().unwrap_or_default();
+        let server = key.split('/').next().unwrap_or_default();
+        if self.own_sign_in {
+            let store = password_store_name(self.host.os());
+            format!(
+                "Kept in {store} for {key}. Its submodules and large files on {server} use it. Other repositories don't."
+            )
+        } else {
+            format!("It uses the sign-in saved for {server}, like your other repositories.")
+        }
+    }
+
+    /// "Forget sign-in" is offered while the box is on and the repository is saved that way.
+    pub fn shows_forget_sign_in(&self) -> bool {
+        self.own_sign_in && self.sign_in.apart && self.has_remote()
+    }
+
+    /// Removes the sign-in saved for this repository, at once.
+    pub fn forget_sign_in(&mut self, cx: &mut Context<Self>) {
+        let (Some(remote), Some(repository), Some(git)) =
+            (self.selected_remote().cloned(), self.repository.clone(), self.git.clone())
+        else {
+            return;
+        };
+        if !self.shows_forget_sign_in() || !self.can_edit_remote() {
+            return;
+        }
+        self.run_work("Forgetting the sign-in…".to_string(), false, false, cx, async move |this, cx, _| {
+            let name = remote.name.clone();
+            cx.background_executor()
+                .spawn(crate::threading::guarded(async move { git.forget_repository_sign_in(&repository, &name) }))
+                .await?;
+            this.update(cx, |dialog, cx| {
+                dialog.set_status(Some("Forgotten. The app asks again when the server wants a sign-in."), false, cx);
+            })?;
+            Ok(None)
+        });
+    }
+
     pub fn can_edit_remote(&self) -> bool {
         self.is_ready && !self.is_working && self.write_blocked(WriteKind::SaveRemote).is_none()
     }
@@ -402,6 +478,7 @@ impl RepositorySettingsDialog {
             saved.url != self.real_url()
                 || saved.account != self.effective_account(cx)
                 || self.authentication.read(cx).value() != normalized(self.saved_authentication.as_ref())
+                || self.own_sign_in != self.sign_in.apart
         })
     }
 
@@ -1000,6 +1077,8 @@ impl RepositorySettingsDialog {
         self.remote_read += 1;
         self.saved_remote = None;
         self.saved_authentication = None;
+        self.sign_in = RepositorySignIn::default();
+        self.own_sign_in = false;
         self.authentication.update(cx, |fields, cx| fields.set_value(None, cx));
         self.set_url("", cx);
         self.account.clear();
@@ -1155,9 +1234,12 @@ impl RepositorySettingsDialog {
 
     fn effective_account(&self, cx: &App) -> String {
         if self.authentication.read(cx).uses_https_account() && RemoteUrls::is_https(self.real_url()) {
-            self.account.trim().to_string()
-        } else {
-            String::new()
+            return self.account.trim().to_string();
+        }
+        // (an address without encryption has no field for the account: the one it names stays as long as the address does)
+        match &self.saved_remote {
+            Some(saved) if saved.url == self.real_url() && saved.url.starts_with("http://") => saved.account.clone(),
+            _ => String::new(),
         }
     }
 
@@ -1310,6 +1392,8 @@ async fn read_remote_core(
         dialog.remote_cancel = token.clone();
         dialog.is_ready = false;
         dialog.saved_remote = None;
+        dialog.sign_in = RepositorySignIn::default();
+        dialog.own_sign_in = false;
         dialog.saved_authentication = RemoteAuthenticationStore::get(
             dialog.host.settings.read(cx).current(),
             &repository.common_directory.to_string_lossy(),
@@ -1321,9 +1405,14 @@ async fn read_remote_core(
         (dialog.remote_read, token)
     })?;
     let (reader, place, which) = (git, repository.clone(), name.clone());
-    let remote = cx
+    let (remote, sign_in) = cx
         .background_executor()
-        .spawn(crate::threading::guarded_read(async move { reader.get_remote(&place, &which) }))
+        .spawn(crate::threading::guarded_read(async move {
+            let remote = reader.get_remote(&place, &which)?;
+            // (only the configuration is read here, never the password store)
+            let sign_in = reader.repository_sign_in(&place, &which).unwrap_or_default();
+            anyhow::Ok((remote, sign_in))
+        }))
         .await?;
     if cancel.is_cancelled() || token.is_cancelled() {
         return Err(anyhow::Error::new(sgd_core::Cancelled));
@@ -1339,6 +1428,8 @@ async fn read_remote_core(
         dialog.authentication.update(cx, |fields, cx| fields.set_url(url, cx));
         dialog.account = remote.account.clone();
         dialog.saved_remote = Some(remote);
+        dialog.own_sign_in = sign_in.apart;
+        dialog.sign_in = sign_in;
         dialog.reset_accounts();
         dialog.is_ready = true;
         cx.notify();
@@ -1375,7 +1466,11 @@ impl DialogModel for RepositorySettingsDialog {
         let name = if remote.is_new { self.new_remote_name.clone() } else { remote.name.clone() };
         let account = self.effective_account(cx);
         let authentication = self.authentication.read(cx).value();
-        let changed = if remote.is_new {
+        let apart = self.own_sign_in;
+        let former = self.sign_in.clone();
+        let changed = if apart != former.apart && self.offers_own_sign_in(cx) && !url.is_empty() {
+            true
+        } else if remote.is_new {
             !url.is_empty()
         } else {
             match &self.saved_remote {
@@ -1404,6 +1499,7 @@ impl DialogModel for RepositorySettingsDialog {
         self.state.set_busy_text(Some("Saving the remote…".into()));
         let check = self.authentication.update(cx, |fields, cx| fields.check(cancel, cx));
         let saved_remote = self.saved_remote.clone();
+        let store = password_store_name(self.host.os());
         Accepting::Wait(cx.spawn(async move |this, cx| {
             if let Some(problem) = check.await? {
                 this.update(cx, |dialog, cx| {
@@ -1413,8 +1509,26 @@ impl DialogModel for RepositorySettingsDialog {
                 return Ok(false);
             }
             let mut updated = Remote { name, url, account };
-            if remote.is_new || saved_remote.as_ref() != Some(&updated) {
-                let (writer, place, written, add) = (git, repository.clone(), updated.clone(), remote.is_new);
+            // Taken back before the remote is written: when the store does not let the sign-in go, nothing changes.
+            if former.apart && !apart {
+                let (writer, place, which) = (git.clone(), repository.clone(), remote.name.clone());
+                let removed = cx
+                    .background_executor()
+                    .spawn(crate::threading::guarded(
+                        async move { writer.set_repository_sign_in(&place, &which, false) },
+                    ))
+                    .await;
+                if let Err(error) = removed {
+                    this.update(cx, |dialog, cx| {
+                        dialog.state.error = Some(format!("{error:#}"));
+                        cx.notify();
+                    })?;
+                    return Ok(false);
+                }
+            }
+            let rewritten = remote.is_new || saved_remote.as_ref() != Some(&updated);
+            if rewritten {
+                let (writer, place, written, add) = (git.clone(), repository.clone(), updated.clone(), remote.is_new);
                 // (the sign-in below is kept under the name that the remote has in the repository)
                 updated.name = cx
                     .background_executor()
@@ -1423,6 +1537,29 @@ impl DialogModel for RepositorySettingsDialog {
                         writer.save_remote(&place, &written, add).map(|()| name)
                     }))
                     .await?;
+            }
+            let mut notice = None;
+            if apart {
+                // (an address on another server has no marker yet)
+                let (writer, place, which) = (git.clone(), repository.clone(), updated.name.clone());
+                cx.background_executor()
+                    .spawn(crate::threading::guarded(
+                        async move { writer.set_repository_sign_in(&place, &which, true) },
+                    ))
+                    .await?;
+                if rewritten && former.apart {
+                    let (writer, place) = (git.clone(), repository.clone());
+                    let removed = cx
+                        .background_executor()
+                        .spawn(crate::threading::guarded(async move { writer.forget_former_sign_in(&place, &former) }))
+                        .await;
+                    notice = removed.err().map(|reason| {
+                        format!(
+                            "The sign-in saved for the former address or account could not be removed from {store} \
+                             ({reason:#}). This repository does not use it any more; you can remove it there."
+                        )
+                    });
+                }
             }
             this.update(cx, |dialog, cx| {
                 let common = repository.common_directory.to_string_lossy().into_owned();
@@ -1435,6 +1572,12 @@ impl DialogModel for RepositorySettingsDialog {
                 dialog.saved_remote = Some(updated);
                 dialog.saved_authentication = authentication;
                 dialog.finish_save(cx);
+                if let Some(notice) = notice {
+                    dialog
+                        .host
+                        .operations
+                        .update(cx, |operations, cx| operations.show_notice(Some(notice.into()), Vec::new(), cx));
+                }
             })?;
             Ok(true)
         }))

@@ -81,6 +81,7 @@ mod network_push_check;
 mod network_push_notes;
 mod network_refs;
 mod network_retry;
+mod network_sign_in_scope;
 mod network_ssh;
 mod network_ssh_address;
 mod network_ssh_choice;
@@ -94,6 +95,7 @@ pub mod operations;
 mod other_repository;
 mod pack_commits;
 mod parse;
+mod partial_clone;
 mod patchformat;
 mod path_rule;
 mod paths;
@@ -139,6 +141,7 @@ mod tracked;
 mod trailer_block;
 mod transport;
 mod unpushed;
+mod worktree_place;
 mod write_guard;
 mod written;
 
@@ -168,6 +171,8 @@ pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use parse::MERGE_IN_PROGRESS;
+#[doc(hidden)]
+pub use partial_clone::unchanged_for_tests as partial_clone_unchanged_for_tests;
 
 /// How many whole-history reads were answered through a commit-graph file in this process (for tests).
 #[doc(hidden)]
@@ -209,10 +214,11 @@ pub use network_clone_files::{
 };
 pub use network_error::{
     CertificateChanged, HostKeyChanged, LargeFiles, NeedsPassphrase, NeedsSignIn, NetworkRefused, PushEnd, PushUnsure,
-    RedirectRefused, SignInReason, SshPurpose, SshQuestion, SshQuestionKind, TimedOut, UnknownHostKey,
+    RedirectRefused, SignInPlace, SignInReason, SshPurpose, SshQuestion, SshQuestionKind, TimedOut, UnknownHostKey,
     UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase, needs_sign_in, network_refused,
     push_unsure, redirect_refused, ssh_question, timed_out, unknown_host_key, untrusted_certificate,
 };
+pub use network_sign_in_scope::{RepositorySignIn, repository_key};
 #[doc(hidden)]
 pub use network_ssh_address::arguments_for_ssh;
 pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
@@ -220,6 +226,7 @@ pub use progress::Progress;
 pub use reads::status_arguments;
 pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
 pub use set_aside::LostFiles;
+pub use settings::escape_user;
 pub use settings::looks_like_commit_id;
 pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, SpeedUpPlatform, parse_git_build};
 pub use ssh_askpass::answer_ssh_question;

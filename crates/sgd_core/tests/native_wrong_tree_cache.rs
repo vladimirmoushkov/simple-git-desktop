@@ -12,9 +12,21 @@ use support::*;
 
 /// Puts the cache `tree` (the content of the extension) into the index in the place of its own; an empty one takes it out.
 fn put_cache(dir: &Path, tree: &[u8]) {
+    put_cache_in(&git_dir(dir).join("index"), tree);
+}
+
+fn put_cache_in(index: &Path, tree: &[u8]) {
+    put_bytes_in(index, &if tree.is_empty() { Vec::new() } else { extension(tree) });
+}
+
+fn extension(tree: &[u8]) -> Vec<u8> {
+    [b"TREE", &(tree.len() as u32).to_be_bytes()[..], tree].concat()
+}
+
+/// Puts `extensions`, whole ones, in the place of the last `TREE` extension (at the end without one), with a right checksum.
+fn put_bytes_in(index: &Path, extensions: &[u8]) {
     use sha1::Digest;
-    let index = git_dir(dir).join("index");
-    let bytes = std::fs::read(&index).unwrap();
+    let bytes = std::fs::read(index).unwrap();
     let id_len = common::id_digits() / 2;
     let end = bytes.len() - id_len;
     let at = bytes[..end].windows(4).rposition(|name| name == b"TREE");
@@ -25,13 +37,10 @@ fn put_cache(dir: &Path, tree: &[u8]) {
         }
         None => (&bytes[..end], &[][..]),
     };
-    let mut new = match tree.is_empty() {
-        true => [before, after].concat(),
-        false => [before, b"TREE", &(tree.len() as u32).to_be_bytes(), tree, after].concat(),
-    };
+    let mut new = [before, extensions, after].concat();
     let sum = if id_len == 32 { sha2::Sha256::digest(&new).to_vec() } else { sha1::Sha1::digest(&new).to_vec() };
     new.extend(sum);
-    std::fs::write(&index, new).unwrap();
+    std::fs::write(index, new).unwrap();
 }
 
 /// One node: `id` names the tree it claims (`None`: marked as not valid).
@@ -337,11 +346,134 @@ twins! {
     undo_and_squash_see_what_is_staged: ["undo a commit", "undo a commit with a staged file", "squash"];
 }
 
+/// The status that is shown may skip a folder whose tree the index remembers, as Git's does. So with a wrong one it can say that
+/// nothing is staged, but only where Git says so too. The status that decides about a write sees what is staged, and the commit holds it.
+#[test]
+fn a_shown_status_believes_no_more_than_git_and_the_commit_holds_what_is_staged() {
+    const TRUTH: &str = "M. dir/b.txt";
+    // (what Git 2.56.1 shows, and what is shown here)
+    let shown = |kind: &str| match kind {
+        "an older state" | "a subfolder alone" => ("", ""),
+        "a wrong count" => ("D. other/d.txt", TRUTH),
+        "the root alone" | "a folder that is gone" => (TRUTH, TRUTH),
+        _ => unreachable!(),
+    };
+    let rows = |status: sgd_core::RepositoryStatus| {
+        assert!(status.unread.is_empty(), "{:?}", status.unread);
+        let rows = status.changes.iter().map(|c| format!("{}{} {}", c.index_code, c.worktree_code, c.path));
+        rows.collect::<Vec<_>>().join(", ")
+    };
+    for kind in WRONG {
+        let sandbox = Sandbox::new("wrong_cache_shown");
+        let d = sandbox.path("repo");
+        std::fs::create_dir_all(&d).unwrap();
+        git_ok(&d, &["init", "-q", "--initial-branch=main"]);
+        for (key, value) in [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.autocrlf", "false")] {
+            git_ok(&d, &["config", key, value]);
+        }
+        build(&d, true);
+        put_cache(&d, &wrong_cache(&d, kind));
+        let git = git_ok(&d, &["--no-optional-locks", "status", "--porcelain=v2"]);
+        let git: Vec<_> =
+            git.lines().map(|line| (line.split(' ').nth(1).unwrap(), line.rsplit(' ').next().unwrap())).collect();
+        let git = git.iter().map(|(codes, path)| format!("{codes} {path}")).collect::<Vec<_>>().join(", ");
+        let (engine, at) = (native_dated(LATER), location(&d));
+        let ours = rows(engine.status_or_refusal(&at).unwrap());
+        assert_eq!((git.as_str(), ours.as_str()), shown(kind), "{kind}");
+        assert_eq!(rows(engine.status(&at).unwrap()), TRUTH, "{kind}: what a write goes by");
+        engine.commit(&at, "made", None, None, &Cancel::new()).unwrap();
+        assert_eq!(git_ok(&d, &["show", "HEAD:dir/b.txt"]), "NEW\n", "{kind}: the commit");
+        assert_eq!(git_ok(&d, &["diff", "--name-only", "old", "HEAD"]), "dir/b.txt\n", "{kind}: the commit");
+    }
+}
+
+/// Remembered trees that do not add up count as none, and are no error.
+#[test]
+fn remembered_trees_that_do_not_add_up_are_not_used() {
+    let sandbox = Sandbox::new("wrong_cache_bytes");
+    let d = sandbox.path("repo");
+    std::fs::create_dir_all(&d).unwrap();
+    git_ok(&d, &["init", "-q", "--initial-branch=main"]);
+    for (key, value) in [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.autocrlf", "false")] {
+        git_ok(&d, &["config", key, value]);
+    }
+    build(&d, true);
+    let older = wrong_cache(&d, "an older state");
+    let last = node(&d, "other", 1, Some("old:other"), &[]).len();
+    let dir = || node(&d, "dir", 2, Some("old:dir"), &[node(&d, "sub", 1, Some("old:dir/sub"), &[])]);
+    const TRUTH: &str = "M. dir/b.txt";
+    let cases = [
+        ("whole", extension(&older), ""),
+        ("without the last byte", extension(&older[..older.len() - 1]), TRUTH),
+        ("without its last folder", extension(&older[..older.len() - last]), TRUTH),
+        ("only its first bytes", extension(&older[..3]), TRUTH),
+        ("a text", extension(b"no trees at all"), TRUTH),
+        // (Git 2.56.1 believes the trees in front of them)
+        ("bytes behind it", extension(&[&older, &b"rest"[..]].concat()), TRUTH),
+        // (it ends with an internal error)
+        ("a folder twice", extension(&node(&d, "", 4, None, &[dir(), dir()])), TRUTH),
+        // (it takes the last one)
+        ("two extensions", [extension(&older), extension(&older)].concat(), TRUTH),
+    ];
+    for (what, bytes, expected) in cases {
+        put_bytes_in(&git_dir(&d).join("index"), &bytes);
+        let status = native_dated(LATER).status_or_refusal(&location(&d)).unwrap();
+        assert!(status.refused.is_none() && status.unread.is_empty(), "{what}: {status:?}");
+        let rows = status.changes.iter().map(|c| format!("{}{} {}", c.index_code, c.worktree_code, c.path));
+        assert_eq!(rows.collect::<Vec<_>>().join(", "), expected, "{what}");
+    }
+}
+
+/// What a write or a removal goes by compares every folder. With "an older state" and with "a subfolder alone" Git 2.56.1 removes
+/// the worktree without `--force`, and the staged change with it. (Not asked with SHA-256: no worktree is removed there yet.)
+#[test]
+fn what_decides_about_a_worktree_a_stash_and_a_switch_sees_what_is_staged() {
+    for kind in WRONG {
+        let is_believed = ["an older state", "a subfolder alone"].contains(&kind);
+        let sandbox = Sandbox::new("wrong_cache_decides");
+        let (d, tree) = (sandbox.path("repo"), sandbox.path("tree"));
+        std::fs::create_dir_all(&d).unwrap();
+        git_ok(&d, &["init", "-q", "--initial-branch=main"]);
+        for (key, value) in [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.autocrlf", "false")] {
+            git_ok(&d, &["config", key, value]);
+        }
+        build(&d, true);
+        git_ok(&d, &["worktree", "add", "-q", "--detach", tree.to_str().unwrap(), "old"]);
+        write(&tree, "dir/b.txt", "NEW\n");
+        git_ok(&tree, &["add", "dir/b.txt"]);
+        let index = git_ok(&tree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        put_cache_in(Path::new(index.trim()), &wrong_cache(&tree, kind));
+
+        let (engine, at) = (native_dated(LATER), location(&d));
+        let shown = engine.status_or_refusal(&location(&tree)).unwrap();
+        assert_eq!(shown.changes.is_empty(), is_believed, "{kind}: what is shown");
+        let row = engine.worktrees(&at).unwrap().remove(1);
+        let refused = engine.remove_worktree(&at, &row).expect_err(kind).to_string();
+        assert!(refused.contains("contains modified or untracked files"), "{kind}: {refused}");
+        assert_eq!(read(&tree, "dir/b.txt"), "NEW\n", "{kind}: the file");
+        assert_eq!(git_ok(&tree, &["show", ":dir/b.txt"]), "NEW\n", "{kind}: what is staged");
+
+        // the app asks nothing before a switch when it shows no change: the staged file comes along
+        put_cache(&d, &wrong_cache(&d, kind));
+        engine.switch(&at, "side", None, &Cancel::new()).unwrap();
+        let kept = [read(&d, "dir/b.txt"), git_ok(&d, &["show", ":dir/b.txt"]), read(&d, "other/d.txt")];
+        assert_eq!(kept, ["NEW\n", "NEW\n", "side\n"], "{kind}: after a switch");
+        git_ok(&d, &["switch", "-q", "main"]);
+
+        put_cache(&d, &wrong_cache(&d, kind));
+        assert!(engine.stash(&at, None, false, &Cancel::new()).unwrap().created, "{kind}: the stash");
+        assert_eq!(git_ok(&d, &["show", "refs/stash:dir/b.txt"]), "NEW\n", "{kind}: what the stash holds");
+        assert_eq!(read(&d, "dir/b.txt"), "OLD\n", "{kind}: after the stash");
+    }
+}
+
 #[test]
 fn with_sha256_names() {
     common::these_with_sha256_names(
         &[
             "a_commit_holds",
+            "a_shown_status_believes",
+            "that_do_not_add_up",
             "the_next_write",
             "a_missing",
             "a_switch_leaves",

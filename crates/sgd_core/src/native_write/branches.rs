@@ -63,6 +63,7 @@ use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
 use git2::{Oid, Repository};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 const BRANCH_HOOKS: [&str; 3] = ["reference-transaction", "post-checkout", "post-index-change"];
 
@@ -113,10 +114,11 @@ fn symbolic_line(ids: Format, new_branch: &str) -> Vec<u8> {
     format!("{} ref:refs/heads/{new_branch} HEAD\n", ids.zero_hex()).into_bytes()
 }
 
-/// What Git clears after it moves HEAD: the message and mode of a merge that was never
-/// committed, a squash message, the recorded resolutions' pointer and the `AUTO_MERGE` tree. `ORIG_HEAD`, `FETCH_HEAD`
-/// and `COMMIT_EDITMSG` stay. A merge, cherry-pick or revert in progress has already stopped the move.
-pub(super) fn clear_branch_state(git_dir: &Path) {
+/// What Git clears after it moves HEAD, or puts the files back to it for a stash: the message and mode of a merge that was
+/// never committed, a squash message, the recorded resolutions' pointer, the names of a stop and the `AUTO_MERGE` tree.
+/// `ORIG_HEAD`, `FETCH_HEAD` and `COMMIT_EDITMSG` stay. A merge, cherry-pick or revert in progress has already stopped the
+/// move.
+pub(crate) fn clear_branch_state(git_dir: &Path) {
     for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS", "SQUASH_MSG"] {
         let _ = std::fs::remove_file(git_dir.join(name));
     }
@@ -1143,7 +1145,7 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
 fn stay_on_branch(
     git: &Git,
     location: &RepositoryLocation,
-    repo: &Repository,
+    repo: &Rc<Repository>,
     head: &HeadState,
     name: &str,
     progress: Option<&dyn Fn(crate::progress::Progress)>,
@@ -1201,14 +1203,14 @@ fn stay_on_branch(
 fn follow_the_patterns(
     git: &Git,
     location: &RepositoryLocation,
-    repo: &Repository,
+    repo: &Rc<Repository>,
     (hooks, owner): (&mut HookSet, &mut SwitchOwner),
     progress: Option<&dyn Fn(crate::progress::Progress)>,
     cancel: &Cancel,
     (from, round): (&bring::From<'_>, bring::Round<'_>),
 ) -> Result<Vec<String>> {
     const OP: &str = "switch branches";
-    let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), OP)?;
+    let mut txn = IndexTxn::begin_in(repo, OP, None)?;
     owner.locked_index(txn.lock_path())?;
     let Some(border) = Border::plan(&txn, &[], &Conflicts::nothing_is_merged(), OP)? else { return Ok(Vec::new()) };
     let request = MoveRequest {
@@ -1507,7 +1509,7 @@ pub(crate) fn switch_branch_in_round(
     }
 
     // the move happens under the index lock, which is taken now, with the index read after it (or shown to be the same)
-    let txn = match IndexTxn::begin_seen(&super::resolved_folder(repo.path()), OP, seen) {
+    let txn = match IndexTxn::begin_in(&repo, OP, seen) {
         Ok(txn) => txn,
         Err(error) => return Err(stop(&mut hooks, error)),
     };
@@ -1659,7 +1661,7 @@ pub(crate) fn switch_branch_in_round(
     let mut kept_notices = applied.notices;
     kept_notices.extend(request.reading.notices());
     kept_notices.extend(leave_branch_state(git, &repo, &mut hooks, cancel));
-    kept_notices.extend(super::submodules_left::note(&repo, &changes));
+    kept_notices.extend(super::submodules_left::notes(&repo, &changes));
     let _ = hooks.run(
         "post-checkout",
         &[head.commit().unwrap_or(zero_beside(target_id)).to_string(), target_id.to_string(), "1".into()],

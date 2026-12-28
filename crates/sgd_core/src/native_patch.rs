@@ -831,7 +831,7 @@ fn prepare<'a>(
         },
     };
     if index.has_extension("link") {
-        return unsupported("the repository uses a split index");
+        return unsupported(crate::native_write::SPLIT_INDEX);
     }
     // A commit comparison reads objects only: it opens where commit reads do (a linked worktree's handle lacks the
     // repository configuration). The others read the checkout.
@@ -1440,7 +1440,7 @@ pub(crate) fn explain_side_decline(git: &Git, location: &RepositoryLocation, req
             .indexes
             .read(&location.git_directory.join("index"), git.format_at(&location.git_directory)?)?;
         if index.has_extension("link") {
-            return Some("the repository uses a split index".to_string());
+            return Some(crate::native_write::SPLIT_INDEX.to_string());
         }
         None
     })();

@@ -513,7 +513,13 @@ fn http_a_403_or_404_says_whether_a_sign_in_was_sent() {
             if sign_in != "header" {
                 let target = scratch.path(&format!("clone-{status}-{sign_in}"));
                 let clone = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
-                assert_eq!(clone.to_string(), said, "clone {status} {sign_in}");
+                if sign_in == "saved" {
+                    // a clone of the person's own asks for another account, and says this when they give none
+                    let need = needs_sign_in(&clone).unwrap_or_else(|| panic!("clone {status}: {clone:#}"));
+                    assert_eq!(need.failure.as_deref(), Some(said.as_str()), "clone {status}");
+                } else {
+                    assert_eq!(clone.to_string(), said, "clone {status} {sign_in}");
+                }
                 assert!(!target.exists());
             }
         }

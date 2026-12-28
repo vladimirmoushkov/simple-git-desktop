@@ -29,6 +29,7 @@ use crate::native_write::worktree_writer::Token;
 use crate::native_write::{fatal, flush, sharing};
 use crate::network_error::refused;
 use crate::network_native::{fetch_address, names_for_large_files, remote_for_large_files};
+use crate::network_sign_in_scope::scope_for_large_files;
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git, Unsupported};
@@ -482,7 +483,9 @@ fn download(
             let asker = Asker { git, repo, profile: None, key: None, cancel };
             let reached = kept.sign_ins.reached(endpoint, Way::Down, asker.over_ssh(Way::Down))?;
             kept.arrived.said = kept.sign_ins.notes();
+            let scope = scope_for_large_files(repo, config, &remote, &reached.endpoint)?;
             let client = Client::new(git, &settings, &remote, &reached.endpoint, &net)?.signed_in(&reached);
+            let client = client.for_repository(scope);
             let fetched = relayed(progress, |told| {
                 fetch::fetch(&client, &store, &wanted, lacks.reference.as_deref(), at_once, cancel, told)
             });

@@ -213,6 +213,7 @@ fn the_files_own_bytes_pass_through() {
         std::fs::write(d.join("crlf.txt"), crlf).unwrap();
         std::fs::write(d.join("tabs.txt"), "a\tb\n\tindented\nlast\n").unwrap();
         std::fs::write(d.join("nonl.txt"), "first\nsecond").unwrap();
+        std::fs::write(d.join("more.txt"), "first\nsecond").unwrap();
         std::fs::write(d.join("latin.txt"), b"caf\xe9\nna\xefve\nplain\n").unwrap();
         std::fs::write(d.join("utf8.txt"), "caf\u{e9}\n\u{65e5}\u{672c}\nplain\n").unwrap();
     });
@@ -221,12 +222,21 @@ fn the_files_own_bytes_pass_through() {
         std::fs::write(d.join("crlf.txt"), "one\r\nTWO\r\nthree\r\nFOUR\r\nfive\r\n").unwrap();
         std::fs::write(d.join("tabs.txt"), "a\tb\n\tindented too\nlast\n\tnew\n").unwrap();
         std::fs::write(d.join("nonl.txt"), "first\nsecond\nthird").unwrap();
+        std::fs::write(d.join("more.txt"), "first\nsecond\nthird\nfourth").unwrap();
         std::fs::write(d.join("latin.txt"), b"caf\xe9\nna\xefve!\nplain\nmore \xff\n").unwrap();
         std::fs::write(d.join("utf8.txt"), "caf\u{e9}\n\u{65e5}\u{672c}!\nplain\n\u{1f600}\n").unwrap();
     });
-    for name in ["crlf.txt", "tabs.txt", "nonl.txt", "latin.txt", "utf8.txt"] {
+    for name in ["crlf.txt", "tabs.txt", "nonl.txt", "more.txt", "latin.txt", "utf8.txt"] {
         done(rig.lines(&format!("{name}: some lines"), name, DiffKind::Worktree, |n| n % 2 == 0));
         done(rig.lines(&format!("{name}: unstage one"), name, DiffKind::Index, |n| n == 0));
+        if name == "nonl.txt" {
+            // The old last line is back, on a line of its own in front of the new one: that is the working file.
+            rig.both(|d| {
+                assert_eq!(git_ok(d, &["show", ":nonl.txt"]), "first\nsecond\nthird");
+                assert_eq!(git_ok(d, &["diff", "--name-only", "--", "nonl.txt"]), "", "nothing is left to stage");
+            });
+            continue;
+        }
         done(rig.lines(&format!("{name}: the rest"), name, DiffKind::Worktree, |_| true));
     }
     // the bytes in the index are the file's own

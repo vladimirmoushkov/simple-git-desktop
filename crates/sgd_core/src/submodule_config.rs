@@ -157,14 +157,17 @@ impl Modules {
         let mut modules = Modules::default();
         let config = match std::fs::symlink_metadata(file) {
             Ok(_) => Config::open(file).map_err(|error| {
-                git_error(format!("fatal: unable to read {}: {}", file.display(), error.message()), 128)
+                git_error(
+                    format!("fatal: unable to read {}: {}", file.display(), crate::config_value::said(&error)),
+                    128,
+                )
             })?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(modules),
             Err(error) => return Err(git_error(format!("fatal: unable to read {}: {error}", file.display()), 128)),
         };
         let mut entries = config
             .entries(Some("^submodule\\."))
-            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { continue };
             let key = String::from_utf8_lossy(entry.name_bytes()).into_owned();
@@ -277,11 +280,11 @@ pub(crate) enum Recorded {
     Nowhere,
 }
 
-/// Reads the index again: another program may have written it since the repository was opened.
+/// Reads the index again: another program may have written it since the repository was opened. (Into one of its own: that of
+/// the repository may be the one that a write is changing.)
 pub(crate) fn recorded_gitmodules(repo: &Repository) -> std::result::Result<Recorded, git2::Error> {
     const FILE: &str = ".gitmodules";
-    let mut index = repo.index()?;
-    index.read(true)?;
+    let index = crate::object_id::Format::of(repo)?.open_index(&repo.path().join("index"))?;
     let mut staged = None;
     for entry in index.iter().filter(|entry| entry.path == FILE.as_bytes()) {
         if entry.flags >> 12 & 3 != 0 {

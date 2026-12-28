@@ -5,7 +5,7 @@
 
 use crate::errors::{GitError, Unsupported, busy_error, git_error, unsupported_error};
 use crate::model::RepositoryLocation;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Result;
 use std::path::{Path, PathBuf};
@@ -198,6 +198,70 @@ pub(crate) fn patiently<T>(path: &Path, read: impl Fn() -> Result<T>) -> Result<
     answer
 }
 
+thread_local! {
+    static PATIENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While this is there, libgit2 waits on this thread for files that another program holds, a second in all, before its own few
+/// tries count (patch 126 of `third_party/libgit2-sys`). It is for a repository that is being made: libgit2 writes many files
+/// of it, and a call that ended half-way cannot be repeated. Inside another one it changes nothing.
+pub(crate) struct Patience {
+    is_outermost: bool,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+pub(crate) fn patience() -> Patience {
+    let is_outermost = !PATIENT.replace(true);
+    if is_outermost {
+        set_patience(PATIENCE_MS as u32);
+    }
+    Patience { is_outermost, _thread: std::marker::PhantomData }
+}
+
+impl Drop for Patience {
+    fn drop(&mut self) {
+        if self.is_outermost {
+            PATIENT.set(false);
+            set_patience(0);
+        }
+    }
+}
+
+/// The answer: what was left of it.
+#[cfg(windows)]
+fn set_patience(milliseconds: u32) -> u32 {
+    unsafe extern "C" {
+        fn git_win32_set_patience(milliseconds: std::ffi::c_uint) -> std::ffi::c_uint;
+    }
+    // SAFETY: the function sets a number of this thread
+    unsafe { git_win32_set_patience(milliseconds) }
+}
+
+#[cfg(not(windows))]
+fn set_patience(_: u32) -> u32 {
+    0
+}
+
+/// Renames a folder. Windows refuses that while another program has a file in it open: it tries again for a second.
+pub(crate) fn move_folder(from: &Path, to: &Path) -> Result<()> {
+    let begun = Instant::now();
+    loop {
+        let answer = std::fs::rename(from, to);
+        // (ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION)
+        let is_held = |error: &std::io::Error| cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32));
+        if !answer.as_ref().is_err_and(is_held) || begun.elapsed() >= Duration::from_millis(PATIENCE_MS) {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// [`told`] for a repository that is being made in `git_directory`.
+pub(crate) fn told_new(git_directory: &Path, error: anyhow::Error) -> anyhow::Error {
+    let (git_directory, common_directory) = (git_directory.to_path_buf(), git_directory.to_path_buf());
+    told(&RepositoryLocation { common_directory, git_directory, worktree_path: None, is_bare: false }, error)
+}
+
 /// `name` is held for good: what a fetch, a pull, a push, a write and a read say, each in place of what followed from it.
 pub(crate) fn sentence(name: &str, also: &str) -> String {
     format!(
@@ -265,6 +329,7 @@ pub(crate) fn one_answer<T>(
         return ask();
     }
     one_read(|| Some(location.clone()), ask).map_err(|error| {
+        let error = crate::partial_clone::told_read(location, what, error);
         let held =
             if can_follow(&error) && !error.is::<crate::errors::Busy>() { held_in_a_read(location) } else { None };
         // (a real fault is told by the next read, when nothing is held)
@@ -453,6 +518,32 @@ mod tests {
         assert_eq!(tries(&["a"]), (vec![1], PATIENCE_MS));
         drop(read);
         assert!(WAITED.with_borrow(Option::is_none));
+    }
+
+    /// Guards inside each other have one second together. It is of this thread, and ends with the outermost guard, in a panic
+    /// too.
+    #[test]
+    fn the_patience_of_libgit2_ends_with_its_guard() {
+        let left = || {
+            let left = set_patience(0);
+            set_patience(left);
+            (left, PATIENT.get())
+        };
+        let whole = if cfg!(windows) { PATIENCE_MS as u32 } else { 0 };
+        let outer = patience();
+        assert_eq!(left(), (whole, true));
+        set_patience(whole / 2);
+        drop(patience());
+        assert_eq!(left(), (whole / 2, true));
+        std::thread::scope(|scope| assert_eq!(scope.spawn(left).join().unwrap(), (0, false)));
+        drop(outer);
+        assert_eq!(left(), (0, false));
+        let ended = std::panic::catch_unwind(|| {
+            let _patience = patience();
+            panic!("inside");
+        });
+        assert!(ended.is_err());
+        assert_eq!(left(), (0, false));
     }
 
     /// An opening is several reads: only the first waits for a file that stays held. A write waits all the same.

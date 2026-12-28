@@ -37,7 +37,7 @@ pub(crate) fn has_tables(common: &Path) -> bool {
 }
 
 /// Whether the repository with this Git folder keeps its references in something else than files, by its configuration
-/// (`extensions.refStorage` in its [`own_config`](crate::object_id::own_config)), as Git decides it.
+/// (`extensions.refStorage` in its [`own_extensions`](crate::object_id::own_extensions)), as Git decides it.
 pub(crate) fn tables_named_in(own: &Result<git2::Config, git2::Error>) -> Result<bool, git2::Error> {
     let storage = crate::object_id::extension_in(own, "refstorage")?;
     Ok(storage.is_some_and(|storage| !storage.eq_ignore_ascii_case("files")))
@@ -74,7 +74,7 @@ fn named_by_link(head: &Path) -> Option<Vec<u8>> {
 /// Whether the worktree with this Git folder has its own references in a table: the folder is there, and the
 /// configuration names it.
 pub(crate) fn uses_tables(git_dir: &Path) -> std::io::Result<bool> {
-    Ok(has_tables(git_dir) && tables_named_in(&crate::object_id::own_config(git_dir)).map_err(unread_table)?)
+    Ok(has_tables(git_dir) && tables_named_in(&crate::object_id::own_extensions(git_dir)).map_err(unread_table)?)
 }
 
 /// What Git leaves in the file `HEAD` of each worktree when the real one is in a table. No branch can have this name.
@@ -82,7 +82,7 @@ const HEAD_BESIDE_TABLES: &[u8] = b"ref: refs/heads/.invalid";
 
 /// What a table has for `name`, in the words of a reference's file.
 pub(crate) fn record(git_dir: &Path, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
-    let ids = Format::named_in(&crate::object_id::own_config(git_dir)).map_err(unread_table)?;
+    let ids = Format::named_in(&crate::object_id::own_extensions(git_dir)).map_err(unread_table)?;
     let value = git2::reftable_read(git_dir, ids.to_git2(), name).map_err(unread_table)?;
     Ok(value.map(|value| match value {
         git2::RefValue::Symbolic(name) => [b"ref: ", name.as_slice(), b"\n"].concat(),

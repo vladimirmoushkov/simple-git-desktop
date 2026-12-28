@@ -161,6 +161,7 @@ fn init_with(
     check_formats(git, "create a repository", if existing { Made::Already } else { Made::New })?;
     let made_folders = missing_folders(&path);
     let _sharing = super::sharing::enter();
+    let _patience = crate::held_file::patience();
     let result = (|| -> Result<RepositoryLocation> {
         std::fs::create_dir_all(&path)
             .map_err(|e| git_error(format!("fatal: cannot mkdir {}: {e}", path.display()), 128))?;
@@ -172,6 +173,8 @@ fn init_with(
             if path.join(".git").join("HEAD").symlink_metadata().is_err() {
                 options.initial_head(initial_branch).map_err(|e| super::fatal(&e))?;
             }
+            // (where a test holds a file)
+            let _ = super::failpoint("init:repository");
             let made = Repository::init_opts(&path, &options).map_err(|e| super::fatal(&e))?;
             super::sharing::new_repository(made.path(), "create a repository")?;
             drop(made);
@@ -187,12 +190,16 @@ fn init_with(
         }
         after_create(&path)?;
         git.open(&path)
-    })();
-    if result.is_err() && !existing {
+    })()
+    .map_err(|error| crate::held_file::told_new(&path.join(".git"), error));
+    if let Err(error) = &result
+        && !existing
+    {
         // Only what this call made, and only while it is still empty (`remove_dir` refuses anything else).
         let git_folder = path.join(".git");
-        if git_folder.is_dir() {
-            let _ = std::fs::remove_dir_all(&git_folder);
+        crate::network::remove_clone(&git_folder);
+        if git_folder.symlink_metadata().is_ok() {
+            return Err(git_error(format!("{error:#} Could not remove {}.", git_folder.display()), 128));
         }
         for folder in &made_folders {
             if std::fs::remove_dir(folder).is_err() {

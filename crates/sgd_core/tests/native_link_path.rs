@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Git, ReadOptions, ReadRoute};
+use sgd_core::Git;
 use std::path::Path;
 
 fn native() -> Git {
@@ -12,10 +12,16 @@ fn native() -> Git {
     common::native(Vec::new())
 }
 
-fn oracle() -> Git {
-    let git = common::git();
-    git.set_read_options(ReadOptions { inventory: ReadRoute::Command, ..ReadOptions::default() });
-    git
+/// What [`text`] gives, read by Git alone.
+fn text_of_git(checkout: &Path) -> Vec<String> {
+    let tips = common::oracle::branch_tips(checkout);
+    assert!(tips.len() > 1, "Git lists the branches: {tips:?}");
+    vec![
+        format!("{:?}", common::oracle::branches(checkout)),
+        format!("{:?}", common::oracle::worktrees(checkout)),
+        format!("{:?}", common::oracle::remote_names(checkout)),
+        format!("{tips:?}"),
+    ]
 }
 
 fn link(target: &Path, at: &Path) {
@@ -62,7 +68,7 @@ fn a_repository_behind_a_link_is_read_with_real_paths_like_git() {
     run(&real, &["worktree", "add", "-q", &other.to_string_lossy(), "side"]);
     let alias = sandbox.path(&["alias"]);
     link(&real, &alias);
-    let through_git = text(&oracle(), &alias);
+    let through_git = text_of_git(&alias);
     let through_native = text(&native(), &alias);
     unlink(&alias);
     assert_eq!(through_native, through_git);
@@ -88,7 +94,7 @@ fn a_path_in_other_capitals_is_read_like_git() {
     let swapped = std::path::PathBuf::from(real.to_string_lossy().to_uppercase());
     let lowered = std::path::PathBuf::from(real.to_string_lossy().to_lowercase());
     for path in [swapped, lowered] {
-        assert_eq!(text(&native(), &path), text(&oracle(), &path), "{}", path.display());
+        assert_eq!(text(&native(), &path), text_of_git(&path), "{}", path.display());
     }
 }
 
@@ -107,9 +113,9 @@ fn a_repository_on_a_unc_path_is_read_like_git() {
         return;
     }
     // Git itself may refuse a repository on a share it does not own ("dubious ownership"): nothing to compare then
-    if let Err(error) = oracle().open(&unc) {
-        println!("skipped: Git refuses {} ({error:#})", unc.display());
+    if common::oracle::location(&unc, &[]).is_none() {
+        println!("skipped: Git refuses {}", unc.display());
         return;
     }
-    assert_eq!(text(&native(), &unc), text(&oracle(), &unc));
+    assert_eq!(text(&native(), &unc), text_of_git(&unc));
 }

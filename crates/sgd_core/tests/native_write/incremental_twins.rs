@@ -11,7 +11,7 @@
 
 use super::rawindex::RawIndex;
 use super::*;
-use sgd_core::{Git, ReadOptions, ReadRoute, RepositoryLocation, RepositoryStatus, WatchJournal};
+use sgd_core::{Git, RepositoryLocation, RepositoryStatus, WatchJournal};
 
 /// What two statuses must agree on: the branch line and every row.
 fn describe(status: &RepositoryStatus) -> String {
@@ -25,10 +25,10 @@ fn describe(status: &RepositoryStatus) -> String {
     text
 }
 
-/// The built-in engine, and the command Git (2.56.1 in the gates) whose parsed `git status` is the oracle.
+/// The built-in engine, and Git's own `git status` (2.56.1 in the gates) as the oracle.
 struct Twins {
     ours: Git,
-    theirs: Git,
+    directory: PathBuf,
     location: RepositoryLocation,
     position: u64,
 }
@@ -36,10 +36,8 @@ struct Twins {
 impl Twins {
     fn open(dir: &Path) -> Twins {
         let ours = common::native(Vec::new());
-        let theirs = common::git();
-        theirs.set_read_options(ReadOptions { status: ReadRoute::Command, ..ReadOptions::default() });
         let location = ours.open(dir).expect("the checkout opens");
-        let twins = Twins { ours, theirs, location, position: 0 };
+        let twins = Twins { ours, directory: dir.to_path_buf(), location, position: 0 };
         // The first status has no journal: a full scan, kept at position 0.
         twins.ours.status_since(&twins.location, &WatchJournal { since: u64::MAX, now: 0, paths: None }).unwrap();
         twins
@@ -52,7 +50,7 @@ impl Twins {
         self.position += 1;
         let ours = self.ours.status_since(&self.location, &journal).expect("our status");
         let route = self.ours.last_route("status").expect("a route");
-        let theirs = self.theirs.status_command(&self.location).expect("git status");
+        let theirs = crate::common::oracle::workspace_status(&self.directory).expect("git status");
         assert_eq!(describe(&ours), describe(&theirs), "{what}: ours (route {route}) against Git's");
         route
     }
@@ -163,7 +161,7 @@ fn a_rule_file_outside_the_working_folder_that_changed_is_noticed() {
 
         let mut twins = Twins::open(&dir);
         assert_eq!(twins.read(Some(Vec::new()), what), "incremental", "{what}");
-        let rows = |twins: &Twins| twins.theirs.status_command(&twins.location).unwrap().changes;
+        let rows = |twins: &Twins| crate::common::oracle::status_changes(&twins.directory).unwrap();
         let old = rows(&twins);
         write(&outside, file, &place(after));
         assert_ne!(old, rows(&twins), "{what}: the case changes nothing in Git either");

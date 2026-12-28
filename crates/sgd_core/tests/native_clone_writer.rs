@@ -303,39 +303,37 @@ fn twin(sandbox: &Sandbox, name: &str, remote: &Path) -> Vec<String> {
 
 fn twin_by(sandbox: &Sandbox, name: &str, remote: &Path, state: &dyn Fn(&Path) -> State) -> Vec<String> {
     let oracle = sandbox.path(&[&format!("{name}-git")]);
-    // `converted` has two names of one file with other contents of one size. The first shows as changed when the clock of the
-    // files did not tick between the file and the index, in Git's clone and in ours: both are made until it did.
-    let is_by_the_clock = |record: &(String, Vec<String>)| {
-        cfg!(windows)
-            && name.starts_with("converted")
-            && !record.0.is_empty()
-            && record.0.lines().all(|line| line.ends_with("\tW.txt"))
-    };
-    let until_it_ticks = |to: &Path, clone: &dyn Fn()| {
-        clone();
-        for early in 0..20 {
-            if !is_by_the_clock(&not_as_recorded(to)) {
-                break;
-            }
-            std::fs::rename(to, to.with_extension(format!("early{early}"))).unwrap();
-            clone();
+    // On a disk that ignores capitals `converted` has one file for two entries with other contents of one size. The first entry
+    // is wrong for it, and whether it shows as changed is up to the clock of the files alone: Windows ticks 64 times a second,
+    // and nothing shows when both files were written in one tick and the index in a later one. With a time that neither entry
+    // has, Git reads the file, and both clones show what is true.
+    let recorded = |to: &Path| {
+        let record = not_as_recorded(to);
+        let is_one_file = || {
+            let names = std::fs::read_dir(to).unwrap().map(|entry| entry.unwrap().file_name());
+            names.filter(|name| name.eq_ignore_ascii_case("w.txt")).count() == 1
+        };
+        if !name.starts_with("converted") || !is_one_file() {
+            return record;
         }
+        let is_first = |line: &str| line == "W.txt" || line.ends_with("\tW.txt");
+        assert!(record.0.lines().chain(record.1.iter().map(String::as_str)).all(is_first), "{name}: {record:?}");
+        let file = std::fs::File::options().write(true).open(to.join("W.txt")).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+        drop(file);
+        not_as_recorded(to)
     };
-    until_it_ticks(&oracle, &|| git_clone(sandbox, remote, &oracle));
-    let their_record = not_as_recorded(&oracle);
+    git_clone(sandbox, remote, &oracle);
+    let their_record = recorded(&oracle);
     let theirs = state(&oracle);
     let mut notes = Vec::new();
     for writers in [1, 8] {
         let ours = sandbox.path(&[&format!("{name}-ours-{writers}")]);
         set_workers(Some(writers));
-        let answer = std::cell::RefCell::new(Vec::new());
-        until_it_ticks(&ours, &|| {
-            answer.replace(clone(remote, &ours).unwrap_or_else(|error| panic!("{name}, {writers} writers: {error:#}")));
-        });
+        notes = clone(remote, &ours).unwrap_or_else(|error| panic!("{name}, {writers} writers: {error:#}"));
         set_workers(None);
-        notes = answer.into_inner();
         // (before the status, which refreshes the index)
-        let mut mine = not_as_recorded(&ours);
+        let mut mine = recorded(&ours);
         if cfg!(windows) && name.starts_with("equal") && mine.0.is_empty() {
             // Git wrote one file twice: whether the first entry fits the second file is whether the clock ticked between
             assert!(their_record.0.lines().all(|line| line.ends_with("\tSAME.txt")), "{their_record:?}");

@@ -18,6 +18,7 @@
 //! name is reached through a small generated file that includes it (`[include] path = ...`): the file itself is read
 //! live, whatever its name.
 
+use crate::config_value::{boolean, shown};
 use crate::process::Decline;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -143,8 +144,30 @@ fn system_config_in(root: &Path) -> (PathBuf, PathBuf) {
 /// The value of a variable, or None when unset.
 pub(crate) type Variables<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-fn truthy(value: Option<String>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+/// What stands in the way when settings come with the environment (`GIT_CONFIG_COUNT`), which the engine does not follow. None
+/// where they change nothing that it does. A folder of hooks, a transport that is not allowed and a helper for sign-ins that is
+/// switched off protect the person: they are never passed over. The value is not told, nor a password in the name (`url.<base>.insteadOf`).
+pub(crate) fn settings_of_the_environment(variable: Variables<'_>) -> Option<Decline> {
+    const HARMLESS: [&str; 4] = ["core.fsmonitor", "core.untrackedcache", "maintenance.", "gc."];
+    let count = match non_empty(variable("GIT_CONFIG_COUNT"))?.trim().parse::<i32>() {
+        Ok(count) if (0..=64).contains(&count) => count,
+        _ => return Some(Decline::new("GIT_CONFIG_COUNT is not a usable number")),
+    };
+    (0..count).find_map(|index| {
+        let Some(key) = variable(&format!("GIT_CONFIG_KEY_{index}")) else {
+            return Some(Decline::new("GIT_CONFIG_COUNT is set without all of its keys"));
+        };
+        let name = key.to_ascii_lowercase();
+        let is_harmless =
+            HARMLESS.iter().any(|known| if known.ends_with('.') { name.starts_with(known) } else { name == *known });
+        (!is_harmless).then(|| {
+            Decline::new(format!(
+                "it was started with the variable GIT_CONFIG_COUNT, which sets {}, and it does not follow that. Start it \
+                 without that variable, or put the setting into a configuration file",
+                shown(key.as_bytes())
+            ))
+        })
+    })
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -226,7 +249,11 @@ impl ConfigContext {
         // libgit2's program-data level (`%PROGRAMDATA%\Git\config`) is Git's no more: Git ignores that file, so it is
         // pointed at nothing in every case (D11).
         paths.programdata = Some(nothing.clone());
-        if truthy(variable("GIT_CONFIG_NOSYSTEM")) {
+        let no_system = variable("GIT_CONFIG_NOSYSTEM").map_or(Some(false), |value| boolean(&value));
+        if no_system.is_none() {
+            failed = Some(Decline::new("GIT_CONFIG_NOSYSTEM says neither yes nor no, and Git stops at it"));
+        }
+        if no_system == Some(true) {
             paths.system = Some(nothing.clone());
         } else {
             match variable("GIT_CONFIG_SYSTEM") {
@@ -277,26 +304,8 @@ impl ConfigContext {
                 break;
             }
         }
-        if blocked.is_none()
-            && let Some(count) = non_empty(variable("GIT_CONFIG_COUNT"))
-        {
-            blocked = match count.trim().parse::<i32>() {
-                Ok(count) if (0..=64).contains(&count) => (0..count).find_map(|index| {
-                    let Some(key) = variable(&format!("GIT_CONFIG_KEY_{index}")) else {
-                        return Some(Decline::new("GIT_CONFIG_COUNT is set without all of its keys".to_string()));
-                    };
-                    let key = key.to_ascii_lowercase();
-                    // Settings that cannot change what a read shows.
-                    let harmless = matches!(key.as_str(), "core.fsmonitor" | "core.hookspath" | "core.untrackedcache")
-                        || ["protocol.", "maintenance.", "gc.", "credential."]
-                            .iter()
-                            .any(|prefix| key.starts_with(prefix));
-                    (!harmless).then(|| {
-                        Decline::new(format!("GIT_CONFIG_COUNT sets {key}, which Simple Git Desktop does not read"))
-                    })
-                }),
-                _ => Some(Decline::new("GIT_CONFIG_COUNT is not a usable number".to_string())),
-            };
+        if blocked.is_none() {
+            blocked = settings_of_the_environment(variable);
         }
 
         if blocked.is_none() {
@@ -624,10 +633,44 @@ mod tests {
 
     #[test]
     fn nosystem_switches_system_and_program_data_off() {
-        let c = context(&[("HOME", "/h"), ("GIT_CONFIG_NOSYSTEM", "1")]);
-        let paths = c.search.unwrap();
-        assert!(paths.system.unwrap().ends_with("none"));
-        assert!(paths.programdata.unwrap().ends_with("none"));
+        let read = |value: &str| context(&[("HOME", "/h"), ("GIT_CONFIG_NOSYSTEM", value), ("GIT_CONFIG_SYSTEM", "")]);
+        for value in ["1", "2", "-1", "yes", "ON"] {
+            let paths = read(value).search.unwrap();
+            assert!(paths.system.unwrap().ends_with("none"), "{value}");
+            assert!(paths.programdata.unwrap().ends_with("none"), "{value}");
+        }
+    }
+
+    #[test]
+    fn nosystem_is_read_as_git_reads_a_yes_or_no() {
+        let git = std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT");
+        let folder = std::env::temp_dir().join(format!("simplegit-nosystem-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("gitconfig");
+        std::fs::write(&file, "[a]\n\tb = the system's\n").unwrap();
+        let file = file.display().to_string();
+        for value in ["1", "2", "-1", "0x1", "1k", "yes", "ON", "", "0", "no", "off", "False", "perhaps", "08", "1 "] {
+            let c = context(&[("HOME", "/h"), ("GIT_CONFIG_NOSYSTEM", value), ("GIT_CONFIG_SYSTEM", &file)]);
+            let paths = c.search.as_ref().ok().filter(|_| c.blocked().is_none());
+            let ours = paths.map(|paths| !paths.system.as_ref().unwrap().ends_with("none"));
+            let expected = boolean(value).map(|off| !off);
+            assert_eq!(ours, expected, "{value:?}");
+            let Some(git) = &git else { continue };
+            let asked = std::process::Command::new(git)
+                .args(["config", "--get", "a.b"])
+                .current_dir(&folder)
+                .env("GIT_CONFIG_NOSYSTEM", value)
+                .env("GIT_CONFIG_SYSTEM", &file)
+                .output()
+                .unwrap();
+            let gits = match asked.status.code() {
+                Some(0) => Some(true),
+                Some(1) => Some(false),
+                _ => None,
+            };
+            assert_eq!(gits, expected, "{value:?}: {}", String::from_utf8_lossy(&asked.stderr));
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -694,6 +737,10 @@ mod tests {
         assert!(c.blocked().unwrap().to_string().contains("GIT_CONFIG_PARAMETERS"));
         let c = context(&[("HOME", "/h"), ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.autocrlf")]);
         assert!(c.blocked().unwrap().to_string().contains("core.autocrlf"));
+        for (key, named) in [("core.hooksPath", "core.hooksPath"), ("Protocol.file.allow", "Protocol.file.allow")] {
+            let c = context(&[("HOME", "/h"), ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", key)]);
+            assert!(c.blocked().unwrap().to_string().contains(named), "{key}");
+        }
         let c = context(&[("HOME", "/h"), ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.fsmonitor")]);
         assert!(c.blocked().is_none());
     }

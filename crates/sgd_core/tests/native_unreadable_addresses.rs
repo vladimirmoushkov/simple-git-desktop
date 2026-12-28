@@ -387,11 +387,11 @@ fn a_receive_setting_in_the_configuration_of_a_worktree_is_seen() {
     let side = Side::new(b"[remote \"origin\"]\nurl = {right}\n");
     let target = side.folder("right");
     run(&target, &["config", "extensions.worktreeConfig", "true"]);
-    run(&target, &["config", "--worktree", "receive.denyNonFastForwards", "true"]);
+    run(&target, &["config", "--worktree", "receive.fsckObjects", "true"]);
     assert!(target.join("config.worktree").is_file());
     let before = side.references();
     let error = git.push(&git.open(&side.work).unwrap(), "main", Some("origin"), None).unwrap_err();
-    assert_eq!(network_refused(&error).unwrap_or_else(|| panic!("{error:#}")).setting, "receive.denynonfastforwards");
+    assert_eq!(network_refused(&error).unwrap_or_else(|| panic!("{error:#}")).setting, "receive.fsckObjects");
     assert_eq!(side.references(), before);
 }
 

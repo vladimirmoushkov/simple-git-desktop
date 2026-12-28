@@ -6,7 +6,7 @@ use common::Sandbox;
 
 #[test]
 fn open_and_status_of_a_new_repository() {
-    let git = common::git();
+    let git = common::native([]);
     let sandbox = Sandbox::new("open_and_status_of_a_new_repository");
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "a.txt", "one\n");

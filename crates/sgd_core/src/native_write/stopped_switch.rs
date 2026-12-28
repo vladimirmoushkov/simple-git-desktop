@@ -280,7 +280,7 @@ pub(crate) fn go_back(
     let lock = HeadLock::take(&repo, BACK)?;
     owner.locked_head(lock.lock_file())?;
     lock.verify(&head)?;
-    let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), BACK)?;
+    let mut txn = IndexTxn::begin_in(&repo, BACK, None)?;
     owner.locked_index(&repo.path().join("index.lock"))?;
     checkout_guards::refuse_unmerged(&txn.index)?;
     let git_dir = repo.path().to_path_buf();
@@ -368,7 +368,7 @@ pub(crate) fn go_back(
     let from = bring::From {
         commit: head.commit().unwrap_or_else(|| ids.zero()),
         reference: None,
-        remote: None,
+        remote: bring::Remote::AsSet,
         stays: bring::NOTHING,
     };
     let prove = |txn: &mut IndexTxn, round: bring::Round<'_>| -> Result<(Token, Option<Border>)> {
@@ -388,7 +388,7 @@ pub(crate) fn go_back(
         txn.commit().map_err(|error| {
             git_error(format!("fatal: the index could not be saved ({}); nothing was changed", error.message()), 128)
         })?;
-        txn = IndexTxn::begin(&super::resolved_folder(repo.path()), BACK)?;
+        txn = IndexTxn::begin_in(&repo, BACK, None)?;
         owner.locked_index(&repo.path().join("index.lock"))?;
         // (the index is saved: too late to begin again)
         (token, border) = prove(&mut txn, round.without_asking())?;
@@ -412,7 +412,7 @@ pub(crate) fn go_back(
     settled.and_then(|()| txn.commit_if_changed()).map_err(|error| {
         again(format!("The files were put back, but the index could not be saved ({}).", error.message()))
     })?;
-    let index = repo.index().map_err(|e| super::fatal(&e))?;
+    let index = repo.read_index().map_err(|e| super::fatal(&e))?;
     let look = worktree_guard::AsWritten::new(git, &repo, &index, BACK, &Cancel::new())?;
     let mut stuck = Vec::new();
     for change in &changes {

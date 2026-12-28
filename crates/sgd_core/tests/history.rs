@@ -119,7 +119,7 @@ fn merges_equal_dates_clock_skew_and_odd_messages_match_git_log() {
         commit(1_600_002_000, &format!("after merges {index} (same date as the merges)"), None, "f.txt");
     }
 
-    let git = common::git();
+    let git = common::native([]);
     assert_history(&git, &repo, 2, 200);
     assert_history(&git, &repo, 4, 7); // pages cross the in-process/`git log --skip` boundary only past 256
 }
@@ -140,7 +140,7 @@ fn fixture_first_pages_match_git_log(tier: &str) {
         eprintln!("skipped: fixture {} is not present", repo.display());
         return;
     }
-    assert_history(&common::git(), &repo, 2, 200);
+    assert_history(&common::native([]), &repo, 2, 200);
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn search_by_commit_id_matches_rev_parse_and_git_log_without_a_process() {
     run(&repo, &["tag", "-a", "-m", "annotated", "v1", &ids[5]]);
     let tag_object = run(&repo, &["rev-parse", "v1"]).trim().to_string();
 
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let tip = ids.last().unwrap().clone();
     // The first History page reads Git's version and locations once per instance, as the app does when it opens.
@@ -208,7 +208,7 @@ fn search_by_words_matches_every_word_with_one_typing_mistake() {
         sandbox.write(&repo, "f.txt", &format!("{message}\n"));
         sandbox.commit(&repo, message);
     }
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let tip = run(&repo, &["rev-parse", "HEAD"]).trim().to_string();
     let subjects = |search: &str| -> Vec<String> {

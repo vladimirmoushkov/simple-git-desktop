@@ -22,9 +22,7 @@ fn describe(status: &RepositoryStatus) -> String {
 }
 
 fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
-    let oracle = common::git();
-    let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_recursive(&location).expect("git status");
+    let want = common::oracle::recursive_status(checkout).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got =

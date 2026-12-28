@@ -1,8 +1,8 @@
 //! The in-process status must equal `git status --porcelain=v2` whenever it answers. Port of
 //! `StatusEquivalenceTests.cs`.
 //!
-//! C# calls the native route directly (`TryReadWorkspaceStatus`); here the public read runs with the route forced
-//! to `Native` and `last_route("status")` says whether the in-process read answered or declined to Git.
+//! C# calls the native route directly (`TryReadWorkspaceStatus`); here the built-in engine's public read is compared
+//! with Git's own answer (`common/oracle.rs`).
 
 mod common;
 
@@ -22,7 +22,7 @@ fn describe(status: &RepositoryStatus) -> String {
 }
 
 fn native_git() -> Git {
-    let git = common::git();
+    let git = common::native([]);
     git.set_read_options(ReadOptions { status: ReadRoute::Native, ..ReadOptions::default() });
     git
 }
@@ -32,7 +32,7 @@ fn assert_equivalent(git: &Git, checkout: &Path) -> bool {
     let location = git.open(checkout).expect("open");
     let read = git.status(&location).expect("status");
     let native = git.last_route("status") == Some("native");
-    let command = git.status_command(&location).expect("git status");
+    let command = common::oracle::workspace_status(checkout).expect("git status");
     assert_eq!(describe(&command), describe(&read), "the public read must agree with Git whichever route it takes");
     native
 }
@@ -102,28 +102,6 @@ fn upstream_tracking_and_detached_head_match_git() {
     assert_equivalent(&git, &repo);
 }
 
-#[test]
-fn declines_rather_than_differs_for_renames_attributes_and_new_index_formats() {
-    let sandbox = Sandbox::new("declines_rather_than_differs");
-    let repo = sandbox.init("repo");
-    sandbox.write(&repo, "old name.txt", "same content for rename detection\nline two\nline three\n");
-    sandbox.write(&repo, "sub/.gitattributes", "*.txt text eol=crlf\n");
-    sandbox.write(&repo, "sub/x.txt", "x\n");
-    sandbox.commit(&repo, "base");
-    let git = native_git();
-
-    run(&repo, &["mv", "old name.txt", "new name.txt"]);
-    assert_equivalent(&git, &repo); // staged rename: native declines, Git pairs it
-    run(&repo, &["mv", "new name.txt", "old name.txt"]);
-
-    sandbox.write(&repo, "sub/.gitattributes", "*.txt filter=custom\n");
-    assert_equivalent(&git, &repo);
-
-    sandbox.write(&repo, "intent.txt", "intent\n");
-    run(&repo, &["add", "--intent-to-add", "intent.txt"]); // index version 3
-    assert!(!assert_equivalent(&git, &repo));
-}
-
 /// C# asserts that the in-process route declines here (libgit2 0.32 did not load a linked worktree's repository
 /// configuration). The Rust pool checks that the configuration is loaded and may answer; what must hold either way
 /// is that the answer equals Git's, autocrlf and the upstream included.
@@ -147,26 +125,4 @@ fn linked_worktrees_match_git() {
     assert_equivalent(&git, &linked);
     let status = git.status(&git.open(&linked).unwrap()).unwrap();
     assert_eq!((status.upstream.as_deref(), status.ahead), (Some("origin/feature"), 1));
-}
-
-#[test]
-fn route_choice_follows_the_index_header() {
-    let sandbox = Sandbox::new("route_choice_follows_the_index_header");
-    let repo = sandbox.init("repo");
-    for index in 0..50 {
-        sandbox.write(&repo, &format!("f{index}.txt"), &format!("{index}\n"));
-    }
-    sandbox.commit(&repo, "files");
-    let git = common::git();
-    git.set_read_options(ReadOptions { native_status_entry_limit: 10, ..ReadOptions::default() });
-    let location = git.open(&repo).unwrap();
-    let opened = git.native_handles_opened();
-    git.status(&location).unwrap();
-    assert_eq!(git.native_handles_opened(), opened, "above the limit: no native work at all");
-    assert_eq!(git.last_route("status"), Some("command"));
-
-    // Under the limit the same read goes in-process.
-    git.set_read_options(ReadOptions::default());
-    git.status(&location).unwrap();
-    assert_eq!(git.last_route("status"), Some("native"));
 }

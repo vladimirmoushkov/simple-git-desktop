@@ -418,8 +418,6 @@ fn the_text_of_a_submodules_change_is_gits() {
         git_ok(&lib, &["add", "t.txt"]);
         git_dated_ok(&lib, T0, &["commit", "-q", "-m", text.trim()]);
     }
-    let oracle = Git::with_environment(common::git_executable(), base_variables());
-    oracle.set_read_options(ReadOptions { patch: ReadRoute::Command, ..ReadOptions::default() });
     let ours = native();
     for state in ["moved", "modified", "untracked", "moved modified", "moved untracked", "moved staged modified"] {
         let dir = sb.path(&state.replace(' ', "_"));
@@ -451,8 +449,9 @@ fn the_text_of_a_submodules_change_is_gits() {
             full_context: false,
         };
         let without_a_rule: Vec<Vec<PatchLine>> = [DiffKind::Worktree, DiffKind::Index, DiffKind::Commit]
-            .map(|kind| oracle.patch(&at, &request(kind)).unwrap())
+            .map(|kind| common::oracle::patch(&request(kind)).unwrap())
             .into();
+        assert!(without_a_rule.iter().any(|patch| !patch.is_empty()), "{state}: Git shows the change somewhere");
         let (config, modules) = (git_dir(&dir).join("config"), dir.join(".gitmodules"));
         let (config_text, modules_text) =
             (std::fs::read_to_string(&config).unwrap(), std::fs::read_to_string(&modules).unwrap());
@@ -467,7 +466,7 @@ fn the_text_of_a_submodules_change_is_gits() {
                     [DiffKind::Worktree, DiffKind::Index, DiffKind::Commit].into_iter().zip(&without_a_rule)
                 {
                     let what = format!("{state}, {section} = {word}, {kind:?}");
-                    let theirs = oracle.patch(&at, &request(kind)).unwrap();
+                    let theirs = common::oracle::patch(&request(kind)).unwrap();
                     // (Git prints nothing with `all`; the row is in our lists, so it has the text it has without a rule)
                     let wanted = if word == "all" { plain } else { &theirs };
                     assert_eq!(&ours.patch(&at, &request(kind)).unwrap(), wanted, "{what}");

@@ -30260,6 +30260,93 @@ index d2f95a75c..ce2cb321a 100644
  
 ```
 
+### 126. win32/posix_w32.c (a thread can wait longer for held files)
+
+Windows: a file that another program holds open and does not share is asked for ten times, some 0.1 to 0.2 seconds in all. A virus scanner
+that looks at a new file can take longer, and the call that makes a repository or writes several of its files then ends half-way.
+This app's own reads and writes wait a second for such a file. `git_win32_set_patience` gives the calling thread the same: a number of
+milliseconds that the pauses of `p_open`, `p_creat`, `p_unlink` and `p_rename` use up. As long as something is left of it a failed
+try does not count; when it is used up, the ten tries count as before. So it is one second for everything that the thread
+does meanwhile, not for each file. The function gives back what was left, and a thread that never calls it has 0: nothing changes for it.
+
+The engine sets it in `held_file::patience`, whose guard puts it back to 0 on every way out, and which changes nothing inside another
+one. It is there for:
+
+| what is made | what libgit2 writes |
+|---|---|
+| a clone (`clone_by_fetch`) | the folder with its first settings and `HEAD`, the remote, the format of the objects, the first branch, its settings, `HEAD`, `refs/remotes/origin/HEAD`, the logs |
+| the clone of a submodule (`place_submodule`) | the same, then the recorded commit in `HEAD`, or the chosen branch, its settings and `HEAD` |
+| a new repository (`init_with`) | the folder with its first settings and `HEAD` |
+
+All of these are plain calls that write on the thread that asks. Threads that libgit2 or the engine starts, for a checkout or for
+making a pack's deltas, have their own number, which is 0: they wait as before.
+
+An access that is denied for good (a folder where a file should be, a missing right) looks the same to Windows as one that
+ends soon, so it costs the second too, once.
+
+Tests (Windows): `cargo test -p sgd_core --test native_held_clone` holds the file of each of these writes for 0.3 seconds, and for longer
+than anything waits. `cargo test -p sgd_core --lib held_file` has the guard.
+
+```diff
+diff --git a/libgit2/src/util/win32/posix_w32.c b/libgit2/src/util/win32/posix_w32.c
+index ce2cb321..53f4364b 100644
+--- a/libgit2/src/util/win32/posix_w32.c
++++ b/libgit2/src/util/win32/posix_w32.c
+@@ -44,6 +44,42 @@ unsigned long git_win32__createfile_sharemode =
+  FILE_SHARE_READ | FILE_SHARE_WRITE;
+ int git_win32__retries = 10;
+ 
++/*
++ * Simple Git Desktop: README.md, patch 126. How long this thread still waits
++ * for files that another program holds, in milliseconds, before the tries
++ * above count. All its calls use up the same time.
++ */
++#ifdef _MSC_VER
++static __declspec(thread) unsigned int patience;
++#else
++static __thread unsigned int patience;
++#endif
++
++unsigned int git_win32_set_patience(unsigned int milliseconds);
++
++unsigned int git_win32_set_patience(unsigned int milliseconds)
++{
++	unsigned int before = patience;
++
++	patience = milliseconds;
++	return before;
++}
++
++/* Waits a moment. True when the patience paid for it: the try does not count. */
++static bool wait_a_moment(void)
++{
++	uint64_t begun = git_time_monotonic(), took;
++
++	Sleep(5);
++	took = git_time_monotonic() - begun;
++
++	if (!patience)
++		return false;
++
++	patience -= (unsigned int)min(max(took, 5), patience);
++	return true;
++}
++
+ GIT_INLINE(void) set_errno(void)
+ {
+ 	switch (GetLastError()) {
+@@ -176,7 +212,8 @@ GIT_INLINE(bool) last_error_retryable(void)
+ 					continue;                                        \
+ 				return __ret;                                        \
+ 			}                                                        \
+-			Sleep(5);                                                \
++			if (wait_a_moment())                                     \
++				__retry++;                                           \
+ 		}                                                            \
+ 		/* Simple Git Desktop: README.md, patch 125 */               \
+ 		errno = EACCES;                                              \
+```
+
 ### 127. indexer.c and util/filebuf.c (a file is closed once, whatever failed)
 
 A file's number belongs to the process, not to the file: as soon as it is closed, the next file that any thread opens can get it. So a
@@ -30335,6 +30422,310 @@ diff --git a/libgit2/src/util/filebuf.c b/libgit2/src/util/filebuf.c
  	if (p_close(file->fd) < 0) {
  		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'", file->path_lock);
  		goto on_error;
+```
+
+### 128. include/git2/sys/stream.h, streams/openssl.c, streams/socket.h, transports/httpclient.c and transports/winhttp.c (the oldest version of TLS is the one the person set)
+
+`http.sslVersion` and `GIT_SSL_VERSION` say which version of TLS is the oldest that Git takes. libgit2 has no such setting: its limit is TLS
+1.2 with OpenSSL, and with WinHTTP it was 1.0. Now 1.2 is the oldest for all, and both ask the program at each connection whether it is 1.3
+(`GIT_SERVER_WAIT_LEAST_TLS`, the question of patches 30 and 32).
+
+| | 1.2 | the answer is 1.3 |
+|---|---|---|
+| OpenSSL (Linux, macOS) | as before | `SSL_set_min_proto_version` for that connection |
+| WinHTTP | the flags of 1.0 and 1.1 are gone | nor is the flag of 1.2 set |
+
+Where Windows takes none of the versions that are asked for, WinHTTP would keep its default ones: there is no connection then.
+
+Git 2.56.1 has the same limit: without a setting it refused servers with only 1.0 or 1.1 on Linux, and on Windows with both of its libraries. It
+is libcurl's: "The minimum acceptable version is by default TLSv1.2 since 8.16.0" (https://curl.se/libcurl/c/CURLOPT_SSLVERSION.html,
+`CURL_SSLVERSION_DEFAULT`); Git for Windows has libcurl 8.23.0. (The Git of the tests on Linux has 7.81.0, and refused them too.)
+A value below 1.2 took nothing off that where OpenSSL is Git's library. With the one of Windows it may, as long as Windows has the old versions
+switched on; that was not measured, and here it does not.
+
+The limit is the server's. A connection to a proxy that is reached over TLS has none, as in Git, so `httpclient.c` asks for it
+(`git_stream.limit_tls`) and not each TLS connection for itself.
+
+A connection that fails for want of a version is told to the program (`GIT_SERVER_WAIT_NO_TLS`), which can then name the setting: with OpenSSL
+the two errors for just that, with WinHTTP `ERROR_WINHTTP_SECURE_CHANNEL_ERROR`, or a secure failure with the flag for the channel and without
+a certificate. A name that is not found, a closed port and a time-out are not told. The error's text says it only in the language of Windows.
+
+Tests: `cargo test -p sgd_core --test native_http_settings an_older_tls_that_is_not_allowed_is_not_used` with
+`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, beside Git; `--test native_http_proxy a_proxy_that_speaks_tls_is_trusted_by_the_system_only` for the
+proxy; `--test native_tls_versions` prints what each version of a server and each value come to.
+
+```diff
+diff --git a/libgit2/include/git2/sys/stream.h b/libgit2/include/git2/sys/stream.h
+index f55ddb96..636d24d3 100644
+--- a/libgit2/include/git2/sys/stream.h
++++ b/libgit2/include/git2/sys/stream.h
+@@ -162,6 +162,13 @@ struct git_stream {
+ 	 * when the stream cannot tell.
+ 	 */
+ 	int GIT_CALLBACK(has_answer)(git_stream *stream);
++
++	/**
++	 * Simple Git Desktop: called before `connect`; the connection gets no
++	 * older version of TLS than the person allows. NULL when the stream has
++	 * no such limit.
++	 */
++	int GIT_CALLBACK(limit_tls)(git_stream *stream);
+ };
+ 
+ typedef struct {
+diff --git a/libgit2/src/libgit2/streams/openssl.c b/libgit2/src/libgit2/streams/openssl.c
+index d282bf13..3e65d9a5 100644
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -250,6 +250,7 @@ typedef struct {
+ 	git_cert_x509 cert_info;
+ 	int io_error; /* Simple Git Desktop: what `io` failed with last */
+ 	bool no_wait; /* Simple Git Desktop: read only what is there */
++	bool is_limited; /* Simple Git Desktop: by the person's setting (patch 128) */
+ } openssl_stream;
+ 
+ static int bio_create(BIO *b)
+@@ -666,6 +667,24 @@ static int openssl_failed(openssl_stream *st, int ret)
+ 	return ssl_set_error(st->ssl, ret);
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 128. Tells it when the handshake ended for
++ * want of a version of TLS that both sides take.
++ */
++static void openssl_tell_version(openssl_stream *st)
++{
++#ifndef GIT_HTTPS_OPENSSL_DYNAMIC
++	unsigned long e = ERR_peek_error();
++
++	if (st->is_limited && ERR_GET_LIB(e) == ERR_LIB_SSL &&
++	    (ERR_GET_REASON(e) == SSL_R_UNSUPPORTED_PROTOCOL ||
++	     ERR_GET_REASON(e) == SSL_R_TLSV1_ALERT_PROTOCOL_VERSION))
++		git_server_wait__tell(GIT_SERVER_WAIT_NO_TLS);
++#else
++	GIT_UNUSED(st);
++#endif
++}
++
+ static int openssl_connect(git_stream *stream)
+ {
+ 	int ret;
+@@ -688,8 +707,10 @@ static int openssl_connect(git_stream *stream)
+ 
+ 	st->io_error = 0;
+ 
+-	if ((ret = SSL_connect(st->ssl)) <= 0)
++	if ((ret = SSL_connect(st->ssl)) <= 0) {
++		openssl_tell_version(st);
+ 		return openssl_failed(st, ret);
++	}
+ 
+ 	st->connected = true;
+ 
+@@ -835,6 +856,22 @@ static int openssl_has_answer(git_stream *stream)
+ 
+ 	return ret > 0;
+ }
++
++/* Simple Git Desktop: README.md, patch 128 */
++static int openssl_limit_tls(git_stream *stream)
++{
++	openssl_stream *st = (openssl_stream *) stream;
++
++	st->is_limited = 1;
++
++	if (git_server_wait__ask(GIT_SERVER_WAIT_LEAST_TLS, 12) > 12 &&
++	    !SSL_set_min_proto_version(st->ssl, TLS1_3_VERSION)) {
++		git_error_set(GIT_ERROR_SSL, "TLS 1.3 is asked for and is not available");
++		return -1;
++	}
++
++	return 0;
++}
+ #endif
+ 
+ static void openssl_free(git_stream *stream)
+@@ -891,6 +928,7 @@ static int openssl_stream_wrap(
+ #ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+ 	st->parent.is_quiet = openssl_is_quiet;
+ 	st->parent.has_answer = openssl_has_answer;
++	st->parent.limit_tls = openssl_limit_tls;
+ #endif
+ 
+ 	*out = (git_stream *) st;
+diff --git a/libgit2/src/libgit2/streams/socket.h b/libgit2/src/libgit2/streams/socket.h
+index 8f6cce4a..5716a4c2 100644
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -51,7 +51,13 @@ enum {
+ 	 * had been used before, which ended without a byte of an answer. */
+ 	GIT_SERVER_WAIT_PUSH_CLOSED = 8,
+ 	/* Asked: must a push go on a connection of its own? `value` is 0, for no. */
+-	GIT_SERVER_WAIT_PUSH_ALONE = 9
++	GIT_SERVER_WAIT_PUSH_ALONE = 9,
++	/* Asked (patch 128): the oldest version of TLS that a connection may have,
++	 * 10 for 1.0 to 13 for 1.3. `value` is the oldest that is taken anyway. */
++	GIT_SERVER_WAIT_LEAST_TLS = 10,
++	/* News (patch 128): the server and this computer found no version of TLS
++	 * for both, or as far as WinHTTP says, no secure connection. */
++	GIT_SERVER_WAIT_NO_TLS = 11
+ };
+ 
+ typedef int (*git_server_wait_cb)(int what, int value);
+diff --git a/libgit2/src/libgit2/transports/httpclient.c b/libgit2/src/libgit2/transports/httpclient.c
+index e9486251..da677e9a 100644
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -1248,6 +1248,14 @@ static int server_connect(git_http_client *client)
+ 	if (error < 0)
+ 		goto done;
+ 
++	/*
++	 * Simple Git Desktop: README.md, patch 128. The limit is for the server:
++	 * the connection to a proxy has none, as in Git.
++	 */
++	if (client->server.stream->limit_tls &&
++	    (error = client->server.stream->limit_tls(client->server.stream)) < 0)
++		goto done;
++
+ 	cert_cb = client->opts.server_certificate_check_cb;
+ 	cert_payload = client->opts.server_certificate_check_payload;
+ 
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index 3940b9bc..30662bff 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -397,7 +397,20 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
+ 		return 0;
+ 
+ 	if (!WinHttpQueryOption(s->request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size)) {
+-		git_error_set(GIT_ERROR_OS, "failed to get server certificate");
++		if (valid) {
++			git_error_set(GIT_ERROR_OS, "failed to get server certificate");
++			return -1;
++		}
++
++		/*
++		 * Simple Git Desktop: README.md, patch 128. No certificate was refused:
++		 * there is none, the two sides did not agree on a connection.
++		 */
++		if (s->exchange->secure_failure & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR)
++			git_server_wait__tell(GIT_SERVER_WAIT_NO_TLS);
++
++		SetLastError(ERROR_WINHTTP_SECURE_FAILURE);
++		git_error_set(GIT_ERROR_OS, "no secure connection (status 0x%lx)", s->exchange->secure_failure);
+ 		return -1;
+ 	}
+ 
+@@ -1092,6 +1105,10 @@ static int winhttp_failure(int error, const char *what, DWORD code)
+ 		return GIT_TIMEOUT;
+ 	}
+ 
++	/* (README.md, patch 128) */
++	if (code == ERROR_WINHTTP_SECURE_CHANNEL_ERROR)
++		git_server_wait__tell(GIT_SERVER_WAIT_NO_TLS);
++
+ 	SetLastError(code);
+ 	git_error_set(GIT_ERROR_OS, "%s", what);
+ 	return -1;
+@@ -1418,10 +1435,10 @@ static int winhttp_connect(
+ 	int default_connect_timeout =
+ 		git_socket_stream__connect_timeout > 0 ? git_socket_stream__connect_timeout : DEFAULT_CONNECT_TIMEOUT;
+ 	bool has_ua = true;
++	/* Simple Git Desktop: README.md, patch 128. 1.2 is the oldest for all */
++	bool only_newest = git_server_wait__ask(GIT_SERVER_WAIT_LEAST_TLS, 12) > 12;
+ 	DWORD protocols =
+-		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 |
+-		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
+-		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 |
++		(only_newest ? 0 : WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2) |
+ 		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+ 
+ 	t->session = NULL;
+@@ -1483,19 +1500,24 @@ static int winhttp_connect(
+ 	}
+ 
+ 	/*
+-	 * Do a best-effort attempt to enable TLS 1.3 and 1.2 but allow this to
+-	 * fail; if TLS 1.2 or 1.3 support is not available for some reason,
+-	 * ignore the failure (it will keep the default protocols).
++	 * Enable TLS 1.3 and 1.2. A Windows without TLS 1.3 refuses both.
++	 * Simple Git Desktop: when nothing can be set, WinHTTP would keep its
++	 * default versions, older ones among them (README.md, patch 128).
+ 	 */
+ 	if (WinHttpSetOption(t->session,
+ 		WINHTTP_OPTION_SECURE_PROTOCOLS,
+ 		&protocols,
+ 		sizeof(protocols)) == FALSE) {
+ 		protocols &= ~WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+-		WinHttpSetOption(t->session,
++		if ((!protocols || !WinHttpSetOption(t->session,
+ 			WINHTTP_OPTION_SECURE_PROTOCOLS,
+ 			&protocols,
+-			sizeof(protocols));
++			sizeof(protocols))) && git__strcmp(t->server.url.scheme, "https") == 0) {
++			git_error_set(GIT_ERROR_SSL, only_newest ?
++				"this Windows has no TLS 1.3, and no older version is allowed" :
++				"this Windows has neither TLS 1.2 nor TLS 1.3");
++			goto on_error;
++		}
+ 	}
+ 
+ 	if (!WinHttpSetTimeouts(t->session, default_timeout, default_connect_timeout, default_timeout, default_timeout)) {
+```
+
+### 129. transports/local.c and sys/transport.h (the logs of a folder say who pushed)
+
+Where a folder keeps logs of its references (`core.logAllRefUpdates`; a bare repository has it off unless somebody sets it), a push into it
+wrote a line without a message, and with the name "unknown" when the name comes only from variables or is nowhere. Git writes who
+pushed and "push". Now `git_folder_push` (patch 84) has two more fields for the name and the address, which the program fills in when it is
+asked about the new values, and the message is "push". `crates/sgd_core/src/network_push_check.rs` fills them in, with the name that
+`git receive-pack` takes: from the variables, the settings of the folder and those of the person.
+
+Test: `cargo test -p sgd_core --test native_push_settings the_logs_of_the_folder_say_who_pushed`, compared with Git's push.
+
+```diff
+diff --git a/libgit2/include/git2/sys/transport.h b/libgit2/include/git2/sys/transport.h
+index 0622c7f49..9d681e663 100644
+--- a/libgit2/include/git2/sys/transport.h
++++ b/libgit2/include/git2/sys/transport.h
+@@ -522,6 +522,10 @@ typedef struct {
+ 	const char *const *names;    /* the references */
+ 	const char *const *ids;      /* their new values */
+ 	int *verdicts;               /* GIT_FOLDER_PUSH_GOOD at first */
++	/* README.md, patch 129: whose name the folder's logs get; to fill in
++	 * with texts that stay until the push has ended. NULL: libgit2's choice */
++	const char *who_name;
++	const char *who_email;
+ } git_folder_push;
+ 
+ enum {
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index b6579e1d3..aa990040e 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -574,7 +574,8 @@ static int local_push_update_remote_ref(
+ 
+ 		if (!error || error == GIT_ENOTFOUND || error == GIT_EINVALIDSPEC)
+ 			error = git_reference_create_matching(NULL, remote_repo,
+-				end ? git_reference_name(end) : rref, loid, true, roid, NULL);
++				end ? git_reference_name(end) : rref, loid, true, roid,
++				"push"); /* (README.md, patch 129) */
+ 
+ 		git_reference_free(end);
+ 		return error;
+@@ -830,6 +831,11 @@ static int check_incoming(incoming_push *in, git_push *push, git_repository *rep
+ 
+ 		if ((error = folder_push_ask(GIT_FOLDER_PUSH_CHECK, &told)) < 0)
+ 			goto done;
++
++		/* Simple Git Desktop: README.md, patch 129 */
++		if (told.who_name && told.who_email &&
++		    (error = git_repository_set_ident(repo, told.who_name, told.who_email)) < 0)
++			goto done;
+ 	}
+ 
+ 	for (i = 0; i < told.count; i++) {
 ```
 
 ## Upgrading libgit2-sys

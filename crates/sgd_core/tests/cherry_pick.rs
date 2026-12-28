@@ -12,6 +12,14 @@ use std::path::Path;
 use std::process::Stdio;
 
 fn open(repo: &Path) -> (sgd_core::Git, RepositoryLocation) {
+    let git = common::native([]);
+    let location = git.open(repo).expect("open");
+    (git, location)
+}
+
+/// As [`open`], over a command Git: the built-in engine refuses to pick a merge commit, by name.
+/// (command route: goes with it)
+fn open_on_the_route(repo: &Path) -> (sgd_core::Git, RepositoryLocation) {
     let git = common::git();
     let location = git.open(repo).expect("open");
     (git, location)
@@ -317,7 +325,7 @@ fn a_merge_commit_is_applied_against_the_chosen_parent_also_beside_an_ordinary_c
     let sandbox = Sandbox::new("a_merge_commit_is_applied_against_the_chosen_parent_also_beside_an_ordinary_commit");
     let repo = sandbox.init("repo");
     let (merge, add_y) = with_merge(&sandbox, &repo);
-    let (git, location) = open(&repo);
+    let (git, location) = open_on_the_route(&repo);
 
     let options = CherryPickOptions { mainline: Some(1), ..Default::default() };
     let result = picks(&git, &location, &[&merge, &add_y], options);
@@ -335,7 +343,7 @@ fn a_merge_commit_without_a_parent_is_refused_and_leaves_nothing_in_progress() {
     let repo = sandbox.init("repo");
     let (merge, add_y) = with_merge(&sandbox, &repo);
     let head = g(&repo, &["rev-parse", "HEAD"]);
-    let (git, location) = open(&repo);
+    let (git, location) = open_on_the_route(&repo);
     let start = |commits: &[&str]| {
         let commits: Vec<String> = commits.iter().map(|c| c.to_string()).collect();
         git.cherry_pick(&location, &commits, &CherryPickOptions::default(), None, &Cancel::new()).unwrap_err()
@@ -357,7 +365,7 @@ fn a_sequence_that_stops_before_a_merge_without_a_parent_is_read_as_in_progress_
     let repo = sandbox.init("repo");
     let (merge, add_y) = with_merge(&sandbox, &repo);
     let head = g(&repo, &["rev-parse", "HEAD"]);
-    let (git, location) = open(&repo);
+    let (git, location) = open_on_the_route(&repo);
     let other_work = g(&repo, &["rev-parse", "other~2"]);
 
     let result = picks(&git, &location, &[&other_work, &merge, &add_y], CherryPickOptions::default());

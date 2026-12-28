@@ -195,6 +195,7 @@ dialog host, the window's keys and the bench's hooks. Every area of the C# windo
 | Cherry-pick banner | `views/cherry_pick_banner.rs` | `CherryPickBannerView.axaml` |
 | Row under the lists, list rows, command buttons, menu flyout (stash and Submodules panes) | `views/sidebar_pane.rs` | `Button.stash-row`, `MenuFlyout` with `CommandBinder` |
 | History tab | `views/history/` (`mod.rs`, `branch_row.rs`, `search.rs`, `commit_list.rs`, `selection_bar.rs`, `files.rs`, `state.rs`) | `HistoryView.axaml`, `Controls/EmptyState.axaml` |
+| Compare branches | `views/history/compare_pane.rs` (the page over History), `sgd_workspace/src/workflow/compare_workflow.rs` (its state and reads), `sgd_core/src/branch_compare.rs` (counts, base, commits and files of two commits) | new in the Rust edition |
 | Comparison | `comparison/` (`mod.rs`: header, toolbar, the layout shared by the panes and saved in the settings, the More menu, the diff's Copy / Select all context menu; `view.rs`: the drawn diff with its text selection and line staging's gutter, keys and Stage hunk button; `selection.rs`: the selection and the text it copies; `line_bar.rs`: line staging's header bar and menu items, over `sgd_workspace::workflow::LineStaging`) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
 | Welcome | `views/welcome.rs` | `WelcomeView.axaml` |
 | Sidebar seam and splitter | `views/splitter.rs` | `MainWindow.axaml` (`SidebarSplitter`) |
@@ -268,7 +269,7 @@ files outside only: Git reads no `.gitattributes` there from an index, from a co
 (`native_bare_patches`).
 What is declined, each with its reason: a text file over
 4 MiB, a name Git writes in quotes, a lone carriage return, a type change, an intent-to-add file, a split or sparse index,
-alternates, an incremental multi-pack index, a filter (Git LFS) on a working file, a diff driver or `core.bigFileThreshold`
+an incremental multi-pack index, a filter (Git LFS) on a working file, a diff driver or `core.bigFileThreshold`
 that changes what Git prints (an export of a file with a function-name driver; the preview shows the default function
 text), `attr.tree`, and an export from a repository whose multi-pack index would make Git count packed
 objects twice and print one more digit of an abbreviation (a preview may answer; `core.abbrev` settles it).

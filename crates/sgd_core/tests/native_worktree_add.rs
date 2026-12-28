@@ -429,6 +429,7 @@ fn what_it_cannot_reproduce_is_refused_before_anything_is_made() {
     assert!(!s.native_root.join("wts").join("lfs").exists());
     // the same for a settings refusal
     git_ok(&s.native, &["config", "worktree.useRelativePaths", "true"]);
+    git_ok(&s.native, &["config", "extensions.someday", "true"]);
     let outcome = native_side(&s, &new("wts/sparse", "sp", "main"));
     assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
     assert!(!s.native_root.join("wts").join("sparse").exists());
@@ -787,7 +788,7 @@ fn a_moved_folder_that_is_not_proved_or_not_free_is_refused_with_nothing_changed
     let moved = |root: &Path| std::fs::rename(root.join("wts/one"), root.join("wts/two")).unwrap();
     type Change<'a> = &'a dyn Fn(&Path);
     let not_there = "choose the folder where it is now";
-    let cases: [(&str, Change, &str, &str); 9] = [
+    let cases: [(&str, Change, &str, &str); 8] = [
         ("nothing at the target", &moved, "wts/none", not_there),
         (
             "a folder of somebody else",
@@ -829,15 +830,6 @@ fn a_moved_folder_that_is_not_proved_or_not_free_is_refused_with_nothing_changed
             not_there,
         ),
         ("another worktree", &moved, "wts/other", not_there),
-        (
-            "it names it by a relative path",
-            &|root| {
-                moved(root);
-                std::fs::write(root.join("wts/two/.git"), "gitdir: ../../repo/.git/worktrees/one\n").unwrap();
-            },
-            "wts/two",
-            not_there,
-        ),
         (
             "another worktree is registered there",
             &|root| {

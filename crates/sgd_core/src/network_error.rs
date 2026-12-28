@@ -11,6 +11,10 @@ pub enum SignInReason {
     NothingStored,
     /// A saved or given sign-in was sent and the server refused it.
     Rejected,
+    /// A clone: the server answered 404 to a request that carried a sign-in.
+    NotShown,
+    /// A clone: the server answered 403 to a request that carried a sign-in.
+    NotAllowed,
     /// The server asks for the Windows account (NTLM or Negotiate) and the person has not approved that for this
     /// server.
     WindowsAccountNotApproved,
@@ -30,6 +34,30 @@ pub enum LargeFiles {
     AskedByTheRepository,
 }
 
+/// Where a sign-in for this question would be kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SignInPlace {
+    /// Saved for the server.
+    #[default]
+    Server,
+    /// A clone: for the server, or for the repository alone. `fixed`: only the latter tells the repository from the others
+    /// on the server later.
+    /// `offered`: there is a store to save in, so the dialog can offer to keep the sign-in to the repository.
+    Choice { repository: String, fixed: bool, offered: bool },
+    /// The repository is kept apart.
+    Repository { repository: String },
+}
+
+impl SignInPlace {
+    /// The repository that the sign-in can be, or is, kept for alone.
+    pub(crate) fn repository(&self) -> Option<&str> {
+        match self {
+            SignInPlace::Server => None,
+            SignInPlace::Choice { repository, .. } | SignInPlace::Repository { repository } => Some(repository),
+        }
+    }
+}
+
 /// The server wants a user name and a password or token, and the app has none it may use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeedsSignIn {
@@ -42,7 +70,7 @@ pub struct NeedsSignIn {
     pub username: Option<String>,
     pub reason: SignInReason,
     /// The refused sign-in is one saved in the system's store (so the person can replace it or forget it); false for
-    /// one typed in this session and for every reason but `Rejected`.
+    /// one typed in this session. With `NotShown` and `NotAllowed`: the one that was sent is a saved one.
     pub saved_refused: bool,
     /// The address itself names the user: only that account can sign in, so the user name is not for the person to
     /// change (a sign-in of another name would never be offered).
@@ -55,6 +83,14 @@ pub struct NeedsSignIn {
     /// A header that the person set was not sent to this server: a sentence that says so and names the setting to use, never
     /// the header.
     pub header_kept_back: Option<String>,
+    pub place: SignInPlace,
+    /// The accounts saved for the server, for a question of a clone whose address names nobody (with `NotShown` and
+    /// `NotAllowed` without the one that was just sent). Names only.
+    pub other_accounts: Vec<String>,
+    /// A sentence about a credential helper of the Git settings that is not run.
+    pub helper_not_used: Option<String>,
+    /// For `NotShown` and `NotAllowed`: what the operation says when the person gives no other sign-in.
+    pub failure: Option<String>,
 }
 
 impl std::fmt::Display for NeedsSignIn {
@@ -83,6 +119,18 @@ impl std::fmt::Display for NeedsSignIn {
                 Some(user) => write!(f, "{} did not accept the sign-in for {user}. Sign in again.", self.host),
                 None => write!(f, "{} did not accept the saved sign-in. Sign in again.", self.host),
             },
+            SignInReason::NotShown => write!(
+                f,
+                "{} says that there is no repository at this address, or that {} may not see it.",
+                self.host,
+                self.username.as_deref().filter(|name| !name.is_empty()).unwrap_or("this account")
+            ),
+            SignInReason::NotAllowed => write!(
+                f,
+                "{} does not let {} read this repository.",
+                self.host,
+                self.username.as_deref().filter(|name| !name.is_empty()).unwrap_or("this account")
+            ),
             SignInReason::WindowsAccountNotApproved => write!(
                 f,
                 "{} asks for your Windows account. Approve signing in to this server with your Windows account to \

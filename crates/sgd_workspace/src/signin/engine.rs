@@ -2,7 +2,7 @@
 //! engine is behind it in `adapter.rs` (the only file that calls it), and `FakeEngine` stands in for it in tests and
 //! renders: no network, no credential store, no known_hosts.
 
-use super::request::{SignInAnswer, SignInRequest};
+use super::request::{CredentialsPrompt, SignInAnswer, SignInRequest};
 
 /// What the flow needs from the engine. Blocking: `apply` runs on a worker.
 pub trait SignInEngine: Send + Sync {
@@ -16,11 +16,18 @@ pub trait SignInEngine: Send + Sync {
     /// this session only here: saving it is `save_accepted`, and happens after the server accepted it.
     fn apply(&self, request: &SignInRequest, answer: SignInAnswer) -> anyhow::Result<Option<String>>;
 
-    /// Saves the sign-in of `username` for the address `url` (the one the server asked about) in the system's store,
-    /// after the operation it was typed for succeeded. `Ok(Some(text))` is a notice (nothing could be written, the
-    /// sign-in is kept until the app closes); an `Err` is a failed save, which the caller shows as a notice and never
-    /// as a failed operation.
-    fn save_accepted(&self, url: &str, username: &str, operation_succeeded: bool) -> anyhow::Result<Option<String>>;
+    /// Ends the sign-in of `username` that was typed for `prompt`, after the operation: with `save` it goes into the
+    /// system's store when the server accepted it (for the repository alone where the answer said so); without, or after an
+    /// operation that did not succeed, what was typed for that operation alone may be forgotten. `Ok(Some(text))` is a notice
+    /// (nothing could be written, the sign-in is kept until the app closes); an `Err` is a failed save, which the caller shows
+    /// as a notice and never as a failed operation.
+    fn save_accepted(
+        &self,
+        prompt: &CredentialsPrompt,
+        username: &str,
+        save: bool,
+        operation_succeeded: bool,
+    ) -> anyhow::Result<Option<String>>;
 
     /// Takes back an approval of the Windows account (`origin` as `WindowsAccountPrompt::origin`): the person removed
     /// it in Settings, and it must stop working in the running app, not only after a restart.
@@ -137,7 +144,7 @@ mod fake {
                     applied.kind = "ssh-answer";
                     applied.secret = Some(secret.expose().to_string());
                 }
-                SignInAnswer::Credentials { username, secret, save } => {
+                SignInAnswer::Credentials { username, secret, save, .. } => {
                     applied.kind = "credentials";
                     applied.username = Some(username);
                     applied.secret = Some(secret.expose().to_string());
@@ -153,10 +160,15 @@ mod fake {
 
         fn save_accepted(
             &self,
-            url: &str,
+            prompt: &CredentialsPrompt,
             username: &str,
+            save: bool,
             operation_succeeded: bool,
         ) -> anyhow::Result<Option<String>> {
+            if !save {
+                self.events.lock().expect("not poisoned").push("forget".to_string());
+                return Ok(None);
+            }
             self.events.lock().expect("not poisoned").push("save".to_string());
             self.save_calls.lock().expect("not poisoned").push(operation_succeeded);
             if let Some(text) = self.save_error.lock().expect("not poisoned").clone() {
@@ -165,7 +177,7 @@ mod fake {
             if *self.not_accepted.lock().expect("not poisoned") {
                 return Ok(Some("The sign-in was not saved: the server did not accept it in this operation.".into()));
             }
-            self.saved.lock().expect("not poisoned").push((url.to_string(), username.to_string()));
+            self.saved.lock().expect("not poisoned").push((prompt.url.clone(), username.to_string()));
             Ok(self.save_notice.lock().expect("not poisoned").clone())
         }
 

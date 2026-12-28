@@ -597,7 +597,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
             nothing_changed("the folder of the worktree was replaced by another one while it was being removed")
         });
     }
-    let applied = worktree_writer::apply(token.without_the_index(), &mut index).map_err(|stopped| {
+    let applied = worktree_writer::apply(token.without_the_index(), &repo, &mut index).map_err(|stopped| {
         if stopped.changed {
             partial_error(
                 REMOVAL,

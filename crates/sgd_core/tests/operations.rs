@@ -85,7 +85,7 @@ fn local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled() {
 fn a_switch_without_progress_runs_to_completion() {
     let sandbox = Sandbox::new("a_switch_without_progress_runs_to_completion");
     let repo = repository_with_a_branch(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     git.switch(&location, "other", None, &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "other");
@@ -96,7 +96,7 @@ fn a_switch_without_progress_runs_to_completion() {
 fn a_switch_that_git_refuses_reports_its_message() {
     let sandbox = Sandbox::new("a_switch_that_git_refuses_reports_its_message");
     let repo = repository_with_a_branch(&sandbox);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let recorder = Recorder::new();
     let error = git.switch(&location, "missing", Some(&|progress| recorder.record(progress)), &Cancel::new());
@@ -113,7 +113,7 @@ fn a_merge_with_progress_fast_forwards_and_reports_that_it_cannot_be_cancelled()
     let sandbox = Sandbox::new("a_merge_with_progress_fast_forwards_and_reports_that_it_cannot_be_cancelled");
     let repo = repository_with_a_branch(&sandbox);
     run(&repo, &["switch", "--quiet", "other"]);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let head = run(&repo, &["rev-parse", "HEAD"]).trim().to_string();
     let recorder = Recorder::new();
@@ -197,7 +197,8 @@ exit 1
         &repo, "a.txt", "a
 ",
     );
-    let git = common::git();
+    // (command route: it reports progress for a commit in its own words; goes with it)
+    let git = if with_progress { common::git() } else { common::native([]) };
     let location = git.open(&repo).unwrap();
     let status = git.status(&location).unwrap();
     git.stage(&location, &status.changes).unwrap();
@@ -253,7 +254,7 @@ fn a_write_behind_another_reports_waiting_then_runs_to_completion() {
     let repo = repository_with_a_branch(&sandbox);
     blocking_hook(&sandbox, &repo);
     sandbox.write(&repo, "held.txt", "held\n");
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let status = git.status(&location).unwrap();
     git.stage(&location, &status.changes).unwrap();
@@ -285,7 +286,7 @@ fn cancelling_a_local_write_that_waits_leaves_the_repository_alone() {
     let repo = repository_with_a_branch(&sandbox);
     blocking_hook(&sandbox, &repo);
     sandbox.write(&repo, "held.txt", "held\n");
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let status = git.status(&location).unwrap();
     git.stage(&location, &status.changes).unwrap();

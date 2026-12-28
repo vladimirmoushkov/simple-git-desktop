@@ -981,8 +981,9 @@ fn a_conflict_beside_a_moved_file_is_gits() {
     }
 }
 
-/// A setting counts only where Git comes to what it changes: `rerere` at a conflict, `merge.log` at a message, `merge.autostash`
-/// where there are changes. A fast-forward, and "Already up to date.", are none of these. For a cherry-pick only `rerere` counts.
+/// A setting counts only where Git comes to what it changes: `merge.log` at a message, `merge.autostash` where there are changes.
+/// A fast-forward, and "Already up to date.", are none of these. For a cherry-pick none counts. (`rerere` at a conflict:
+/// native_merge_settings)
 #[test]
 fn a_setting_refuses_only_the_merge_it_changes() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -999,7 +1000,8 @@ fn a_setting_refuses_only_the_merge_it_changes() {
         let merges = [Shape::UpToDate, Shape::FastForward, Shape::Clean, Shape::Conflict].map(|shape| (shape, false));
         for (shape, pick) in merges.into_iter().chain(picks) {
             for change in ["none", "unstaged", "staged", "untracked"] {
-                if change != "none" && setting != "merge.autostash" {
+                let is_rerere = matches!(setting, "rerere.enabled" | "rr-cache");
+                if change != "none" && setting != "merge.autostash" || is_rerere && shape == Shape::Conflict {
                     continue;
                 }
                 let sb = Sandbox::new("merge_settings");
@@ -1033,7 +1035,6 @@ fn a_setting_refuses_only_the_merge_it_changes() {
                     }
                 });
                 let refused = match setting {
-                    "rerere.enabled" | "rr-cache" => shape == Shape::Conflict,
                     "merge.suppressDest" | "merge.branchDesc" if !pick => {
                         matches!(shape, Shape::Clean | Shape::Conflict)
                     }

@@ -5,8 +5,8 @@
 use gpui::{EventEmitter, SharedString};
 
 use super::request::{
-    CertificatePrompt, CredentialsPrompt, CredentialsReason, HostKeyChangedPrompt, LargeFilesServer, PassphrasePrompt,
-    RedirectPrompt, SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
+    CertificatePrompt, CredentialsPlace, CredentialsPrompt, CredentialsReason, HostKeyChangedPrompt, LargeFilesServer,
+    PassphrasePrompt, RedirectPrompt, SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
 };
 use crate::dialogs::{DialogEvent, DialogModel, DialogState};
 use crate::platform::OsFamily;
@@ -381,6 +381,15 @@ impl DialogModel for SshQuestionDialog {
     }
 }
 
+/// The system's password store, as the sign-in texts name it.
+pub(crate) fn password_store_name(os: OsFamily) -> &'static str {
+    match os {
+        OsFamily::Windows => "Windows Credential Manager",
+        OsFamily::MacOs => "the macOS Keychain",
+        OsFamily::Linux => "the desktop's password store",
+    }
+}
+
 /// A user name and a password or token for an HTTPS server.
 pub struct CredentialsDialog {
     state: DialogState,
@@ -389,6 +398,7 @@ pub struct CredentialsDialog {
     secret: Secret,
     can_save: bool,
     save: bool,
+    only_here: bool,
     store_name: &'static str,
     /// `http` or `https`, and the server as the address names it (the host, with a port that is not the scheme's own).
     scheme: String,
@@ -420,14 +430,16 @@ impl CredentialsDialog {
         // A server that only the repository names: nothing is filled in or ticked, and Cancel is where the person starts.
         let stranger = prompt.large_files == Some(LargeFilesServer::NamedByRepository);
         state.initial_focus_cancel = stranger;
-        let username = prompt.username.clone().filter(|_| !stranger || prompt.username_locked).unwrap_or_default();
-        let store_name = match os {
-            OsFamily::Windows => "Windows Credential Manager",
-            OsFamily::MacOs => "the macOS Keychain",
-            OsFamily::Linux => "the desktop's password store",
-        };
+        // (after a 404 or a 403 the account that was sent is known not to open this)
+        let username = prompt
+            .username
+            .clone()
+            .filter(|_| (!stranger && !prompt.reason.is_for_another_account()) || prompt.username_locked)
+            .unwrap_or_default();
+        let store_name = password_store_name(os);
         let save = can_save && !stranger;
-        Self { state, prompt, username, secret: Secret::new(), can_save, save, store_name, scheme, server }
+        let secret = Secret::new();
+        Self { state, prompt, username, secret, can_save, save, only_here: false, store_name, scheme, server }
     }
 
     /// The server as the address names it, with its port when that is not the scheme's own.
@@ -493,8 +505,122 @@ impl CredentialsDialog {
         self.prompt.header_kept_back.as_deref()
     }
 
+    /// Whether the person can keep the sign-in to the repository that is being cloned.
+    pub fn offers_only_here(&self) -> bool {
+        matches!(self.prompt.extras.place, CredentialsPlace::Choice { offered: true, .. }) && self.can_save && self.save
+    }
+
+    /// Whether that is the only way: the address can't name the account.
+    pub fn only_here_fixed(&self) -> bool {
+        matches!(self.prompt.extras.place, CredentialsPlace::Choice { fixed: true, .. })
+    }
+
+    /// The sign-in is for this repository alone.
+    pub fn only_here(&self) -> bool {
+        self.offers_only_here() && (self.only_here || self.only_here_fixed())
+    }
+
+    pub fn set_only_here(&mut self, only_here: bool) {
+        self.only_here = only_here;
+    }
+
+    pub fn only_here_hint(&self) -> String {
+        let server = &self.server;
+        if self.only_here() {
+            format!(
+                "Other repositories on {server} go on without it. Its submodules and large files on {server} use it."
+            )
+        } else {
+            format!("Other repositories on {server} use it too.")
+        }
+    }
+
+    /// What a 404 or a 403 offers: another account, or, where the address names one, another token of it.
+    fn another_sign_in(&self, usual: &str) -> String {
+        if !self.username_locked() {
+            return usual.to_string();
+        }
+        format!(
+            "To use another token of {}, enter it here. For another account, change the name in the address.",
+            self.sent_account()
+        )
+    }
+
+    /// The account that got the 404 or the 403.
+    fn sent_account(&self) -> &str {
+        self.prompt.username.as_deref().filter(|name| !name.is_empty()).unwrap_or("this account")
+    }
+
+    /// The muted lines under the message.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let extras = &self.prompt.extras;
+        if self.prompt.reason == CredentialsReason::NothingStored && extras.in_a_clone {
+            notes.push("Some servers ask this too when there is no repository at the address.".to_string());
+            notes.extend(extras.helper_note.clone());
+        }
+        if self.prompt.reason.is_for_another_account()
+            && let Some(first) = extras.other_accounts.first()
+        {
+            let mut names = extras.other_accounts.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            if extras.other_accounts.len() > 3 {
+                names = format!("{names} and {} more", extras.other_accounts.len() - 3);
+            }
+            notes.push(format!(
+                "Also saved for {server}: {names}. To use one of them, put its name in the address: {}://{}@{server}/…",
+                self.scheme,
+                sgd_core::escape_user(first),
+                server = self.server
+            ));
+        }
+        notes
+    }
+
+    /// The accounts saved for the server, where the person can type another one.
+    fn saved_accounts(&self) -> Vec<&str> {
+        if self.username_locked() || !self.prompt.extras.in_a_clone {
+            return Vec::new();
+        }
+        let sent = self
+            .prompt
+            .username
+            .as_deref()
+            .filter(|_| self.prompt.reason.is_for_another_account() && self.prompt.saved_refused);
+        self.prompt.extras.other_accounts.iter().map(String::as_str).chain(sent).collect()
+    }
+
+    /// While the typed name is none of the saved ones: what becomes of those, and, where something will remember it, that
+    /// the repository keeps to the new one.
+    pub fn account_note(&self) -> Option<String> {
+        let typed = self.username.trim();
+        let saved = self.saved_accounts();
+        if typed.is_empty() || saved.contains(&typed) {
+            return None;
+        }
+        let (last, others) = saved.split_last()?;
+        let stays = match others {
+            [] => format!("The sign-in of {last} stays saved."),
+            others => format!("The sign-ins of {} and {last} stay saved.", others.join(", ")),
+        };
+        // (an address that can't name the account, and nothing kept for this repository)
+        let forgotten = self.only_here_fixed() && !self.only_here();
+        Some(if forgotten { stays } else { format!("{stays} This repository will use the account you enter.") })
+    }
+
     fn message_for_reason(&self) -> String {
         match self.prompt.reason {
+            CredentialsReason::NotShown => format!(
+                "{} says that there is no repository at this address, or that {} may not see it. Check the address. {}",
+                self.server,
+                self.sent_account(),
+                self.another_sign_in("To use another account, sign in here.")
+            ),
+            CredentialsReason::NotAllowed => format!(
+                "{} does not let {} read this repository. {}",
+                self.server,
+                self.sent_account(),
+                self.another_sign_in("To use another account, or a token with more rights, sign in here.")
+            ),
             CredentialsReason::NothingStored => format!("{} asks you to sign in.", self.server),
             CredentialsReason::Rejected if self.prompt.saved_refused => format!(
                 "{} did not accept the sign-in saved on this computer. Enter the current password or token. The saved one stays as it is until the server accepts the new one.",
@@ -509,11 +635,11 @@ impl CredentialsDialog {
 
     /// A saved sign-in was refused: the box then replaces it.
     pub fn replaces_saved(&self) -> bool {
-        self.prompt.saved_refused
+        self.prompt.saved_refused && self.prompt.reason == CredentialsReason::Rejected
     }
 
     pub fn is_refusal(&self) -> bool {
-        self.prompt.reason == CredentialsReason::Rejected
+        self.prompt.reason != CredentialsReason::NothingStored
     }
 
     pub fn github_note(&self) -> Option<&'static str> {
@@ -549,10 +675,20 @@ impl CredentialsDialog {
     }
 
     pub fn save_label(&self) -> String {
-        if self.prompt.saved_refused {
-            format!("Replace the sign-in saved in {}", self.store_name)
+        let store = self.store_name;
+        let replaces = self.replaces_saved();
+        if matches!(self.prompt.extras.place, CredentialsPlace::Repository { .. }) {
+            let what = if replaces { "Replace the sign-in saved" } else { "Save" };
+            return format!("{what} in {store} for this repository");
+        }
+        let (typed, saved) = (self.username.trim(), self.saved_accounts());
+        // (what is kept for this repository, or for another account, is written beside the saved ones)
+        if !self.only_here() && saved.contains(&typed) {
+            format!("Replace the sign-in of {typed} saved in {store}")
+        } else if !self.only_here() && replaces && (typed.is_empty() || saved.is_empty()) {
+            format!("Replace the sign-in saved in {store}")
         } else {
-            format!("Save in {}", self.store_name)
+            format!("Save in {store}")
         }
     }
 

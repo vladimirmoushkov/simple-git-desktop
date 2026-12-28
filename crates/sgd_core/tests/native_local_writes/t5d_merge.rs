@@ -416,7 +416,7 @@ fn a_hook_or_an_empty_message_that_stops_a_merge_leaves_it_in_progress_like_git(
 }
 
 #[test]
-fn the_message_a_hook_is_handed_is_gits_bytes_and_a_non_default_cleanup_is_refused() {
+fn the_message_a_hook_is_handed_is_gits_bytes_and_what_it_leaves_is_cleaned_as_the_setting_says() {
     // the file has no last line feed when the hooks read it; what they add is cleaned like Git cleans it
     let sb = Sandbox::new("t5dm_l1_bytes");
     let pair = clean_merge_history(&sb);
@@ -430,17 +430,59 @@ fn the_message_a_hook_is_handed_is_gits_bytes_and_a_non_default_cleanup_is_refus
     same_text("hook bytes", &pair, &o, &n);
     assert_eq!(read(&git_dir(&pair.git), "hooklog"), read(&git_dir(&pair.native), "hooklog"), "the file a hook reads");
 
-    for value in ["strip", "scissors", "verbatim"] {
-        let sb = Sandbox::new(&format!("t5dm_l1_cleanup_{value}"));
-        let pair = clean_merge_history(&sb);
-        pair.both(|d| git_ok(d, &["config", "commit.cleanup", value]));
-        let before = snapshot(&pair.native);
-        let tip = head_id(&pair.native);
-        let error = native_dated(T0 + 300)
-            .merge_branch(&pair.location(), "main", &tip, "side", None, &Cancel::new())
-            .expect_err("a cleanup that is not done here must be refused");
-        assert!(sgd_core::unsupported(&error).is_some(), "{value}: {error}");
-        assert_eq!(snapshot(&pair.native), before, "{value}: nothing may change");
+    for value in ["strip", "scissors", "verbatim", "whitespace"] {
+        for (what, body) in [
+            ("left", "od -c \"$1\" >> .git/hooklog"),
+            (
+                "added",
+                "printf '\\n\\n# comment  \\n# ------------------------ >8 ------------------------\\nextra line   \\n\\n\\n' >> \"$1\"",
+            ),
+        ] {
+            let sb = Sandbox::new(&format!("t5dm_l1_cleanup_{value}_{what}"));
+            let pair = clean_merge_history(&sb);
+            pair.both(|d| git_ok(d, &["config", "commit.cleanup", value]));
+            install_hook(&pair, "commit-msg", body);
+            let (o, n) = merge_both(&pair, "side", T0 + 300);
+            assert!(o.is_ok(), "{value}: {o:?}");
+            same_text(&format!("{value}, {what}"), &pair, &o, &n);
+            if what == "left" {
+                let logs = [&pair.git, &pair.native].map(|d| read(&git_dir(d), "hooklog"));
+                assert_eq!(logs[0], logs[1], "{value}: the file a hook reads");
+            }
+        }
+    }
+}
+
+/// With `scissors` the list of conflicts stands below the line that a commit cuts at. What the message box offers of it, given
+/// back as it is, is what Git's editor would have left.
+#[test]
+fn a_stopped_merge_with_scissors_is_committed_as_by_gits_editor() {
+    for comment in ["#", ";"] {
+        let sb = Sandbox::new(&format!("t5dm_scissors_{}", comment == ";"));
+        let edit = |d: &Path, time: i64, text: &str| {
+            replace_line(d, "a.txt", "line 2", text);
+            commit_all(d, time, text);
+        };
+        let pair = history(&sb, |d| edit(d, T0 + 100, "side two"), |d| edit(d, T0 + 200, "main two"));
+        pair.both(|d| {
+            git_ok(d, &["config", "commit.cleanup", "scissors"]);
+            git_ok(d, &["config", "core.commentChar", comment]);
+        });
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        assert!(o.is_err(), "git must stop on the conflicts");
+        same_text(comment, &pair, &o, &n);
+        assert!(read(&git_dir(&pair.native), "MERGE_MSG").contains(">8 ---"));
+        pair.both(|d| {
+            write(d, "a.txt", "both\n");
+            git_ok(d, &["add", "a.txt"]);
+        });
+        let out = git_dated_try(&pair.git, T0 + 400, &["-c", "core.editor=true", "commit", "-q"]);
+        assert!(out.ok(), "{}", out.text());
+        let git = native_dated(T0 + 400);
+        let offered = git.read_merge_message(&pair.location()).unwrap().unwrap();
+        assert_eq!(offered, "Merge branch 'side'");
+        git.commit(&pair.location(), &offered, None, None, &Cancel::new()).unwrap();
+        same_text("committed", &pair, &Ok(()), &Ok(()));
     }
 }
 
@@ -602,8 +644,8 @@ fn a_refused_merge_keeps_an_unstaged_change_that_git_loses_over_the_modes_of_an_
 }
 
 #[test]
-fn the_cleanup_refusal_applies_only_where_a_message_is_cleaned() {
-    // a fast-forward and an up-to-date branch make no message: any commit.cleanup is Git's answer
+fn a_cleanup_changes_nothing_where_no_message_is_made() {
+    // (a fast-forward and an up-to-date branch)
     for value in ["strip", "scissors", "verbatim", "default", "whitespace"] {
         for (name, side_only, main_edits) in [("fast_forward", true, false), ("up_to_date", false, true)] {
             let sb = Sandbox::new(&format!("t5dm_n5_{name}_{value}"));

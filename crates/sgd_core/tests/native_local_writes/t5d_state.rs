@@ -4,7 +4,7 @@ use super::support::*;
 use git2::Repository;
 use sgd_core::native_write::merge_compute::{Algorithm, compute};
 use sgd_core::native_write::merge_state::{
-    Labels, MergeStop, Style, cherry_pick_message, conflicts_hint, merge_message, refuse_conflict_settings,
+    Labels, MergeStop, Style, cherry_pick_message, conflict_settings, conflicts_hint, merge_message,
     refuse_message_settings, refuse_settings_of_every_merge, render_conflict, write_merge_stop,
 };
 use std::path::Path;
@@ -13,7 +13,7 @@ use std::path::Path;
 fn refuse_settings(repo: &Repository) -> anyhow::Result<()> {
     refuse_settings_of_every_merge(repo, "merge", Some("main"))?;
     refuse_message_settings(repo, "merge")?;
-    refuse_conflict_settings(repo, "merge")
+    conflict_settings(repo, "merge").map(drop)
 }
 
 fn setup(sb: &Sandbox, name: &str, base: &str, ours: &str, theirs: &str) -> std::path::PathBuf {
@@ -277,7 +277,6 @@ fn settings_that_change_the_texts_are_refused_by_name() {
     let repo = Repository::open(&d).unwrap();
     refuse_settings(&repo).expect("the defaults are accepted");
     for (key, value, named) in [
-        ("rerere.enabled", "true", "rerere"),
         ("merge.suppressDest", "x*", "suppressDest"),
         ("merge.branchDesc", "true", "branchDesc"),
         ("merge.verifySignatures", "true", "verifySignatures"),
@@ -291,13 +290,6 @@ fn settings_that_change_the_texts_are_refused_by_name() {
         assert!(error.to_string().to_lowercase().contains(&named.to_lowercase()), "{key}: {error}");
         git_ok(&d, &["config", "--unset", key]);
     }
-    // rerere false is fine, an rr-cache folder with no setting is not
-    git_ok(&d, &["config", "rerere.enabled", "false"]);
-    refuse_settings(&Repository::open(&d).unwrap()).unwrap();
-    git_ok(&d, &["config", "--unset", "rerere.enabled"]);
-    std::fs::create_dir_all(git_dir(&d).join("rr-cache")).unwrap();
-    let error = refuse_settings(&Repository::open(&d).unwrap()).unwrap_err();
-    assert!(error.to_string().contains("rerere"), "{error}");
 }
 
 /// Found by the generator (merge seed 8303, round 138): a folder moved on one side whose files rename detection does

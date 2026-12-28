@@ -16,9 +16,9 @@
 //!   context and an unpicked `-` line is dropped, so the postimage is the index;
 //! - the side Git applies to keeps each hunk's start and count; the other side's count is what is left and its start
 //!   moves by what the earlier hunks gained or lost. A hunk left without changes is dropped;
-//! - "\ No newline at end of file" stays with its line. A last line without a newline that stays as context while
-//!   lines are added after it would make an impossible file, so it is replaced by itself with a newline (as removed
-//!   and added again);
+//! - "\ No newline at end of file" stays with its line, unless the file then has other lines after it, in both
+//!   directions: the two would become one line. A line that stays is then replaced by itself with a newline (as removed
+//!   and added again), and one that comes in has its newline;
 //! - mode changes are left out: the index keeps its mode, as `git add -p` does when its mode question is answered no;
 //! - an untracked file must still be untracked and unignored. Its patch comes from `git diff --no-index` against
 //!   /dev/null. Only the final creation patch touches the index, so a failed pick cannot unstage a terminal's work;
@@ -372,18 +372,23 @@ pub(crate) fn cut(patch: &FilePatch<'_>, pick: &LinePick, reverse: bool, name: &
                 }
             }
         };
+        // The kind that stays as context when not picked, and the one that is dropped.
+        let (kept, dropped) = if reverse { (Kind::Added, Kind::Removed) } else { (Kind::Removed, Kind::Added) };
+        // What the side that is built has: context, the kept kind that is not picked and the other one that is.
+        let stays = |line: &Line<'_>| line.kind == Kind::Context || picked(line) == (line.kind == dropped);
         for (position, line) in hunk.lines.iter().enumerate() {
-            let chosen = picked(line);
-            // The kind that stays as context when not picked, and the one that is dropped.
-            let (kept, dropped) = if reverse { (Kind::Added, Kind::Removed) } else { (Kind::Removed, Kind::Added) };
+            // A last line without a newline gets one when the side that is built has any line after it, or the two would
+            // be one line. (No later hunk has lines then: this one was the last of its side.)
+            let followed = line.no_newline.is_some() && hunk.lines[position + 1..].iter().any(stays);
             match line.kind {
                 Kind::Context => {
                     emit(&mut body, b' ', line, true);
                     old_count += 1;
                     new_count += 1;
                 }
-                kind if chosen => {
-                    emit(&mut body, if kind == Kind::Removed { b'-' } else { b'+' }, line, true);
+                kind if picked(line) => {
+                    let with_note = kind == kept || !followed;
+                    emit(&mut body, if kind == Kind::Removed { b'-' } else { b'+' }, line, with_note);
                     if kind == Kind::Removed {
                         old_count += 1;
                     } else {
@@ -393,11 +398,7 @@ pub(crate) fn cut(patch: &FilePatch<'_>, pick: &LinePick, reverse: bool, name: &
                 }
                 kind if kind == dropped => {}
                 _ => {
-                    debug_assert_eq!(line.kind, kept);
-                    // Kept as context. A last line without a newline cannot be followed by lines the patch adds on the
-                    // side being built: it gets its newline instead (removed, and added again with one).
-                    let followed = line.no_newline.is_some()
-                        && hunk.lines[position + 1..].iter().any(|later| later.kind == dropped && picked(later));
+                    // Kept as context, or removed and added again with its newline.
                     if followed {
                         let (first, second) = if reverse { (b'+', b'-') } else { (b'-', b'+') };
                         emit(&mut body, first, line, true);
@@ -573,6 +574,7 @@ fn strings(items: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_write::staging::apply_cut;
 
     fn pick(removed: &[(u32, &str)], added: &[(u32, &str)]) -> LinePick {
         let lines = |items: &[(u32, &str)]| {
@@ -640,6 +642,92 @@ mod tests {
         // The removal alone: the old last line goes, the note goes with it.
         let out = cut_text(patch, &pick(&[(2, "b")], &[]), false).unwrap();
         assert!(out.ends_with("@@ -1,2 +1,1 @@\n a\n-b\n\\ No newline at end of file\n"), "{out}");
+    }
+
+    /// Every file of up to three lines out of three texts, with and without a line feed at its end, against every other;
+    /// every choice of the changed lines, staged and unstaged; as an edit, and as a new and a deleted file. The file then
+    /// has the lines that stay and those that were picked, each on a line of its own. It ends as its last line ends on the
+    /// side it comes from: without a line feed only when that line is the last one there and has none.
+    #[test]
+    fn picked_lines_never_join_or_repeat_others_at_the_end_of_a_file() {
+        let mut lists: Vec<Vec<&str>> = vec![Vec::new()];
+        for count in 0..3 {
+            let longer = lists
+                .iter()
+                .filter(|list| list.len() == count)
+                .flat_map(|list| ["a", "b", "c"].map(|text| list.iter().copied().chain([text]).collect::<Vec<_>>()));
+            lists.extend(longer.collect::<Vec<_>>());
+        }
+        let files: Vec<String> =
+            lists.iter().map(|list| list.join("\n")).flat_map(|text| [format!("{text}\n"), text]).skip(1).collect();
+        let (mut cases, mut wrong) = (0, Vec::new());
+        for (old, new) in files.iter().flat_map(|old| files.iter().map(move |new| (old, new))) {
+            if old == new {
+                continue;
+            }
+            let mut patch =
+                git2::Patch::from_buffers(old.as_bytes(), None, new.as_bytes(), None, None).expect("a patch");
+            // what the patch says of each line, read without `parse`
+            let mut lines: Vec<(char, u32, String)> = Vec::new();
+            for hunk in 0..patch.num_hunks() {
+                for at in 0..patch.num_lines_in_hunk(hunk).unwrap() {
+                    let line = patch.line_in_hunk(hunk, at).unwrap();
+                    let number = if line.origin() == '+' { line.new_lineno() } else { line.old_lineno() };
+                    if matches!(line.origin(), ' ' | '+' | '-') {
+                        lines.push((
+                            line.origin(),
+                            number.unwrap(),
+                            String::from_utf8(line.content().to_vec()).unwrap(),
+                        ));
+                    }
+                }
+            }
+            let printed = patch.to_buf().unwrap();
+            let printed = printed.as_str().unwrap();
+            let hunks = &printed[printed.find("@@ ").unwrap()..];
+            let mut heads = vec!["--- a/f\n+++ b/f\n"];
+            heads.extend(old.is_empty().then_some("new file mode 100644\n--- /dev/null\n+++ b/f\n"));
+            heads.extend(new.is_empty().then_some("deleted file mode 100644\n--- a/f\n+++ /dev/null\n"));
+            let changed: Vec<usize> = (0..lines.len()).filter(|at| lines[*at].0 != ' ').collect();
+            for (head, reverse) in heads.iter().flat_map(|head| [(head, false), (head, true)]) {
+                let text = format!("diff --git a/f b/f\n{head}{hunks}");
+                let parsed = parse(text.as_bytes()).unwrap();
+                for choice in 1..1u32 << changed.len() {
+                    let is_picked =
+                        |at: usize| changed.iter().position(|one| *one == at).is_some_and(|n| choice >> n & 1 == 1);
+                    let mut pick = LinePick::default();
+                    let mut left: Vec<&str> = Vec::new();
+                    for (at, (mark, number, text)) in lines.iter().enumerate() {
+                        let line = PickedLine { number: *number, text: text.trim_end_matches('\n').to_string() };
+                        match mark {
+                            '+' if is_picked(at) => pick.added.push(line),
+                            '-' if is_picked(at) => pick.removed.push(line),
+                            _ => {}
+                        }
+                        let is_there = if reverse { '+' } else { '-' };
+                        if *mark == ' ' || is_picked(at) != (*mark == is_there) {
+                            left.push(text);
+                        }
+                    }
+                    let mut wanted = left.iter().map(|text| text.trim_end_matches('\n')).collect::<Vec<_>>().join("\n");
+                    if left.last().is_some_and(|last| last.ends_with('\n')) {
+                        wanted.push('\n');
+                    }
+                    let made = cut(&parsed, &pick, reverse, "f").and_then(|cut| {
+                        let base = if reverse { new } else { old };
+                        apply_cut(base.as_bytes(), &parse(&cut.expect("a change")).unwrap(), reverse, "f")
+                    });
+                    let made = made.map(|bytes| String::from_utf8(bytes).unwrap()).map_err(|error| error.to_string());
+                    cases += 1;
+                    if made.as_ref() != Ok(&wanted) {
+                        let act = if reverse { "unstage" } else { "stage" };
+                        wrong.push(format!("{old:?} -> {new:?}, {act} {pick:?}: {made:?}, not {wanted:?}"));
+                    }
+                }
+            }
+        }
+        assert!(cases > 100_000, "only {cases} cases");
+        assert!(wrong.is_empty(), "{} of {cases} are wrong:\n{}", wrong.len(), wrong[..wrong.len().min(20)].join("\n"));
     }
 
     #[test]

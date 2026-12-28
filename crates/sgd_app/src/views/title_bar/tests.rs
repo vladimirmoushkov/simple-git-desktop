@@ -733,7 +733,8 @@ fn a_click_on_a_branch_rows_delete_never_chooses_the_row(cx: &mut TestAppContext
     mouse_to(&mut view, &format!("selector:branch:row:{position}"));
     view.draw();
     self::tree(&mut view).expect(Role::Button, "Delete docs/cleanup");
-    view.click(&format!("selector:branch:action:{position}:1"));
+    // (Compare, Merge, Delete)
+    view.click(&format!("selector:branch:action:{position}:2"));
     self::tree(&mut view).expect(Role::Dialog, "Delete branch docs/cleanup?");
     view.press("escape");
     view.settle();

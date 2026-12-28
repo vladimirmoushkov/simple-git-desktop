@@ -17,6 +17,8 @@
 //! On Windows also the names the system cannot hold: reserved device names (`con`, `aux`, `nul`, `com1`, `conin$`, ...,
 //! also with spaces before the dot), trailing dots and spaces, and characters it does not allow.
 
+use crate::config_value;
+
 /// The file system rules to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum System {
@@ -53,12 +55,15 @@ impl Protect {
         Protect { ntfs: true, hfs: matches!(system, System::Mac) }
     }
 
-    /// The settings of `config` over the defaults of `system`; a value that is not a boolean counts as not set.
+    /// The settings of `config` over the defaults of `system`; one that can't be read protects
+    /// (Git stops at it).
     pub fn from_config(config: &git2::Config, system: System) -> Protect {
         let default = Protect::default_for(system);
+        let protects =
+            |read: config_value::Read<Option<bool>>, default| read.map_or(true, |set| set.unwrap_or(default));
         Protect {
-            ntfs: config.get_bool("core.protectNTFS").unwrap_or(default.ntfs),
-            hfs: config.get_bool("core.protectHFS").unwrap_or(default.hfs),
+            ntfs: protects(config_value::flag(config, "core.protectNTFS"), default.ntfs),
+            hfs: protects(config_value::flag(config, "core.protectHFS"), default.hfs),
         }
     }
 }

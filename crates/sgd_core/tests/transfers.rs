@@ -364,7 +364,7 @@ fn cancelling_a_clone_removes_the_new_directory() {
     write_random(&sandbox, &remote, 10, 1_000_000);
     sandbox.commit(&remote, "big");
     let target = sandbox.path(&["clone"]);
-    let git = common::git();
+    let git = common::native([]);
     let cancel = Cancel::new();
     let sink = |report: Progress| {
         if matches!(report.phase.as_str(), "Receiving objects" | "Compressing objects" | "remote: Compressing objects")
@@ -438,7 +438,7 @@ fn a_clone_with_an_unborn_head_opens_without_a_checkout() {
     let sandbox = Sandbox::new("clone_unborn");
     let remote = sandbox.init("remote");
     let target = sandbox.path(&["copy"]);
-    let git = common::git();
+    let git = common::native([]);
     let clone =
         git.clone_repository_with_progress(remote.to_str().unwrap(), &target, None, &Cancel::new(), None).unwrap();
     assert_eq!(clone, git.open(&target).unwrap());
@@ -454,7 +454,7 @@ fn a_clone_refuses_a_destination_that_filled_during_transfer() {
     sandbox.commit(&remote, "initial");
     let target = sandbox.path(&["existing"]);
     std::fs::create_dir(&target).unwrap();
-    let git = common::git();
+    let git = common::native([]);
     let sink = |report: Progress| {
         if !report.can_cancel {
             sandbox.write(&target, "file.txt", "from another process\n");
@@ -474,7 +474,7 @@ fn a_clone_with_a_cancelled_token_does_not_start_git() {
     sandbox.write(&remote, "a.txt", "a\n");
     sandbox.commit(&remote, "one");
     let target = sandbox.path(&["clone"]);
-    let git = common::git();
+    let git = common::native([]);
     let cancel = Cancel::new();
     cancel.cancel();
     let error = git.clone_repository(remote.to_str().unwrap(), &target, &cancel, None).unwrap_err();
@@ -495,7 +495,7 @@ fn local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled() {
     sandbox.write(&repo, "f/1.txt", "changed\n");
     let picked = sandbox.commit(&repo, "two");
     common::run(&repo, &["switch", "--quiet", "main"]);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&repo).unwrap();
     let cancel = Cancel::new();
     let recorder = Recorder::new();

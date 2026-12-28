@@ -294,6 +294,9 @@ impl HistoryTab {
     /// The menu key and Shift+F10 on the list (C#: Avalonia opens the focused control's `ContextFlyout`): the menu
     /// opens by the commit the details show. False when there is none, or it is not on screen.
     pub fn open_context_menu(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> bool {
+        if self.comparing(cx) {
+            return self.compare_pane.update(cx, |pane, cx| pane.open_menu(window, cx));
+        }
         let history = self.history.read(cx);
         let Some(index) =
             history.selected_commit().and_then(|shown| history.commits().iter().position(|c| Arc::ptr_eq(c, shown)))

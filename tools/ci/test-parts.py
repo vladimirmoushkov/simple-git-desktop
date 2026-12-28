@@ -30,7 +30,8 @@ NETWORK = {
     "native_redirect_crash", "native_savesignin", "native_submodule_net", "native_refnames", "native_http_proxy",
     "native_http_settings", "native_http_retries", "native_first_https", "native_shallow",
     "native_slow_server", "native_silent_server", "native_cancel_waits", "native_server_at_work",
-    "native_push_connection", "native_deep_folders_net", "native_installer_settings",
+    "native_push_connection", "native_deep_folders_net", "native_installer_settings", "native_tls_versions",
+    "native_clone_sign_in",
     "native_ssh_questions_windows",  # (builds empty elsewhere)
     "native_ssh_behaviour", "native_ssh_program",  # (both build empty on Windows: their stand-ins are sh scripts)
 }
@@ -61,6 +62,7 @@ SECONDS = {
     "native_stash_submodule": 198, "native_messages_without_passwords": 193, "native_wrong_tree_cache": 193,
     "native_status_wave2": 192, "native_branch_respelled": 188, "native_commit_objects": 182, "native_many_files": 167,
     "native_bare_patches": 166, "native_lfs_push": 164, "native_merge_cases": 162, "native_lfs_download": 150,
+    "native_push_settings": 150,
     "native_lfs_conflicts": 145, "native_pick_message": 145, "native_stash_conflict_parity": 144,
     "native_transport": 142, "native_conflict_side": 136, "native_conflict_attrs": 130, "native_broken_loose": 129,
     "native_hook_files": 119, "native_history_dates": 116, "native_fetch_respelled": 114, "native_reflog_subject": 114,

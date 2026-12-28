@@ -21,10 +21,11 @@ use gpui::{
     IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
     Subscription, Window, actions, div, point, prelude::*, px,
 };
-use sgd_workspace::commands::CommandRegistry;
+use sgd_workspace::commands::{CommandRegistry, repository_commands};
 use sgd_workspace::header::RowTarget;
 use sgd_workspace::selectors::{
-    BranchItem, RepositoryItem, SelectorEvent, SelectorItem, SelectorRow, SelectorViewModel, WorktreeItem,
+    BranchItem, RepositoryItem, SelectorEvent, SelectorItem, SelectorRow, SelectorRowAction, SelectorViewModel,
+    WorktreeItem,
 };
 use sgd_workspace::shell::TitleBarViewModel;
 
@@ -198,13 +199,17 @@ impl<T: FlyoutRow> SelectorPanel<T> {
     }
 
     /// Tab stays in the flyout: the filter, the highlighted row's buttons, the footer, and round again. Only what
-    /// can be pressed is a stop.
+    /// can be pressed is a stop. "Compare branches" stands before the row's other buttons and comes after them here: it
+    /// is the newest, and the others keep both their places and their keys.
     fn move_stop(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let mut stops = vec![self.filter_focus(cx)];
         let header = self.title.read(cx).actions().cloned();
         if let (Some(item), Some(header)) = (self.model.read(cx).highlighted().cloned(), header) {
             let target = T::target(item.clone());
-            for (n, action) in base(&item).actions.iter().enumerate() {
+            let compares = |action: &SelectorRowAction| action.command == repository_commands::COMPARE_BRANCHES;
+            let (last, first): (Vec<_>, Vec<_>) =
+                base(&item).actions.iter().enumerate().partition(|(_, action)| compares(action));
+            for (n, action) in first.into_iter().chain(last) {
                 if header.read(cx).gates().can_run(&action.command, Some(&target), cx) {
                     stops.extend(self.action_focus.get(n).cloned());
                 }

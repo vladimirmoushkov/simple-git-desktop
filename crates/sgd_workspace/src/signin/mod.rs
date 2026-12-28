@@ -37,7 +37,7 @@ pub use flow::{CheckoutChanged, MAX_PROMPTS, SignInFlow};
 /// Hands out the sign-in side of the engine of a `Git` (tests and renders hand out a fake).
 pub type SignInEngines = std::rc::Rc<dyn Fn(&sgd_core::Git) -> std::sync::Arc<dyn SignInEngine>>;
 pub use request::{
-    CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, LargeFilesServer,
-    PassphrasePrompt, RedirectPrompt, SignInAnswer, SignInRequest, SshQuestionPrompt, UnknownHostPrompt,
-    WindowsAccountPrompt,
+    CertificatePrompt, CredentialsExtras, CredentialsPlace, CredentialsPrompt, CredentialsReason, EngineToken,
+    HostKeyChangedPrompt, LargeFilesServer, PassphrasePrompt, RedirectPrompt, SignInAnswer, SignInRequest,
+    SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
 };

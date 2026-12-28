@@ -5,7 +5,9 @@
 //! Manager program is ever started.
 
 use crate::Git;
+use crate::network_error::{NeedsSignIn, SignInPlace, SignInReason};
 use crate::network_policy::percent_decode;
+use crate::network_sign_in_scope::{Scope, names_of};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -323,12 +325,41 @@ mod system {
 /// A question of the ssh program: host and port of the connection, and its words.
 type SshAsked = (String, u16, String);
 
+/// A sign-in typed in this session, for every repository of its server.
+struct Typed {
+    service: String,
+    sign_in: StoredCredential,
+    /// The key of the repository whose clone asked for it, until that clone has succeeded.
+    for_clone: Option<String>,
+}
+
+/// A sign-in typed for one repository.
+#[derive(Clone)]
+pub(crate) struct Chosen {
+    sign_in: StoredCredential,
+    /// The person wants it for this repository alone.
+    pub(crate) only_here: bool,
+    /// The repository's address has to name the account: another one would be sent otherwise.
+    pub(crate) named: bool,
+}
+
+impl Chosen {
+    pub(crate) fn username(&self) -> &str {
+        &self.sign_in.username
+    }
+}
+
+/// What some servers take as the password when the user name is the token: such a name is no name for an address.
+const NAME_IS_THE_TOKEN: &str = "x-oauth-basic";
+
 /// The part of the per-instance state the engine reads (see `lib.rs`: `Inner::network`).
 #[derive(Default)]
 pub(crate) struct NetworkSettings {
     approved_hosts: Mutex<BTreeSet<String>>,
     store: Mutex<Option<Arc<dyn CredentialStore>>>,
-    session: Mutex<Vec<(String, StoredCredential)>>,
+    session: Mutex<Vec<Typed>>,
+    /// Sign-ins typed for one repository, by its key.
+    chosen: Mutex<HashMap<String, Chosen>>,
     /// Sign-ins a server rejected in this session (service, sign-in): they are not sent again, and stay where they are
     /// saved until the person decides to remove or replace them.
     rejected: Mutex<Vec<(String, StoredCredential)>>,
@@ -425,8 +456,8 @@ pub(crate) fn service_of(url: &str) -> Option<(String, Option<String>)> {
     Some((format!("{}://{host}", parsed.scheme), user))
 }
 
-/// The names the sign-in of `user` at `service` (`scheme://host[:port]`) can be saved under with the account in it:
-/// the name as it is and, where that differs, percent-escaped.
+/// The names the sign-in of `user` at `service` (`scheme://host[:port]`, or the key of a repository) can be saved under
+/// with the account in it: the name as it is and, where that differs, percent-escaped.
 fn account_services(service: &str, user: &str) -> Vec<String> {
     let Some((scheme, rest)) = service.split_once("://") else { return Vec::new() };
     let mut names = vec![format!("{scheme}://{user}@{rest}")];
@@ -542,13 +573,47 @@ impl NetworkSettings {
             }
     }
 
-    /// Whether the sign-in store holds exactly `credential` for `url`'s server (under either name it is saved by).
-    pub(crate) fn is_saved(&self, url: &str, credential: &StoredCredential) -> bool {
+    /// Whether `credential` is what the store holds for the server of `url` (under either name it is saved by), or, for a
+    /// repository kept apart, under one of its keys.
+    pub(crate) fn is_saved_in(&self, scope: &Scope, url: &str, credential: &StoredCredential) -> bool {
         let Some((service, _)) = service_of(url) else { return false };
         let store = self.store();
-        let mut names = account_services(&service, &credential.username);
-        names.push(service);
-        names.iter().any(|name| matches!(store.find(name), Ok(Some(found)) if found == *credential))
+        let scope = scope.at(url);
+        let bases = if scope.exclusive { scope.keys } else { vec![service] };
+        bases.iter().any(|base| {
+            let mut names = account_services(base, &credential.username);
+            names.push(base.clone());
+            names.iter().any(|name| matches!(store.find(name), Ok(Some(found)) if found == *credential))
+        })
+    }
+
+    /// Whether there is a store that a sign-in can be saved in.
+    pub(crate) fn has_a_store(&self) -> bool {
+        let store = self.store();
+        store.writable() && store.available()
+    }
+
+    /// Removes what is saved and what is in memory under `key`, the key of one repository: for `account`, or, where that is
+    /// empty, for every account but `but`.
+    pub(crate) fn erase_at(&self, key: &str, account: &str, but: &[String]) -> Result<(), String> {
+        let store = self.store();
+        for key in names_of(key) {
+            let mut accounts = match account {
+                "" => self.accounts(&key)?,
+                account => vec![account.to_string()],
+            };
+            accounts.retain(|user| !but.contains(user));
+            for user in &accounts {
+                let mut targets = account_services(&key, user);
+                targets.push(key.clone());
+                for target in targets {
+                    store.erase(&target, user)?;
+                }
+            }
+            let goes = |user: &str| (account.is_empty() || user == account) && !but.iter().any(|kept| kept == user);
+            self.chosen.lock().unwrap().retain(|known, chosen| *known != key || !goes(chosen.username()));
+        }
+        Ok(())
     }
 
     fn store(&self) -> Arc<dyn CredentialStore> {
@@ -557,8 +622,21 @@ impl NetworkSettings {
 
     /// The sign-ins to try for `url`, best first: this session's, then the saved ones. A user name in the address, or
     /// asked for by the server, narrows them. Each candidate appears once.
+    #[cfg(test)]
     pub(crate) fn candidates(&self, url: &str, username: Option<&str>) -> Result<Vec<StoredCredential>, String> {
+        self.candidates_in(&Scope::default(), url, username)
+    }
+
+    /// The same for a repository with the scope `scope`: what was typed for it is tried alone, and its preferred account
+    /// comes first.
+    pub(crate) fn candidates_in(
+        &self,
+        scope: &Scope,
+        url: &str,
+        username: Option<&str>,
+    ) -> Result<Vec<StoredCredential>, String> {
         let Some((service, url_user)) = service_of(url) else { return Ok(Vec::new()) };
+        let scope = scope.at(url);
         let wanted = username.map(str::to_string).or(url_user);
         let mut found: Vec<StoredCredential> = Vec::new();
         let rejected: Vec<StoredCredential> = self
@@ -569,6 +647,19 @@ impl NetworkSettings {
             .filter(|(known, _)| *known == service)
             .map(|(_, c)| c.clone())
             .collect();
+        let typed = {
+            let chosen = self.chosen.lock().unwrap();
+            let fits = |user: &str| wanted.as_ref().is_none_or(|wanted| wanted == user);
+            let found = scope.keys.iter().find_map(|key| chosen.get(key).filter(|chosen| fits(chosen.username())));
+            found.map(|chosen| chosen.sign_in.clone())
+        };
+        let wanted = match typed {
+            // What was typed for this repository is tried alone.
+            Some(typed) if !rejected.contains(&typed) => return Ok(vec![typed]),
+            // Refused, it is not made up for by another account: the person chose this one.
+            Some(typed) => Some(typed.username),
+            None => wanted,
+        };
         let mut add = |credential: StoredCredential| {
             if wanted.as_ref().is_none_or(|wanted| *wanted == credential.username)
                 && !found.contains(&credential)
@@ -577,38 +668,44 @@ impl NetworkSettings {
                 found.push(credential);
             }
         };
-        for (session_service, credential) in self.session.lock().unwrap().iter() {
-            if *session_service == service {
-                add(credential.clone());
+        // A repository that is kept apart has its own entries and no others: neither the server's nor this session's.
+        let bases = if scope.exclusive {
+            scope.keys
+        } else {
+            for typed in self.session.lock().unwrap().iter().filter(|typed| typed.service == service) {
+                add(typed.sign_in.clone());
             }
-        }
+            vec![service]
+        };
         let store = self.store();
         let mut error = None;
-        let mut services = wanted.as_deref().map(|user| account_services(&service, user)).unwrap_or_default();
-        services.push(service.clone());
-        for name in services {
-            match store.find(&name) {
-                Ok(Some(credential)) => add(credential),
-                Ok(None) => {}
-                Err(reason) => error = Some(reason),
-            }
-        }
-        // no account named: the ones saved with their user name (`https://user@host`) are candidates too
-        if wanted.is_none()
-            && let Some((scheme, _)) = service.split_once("://")
-            && let Ok(all) = store.names(&format!("{scheme}://"))
-        {
-            // by the names first: only the secrets of this server's entries are read
-            for (saved, username) in all {
-                if !is_account_of(&saved, &service, &username) {
-                    continue;
-                }
-                match store.read(&saved, &username) {
+        for base in bases {
+            let mut services = wanted.as_deref().map(|user| account_services(&base, user)).unwrap_or_default();
+            services.push(base.clone());
+            for name in services {
+                match store.find(&name) {
                     Ok(Some(credential)) => add(credential),
                     Ok(None) => {}
-                    // one that can't be read, or that the person does not allow, hides no other one
-                    Err(reason) => {
-                        error.get_or_insert(reason);
+                    Err(reason) => error = Some(reason),
+                }
+            }
+            // no account named: the ones saved with their user name (`https://user@host`) are candidates too
+            if wanted.is_none()
+                && let Some((scheme, _)) = base.split_once("://")
+                && let Ok(all) = store.names(&format!("{scheme}://"))
+            {
+                // by the names first: only the secrets of these entries are read
+                for (saved, username) in all {
+                    if !is_account_of(&saved, &base, &username) {
+                        continue;
+                    }
+                    match store.read(&saved, &username) {
+                        Ok(Some(credential)) => add(credential),
+                        Ok(None) => {}
+                        // one that can't be read, or that the person does not allow, hides no other one
+                        Err(reason) => {
+                            error.get_or_insert(reason);
+                        }
                     }
                 }
             }
@@ -618,7 +715,23 @@ impl NetworkSettings {
         {
             return Err(reason);
         }
+        if let Some(preferred) = &scope.preferred {
+            found.sort_by_key(|credential| credential.username != *preferred);
+        }
         Ok(found)
+    }
+
+    /// What was typed for the repository `key`.
+    pub(crate) fn chosen_for(&self, key: &str) -> Option<Chosen> {
+        let chosen = self.chosen.lock().unwrap();
+        names_of(key).iter().find_map(|key| chosen.get(key).cloned())
+    }
+
+    /// Whether another account than `user` is known for the server `service`: saved, or typed in this session.
+    fn knows_another(&self, service: &str, user: &str) -> bool {
+        let typed = |typed: &Typed| typed.service == service && typed.sign_in.username != user;
+        self.session.lock().unwrap().iter().any(typed)
+            || self.accounts(service).is_ok_and(|names| names.iter().any(|name| name != user))
     }
 
     /// `credential` was sent to the server of `url`: it counts as accepted until the server refuses it.
@@ -683,12 +796,21 @@ impl NetworkSettings {
     }
 }
 
+/// The question follows a 404 or a 403: the sign-in that was sent is good, but does not open this repository.
+fn is_about_another_account(need: &NeedsSignIn) -> bool {
+    matches!(need.reason, SignInReason::NotShown | SignInReason::NotAllowed)
+}
+
 /// What became of a sign-in the person asked to keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveOutcome {
     Saved,
     /// There is no password store at the moment (a Linux desktop without one): the sign-in stays until the app closes.
     KeptForSession,
+    /// The operation did not finish, and this sign-in is saved only after one that did.
+    NotFinished,
+    /// The person did not ask to keep it.
+    NotAsked,
     /// The server did not accept this sign-in in the operation (another one got in, or none was needed): nothing saved.
     NotAccepted,
 }
@@ -756,9 +878,13 @@ impl Git {
     /// Gives a sign-in for the servers at `url` (`https://host[:port]`) for the life of this `Git`. It is tried before
     /// the saved ones. Nothing is written anywhere.
     pub fn set_session_credential(&self, url: &str, username: &str, secret: &str) {
+        self.type_in(url, username, secret, None);
+    }
+
+    fn type_in(&self, url: &str, username: &str, secret: &str, for_clone: Option<String>) {
         let Some((service, _)) = service_of(url) else { return };
         let mut session = self.network().session.lock().unwrap();
-        session.retain(|(known, credential)| !(*known == service && credential.username == username));
+        session.retain(|typed| !(typed.service == service && typed.sign_in.username == username));
         let given = StoredCredential { username: username.to_string(), secret: secret.to_string() };
         // A password the person types again is theirs to send once more, even if it was refused before; the other
         // refused sign-ins stay refused.
@@ -767,12 +893,106 @@ impl Git {
             .lock()
             .unwrap()
             .retain(|(known, credential)| !(*known == service && *credential == given));
-        session.push((service, given));
+        session.push(Typed { service, sign_in: given, for_clone });
+    }
+
+    /// Takes the person's answer to the question `need`. It is kept in memory: for the server, as
+    /// [`Git::set_session_credential`] keeps it, or for the one repository. The latter where the person wants it for that one
+    /// alone (`only_here`), where another account is known for the server, so that it is not sent in its place, and after a
+    /// 404 or a 403: nobody knows yet whether this one opens more. `finish_chosen_sign_in` saves it.
+    pub fn choose_sign_in(&self, need: &NeedsSignIn, username: &str, secret: &str, only_here: bool) {
+        let Some((service, _)) = service_of(&need.url) else { return };
+        let network = self.network();
+        let key = need.place.repository();
+        let after_a_status = is_about_another_account(need);
+        // The sign-in that got the 404 or 403 stays, good as it is for other repositories, unless it was typed for this very
+        // clone: then it has opened nothing.
+        if after_a_status && key.is_some() {
+            let goes = |typed: &Typed| {
+                typed.service == service
+                    && typed.for_clone.as_deref() == key
+                    && Some(&typed.sign_in.username) == need.username.as_ref()
+            };
+            network.session.lock().unwrap().retain(|typed| !goes(typed));
+        }
+        let Some(key) = key else {
+            // (what the server has refused since it was typed for a repository makes room)
+            let refused = network.rejected.lock().unwrap().clone();
+            let is_refused = |sign_in: &StoredCredential| refused.contains(&(service.clone(), sign_in.clone()));
+            network.chosen.lock().unwrap().retain(|_, chosen| !is_refused(&chosen.sign_in));
+            return self.set_session_credential(&need.url, username, secret);
+        };
+        let others = !need.username_locked && network.knows_another(&service, username);
+        if !(only_here || others || after_a_status || matches!(need.place, SignInPlace::Repository { .. })) {
+            network.chosen.lock().unwrap().remove(key);
+            return self.type_in(&need.url, username, secret, Some(key.to_string()));
+        }
+        let sign_in = StoredCredential { username: username.to_string(), secret: secret.to_string() };
+        network.rejected.lock().unwrap().retain(|(known, c)| !(*known == service && *c == sign_in));
+        let named = (only_here || others) && secret != NAME_IS_THE_TOKEN;
+        network.chosen.lock().unwrap().insert(key.to_string(), Chosen { sign_in, only_here, named });
+    }
+
+    /// Ends the answer that `choose_sign_in` took, after the operation: saves it when the person asked for that (`save`)
+    /// and the server accepted it, and forgets what a clone that did not succeed was given for its repository. An answer to a
+    /// 404 or a 403 is saved only when the operation succeeded.
+    pub fn finish_chosen_sign_in(
+        &self,
+        need: &NeedsSignIn,
+        username: &str,
+        save: bool,
+        succeeded: bool,
+    ) -> Result<SaveOutcome> {
+        let network = self.network();
+        let key = need.place.repository();
+        let in_a_clone = matches!(need.place, SignInPlace::Choice { .. }) || is_about_another_account(need);
+        let chosen = key.and_then(|key| {
+            let chosen = network.chosen.lock().unwrap();
+            chosen.get(key).filter(|chosen| chosen.username() == username).cloned()
+        });
+        let (Some(key), Some(chosen)) = (key, chosen) else {
+            if succeeded {
+                let mut session = network.session.lock().unwrap();
+                session.iter_mut().filter(|typed| typed.for_clone.as_deref() == key).for_each(|t| t.for_clone = None);
+            }
+            return match (save, succeeded) {
+                (false, _) => Ok(SaveOutcome::NotAsked),
+                (true, false) if is_about_another_account(need) => Ok(SaveOutcome::NotFinished),
+                // (a clone that ended early says nothing about the sign-in)
+                (true, false) if in_a_clone => Ok(match self.save_session_sign_in(&need.url, username, false)? {
+                    SaveOutcome::NotAccepted => SaveOutcome::NotFinished,
+                    outcome => outcome,
+                }),
+                (true, _) => self.save_session_sign_in(&need.url, username, succeeded),
+            };
+        };
+        if !succeeded && in_a_clone {
+            network.chosen.lock().unwrap().remove(key);
+            return Ok(if save { SaveOutcome::NotFinished } else { SaveOutcome::NotAsked });
+        }
+        if !save {
+            return Ok(SaveOutcome::NotAsked);
+        }
+        let Chosen { sign_in, only_here, .. } = chosen;
+        if !network.was_accepted(&need.url, &sign_in, succeeded) {
+            return Ok(SaveOutcome::NotAccepted);
+        }
+        if !network.store().available() {
+            return Ok(SaveOutcome::KeptForSession);
+        }
+        if only_here || matches!(need.place, SignInPlace::Repository { .. }) {
+            self.save_at(key, &need.url, &sign_in.username, &sign_in.secret)?;
+        } else {
+            self.save_sign_in(&need.url, &sign_in.username, &sign_in.secret)?;
+        }
+        network.chosen.lock().unwrap().remove(key);
+        Ok(SaveOutcome::Saved)
     }
 
     /// Forgets every sign-in given with `set_session_credential`.
     pub fn clear_session_credentials(&self) {
         self.network().session.lock().unwrap().clear();
+        self.network().chosen.lock().unwrap().clear();
     }
 
     /// Lets the built-in engine answer a server's NTLM or Negotiate request with the signed-in Windows account, for
@@ -910,18 +1130,23 @@ impl Git {
         let Some((service, _)) = service_of(url) else {
             return Err(crate::cancel::invalid_argument("Only http and https addresses have saved sign-ins."));
         };
+        self.save_at(&service, url, username, secret)
+    }
+
+    /// Saves under `base`: the server, or the key of one repository.
+    fn save_at(&self, base: &str, url: &str, username: &str, secret: &str) -> Result<()> {
         if username.trim().is_empty() {
             return Err(crate::cancel::invalid_argument("A saved sign-in needs a user name."));
         }
-        let named = match service.split_once("://") {
+        let named = match base.split_once("://") {
             Some((scheme, rest)) => format!("{scheme}://{username}@{rest}"),
-            None => service.clone(),
+            None => base.to_string(),
         };
         // An account saved under the plain name (as Git Credential Manager does) is replaced where it is; a new one is
         // saved under the name with the account, which never overwrites another account's sign-in.
         let store = self.network().store();
-        let target = match store.find(&service) {
-            Ok(Some(existing)) if existing.username == username => service.clone(),
+        let target = match store.find(base) {
+            Ok(Some(existing)) if existing.username == username => base.to_string(),
             _ => named,
         };
         self.network()
@@ -985,8 +1210,8 @@ impl Git {
             .lock()
             .unwrap()
             .iter()
-            .find(|(known, c)| *known == service && c.username == username)
-            .map(|(_, c)| c.clone());
+            .find(|typed| typed.service == service && typed.sign_in.username == username)
+            .map(|typed| typed.sign_in.clone());
         let Some(credential) = credential else {
             return Err(crate::cancel::invalid_argument("There is no sign-in of this session to save."));
         };
@@ -1165,7 +1390,7 @@ mod tests {
             ] {
                 assert_eq!(names(&git, url, wanted), ["bob@corp.example"], "{saved} {url}");
                 let credential = git.network().candidates(url, wanted).unwrap().remove(0);
-                assert!(git.network().is_saved(url, &credential), "{saved} {url}");
+                assert!(git.network().is_saved_in(&Scope::default(), url, &credential), "{saved} {url}");
             }
             git.forget_saved_sign_in("https://host.example/", "bob@corp.example").unwrap();
             assert_eq!(names(&git, "https://host.example/r.git", None), Vec::<String>::new(), "{saved}");
@@ -1431,5 +1656,70 @@ mod tests {
         let error = git.save_sign_in("https://example.com/r.git", "ann", "pw").unwrap_err();
         assert!(format!("{error:#}").contains("cannot be written"), "{error:#}");
         assert!(git.forget_saved_sign_in("https://example.com/r.git", "ann").is_err());
+    }
+
+    #[test]
+    fn a_connection_that_was_sent_elsewhere_gets_nothing_of_the_repository() {
+        let git = engine(holding(&[("https://bob@host.example/a.git", "bob")]));
+        let scope = Scope { keys: vec!["https://host.example/a.git".into()], exclusive: true, preferred: None };
+        let found = |url: &str| git.network().candidates_in(&scope, url, None).unwrap().len();
+        assert_eq!(found("https://host.example/moved.git"), 1);
+        assert_eq!(found("https://other.example/a.git"), 0);
+        assert_eq!(found("http://host.example/a.git"), 0);
+    }
+
+    /// A question of the clone of `a.git` on host.example.
+    fn question(reason: SignInReason, username: Option<&str>) -> NeedsSignIn {
+        NeedsSignIn {
+            url: "https://host.example/a.git".into(),
+            host: "host.example".into(),
+            username: username.map(str::to_string),
+            reason,
+            saved_refused: false,
+            username_locked: false,
+            password_allowed: true,
+            large_files: None,
+            header_kept_back: None,
+            place: SignInPlace::Choice { repository: "https://host.example/a.git".into(), fixed: false, offered: true },
+            other_accounts: Vec::new(),
+            helper_not_used: None,
+            failure: None,
+        }
+    }
+
+    /// Who is sent for another repository of the server, in order, with what.
+    fn sent_elsewhere(git: &Git) -> Vec<(String, String)> {
+        let found = git.network().candidates("https://host.example/other.git", None).unwrap();
+        found.into_iter().map(|c| (c.username, c.secret)).collect()
+    }
+
+    #[test]
+    fn another_token_that_opens_nothing_either_is_not_sent_for_other_repositories() {
+        let store = Arc::new(Memory::default());
+        let git = engine(store.clone());
+        git.save_sign_in("https://host.example/", "ann", "old-token").unwrap();
+        let need = question(SignInReason::NotAllowed, Some("ann"));
+        git.choose_sign_in(&need, "ann", "new-token", false);
+        let scope = Scope { keys: vec!["https://host.example/a.git".into()], ..Scope::default() };
+        let here = git.network().candidates_in(&scope, &need.url, None).unwrap();
+        assert_eq!(here.iter().map(|c| c.secret.as_str()).collect::<Vec<_>>(), ["new-token"], "it alone for the clone");
+        assert_eq!(git.finish_chosen_sign_in(&need, "ann", true, false).unwrap(), SaveOutcome::NotFinished);
+        assert_eq!(sent_elsewhere(&git), [("ann".to_string(), "old-token".to_string())]);
+    }
+
+    #[test]
+    fn a_sign_in_of_this_session_that_opens_other_repositories_stays_after_a_404() {
+        let git = engine(Arc::new(Memory::default()));
+        // typed for a fetch of another repository, and not saved
+        git.set_session_credential("https://host.example/other.git", "ann", "pw");
+        git.choose_sign_in(&question(SignInReason::NotShown, Some("ann")), "bob", "pw-bob", false);
+        assert_eq!(sent_elsewhere(&git), [("ann".to_string(), "pw".to_string())]);
+
+        // typed for this very clone: it opened nothing
+        let git = engine(Arc::new(Memory::default()));
+        git.choose_sign_in(&question(SignInReason::NothingStored, None), "ann", "pw", false);
+        assert_eq!(sent_elsewhere(&git).len(), 1);
+        git.choose_sign_in(&question(SignInReason::NotShown, Some("ann")), "bob", "pw-bob", false);
+        assert!(sent_elsewhere(&git).iter().all(|(user, _)| user != "ann"));
     }
 }

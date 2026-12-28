@@ -39,6 +39,7 @@ use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 pub(super) const MERGE_WORDING: Wording = Wording {
     verb: "merge",
@@ -398,7 +399,7 @@ pub(super) fn said_with(text: &str, notices: &[String]) -> String {
 pub(super) fn land(
     git: &Git,
     location: &RepositoryLocation,
-    repo: &Repository,
+    repo: &Rc<Repository>,
     head_tree: Oid,
     worked: Oid,
     stages: &[&MergedEntry],
@@ -537,7 +538,7 @@ pub(super) fn staged_changes_in_the_way() -> anyhow::Error {
 pub(super) fn land_changes(
     git: &Git,
     location: &RepositoryLocation,
-    repo: &Repository,
+    repo: &Rc<Repository>,
     changes: &[Change],
     stages: &[&MergedEntry],
     auto_merge: Option<Oid>,
@@ -592,7 +593,7 @@ pub(super) fn land_changes(
     if let Some(question) = question.as_mut() {
         question.ask()?;
     }
-    let mut txn = IndexTxn::begin_seen(&super::resolved_folder(repo.path()), operation, seen)?;
+    let mut txn = IndexTxn::begin_in(repo, operation, seen)?;
     if let Some(head_tree) = compared_with
         && !txn.is_as_seen()
     {
@@ -739,7 +740,8 @@ pub(super) fn land_changes(
 fn git_brings_back_its_stash(git: &Git, repo: &Repository, operation: &str) -> bool {
     use crate::native_patch::convert::Converter;
     let stuck = || -> Result<bool> {
-        let mut index = repo.read_index()?;
+        // (the move may be under way: the repository keeps the index it has)
+        let mut index = super::index_on_disk(repo)?;
         // (Git writes the index as a tree for its stash too; the folders the index remembers are taken as they are)
         let head = repo.head()?.peel_to_tree()?;
         if let Ok(staged) = super::index_tree::write(repo, &mut index, false)
@@ -944,9 +946,8 @@ fn merge_branch_run(
     let head_commit = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?;
     let head_tree = head_commit.tree_id();
 
-    let remote = crate::network_native::remote_of_branch(&config, source)?;
-    let from =
-        bring::From { commit: theirs, reference: Some(&their_ref), remote: remote.as_deref(), stays: bring::NOTHING };
+    let remote = bring::Remote::OfBranch(&config, source);
+    let from = bring::From { commit: theirs, reference: Some(&their_ref), remote, stays: bring::NOTHING };
     let asks = Some((&from, round));
     if leads_to(&repo, theirs, head_id, cancel)? {
         *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
@@ -967,18 +968,6 @@ fn merge_branch_run(
     }
     merge_state::refuse_message_settings(&repo, OP)?;
     let listed = merge_state::merged_commits_listed(&repo, OP)?;
-    // the message of a merge commit is cleaned of white space only (what Git does without an editor, and what
-    // `default` means then); `strip`, `scissors` and `verbatim` are not done here. A fast-forward and an up-to-date
-    // branch make no message, so they are not asked
-    if let Ok(value) = config_value::as_they_are(&repo)?.get_string("commit.cleanup")
-        && value != "whitespace"
-        && value != "default"
-    {
-        return Err(unsupported_error(
-            OP.to_string(),
-            format!("the setting commit.cleanup is {value}, which is not followed here; nothing was changed"),
-        ));
-    }
     // ORIG_HEAD is there before anything else is checked, and stays when the merge is refused
     *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
     write_orig_head(&repo, head_id, &mut hooks, cancel)?;
@@ -1029,9 +1018,7 @@ fn merge_branch_run(
         }
         Err(refusal) => return Err(unsupported_error(OP.to_string(), refusal.to_string())),
     };
-    if !computed.is_clean() {
-        merge_state::refuse_conflict_settings(&repo, OP)?;
-    }
+    let rerere = if computed.is_clean() { None } else { Some(merge_state::conflict_settings(&repo, OP)?) };
     let style = merge_state::conflict_style(&repo);
     let several = computed.bases.len() > 1;
     let base_short = computed.bases.first().copied();
@@ -1054,7 +1041,9 @@ fn merge_branch_run(
     let message = if computed.is_clean() {
         message
     } else {
-        merge_state::conflicts_hint(&complete_line(&message), &worked.conflicted, comment, false)
+        // (the commit that ends the merge cuts the message there when it is edited)
+        let is_cut = config.get_string("commit.cleanup").is_ok_and(|it| it == "scissors");
+        merge_state::conflicts_hint(&complete_line(&message), &worked.conflicted, comment, is_cut)
     };
     // (a merge that stops at a conflict signs nothing: the commit that ends it does)
     let signer = if computed.is_clean() { Signer::of_settings(git, &repo, &config, OP)? } else { None };
@@ -1094,7 +1083,9 @@ fn merge_branch_run(
     if landed.rewritten {
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, cancel);
     }
-    if !computed.is_clean() {
+    if let Some(rerere) = rerere {
+        let mut notices = landed.notices;
+        notices.extend(rerere.is_left_out(&repo, &worked.conflicted));
         let stopped = merge_state::write_merge_stop(
             &repo,
             &MergeStop { head: head_id, merge_heads: vec![theirs], message, auto_merge: Some(worked.tree) },
@@ -1102,11 +1093,11 @@ fn merge_branch_run(
         note.settle(repo.path());
         stopped.map_err(|error| {
             let error = staged_only(repo.path(), &error, "Resolve the conflicts and commit it, or abort it");
-            with_notices(error, &landed.notices)
+            with_notices(error, &notices)
         })?;
         let mut lines = worked.report.clone();
         lines.push("Automatic merge failed; fix conflicts and then commit the result.".to_string());
-        return Err(with_notices(git_error(lines.join("\n"), 1), &landed.notices));
+        return Err(with_notices(git_error(lines.join("\n"), 1), &notices));
     }
     let finished = finish_merge(
         git,
@@ -1118,7 +1109,7 @@ fn merge_branch_run(
         head_id,
         theirs,
         &their_name,
-        &message,
+        (&message, super::commit::cleanup_mode(&config)?),
         worked.tree,
         &who,
         (&author, &committer),
@@ -1131,21 +1122,26 @@ fn merge_branch_run(
     Ok(landed.notices.into_iter().chain(left).collect())
 }
 
-/// `merge.autostash`, where there is something to put aside: a change of a tracked file, staged or not. Without one Git
-/// makes no stash and merges as ever.
-fn refuse_autostash(repo: &Repository, head: Oid, operation: &str) -> Result<()> {
+/// Whether `merge.autostash` is on and there is something to put aside: a change of a tracked file, staged or not. Without
+/// one Git makes no stash and merges as ever.
+pub(crate) fn has_to_put_aside(repo: &Repository, head: Oid, operation: &str) -> Result<bool> {
     if config_value::flag(&repo.config()?, "merge.autostash").unsupported(operation)? != Some(true) {
-        return Ok(());
+        return Ok(false);
     }
     let head_tree = repo.find_commit(head).map_err(|e| super::fatal(&e))?.tree_id();
     let mut options = git2::DiffOptions::new();
     options.ignore_submodules(true);
     let index = repo.read_index().map_err(|e| super::fatal(&e))?;
-    if staged_in(repo, &index, head_tree)?.is_empty() {
-        let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
-        if diff.deltas().len() == 0 {
-            return Ok(());
-        }
+    if !staged_in(repo, &index, head_tree)?.is_empty() {
+        return Ok(true);
+    }
+    let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
+    Ok(diff.deltas().len() > 0)
+}
+
+fn refuse_autostash(repo: &Repository, head: Oid, operation: &str) -> Result<()> {
+    if !has_to_put_aside(repo, head, operation)? {
+        return Ok(());
     }
     Err(unsupported_error(
         operation.to_string(),
@@ -1185,7 +1181,7 @@ pub(super) fn staged_in(repo: &Repository, index: &git2::Index, head_tree: Oid) 
 fn fast_forward(
     git: &Git,
     location: &RepositoryLocation,
-    repo: &Repository,
+    repo: &Rc<Repository>,
     hooks: &mut HookSet,
     branch: &str,
     head_id: Oid,
@@ -1299,8 +1295,9 @@ fn not_committed(git_dir: &std::path::Path, error: &anyhow::Error) -> anyhow::Er
     staged_only(git_dir, error, "Commit it, or abort it")
 }
 
-/// The merge is over. What is to be said of files that stay, and when the hook keeps `AUTO_MERGE`.
-fn clear_merge_files(repo: &Repository, hooks: &mut HookSet, cancel: &Cancel) -> Result<Vec<String>> {
+/// The merge, or the fast-forward of a pull, is over. What is to be said of files that stay, and when the hook keeps
+/// `AUTO_MERGE`. (`SQUASH_MSG` stays, as with Git.)
+pub(crate) fn clear_merge_files(repo: &Repository, hooks: &mut HookSet, cancel: &Cancel) -> Result<Vec<String>> {
     let left = super::state_files::end_merge(repo.path());
     let kept = super::hooks::end_auto_merge(repo.path(), super::format_of(repo)?, hooks, cancel);
     Ok(left.into_iter().chain(kept).collect())
@@ -1337,7 +1334,7 @@ fn finish_merge(
     head_id: Oid,
     theirs: Oid,
     their_name: &str,
-    message: &str,
+    (message, mode): (&str, Cleanup),
     tree_id: Oid,
     who: &Ident,
     (author, committer): (&git2::Signature<'_>, &git2::Signature<'_>),
@@ -1387,7 +1384,9 @@ fn finish_merge(
         )?;
         hooks.run("commit-msg", std::slice::from_ref(&shown), None, &environment, Strength::Aborts, cancel)?;
         let raw = std::fs::read(git_dir.join("MERGE_MSG")).map_err(|e| io_failure("could not read MERGE_MSG", &e))?;
-        cleaned(repo, &complete_line(&super::commit::text_as_recorded(&raw)), Cleanup::Whitespace)
+        let text = super::commit::text_as_recorded(&raw);
+        // (what is taken as it is gets no line end either)
+        cleaned(repo, &if matches!(mode, Cleanup::Verbatim) { text } else { complete_line(&text) }, mode)
     })();
     let text = match hooked {
         Ok(text) => text,

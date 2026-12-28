@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Cancel, Git};
+use sgd_core::{Cancel, CherryPickState, Git};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -54,16 +54,14 @@ fn commit_messages_equal_gits() {
         ids.push(head(&path));
     }
     ids.reverse();
-    let oracle = common::git();
-    let location = oracle.open(&path).expect("open");
-    let want = oracle.read_messages(&location, &ids, &Cancel::new()).expect("git's messages");
+    let want = common::oracle::messages(&path, &ids).expect("git's messages");
     let built_in = native();
     let location = built_in.open(&path).expect("open");
     let got = built_in.read_messages(&location, &ids, &Cancel::new()).expect("the built-in messages");
     assert_eq!(want, got);
     // An ID that is not a commit is an error in both.
     let missing = vec!["0123456789012345678901234567890123456789".to_string()];
-    assert!(oracle.read_messages(&oracle.open(&path).unwrap(), &missing, &Cancel::new()).is_err());
+    assert!(common::oracle::messages(&path, &missing).is_none());
     assert!(built_in.read_messages(&location, &missing, &Cancel::new()).is_err());
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
@@ -85,6 +83,19 @@ fn conflicting_sequence(sandbox: &Sandbox, name: &str, commits: usize) -> PathBu
     path
 }
 
+/// The state against what Git's files and history say of it.
+fn assert_as_git(got: &CherryPickState, want: &common::oracle::Pick, path: &Path, what: &str) {
+    assert_eq!(got.pick_head, want.pick_head, "{what}");
+    assert_eq!(got.current, want.current, "{what}");
+    assert_eq!(got.remaining, want.remaining, "{what}");
+    assert_eq!(got.applied, want.applied, "{what}");
+    assert_eq!(got.original_head, want.original_head, "{what}");
+    assert_eq!((got.record_origin, got.mainline, got.no_commit), (want.record_origin, None, false), "{what}");
+    assert_eq!(got.head, common::oracle::id(path, "HEAD"), "{what}");
+    assert_eq!(got.branch.as_deref(), Some("main"), "{what}");
+    assert_eq!(got.unread, None, "{what}");
+}
+
 #[test]
 fn a_cherry_pick_in_progress_is_read_as_git_reads_it() {
     let sandbox = Sandbox::new("picks_state");
@@ -95,14 +106,13 @@ fn a_cherry_pick_in_progress_is_read_as_git_reads_it() {
         let mut args = vec!["cherry-pick", "-x"];
         args.extend(ids.iter().map(String::as_str));
         run_failing(&path, &args);
-        let oracle = common::git();
-        let want = oracle.read_cherry_pick_state(&oracle.open(&path).unwrap()).expect("git").expect("in progress");
+        let want = common::oracle::cherry_pick(&path).expect("in progress");
         let built_in = native();
         let got = built_in
             .read_cherry_pick_state(&built_in.open(&path).unwrap())
             .expect("the built-in read")
             .expect("in progress");
-        assert_eq!(want, got, "{name}");
+        assert_as_git(&got, &want, &path, name);
         assert!(got.current.is_some(), "{name}: {got:?}");
         assert!(built_in.cli_attempts().is_empty(), "{name}: {:?}", built_in.cli_attempts());
     }
@@ -127,11 +137,10 @@ fn a_cherry_pick_in_progress_is_read_as_git_reads_it() {
     let mut args = vec!["cherry-pick"];
     args.extend(ids.iter().map(String::as_str));
     run_failing(&path, &args);
-    let oracle = common::git();
-    let want = oracle.read_cherry_pick_state(&oracle.open(&path).unwrap()).unwrap().expect("in progress");
+    let want = common::oracle::cherry_pick(&path).expect("in progress");
     let built_in = native();
     let got = built_in.read_cherry_pick_state(&built_in.open(&path).unwrap()).unwrap().expect("in progress");
-    assert_eq!(want, got);
+    assert_as_git(&got, &want, &path, "applied");
     assert_eq!(got.applied.len(), 2, "{got:?}");
     assert_eq!(got.remaining.len(), 1, "{got:?}");
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
@@ -238,16 +247,16 @@ fn the_commits_a_branch_lacks_equal_gits_cherry_marks() {
         }
         let main = run(&path, &["rev-parse", "main"]).trim().to_string();
         let other = run(&path, &["rev-parse", "other"]).trim().to_string();
-        let oracle = common::git();
         let built_in = native();
         for (from, to) in [(&main, &other), (&other, &main)] {
-            let want = missing_of(&oracle, &path, Some(from), to);
+            let want = common::oracle::missing(&path, Some(from), to);
             let got = missing_of(&built_in, &path, Some(from), to);
             assert_eq!(want, got, "case {case}, seed {seed}: {from}...{to}");
             let plain = run(&path, &["rev-list", "--count", &format!("{from}..{to}")]).trim().parse::<usize>().unwrap();
             excluded += plain - want.len();
         }
-        let want = missing_of(&oracle, &path, None, &main);
+        let want = common::oracle::missing(&path, None, &main);
+        assert!(!want.is_empty(), "case {case}, seed {seed}: main has commits");
         let got = missing_of(&built_in, &path, None, &main);
         assert_eq!(want, got, "case {case}, seed {seed}: no head");
         assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
@@ -272,14 +281,13 @@ fn a_remote_and_the_remote_rewrite_equal_gits() {
     run(&path, &["config", "remote.second.url", "https://user@git.example.com/team/work.git"]);
     run(&path, &["config", "--add", "remote.second.url", "https://other.example.com/x.git"]);
     run(&path, &["config", "remote.third.url", "git@git.example.com:team/work.git"]);
-    let oracle = common::git();
     let built_in = native();
     for name in ["origin", "second", "third", "absent"] {
-        let want = oracle.get_remote(&oracle.open(&path).unwrap(), name);
+        let want = common::oracle::remote(&path, name);
         let got = built_in.get_remote(&built_in.open(&path).unwrap(), name);
         match (want, got) {
-            (Ok(want), Ok(got)) => assert_eq!(want, got, "{name}"),
-            (Err(_), Err(_)) => {}
+            (Some(want), Ok(got)) => assert_eq!(want, got, "{name}"),
+            (None, Err(_)) if name == "absent" => {}
             (want, got) => panic!("{name}: Git {want:?}, built in {got:?}"),
         }
     }
@@ -287,31 +295,33 @@ fn a_remote_and_the_remote_rewrite_equal_gits() {
         git.prepare_remote_rewrite(&git.open(&path).unwrap(), branch, commit, &Cancel::new())
             .map_err(|error| format!("{error:#}"))
     };
-    let want = rewrite(&oracle, "main", &local);
-    let got = rewrite(&built_in, "main", &local);
-    assert!(want.is_ok(), "{want:?}");
-    assert_eq!(want, got);
+    let agree = |branch: &str, commit: &str| {
+        let want = common::oracle::rewrite(&path, branch, commit);
+        assert!(want.is_some(), "Git's side prepares {branch}");
+        assert_eq!(rewrite(&built_in, branch, commit).ok(), want);
+    };
+    // The app's rule refuses, in its own words (Git has no such command).
+    let refused = |branch: &str, commit: &str, words: &str| {
+        assert_eq!(common::oracle::rewrite(&path, branch, commit), None, "{words}");
+        let got = rewrite(&built_in, branch, commit);
+        assert!(got.as_ref().is_err_and(|said| said.contains(words)), "{words}: {got:?}");
+    };
+    agree("main", &local);
     // A push URL of its own, two of them, and a branch without an upstream.
     run(&path, &["config", "remote.origin.pushurl", "https://push.example.com/a.git"]);
-    assert_eq!(rewrite(&oracle, "main", &local), rewrite(&built_in, "main", &local));
+    agree("main", &local);
     run(&path, &["config", "--add", "remote.origin.pushurl", "https://push.example.com/b.git"]);
-    let want = rewrite(&oracle, "main", &local);
-    assert!(want.is_err(), "{want:?}");
-    assert_eq!(want, rewrite(&built_in, "main", &local));
+    refused("main", &local, "a single push URL");
     run(&path, &["config", "--unset-all", "remote.origin.pushurl"]);
     run(&path, &["branch", "lonely"]);
-    let want = rewrite(&oracle, "lonely", &local);
-    assert!(want.is_err(), "{want:?}");
-    assert_eq!(want, rewrite(&built_in, "lonely", &local));
+    refused("lonely", &local, "Choose a branch tracking a remote branch.");
     // Too far apart: six commits ahead.
     for number in 0..6 {
         sandbox.write(&path, &format!("far{number}.txt"), "x\n");
         sandbox.commit(&path, &format!("far {number}"));
     }
     let far = head(&path);
-    let want = rewrite(&oracle, "main", &far);
-    assert!(want.is_err(), "{want:?}");
-    assert_eq!(want, rewrite(&built_in, "main", &far));
+    refused("main", &far, "up to 5 commits");
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
@@ -331,16 +341,15 @@ fn url_rules_give_the_remote_rewrite_gits_push_url() {
     sandbox.write(&path, "b.txt", "b\n");
     let local = sandbox.commit(&path, "two");
     let address = run(&path, &["config", "remote.origin.url"]).trim().to_string();
-    let oracle = common::git();
     let built_in = native();
     let rewrite = |git: &Git| {
         git.prepare_remote_rewrite(&git.open(&path).unwrap(), "main", &local, &Cancel::new())
             .map_err(|error| format!("{error:#}"))
     };
     let agree = |case: &str| {
-        let want = rewrite(&oracle);
-        assert!(want.is_ok(), "{case}: {want:?}");
-        assert_eq!(want, rewrite(&built_in), "{case}");
+        let want = common::oracle::rewrite(&path, "main", &local);
+        assert!(want.is_some(), "{case}");
+        assert_eq!(rewrite(&built_in).ok(), want, "{case}");
     };
     run(&path, &["config", "url.https://elsewhere.example.com/.insteadOf", "elsewhere:"]);
     run(&path, &["config", "url.git@push.example.com:.pushInsteadOf", "https://elsewhere.example.com/"]);
@@ -378,13 +387,15 @@ fn the_attribute_check_of_line_staging_equals_gits() {
         sandbox.write(&path, name, "text\n");
     }
     sandbox.commit(&path, "files");
-    let oracle = common::git();
     let built_in = native();
     let mut blocked = 0;
     for name in ["my file.dat", "a.zipped", "a.plain", "a.noted", "neg.dat", "b.unset", "sub/deep.txt", "plain.txt"] {
-        let want = oracle.line_staging_blocker(&oracle.open(&path).unwrap(), name).expect("git's check");
+        let want = common::oracle::line_blocker(&path, name);
         let got = built_in.line_staging_blocker(&built_in.open(&path).unwrap(), name).expect("the built-in check");
-        assert_eq!(want, got, "{name}");
+        assert_eq!(want.is_some(), got.is_some(), "{name}: {want:?} {got:?}");
+        if let (Some(driver), Some(said)) = (&want, &got) {
+            assert!(said.contains(&format!("“{driver}”")), "{name}: {said}");
+        }
         blocked += usize::from(want.is_some());
     }
     assert_eq!(blocked, 3, "the quoted pattern, the textconv driver and the subfolder rule block");
@@ -410,8 +421,7 @@ fn n2_two_changes_of_one_binary_file_are_not_the_same_change() {
     sandbox.commit(&path, "main logo");
     let main = run(&path, &["rev-parse", "main"]).trim().to_string();
     let other = run(&path, &["rev-parse", "other"]).trim().to_string();
-    let oracle = common::git();
-    let want = missing_of(&oracle, &path, Some(&main), &other);
+    let want = common::oracle::missing(&path, Some(&main), &other);
     assert_eq!(want.len(), 1, "Git lists the other branch's logo commit: {want:?}");
     let built_in = native();
     let location = built_in.open(&path).expect("open");
@@ -443,8 +453,7 @@ fn n5_the_first_merge_value_names_the_upstream() {
     run(&path, &["config", "--add", "branch.main.merge", "refs/heads/dev"]);
     let describe =
         |status: &sgd_core::RepositoryStatus| format!("{:?} {} {}", status.upstream, status.ahead, status.behind);
-    let oracle = common::git();
-    let want = describe(&oracle.status_recursive(&oracle.open(&path).unwrap()).unwrap());
+    let want = describe(&common::oracle::recursive_status(&path).unwrap());
     assert!(want.contains("origin/main"), "Git tracks the first value: {want}");
     let built_in = native();
     let got = describe(&built_in.status(&built_in.open(&path).unwrap()).unwrap());
@@ -454,7 +463,7 @@ fn n5_the_first_merge_value_names_the_upstream() {
     let global = sandbox.path(&["global-config"]);
     std::fs::write(&global, "[branch \"main\"]\n\tmerge = refs/heads/dev\n").unwrap();
     run(&path, &["config", "include.path", global.to_str().unwrap()]);
-    let want = describe(&oracle.status_recursive(&oracle.open(&path).unwrap()).unwrap());
+    let want = describe(&common::oracle::recursive_status(&path).unwrap());
     let got = describe(&built_in.status(&built_in.open(&path).unwrap()).unwrap());
     assert_eq!(want, got, "a value from an included file");
 }

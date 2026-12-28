@@ -29,7 +29,7 @@ use crate::lfs::store::Reading;
 use crate::links::is_link;
 use crate::native_patch::convert::{Converter, Plan};
 use crate::object_id::Format;
-use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
+use git2::{Index, IndexEntry, IndexTime, Odb, Oid, Repository};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -503,6 +503,7 @@ pub(super) struct Job {
 pub(super) struct Prepared {
     pub workdir: PathBuf,
     pub git_dir: PathBuf,
+    pub objects: super::Objects,
     pub settings: Settings,
     pub converter: Converter,
     pub jobs: Vec<Job>,
@@ -691,7 +692,7 @@ impl Made {
         made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).folders.push(path.to_path_buf());
     }
 
-    /// The file at `path` that this move made is gone again: whoever makes one there now made it himself.
+    /// The file at `path` that this move made is gone again: one that is there from now on is somebody else's.
     fn undone(made: &Mutex<Made>, path: &Path) {
         made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files.retain(|file| file != path);
     }
@@ -1281,7 +1282,8 @@ impl Outcome {
 
 struct Worker<'a> {
     prepared: &'a Prepared,
-    repo: Option<Repository>,
+    /// Where the contents are read: the caller's store, for the worker of its thread, or one that the worker opens.
+    odb: std::cell::OnceCell<Odb<'a>>,
     /// How many jobs of the move are finished (a removal or a write, whatever came of it).
     finished: &'a AtomicUsize,
     /// What the move's workers created themselves.
@@ -1348,18 +1350,17 @@ impl Lost {
 /// what it wrote first; every other field of the stat stays zero. Git takes an entry whose size is not the file's for
 /// changed without reading either, so this must be the size of the writer's own conversion; 0, which makes Git compare
 /// the content, when it cannot be told (and for a submodule).
-fn written_size(prepared: &Prepared, job: &Job) -> u32 {
+fn written_size(prepared: &Prepared, odb: Option<&Odb<'_>>, job: &Job) -> u32 {
     let Some((id, mode)) = job.new.filter(|(_, mode)| *mode != GITLINK) else { return 0 };
     if let Some(source) = &job.lfs {
         return super::size_in_the_index(source.pointer.size);
     }
-    let Ok(repo) = Repository::open(&prepared.workdir) else { return 0 };
-    let Ok(blob) = repo.find_blob(id) else { return 0 };
+    let Some(Ok(blob)) = odb.map(|odb| super::find_blob(odb, id)) else { return 0 };
     if mode == SYMLINK {
-        return blob.content().len() as u32;
+        return blob.data().len() as u32;
     }
     let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
-    prepared.converter.to_worktree(plan, blob.content(), id).len() as u32
+    prepared.converter.to_worktree(plan, blob.data(), id).len() as u32
 }
 
 /// Whether two writes make the same file, byte for byte.
@@ -1651,12 +1652,13 @@ mod folder_walk_tests {
     }
 }
 
-impl Worker<'_> {
-    fn repo(&mut self) -> Result<&Repository, String> {
-        if self.repo.is_none() {
-            self.repo = Some(Repository::open(&self.prepared.workdir).map_err(|e| e.message().to_string())?);
+impl<'a> Worker<'a> {
+    fn odb(&self) -> Result<&Odb<'a>, String> {
+        if self.odb.get().is_none() {
+            let own = self.prepared.objects.open().map_err(|e| e.message().to_string())?;
+            let _ = self.odb.set(own);
         }
-        Ok(self.repo.as_ref().expect("opened"))
+        Ok(self.odb.get().expect("opened"))
     }
 
     fn target(&self, job: &Job) -> PathBuf {
@@ -1685,26 +1687,22 @@ impl Worker<'_> {
     /// Whether the file has the content the index has for it (or, already written, the target's).
     fn holds_what_was_proved(&self, job: &Job, path: &Path) -> bool {
         let Some((id, mode)) = (if job.already { job.new } else { job.old }) else { return false };
-        let Ok(repo) = Repository::open(&self.prepared.workdir) else { return false };
-        let Ok(blob) = repo.find_blob(id) else { return false };
+        let Some(Ok(blob)) = self.odb().ok().map(|odb| super::find_blob(odb, id)) else { return false };
+        let content = blob.data();
         let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
-        let worktree = self.prepared.converter.to_worktree(plan, blob.content(), id);
+        let worktree = self.prepared.converter.to_worktree(plan, content, id);
         if std::fs::symlink_metadata(path).is_ok_and(|meta| crate::native_ignore::is_special(&meta.file_type())) {
             return false;
         }
-        if job.seen.kind == Kind::File
-            && [blob.content(), &worktree[..]].iter().any(|text| pointer::decode(text).is_some())
-        {
+        if job.seen.kind == Kind::File && [content, &worktree[..]].iter().any(|text| pointer::decode(text).is_some()) {
             // (read to its end: half an answer would call the file changed)
             let reading = Reading::new(&crate::Cancel::new());
-            return leaving::state(path, blob.content(), &worktree, &reading)
-                .is_ok_and(|state| state != State::Changed);
+            return leaving::state(path, content, &worktree, &reading).is_ok_and(|state| state != State::Changed);
         }
         if job.seen.kind == Kind::Link || mode == SYMLINK {
-            return std::fs::read_link(path)
-                .is_ok_and(|target| super::worktree_guard::link_bytes(&target) == blob.content());
+            return std::fs::read_link(path).is_ok_and(|target| super::worktree_guard::link_bytes(&target) == content);
         }
-        crate::plain_file::read(path).is_ok_and(|bytes| bytes == blob.content() || bytes == *worktree)
+        crate::plain_file::read(path).is_ok_and(|bytes| bytes == content || bytes == *worktree)
     }
 
     fn parent(&mut self, path: &str) -> Result<PathBuf, String> {
@@ -1955,9 +1953,9 @@ impl Worker<'_> {
             return failed(reason(&error));
         }
         let root = self.prepared.workdir.clone();
-        let made = match self.repo() {
-            Ok(repo) => match repo.find_blob(id) {
-                Ok(blob) => make_link(blob.content(), path, true, &root),
+        let made = match self.odb() {
+            Ok(odb) => match super::find_blob(odb, id) {
+                Ok(blob) => make_link(blob.data(), path, true, &root),
                 Err(error) => return failed(error.message().to_string()),
             },
             Err(text) => return failed(text),
@@ -1981,24 +1979,15 @@ impl Worker<'_> {
     /// What is done first, while the old file is untouched: the blob is read and converted (a failure there changes
     /// nothing). A disk that is full at the create or the write leaves the old file gone, as Git does, and says so; what
     /// was written of the new one goes again ([`Worker::take_back`]), so that the next try finds nothing in its way.
-    fn write_in_place(&mut self, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
-        if let Err(text) = self.repo() {
-            return Outcome::Failed(format!("{} was not written ({text})", job.path));
-        }
-        // the repository is borrowed for the blob's bytes (read in place, copied only where the conversion changes them)
-        let repo = self.repo.take().expect("opened");
-        let outcome = self.write_in_place_with(&repo, job, path, id, mode);
-        self.repo = Some(repo);
-        outcome
-    }
-
-    fn write_in_place_with(&self, repo: &Repository, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
-        let blob = match repo.find_blob(id) {
+    fn write_in_place(&self, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
+        // (the blob's bytes are read in place, copied only where the conversion changes them)
+        let read = self.odb().and_then(|odb| super::find_blob(odb, id).map_err(|error| error.message().to_string()));
+        let blob = match read {
             Ok(blob) => blob,
-            Err(error) => return Outcome::Failed(format!("{} was not written ({})", job.path, error.message())),
+            Err(text) => return Outcome::Failed(format!("{} was not written ({text})", job.path)),
         };
         let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
-        let content = self.prepared.converter.to_worktree(plan, blob.content(), id);
+        let content = self.prepared.converter.to_worktree(plan, blob.data(), id);
         // the second look: the target is what the proof saw, or it stays (the kind from the metadata's own attributes);
         // made on a handle that also deletes it, so what is deleted is what was looked at
         let (now, meta, held) = if self.prepared.first_checkout { (MISSING, None, None) } else { second_look(path) };
@@ -2271,13 +2260,13 @@ impl Worker<'_> {
         let converter = self.prepared.converter;
         let symlinks = self.prepared.settings.symlinks;
         let root = self.prepared.workdir.clone();
-        let repo = self.repo().map_err(other)?;
-        let blob = repo.find_blob(id).map_err(|e| std::io::Error::other(e.message().to_string()))?;
+        let odb = self.odb().map_err(other)?;
+        let blob = super::find_blob(odb, id).map_err(|e| std::io::Error::other(e.message().to_string()))?;
         if mode == SYMLINK {
-            return make_link(blob.content(), temporary, symlinks, &root);
+            return make_link(blob.data(), temporary, symlinks, &root);
         }
         let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
-        let content = converter.to_worktree(plan, blob.content(), id);
+        let content = converter.to_worktree(plan, blob.data(), id);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -2620,30 +2609,6 @@ pub(crate) fn parallel_sized<T: Sync, R: Send, S>(
     parallel_lent(bytes, items, stop, None, init, work, tick, chunk)
 }
 
-/// The repository that a worker reads objects from: the caller's own, which only the calling thread can use, or one that was
-/// opened for a thread. It answers no question about a setting: those are read before, from the caller's.
-pub(crate) enum Reader<'a> {
-    Lent(&'a Repository),
-    Own(Box<Repository>),
-}
-
-impl Reader<'_> {
-    pub(crate) fn open(workdir: &Path) -> Option<Self> {
-        Repository::open(workdir).ok().map(|repo| Reader::Own(Box::new(repo)))
-    }
-}
-
-impl std::ops::Deref for Reader<'_> {
-    type Target = Repository;
-
-    fn deref(&self) -> &Repository {
-        match self {
-            Reader::Lent(repo) => repo,
-            Reader::Own(repo) => repo,
-        }
-    }
-}
-
 /// [`parallel_sized`] where the calling thread begins with what the caller has already (`lent`) and makes its own (`init`)
 /// only when the work looks as if it would pay for threads: they each need one, and its price is known only then.
 #[allow(clippy::too_many_arguments)]
@@ -2779,7 +2744,7 @@ fn resolve_link(link: &str, target: &str) -> String {
 
 /// The links in an order in which a link comes after the links its target goes through (a link to a link, or to a file
 /// below a link to a folder). A cycle is written in the order given.
-fn order_links<'a>(repo: Option<&Repository>, links: &[&'a Job]) -> Vec<&'a Job> {
+fn order_links<'a>(odb: Option<&Odb<'_>>, links: &[&'a Job]) -> Vec<&'a Job> {
     if links.len() < 2 || links.len() > 2000 {
         return links.to_vec();
     }
@@ -2787,8 +2752,8 @@ fn order_links<'a>(repo: Option<&Repository>, links: &[&'a Job]) -> Vec<&'a Job>
         .iter()
         .map(|job| {
             let (id, _) = job.new?;
-            let blob = repo?.find_blob(id).ok()?;
-            let text = std::str::from_utf8(blob.content()).ok()?;
+            let blob = super::find_blob(odb?, id).ok()?;
+            let text = std::str::from_utf8(blob.data()).ok()?;
             Some(resolve_link(&job.path, text))
         })
         .collect();
@@ -2812,9 +2777,10 @@ fn order_links<'a>(repo: Option<&Repository>, links: &[&'a Job]) -> Vec<&'a Job>
 }
 
 /// Carries out the move of `token` in the working folder and in `index` (the locked copy), without saving the index.
-/// Removals come first (then the folders they leave empty), then the writes.
-pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
-    apply_with_progress(token, index, None)
+/// Removals come first (then the folders they leave empty), then the writes. `repo` is the caller's own, from whose store this
+/// thread reads the contents: a small move then opens nothing.
+pub fn apply(token: Token, repo: &Repository, index: &mut Index) -> Result<Applied, Stopped> {
+    apply_with_progress(token, repo, index, None)
 }
 
 /// [`apply`] that reports how far it is: with `progress` the counts `(finished, total)` of the jobs are reported from
@@ -2822,19 +2788,26 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
 /// than 50 ms.
 pub fn apply_with_progress(
     token: Token,
+    repo: &Repository,
     index: &mut Index,
     progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<Applied, Stopped> {
-    apply_into(token, index, progress, &Mutex::new(Made::default()))
+    apply_into(token, repo, index, progress, &Mutex::new(Made::default()))
 }
 
 /// [`apply`] that puts what it creates into `made` while it runs.
-pub(crate) fn apply_recording(token: Token, index: &mut Index, made: &MadeList) -> Result<Applied, Stopped> {
-    apply_into(token, index, None, &made.0)
+pub(crate) fn apply_recording(
+    token: Token,
+    repo: &Repository,
+    index: &mut Index,
+    made: &MadeList,
+) -> Result<Applied, Stopped> {
+    apply_into(token, repo, index, None, &made.0)
 }
 
 fn apply_into(
     token: Token,
+    repo: &Repository,
     index: &mut Index,
     progress: Option<&dyn Fn(usize, usize)>,
     made: &Mutex<Made>,
@@ -2856,7 +2829,7 @@ fn apply_into(
     // earlier try left stays, since its files are still there.
     let git_dir = token.0.git_dir.clone();
     let had_record = git_dir.join(RECORD).exists() && !(token.0.told == Told::Other && is_of_switch(&git_dir));
-    let result = apply_counting(token, index, &finished, &tick, made);
+    let result = apply_counting(token, repo, index, &finished, &tick, made);
     if matches!(&result, Err(stopped) if !stopped.changed) && !had_record {
         forget_record(&git_dir);
     }
@@ -2872,6 +2845,7 @@ fn whole(mut entries: Vec<IndexEntry>, written: &[Vec<u8>]) -> Box<[IndexEntry]>
 
 fn apply_counting(
     token: Token,
+    repo: &Repository,
     index: &mut Index,
     finished: &AtomicUsize,
     tick: &dyn Fn(),
@@ -2926,13 +2900,15 @@ fn apply_counting(
     }
     let make_worker = || Worker {
         prepared: &prepared,
-        repo: None,
+        odb: std::cell::OnceCell::new(),
         finished,
         made,
         since_root_look: 0,
         checked: HashSet::new(),
         since_flush: 0,
     };
+    // the worker of this thread
+    let own_worker = || Worker { odb: repo.odb().ok().map_or_else(Default::default, Into::into), ..make_worker() };
     let injected = |name: &str, changed: bool, notices: Vec<String>| -> Result<(), Stopped> {
         super::failpoint(name).map_err(|error| stopped(notices, error.to_string(), changed))
     };
@@ -2952,9 +2928,11 @@ fn apply_counting(
     if !prepared.root_holds() {
         return Err(replaced(changed, notices));
     }
-    let answers = parallel_ticking(
+    let answers = parallel_lent(
+        0,
         &removals,
         &stop,
+        Some(own_worker()),
         make_worker,
         |worker, job| {
             let outcome = worker.remove(job);
@@ -2964,6 +2942,7 @@ fn apply_counting(
             outcome
         },
         tick,
+        1,
     );
     let mut removed_paths: Vec<&str> = Vec::new();
     let mut dropped: Vec<&str> = Vec::new();
@@ -3024,7 +3003,7 @@ fn apply_counting(
     // spells it.
     let clashes = find_clashes(&writes, prepared.first_checkout);
     if !clashes.folders.is_empty() {
-        let mut worker = make_worker();
+        let mut worker = own_worker();
         for folder in &clashes.folders {
             // what stands in the way is said by the writes below it
             let _ = worker.parent(&format!("{folder}/-"));
@@ -3035,10 +3014,11 @@ fn apply_counting(
         placed.map(|(_, job)| job).partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
     let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
-        let answers = parallel_sized(
+        let answers = parallel_lent(
             group.iter().map(|job| job.size).sum(),
             group,
             &stop,
+            Some(own_worker()),
             make_worker,
             |worker, job| {
                 let outcome = worker.write(job);
@@ -3062,7 +3042,7 @@ fn apply_counting(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let mut worker = make_worker();
+            let mut worker = own_worker();
             let outcome = worker.write(job);
             if outcome.ends_writing() {
                 stop.store(true, Ordering::Relaxed);
@@ -3072,11 +3052,10 @@ fn apply_counting(
         }
     }
     if !stop.load(Ordering::Relaxed) {
-        let order_repo = (!links.is_empty()).then(|| Repository::open(&prepared.workdir).ok()).flatten();
-        let ordered = order_links(order_repo.as_ref(), &links);
+        let ordered = order_links(repo.odb().ok().as_ref(), &links);
         // links are written in order on Windows
         if cfg!(windows) {
-            let mut worker = make_worker();
+            let mut worker = own_worker();
             for job in &ordered {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -3095,7 +3074,7 @@ fn apply_counting(
         }
     }
     // the writes whose place another one took: on a disk that ignores capitals they stay out, as with Git
-    let mut worker = make_worker();
+    let mut worker = own_worker();
     let mut clashed: Vec<String> = Vec::new();
     // those of them that Git's clone writes before it replaces them (the other name comes later in the index)
     let mut replaced: HashSet<&str> = HashSet::new();
@@ -3148,7 +3127,7 @@ fn apply_counting(
                 let (id, mode) = job.new.expect("a write has a target");
                 let mut entry = entry_from(&job.path, mode, id, None);
                 if replaced.contains(job.path.as_str()) {
-                    entry.file_size = written_size(&prepared, job);
+                    entry.file_size = written_size(&prepared, repo.odb().ok().as_ref(), job);
                 }
                 entries.push(entry);
             }

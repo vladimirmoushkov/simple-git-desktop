@@ -85,8 +85,7 @@ pub(crate) fn take(
             format!("the link '{link}' stands in the place of a folder above {path}; nothing was changed"),
         ));
     }
-    drop(repo);
-    let mut txn = IndexTxn::begin(&workdir, OP)?;
+    let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
     let conflict = match txn.index.conflict_get(Path::new(path)) {
         Ok(conflict) => conflict,
         Err(_) => return Err(git_error(format!("{path} has no conflict to resolve."), -1)),
@@ -123,8 +122,7 @@ pub(crate) fn take(
     let mut scratch = ids.open_index(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
     // the index as it is now, conflicts and all: what Git reads the attributes and the "ours" copy from
     let conflicted = ids.open_index(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
-    let reader = native_write::open_for_write(git, location, OP)?;
-    let cleaner = Cleaner::new(git, &reader, &conflicted, path)?;
+    let cleaner = Cleaner::new(git, &repo, &conflicted, path)?;
     let paths: Vec<Vec<u8>> = scratch
         .conflicts()
         .map_err(|e| native_write::fatal(&e))?
@@ -212,7 +210,7 @@ pub(crate) fn take(
     let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves, reading };
     // (the server is that of the branch the person is on)
     let head = txn.repo.head().and_then(|head| head.peel_to_commit()).map_or_else(|_| ids.zero(), |head| head.id());
-    let from = bring::From { commit: head, reference: None, remote: None, stays: bring::NOTHING };
+    let from = bring::From { commit: head, reference: None, remote: bring::Remote::AsSet, stays: bring::NOTHING };
     let mut token = bring::listed_or_pointers(&request.reading, &from, round, || {
         prove_move_with(&request, &txn.repo, &scratch, Some(&cleaner.view()), None)
     })?;
@@ -220,7 +218,7 @@ pub(crate) fn take(
     round.last_look(cancel, &mut token)?;
 
     step("conflict:files")?;
-    let applied = match worktree_writer::apply(token, &mut scratch) {
+    let applied = match worktree_writer::apply(token, &txn.repo, &mut scratch) {
         Ok(applied) => applied,
         Err(stopped) if stopped.changed => {
             let error = partial_error(
@@ -298,7 +296,7 @@ pub(crate) fn take(
             (None, Err(error)) => crate::not_there::is_missing(&error),
             (Some(entry), Ok(meta)) if meta.is_file() && of_lfs => {
                 let reading = crate::lfs::store::Reading::new(&Cancel::new());
-                lfs_conflict::is_content_of(&reader, &on_disk, entry.id, &reading)
+                lfs_conflict::is_content_of(&repo, &on_disk, entry.id, &reading)
             }
             (Some(entry), Ok(meta)) if meta.is_file() => {
                 let bytes = crate::plain_file::read(&on_disk).ok();

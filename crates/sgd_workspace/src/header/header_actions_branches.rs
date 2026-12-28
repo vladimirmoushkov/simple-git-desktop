@@ -287,7 +287,7 @@ pub(crate) fn short_notice(conflicts: usize, picked: usize, notes: &[String]) ->
     if left > 0 {
         Some(format!("{} left as is", files(left)).into())
     } else if notes.iter().any(|note| note.starts_with("submodule.recurse is on")) {
-        Some("Submodules not moved".into())
+        Some("Submodules not updated".into())
     } else {
         (picked > 0).then(|| format!("{} picked", group(picked)).into())
     }
@@ -316,7 +316,7 @@ mod notice_tests {
             (0, 2, left(2), Some("2 files left as is")),
             (0, 0, left(120), Some("120 files left as is")),
             (0, 0, [left(1), submodule.clone()].concat(), Some("1 file left as is")),
-            (0, 0, submodule, Some("Submodules not moved")),
+            (0, 0, submodule, Some("Submodules not updated")),
             (0, 0, kept, None),
             (0, 0, Vec::new(), None),
         ] {

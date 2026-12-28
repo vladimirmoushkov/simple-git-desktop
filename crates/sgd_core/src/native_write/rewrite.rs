@@ -319,17 +319,15 @@ pub fn undo_commit_agreed(
         0 => None,
         _ => Some(commit.parent(0).map_err(|e| super::fatal(&e))?),
     };
-    let message = crate::native_picks::read_messages(git, location, &[expected_head.to_string()])
-        .map_err(|decline| unsupported_error("read the commit messages", decline.to_string()))?
-        .remove(0)
-        .ok_or_else(|| git_error("Git could not read one of the selected commit messages.", 1))?;
+    let message = crate::native_picks::message_of(git, &repo, location, &commit)
+        .map_err(|decline| unsupported_error("read the commit messages", decline.to_string()))?;
     let who = committer(git, &repo)?;
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
 
     let head_lock = HeadLock::take(&repo, OP)?;
     head_lock.verify(&HeadState::Branch { name: branch.to_string(), target: Some(expected) })?;
-    let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), OP)?;
+    let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
     // Again under the locks: nobody moved the branch or started an operation since the first look
     verify_checkout(&repo, branch, expected)?;
 

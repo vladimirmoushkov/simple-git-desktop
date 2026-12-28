@@ -191,7 +191,7 @@ fn the_writer_refuses_a_name_the_proof_let_through_with_protect_ntfs_off() {
     let mut index = repo.index().unwrap();
     index.read(true).unwrap();
     let token = prove_move(&request, &repo, &index).expect("the proof lets the name through with protectNTFS off");
-    let stopped = match worktree_writer::apply(token, &mut index) {
+    let stopped = match worktree_writer::apply(token, &repo, &mut index) {
         Ok(_) => panic!("the writer wrote a name this system reads as another"),
         Err(stopped) => stopped,
     };

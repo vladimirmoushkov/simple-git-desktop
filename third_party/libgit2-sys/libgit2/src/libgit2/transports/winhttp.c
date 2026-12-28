@@ -397,7 +397,20 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
 		return 0;
 
 	if (!WinHttpQueryOption(s->request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size)) {
-		git_error_set(GIT_ERROR_OS, "failed to get server certificate");
+		if (valid) {
+			git_error_set(GIT_ERROR_OS, "failed to get server certificate");
+			return -1;
+		}
+
+		/*
+		 * Simple Git Desktop: README.md, patch 128. No certificate was refused:
+		 * there is none, the two sides did not agree on a connection.
+		 */
+		if (s->exchange->secure_failure & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR)
+			git_server_wait__tell(GIT_SERVER_WAIT_NO_TLS);
+
+		SetLastError(ERROR_WINHTTP_SECURE_FAILURE);
+		git_error_set(GIT_ERROR_OS, "no secure connection (status 0x%lx)", s->exchange->secure_failure);
 		return -1;
 	}
 
@@ -1092,6 +1105,10 @@ static int winhttp_failure(int error, const char *what, DWORD code)
 		return GIT_TIMEOUT;
 	}
 
+	/* (README.md, patch 128) */
+	if (code == ERROR_WINHTTP_SECURE_CHANNEL_ERROR)
+		git_server_wait__tell(GIT_SERVER_WAIT_NO_TLS);
+
 	SetLastError(code);
 	git_error_set(GIT_ERROR_OS, "%s", what);
 	return -1;
@@ -1418,10 +1435,10 @@ static int winhttp_connect(
 	int default_connect_timeout =
 		git_socket_stream__connect_timeout > 0 ? git_socket_stream__connect_timeout : DEFAULT_CONNECT_TIMEOUT;
 	bool has_ua = true;
+	/* Simple Git Desktop: README.md, patch 128. 1.2 is the oldest for all */
+	bool only_newest = git_server_wait__ask(GIT_SERVER_WAIT_LEAST_TLS, 12) > 12;
 	DWORD protocols =
-		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 |
-		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
-		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 |
+		(only_newest ? 0 : WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2) |
 		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
 
 	t->session = NULL;
@@ -1483,19 +1500,24 @@ static int winhttp_connect(
 	}
 
 	/*
-	 * Do a best-effort attempt to enable TLS 1.3 and 1.2 but allow this to
-	 * fail; if TLS 1.2 or 1.3 support is not available for some reason,
-	 * ignore the failure (it will keep the default protocols).
+	 * Enable TLS 1.3 and 1.2. A Windows without TLS 1.3 refuses both.
+	 * Simple Git Desktop: when nothing can be set, WinHTTP would keep its
+	 * default versions, older ones among them (README.md, patch 128).
 	 */
 	if (WinHttpSetOption(t->session,
 		WINHTTP_OPTION_SECURE_PROTOCOLS,
 		&protocols,
 		sizeof(protocols)) == FALSE) {
 		protocols &= ~WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-		WinHttpSetOption(t->session,
+		if ((!protocols || !WinHttpSetOption(t->session,
 			WINHTTP_OPTION_SECURE_PROTOCOLS,
 			&protocols,
-			sizeof(protocols));
+			sizeof(protocols))) && git__strcmp(t->server.url.scheme, "https") == 0) {
+			git_error_set(GIT_ERROR_SSL, only_newest ?
+				"this Windows has no TLS 1.3, and no older version is allowed" :
+				"this Windows has neither TLS 1.2 nor TLS 1.3");
+			goto on_error;
+		}
 	}
 
 	if (!WinHttpSetTimeouts(t->session, default_timeout, default_connect_timeout, default_timeout, default_timeout)) {

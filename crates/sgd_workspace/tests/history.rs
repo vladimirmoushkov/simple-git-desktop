@@ -754,3 +754,37 @@ fn a_bare_repository_with_a_detached_head_says_so(cx: &mut TestAppContext) {
     harness.enter_history(cx);
     assert_eq!(listed(&harness, cx), ["Detached HEAD*", "main", "other"]);
 }
+
+/// Where there is nothing to select, the comparison does not ask for it: a file filter or a search without a match. A
+/// commit without files says so itself.
+#[gpui::test]
+fn the_comparison_asks_for_nothing_that_is_not_listed(cx: &mut TestAppContext) {
+    let git = Sandbox::new("no_hint");
+    let repo = git.init("repo");
+    git.write(&repo, "a.txt", "a\n");
+    git.commit(&repo, "first");
+    git.commit_staged(&repo, "empty");
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let history = harness.history.clone();
+    let comparison = history.read_with(cx, |h, _| h.comparison().clone());
+    let said = |cx: &mut TestAppContext| comparison.read_with(cx, |c, cx| c.state().read(cx).message().to_string());
+    assert!(pump(cx, |cx| history.read_with(cx, |h, _| !h.is_loading_files() && h.selected_commit().is_some())));
+    assert!(history.read_with(cx, |h, _| h.files().is_empty()));
+    assert_eq!(said(cx), "No changes to show in this commit");
+
+    history.update(cx, |h, cx| {
+        let first = h.commits()[1].clone();
+        h.select_commit(Some(first), cx);
+    });
+    assert!(pump(cx, |cx| history.read_with(cx, |h, _| !h.is_loading_files() && !h.files().is_empty())));
+    history.update(cx, |h, cx| h.set_file_filter("nothing of this name", cx));
+    assert_eq!(said(cx), "", "a filter that matches no file");
+
+    history.update(cx, |h, cx| {
+        h.set_search_text("zzzzqqq", cx);
+        h.search(cx);
+    });
+    assert!(pump(cx, |cx| history.read_with(cx, |h, _| !h.is_loading_commits() && h.commits().is_empty())));
+    assert_eq!(said(cx), "", "a search without a match");
+}

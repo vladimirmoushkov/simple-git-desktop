@@ -19,7 +19,7 @@ fn describe(status: &RepositoryStatus) -> String {
 fn same(git: &Git, location: &RepositoryLocation, repo: &Path, step: &str) {
     let read = git.status(location).unwrap();
     assert_eq!(git.last_route("status"), Some("native"), "native status answered after: {step}");
-    assert_eq!(describe(&git.status_command(location).unwrap()), describe(&read), "after: {step}");
+    assert_eq!(describe(&common::oracle::workspace_status(repo).unwrap()), describe(&read), "after: {step}");
     let tip = run(repo, &["rev-parse", "HEAD"]).trim().to_string();
     let page = git.history_page(location, &tip, 0, 5).unwrap();
     assert_eq!(git.last_route("history"), Some("native"), "native history answered after: {step}");
@@ -39,7 +39,7 @@ fn changes_made_by_git_are_visible_to_a_reused_handle() {
     run(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
     run(&repo, &["push", "--quiet", "-u", "origin", "main"]);
 
-    let git = common::git();
+    let git = common::native([]);
     git.set_read_options(ReadOptions {
         status: ReadRoute::Native,
         commit_files: ReadRoute::Native,

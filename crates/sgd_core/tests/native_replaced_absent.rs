@@ -31,14 +31,54 @@ fn reads(git: &Git, at: &RepositoryLocation) -> Vec<(&'static str, Result<String
                 .map_err(|e| format!("{e:#}"))
                 .map(|s| format!("{:?} {:?} {:?}", s.head, s.branch, s.changes)),
         ),
-        ("history", text(git.history_page(at, "HEAD", 0, 50))),
-        ("history of a branch", text(git.history_page(at, "side", 0, 50))),
+        ("history", text(git.history_page(at, "HEAD", 0, 50).map(|page| page.items))),
+        ("history of a branch", text(git.history_page(at, "side", 0, 50).map(|page| page.items))),
         ("commit files", text(git.commit_files(at, &head, None))),
         ("branches", text(git.branches(at))),
-        ("stashes", text(git.stashes(at))),
+        (
+            "stashes",
+            text(git.stashes(at).map(|list| {
+                list.into_iter().map(|stash| (stash.id, stash.subject, stash.created)).collect::<Vec<_>>()
+            })),
+        ),
         ("messages", text(git.read_messages(at, std::slice::from_ref(&head), &sgd_core::Cancel::new()))),
         ("a commit's patch", text(git.patch(at, &request("a.txt", DiffKind::Commit, Some(&head))))),
         ("an unstaged patch", text(git.patch(at, &request("a.txt", DiffKind::Worktree, None)))),
+    ]
+}
+
+/// What [`reads`] gives, read by Git alone.
+fn reads_of_git(repo: &Path) -> Vec<(&'static str, String)> {
+    use common::oracle;
+    let head = oracle::id(repo, "HEAD").expect("a commit");
+    let status = oracle::workspace_status(repo).expect("status");
+    let patch = |kind, commit: Option<&str>| {
+        let request = DiffRequest {
+            directory: repo.to_path_buf(),
+            path: "a.txt".into(),
+            old_path: None,
+            kind,
+            commit: commit.map(str::to_string),
+            parent: None,
+            ignore_whitespace: false,
+            full_context: false,
+        };
+        let lines = oracle::patch(&request).expect("a patch");
+        assert!(!lines.is_empty(), "Git shows a patch");
+        format!("{lines:?}")
+    };
+    let history = |branch| format!("{:?}", oracle::log(repo, &["--max-count=50", branch]).expect("log"));
+    let messages = oracle::messages(repo, std::slice::from_ref(&head)).expect("the message");
+    vec![
+        ("status", format!("{:?} {:?} {:?}", status.head, status.branch, status.changes)),
+        ("history", history("HEAD")),
+        ("history of a branch", history("side")),
+        ("commit files", format!("{:?}", oracle::commit_files(repo, &head, None).expect("the files"))),
+        ("branches", format!("{:?}", oracle::branches(repo))),
+        ("stashes", format!("{:?}", oracle::stashes(repo))),
+        ("messages", format!("{messages:?}")),
+        ("a commit's patch", patch(DiffKind::Commit, Some(&head))),
+        ("an unstaged patch", patch(DiffKind::Worktree, None)),
     ]
 }
 
@@ -75,13 +115,12 @@ fn replace_absent(repo: &Path, count: usize) {
 }
 
 fn all_as_git(label: &str, repo: &Path) {
-    let git = common::git();
-    let wanted = reads(&git, &git.open(repo).unwrap());
+    let wanted = reads_of_git(repo);
     let engine = native([]);
     let found = reads(&engine, &engine.open(repo).unwrap());
+    assert_eq!(wanted.len(), found.len(), "{label}");
     for ((name, wanted), (_, found)) in wanted.iter().zip(&found) {
-        assert!(wanted.is_ok(), "{label}: Git's {name}: {wanted:?}");
-        assert_eq!(wanted, found, "{label}: {name}");
+        assert_eq!(Ok(wanted), found.as_ref(), "{label}: {name}");
     }
     assert!(engine.cli_attempts().is_empty(), "{label}: {:?}", engine.cli_attempts());
 }
@@ -183,8 +222,7 @@ fn a_missing_parent_with_a_replacement_is_an_error_and_no_shorter_history() {
     );
     let id = common::run_input(&repo, &text, &["hash-object", "-t", "commit", "-w", "--stdin", "--literally"]);
     run(&repo, &["update-ref", "refs/heads/main", id.trim(), head.trim()]);
-    let git = common::git();
-    assert_eq!(git.history_page(&git.open(&repo).unwrap(), "HEAD", 0, 50).unwrap().items.len(), 2);
+    assert_eq!(common::oracle::log(&repo, &["HEAD"]).unwrap().len(), 2);
     let engine = native([]);
     let at = engine.open(&repo).unwrap();
     let found = engine.history_page(&at, "HEAD", 0, 50);

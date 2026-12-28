@@ -70,7 +70,7 @@ pub(crate) struct Going {
     pub notes: Vec<String>,
 }
 
-const STAYS: &str = "the remote's commits were fetched, and your files and your branch are unchanged";
+pub(crate) const STAYS: &str = "the remote's commits were fetched, and your files and your branch are unchanged";
 
 /// Refuses to go on after a download when the branch is no longer where the pull decided.
 pub(crate) fn refuse_moved(repo: &Repository, going: &Going) -> Result<()> {
@@ -87,7 +87,8 @@ pub(crate) fn refuse_moved(repo: &Repository, going: &Going) -> Result<()> {
     }
 }
 
-/// What Git checks before it fetches: unmerged files and an unfinished merge (`git pull` itself, with its words).
+/// What Git checks before it fetches: unmerged files and an unfinished merge (`git pull` itself, with its words), and whether
+/// `submodule.recurse` can be read.
 pub(crate) fn refuse_before_fetch(repo: &Repository) -> Result<()> {
     let hints = repo.config().ok().and_then(|config| config.get_bool("advice.resolveconflict").ok()).unwrap_or(true);
     let hint = |text: &str| if hints { format!("{text}\n") } else { String::new() };
@@ -111,6 +112,8 @@ pub(crate) fn refuse_before_fetch(repo: &Repository) -> Result<()> {
             128,
         ));
     }
+    // (a word that Git does not know stops its pull here, too)
+    config_value::flag(&repo.config()?, "submodule.recurse").unsupported(OP)?;
     Ok(())
 }
 
@@ -253,11 +256,7 @@ pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<
         // `branch.<name>.mergeoptions` is what Git's merge reads; `--ff-only` of the command line overrides only `--ff` and
         // `--no-ff`. Anything else (`--squash`, `--verify-signatures`, `--autostash`, ...) changes what the merge does
         let options_key = format!("branch.{}.mergeoptions", m.branch);
-        guards::refuse_valueless(
-            &config,
-            OP,
-            &["merge.autostash", "submodule.recurse", "merge.verifysignatures", options_key.as_str()],
-        )?;
+        guards::refuse_valueless(&config, OP, &[options_key.as_str()])?;
         if let Some(options) = config_value::text(&config, &options_key).unsupported(OP)?
             && let Some(other) = options.split_whitespace().find(|word| !matches!(*word, "--ff" | "--no-ff"))
         {
@@ -270,19 +269,22 @@ pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<
                 ),
             ));
         }
-        for (key, what) in [
-            ("merge.autostash", "stash local changes before the merge and bring them back"),
-            ("submodule.recurse", "update the submodules after the merge"),
-            ("merge.verifysignatures", "verify the signature of the commit"),
-        ] {
-            if config_value::flag(&config, key).unsupported(OP)? == Some(true) {
-                return Err(unsupported_error(
-                    OP,
-                    format!(
-                        "{key} is on, so Git would {what}, which this engine does not do; nothing was changed beyond the fetch"
-                    ),
-                ));
-            }
+        if config_value::flag(&config, "merge.verifysignatures").unsupported(OP)? == Some(true) {
+            return Err(unsupported_error(
+                OP,
+                "merge.verifysignatures is on, so Git would verify the signature of the commit, which this engine does not do; \
+                 nothing was changed beyond the fetch"
+                    .to_string(),
+            ));
+        }
+        if native_write::integrate::has_to_put_aside(&repo, m.head, OP)? {
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "merge.autostash is on, and there are changes in tracked files, which Git would put aside and bring back. \
+                     Nothing was merged: {STAYS}. Commit or stash the changes, then pull again"
+                ),
+            ));
         }
     }
     let branch_ref = format!("refs/heads/{}", m.branch);
@@ -311,8 +313,9 @@ pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<
         reading: crate::lfs::store::Reading::new(cancel),
     };
     // the proof, a first time before anything is announced or locked: a refusal here costs nothing
-    let remote = crate::network_native::remote_of_branch(&repo.config()?, m.branch)?;
-    let from = bring::From { commit: m.target, reference: Some(&branch_ref), remote: remote.as_deref(), stays: STAYS };
+    let config = repo.config()?;
+    let remote = bring::Remote::OfBranch(&config, m.branch);
+    let from = bring::From { commit: m.target, reference: Some(&branch_ref), remote, stays: STAYS };
     // (not in a sparse checkout, as in a switch)
     let (first, seen) = match sparse_move::is_on(&repo, OP)? {
         true => (Ok(None), None),
@@ -352,11 +355,7 @@ pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<
     }
 
     // the move happens under the index lock, taken now, with the index read after it
-    let mut txn = match IndexTxn::begin_seen(
-        &native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write")),
-        OP,
-        seen,
-    ) {
+    let mut txn = match IndexTxn::begin_in(&repo, OP, seen) {
         Ok(txn) => txn,
         Err(error) => return Err(stop(&mut hooks, error)),
     };
@@ -460,5 +459,7 @@ pub(crate) fn fast_forward(m: &Move<'_>, round: bring::Round<'_>) -> Result<Vec<
     let _ = hooks.run("post-merge", &["0".into()], None, &[], Strength::Reports, &Cancel::new());
     let mut notices = applied.notices;
     notices.extend(request.reading.notices());
+    notices.extend(native_write::submodules_left::notes(&repo, &changes));
+    notices.extend(native_write::integrate::clear_merge_files(&repo, &mut hooks, cancel)?);
     Ok(notices)
 }

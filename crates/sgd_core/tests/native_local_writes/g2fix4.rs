@@ -105,7 +105,12 @@ fn l6_core_protect_ntfs_and_hfs_are_read_from_the_configuration() {
     assert_eq!(read_with("[core]\n\tprotectNTFS = false\n", System::Windows), Protect { ntfs: false, hfs: false });
     assert_eq!(read_with("[core]\n\tprotectHFS = true\n", System::Other), Protect { ntfs: true, hfs: true });
     assert_eq!(read_with("[core]\n\tprotectHFS = no\n", System::Mac), Protect { ntfs: true, hfs: false });
-    assert_eq!(read_with("[core]\n\tprotectNTFS = maybe\n", System::Other), Protect { ntfs: true, hfs: false });
+    // without a value it is on, and what can't be read protects: Git writes nothing then
+    let both = Protect { ntfs: true, hfs: true };
+    for value in ["", " = maybe", " = caf\u{e9}", " = 08", " = 2"] {
+        assert_eq!(read_with(&format!("[core]\n\tprotectNTFS{value}\n\tprotectHFS{value}\n"), System::Other), both);
+    }
+    assert_eq!(read_with("[core]\n\tprotectNTFS =\n", System::Windows), Protect { ntfs: false, hfs: false });
 }
 
 /// M3: a capitals-only rename that also changes the content switches as in Git.

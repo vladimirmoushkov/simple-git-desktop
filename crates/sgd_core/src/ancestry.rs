@@ -166,8 +166,8 @@ impl<'r> Forward<'r> {
 
 impl<'r> Ancestry<'r> {
     pub(crate) fn open(repo: &'r Repository, stop: &'r dyn Stop) -> Result<Ancestry<'r>> {
-        let config =
-            config_value::as_they_are(repo).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        let config = config_value::as_they_are(repo)
+            .map_err(|error| git_error(format!("fatal: {}", config_value::said(&error)), 128))?;
         Ancestry::open_with(repo, &config, stop)
     }
 

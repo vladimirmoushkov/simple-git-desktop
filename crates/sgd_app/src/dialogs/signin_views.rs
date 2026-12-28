@@ -313,6 +313,7 @@ pub struct CredentialsView {
     user: Entity<TextInput>,
     secret: Entity<TextInput>,
     save: FocusHandle,
+    only_here: FocusHandle,
     link: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -365,6 +366,7 @@ impl CredentialsView {
             user,
             secret,
             save: cx.focus_handle().tab_stop(true),
+            only_here: cx.focus_handle().tab_stop(true),
             link: cx.focus_handle().tab_stop(true),
             _subscriptions: subscriptions,
         }
@@ -381,6 +383,14 @@ impl CredentialsView {
 impl Render for CredentialsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
+        let (notes, account_note, only_here) = {
+            let dialog = self.dialog.read(cx);
+            let only_here = dialog
+                .offers_only_here()
+                .then(|| (dialog.only_here(), dialog.only_here_fixed(), dialog.only_here_hint()));
+            (dialog.notes(), dialog.account_note(), only_here)
+        };
+        let keep_here = self.dialog.clone();
         let (message, refusal, github_note, can_save, save, save_label, warning, header_note) = {
             let dialog = self.dialog.read(cx);
             (
@@ -406,6 +416,7 @@ impl Render for CredentialsView {
                     .text_color(if refusal { palette.danger } else { palette.text })
                     .child(a11y::text("message", message)),
             )
+            .children(notes.into_iter().zip(["note1", "note2"]).map(|(note, id)| muted(id, note, &palette)))
             .children(header_note.map(|note| muted("header", note, &palette)))
             .children(warning.map(|text| {
                 div()
@@ -435,6 +446,7 @@ impl Render for CredentialsView {
                 window,
                 cx,
             )))
+            .children(account_note.map(|note| muted("account", note, &palette)))
             .children((!can_save).then(|| muted("nosave", "Your sign-in is kept until the app closes.", &palette)))
             .children(can_save.then(|| {
                 CheckBox::new("signin-save", save_label, save)
@@ -446,6 +458,22 @@ impl Render for CredentialsView {
                         });
                     })
                     .into_any_element()
+            }))
+            .children(only_here.map(|(checked, fixed, hint)| {
+                let box_ = CheckBox::new("signin-only-here", "For this repository only", checked)
+                    .focus(&self.only_here)
+                    .enabled(!fixed)
+                    .on_toggle(move |checked, _, cx| {
+                        keep_here.update(cx, |dialog, cx| {
+                            dialog.set_only_here(checked);
+                            cx.notify();
+                        });
+                    });
+                div().flex().flex_col().gap(px(4.)).pl(px(22.)).child(box_).child(muted(
+                    "only-here-hint",
+                    hint,
+                    &palette,
+                ))
             }))
     }
 }

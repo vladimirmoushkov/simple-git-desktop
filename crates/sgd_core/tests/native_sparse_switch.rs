@@ -1131,7 +1131,7 @@ fn a_switch_refuses_an_index_with_folders_as_entries() {
     let (before, head) = (index(), read(&git_dir(d), "HEAD"));
     assert!(git_ok(d, &["ls-files", "--sparse", "--stage"]).contains("040000 "), "no folder is an entry");
     let said = our_act(d, Switch("many")).expect_err("a sparse index");
-    assert!(said.contains("'sdir'") && said.contains("nothing was changed"), "{said}");
+    assert!(said.contains("a sparse index") && said.contains("nothing was changed"), "{said}");
     assert!(index() == before && read(&git_dir(d), "HEAD") == head, "{said}");
 }
 

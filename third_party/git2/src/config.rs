@@ -80,6 +80,7 @@ impl Config {
         let path = path.into_c_string()?;
         unsafe {
             try_call!(raw::git_config_open_ondisk(&mut raw, path));
+            crate::opened(&crate::CONFIGURATIONS_OPENED);
             Ok(Binding::from_raw(raw))
         }
     }

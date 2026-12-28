@@ -2,13 +2,13 @@
 //! `SignInRequest`s and gives the person's answers back. Everything else in the sign-in flow goes through
 //! `SignInEngine` and knows no engine type, so a change in the engine's API touches this file only.
 
-use sgd_core::{Git, SaveOutcome, SignInReason};
+use sgd_core::{Git, SaveOutcome, SignInPlace, SignInReason};
 
 use super::engine::SignInEngine;
 use super::request::{
-    CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, LargeFilesServer,
-    PassphrasePrompt, RedirectPrompt, SignInAnswer, SignInRequest, SshQuestionPrompt, UnknownHostPrompt,
-    WindowsAccountPrompt,
+    CertificatePrompt, CredentialsExtras, CredentialsPlace, CredentialsPrompt, CredentialsReason, EngineToken,
+    HostKeyChangedPrompt, LargeFilesServer, PassphrasePrompt, RedirectPrompt, SignInAnswer, SignInRequest,
+    SshQuestionPrompt, UnknownHostPrompt, WindowsAccountPrompt,
 };
 
 /// The built-in engine of one `Git` (its sign-in state is shared by every clone of that value).
@@ -55,7 +55,28 @@ fn credentials_prompt(need: &sgd_core::NeedsSignIn, reason: CredentialsReason) -
             sgd_core::LargeFiles::AskedByTheRepository => LargeFilesServer::NamedByRepository,
         }),
         header_kept_back: need.header_kept_back.clone(),
+        extras: CredentialsExtras {
+            place: match &need.place {
+                SignInPlace::Server => CredentialsPlace::Server,
+                SignInPlace::Choice { repository, fixed, offered } => {
+                    CredentialsPlace::Choice { repository: repository.clone(), fixed: *fixed, offered: *offered }
+                }
+                SignInPlace::Repository { repository } => {
+                    CredentialsPlace::Repository { repository: repository.clone() }
+                }
+            },
+            other_accounts: need.other_accounts.clone(),
+            helper_note: need.helper_not_used.clone(),
+            failure: need.failure.clone(),
+            in_a_clone: matches!(need.place, SignInPlace::Choice { .. }) || need.failure.is_some(),
+            need: Some(EngineToken::new(need.clone())),
+        },
     }
+}
+
+/// The engine's question of a prompt, when the engine asked it.
+fn asked(prompt: &CredentialsPrompt) -> Option<&sgd_core::NeedsSignIn> {
+    prompt.extras.need.as_ref().and_then(EngineToken::get)
 }
 
 impl SignInEngine for CoreEngine {
@@ -69,10 +90,11 @@ impl SignInEngine for CoreEngine {
                 }),
                 reason => SignInRequest::Credentials(credentials_prompt(
                     need,
-                    if reason == SignInReason::Rejected {
-                        CredentialsReason::Rejected
-                    } else {
-                        CredentialsReason::NothingStored
+                    match reason {
+                        SignInReason::Rejected => CredentialsReason::Rejected,
+                        SignInReason::NotShown => CredentialsReason::NotShown,
+                        SignInReason::NotAllowed => CredentialsReason::NotAllowed,
+                        _ => CredentialsReason::NothingStored,
                     },
                 )),
             });
@@ -171,9 +193,12 @@ impl SignInEngine for CoreEngine {
                 self.git.answer_ssh_question_with(question, secret.expose());
                 Ok(None)
             }
-            (SignInRequest::Credentials(prompt), SignInAnswer::Credentials { username, secret, .. }) => {
-                // For this session only: saving waits until the server accepted it (`save_accepted`).
-                self.git.set_session_credential(&prompt.url, &username, secret.expose());
+            (SignInRequest::Credentials(prompt), SignInAnswer::Credentials { username, secret, only_here, .. }) => {
+                // In memory only: saving waits until the server accepted it (`save_accepted`).
+                match asked(prompt) {
+                    Some(need) => self.git.choose_sign_in(need, &username, secret.expose(), only_here),
+                    None => self.git.set_session_credential(&prompt.url, &username, secret.expose()),
+                }
                 Ok(None)
             }
             (SignInRequest::WindowsAccount(prompt), SignInAnswer::ApproveWindowsAccount) => {
@@ -194,9 +219,23 @@ impl SignInEngine for CoreEngine {
         }
     }
 
-    fn save_accepted(&self, url: &str, username: &str, operation_succeeded: bool) -> anyhow::Result<Option<String>> {
-        Ok(match self.git.save_session_sign_in(url, username, operation_succeeded)? {
-            SaveOutcome::Saved => None,
+    fn save_accepted(
+        &self,
+        prompt: &CredentialsPrompt,
+        username: &str,
+        save: bool,
+        operation_succeeded: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let outcome = match asked(prompt) {
+            Some(need) => self.git.finish_chosen_sign_in(need, username, save, operation_succeeded)?,
+            None if save => self.git.save_session_sign_in(&prompt.url, username, operation_succeeded)?,
+            None => SaveOutcome::NotAsked,
+        };
+        Ok(match outcome {
+            SaveOutcome::Saved | SaveOutcome::NotAsked => None,
+            SaveOutcome::NotFinished => {
+                Some("The sign-in was not saved, because the clone did not finish.".to_string())
+            }
             SaveOutcome::KeptForSession => {
                 Some("No password store is available here. Your sign-in is kept until the app closes.".to_string())
             }

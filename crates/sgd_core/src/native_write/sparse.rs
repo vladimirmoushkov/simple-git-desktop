@@ -41,7 +41,7 @@ fn setting(repo: &Repository, operation: &str, key: &str) -> Result<bool> {
 }
 
 fn flag(repo: &Repository, key: &str) -> std::result::Result<bool, String> {
-    let config = repo.config().map_err(|error| error.message().to_string())?;
+    let config = repo.config().map_err(|error| crate::config_value::said(&error))?;
     let on = crate::config_value::flag(&config, key).map_err(|why| why.to_string())?;
     Ok(on.unwrap_or(false))
 }

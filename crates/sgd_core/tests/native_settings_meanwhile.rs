@@ -1,5 +1,5 @@
-//! A hook that changes the settings in the middle of an operation, with Git as the oracle: what the engine has read before the
-//! hook ran must not stand for what Git reads after it. The engine reads some settings once for a step, never across a hook.
+//! A hook that changes the settings in the middle of an operation, with Git as the oracle. Git reads its settings once, when it
+//! starts, and so does the engine: what a hook changes counts for the next operation, whatever the engine has read by then.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -25,7 +25,11 @@ fn prepared(dir: &Path) {
     git_ok(dir, &["switch", "-q", "-c", "side"]);
     write(dir, "a.txt", "side\ntwo\nthree\n");
     write(dir, "n.txt", LF);
+    write(dir, "x.sh", LF);
+    #[cfg(unix)]
+    std::fs::set_permissions(dir.join("x.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     git_ok(dir, &["add", "-A"]);
+    git_ok(dir, &["update-index", "--chmod=+x", "x.sh"]);
     git_dated_ok(dir, T0 + 20, &["commit", "-q", "-m", "side"]);
     git_ok(dir, &["switch", "-q", "main"]);
     write(dir, "m.txt", LF);
@@ -89,7 +93,7 @@ const OPERATIONS: [Operation; 4] = [
     },
 ];
 
-const SETTINGS: [(&str, &str); 5] = [
+const SETTINGS: [(&str, &str); 7] = [
     ("line ends", "git config core.autocrlf true"),
     (
         "line ends of all files",
@@ -98,6 +102,14 @@ const SETTINGS: [(&str, &str); 5] = [
     ("a filter", "git config filter.meanwhile.smudge 'sed s/^/x/'; git config filter.meanwhile.clean 'sed s/^x//'"),
     ("the name", "git config user.name Somebody; git config user.email s@example.com"),
     ("the branch's remote", "git config branch.side.remote elsewhere; git config checkout.defaultRemote elsewhere"),
+    ("the mode of files", "git config core.fileMode false"),
+    (
+        // (`.gitattributes` and `f.flt` stay: a switch that takes a file off the disk is refused when the file names a filter,
+        // or has one and its content has to be read to know whether it was changed)
+        "a sparse checkout",
+        "git config core.sparseCheckout true; mkdir -p \"$(git rev-parse --git-dir)/info\"; \
+         printf '/.gitattributes\\n/a.txt\\n/f.flt\\n' > \"$(git rev-parse --git-dir)/info/sparse-checkout\"",
+    ),
 ];
 
 /// What a person finds afterwards: the bytes of the files, the entries, the branches and what Git calls changed.
@@ -105,11 +117,24 @@ fn found(dir: &Path) -> String {
     let status = git_try(dir, &["status", "--porcelain"]).text();
     let log = git_ok(dir, &["log", "--all", "--format=%T %an %ae %cn %s"]);
     let head = git_ok(dir, &["symbolic-ref", "HEAD"]);
-    let files: Vec<String> = ["a.txt", "f.flt", "n.txt", "m.txt", "same.txt"]
+    let files: Vec<String> = ["a.txt", "f.flt", "n.txt", "m.txt", "same.txt", "x.sh"]
         .iter()
-        .map(|name| format!("{name}: {:?}", std::fs::read(dir.join(name)).ok().map(|b| b.escape_ascii().to_string())))
+        .map(|name| {
+            let bytes = std::fs::read(dir.join(name)).ok().map(|b| b.escape_ascii().to_string());
+            format!("{name}: {bytes:?} {}", is_executable(&dir.join(name)))
+        })
         .collect();
-    format!("{head}{}\n{}{status}\n{log}", files.join("\n"), staged(dir))
+    let left_out = git_ok(dir, &["ls-files", "-t"]);
+    format!("{head}{}\n{}{left_out}{status}\n{log}", files.join("\n"), staged(dir))
+}
+
+fn is_executable(file: &Path) -> bool {
+    #[cfg(unix)]
+    let is =
+        file.metadata().is_ok_and(|meta| std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0);
+    #[cfg(not(unix))]
+    let is = file.is_dir();
+    is
 }
 
 #[test]
@@ -137,16 +162,7 @@ fn a_hook_that_changes_the_settings_is_heard_as_git_hears_it() {
                 assert_eq!(ran, [true, true], "{name}");
                 evidence("settings meanwhile", format!("{name}: git {}, ours {ours:?}", theirs.text()));
                 let mut compare = |step: &str, theirs: Out, ours: anyhow::Result<()>| {
-                    let (mut oracle, mut mine) = (found(&pair.git), found(&pair.native));
-                    // (Known difference: a merge's first hook, that for ORIG_HEAD, runs before the files are written, in Git and
-                    // here. Git has read the line ends before that hook, the engine reads them after it. Both leave files that
-                    // are not called changed.)
-                    if operation.name == "merge" && what.starts_with("line ends") {
-                        assert!(mine.contains(r"side\\r\\n"), "{name}: {mine}");
-                        for text in [&mut oracle, &mut mine] {
-                            *text = text.replace(r"\\r\\n", r"\\n");
-                        }
-                    }
+                    let (oracle, mine) = (found(&pair.git), found(&pair.native));
                     if theirs.ok() != ours.is_ok() || oracle != mine {
                         let git = theirs.text();
                         different.push(format!("{name}{step}\n--- git {git}\n{oracle}\n--- ours {ours:?}\n{mine}"));

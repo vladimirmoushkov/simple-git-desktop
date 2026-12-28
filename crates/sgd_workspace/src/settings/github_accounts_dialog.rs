@@ -154,6 +154,7 @@ impl GitHubAccountsDialog {
             username_locked: false,
             large_files: None,
             header_kept_back: None,
+            extras: Default::default(),
         };
         let os = host.os();
         let dialog = cx.new(|_| CredentialsDialog::new(prompt, can_save, os));

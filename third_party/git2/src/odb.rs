@@ -69,6 +69,21 @@ impl<'repo> Odb<'repo> {
         Ok(unsafe { Odb::from_raw(out) })
     }
 
+    /// Opens the object database in `folder`, with the alternates that it names. It belongs to no repository, so nothing
+    /// is read from a configuration.
+    pub fn open_ext<'a>(folder: &std::path::Path, format: ObjectFormat) -> Result<Odb<'a>, Error> {
+        crate::init();
+        let folder = crate::util::IntoCString::into_c_string(folder)?;
+        let mut out = ptr::null_mut();
+        let mut opts: raw::git_odb_options = unsafe { std::mem::zeroed() };
+        opts.version = raw::GIT_ODB_OPTIONS_VERSION;
+        opts.oid_type = format.raw();
+        unsafe {
+            try_call!(raw::git_odb_open_ext(&mut out, folder, &opts));
+        }
+        Ok(unsafe { Odb::from_raw(out) })
+    }
+
     /// Create object database reading stream.
     ///
     /// Note that most backends do not support streaming reads because they store their objects as compressed/delta'ed blobs.

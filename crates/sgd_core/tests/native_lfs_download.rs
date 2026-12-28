@@ -40,6 +40,8 @@ struct Shared {
     objects: BTreeMap<String, Arc<Vec<u8>>>,
     faults: BTreeMap<String, Fault>,
     asks_for_a_sign_in: bool,
+    /// The addresses of the contents ask for one as well, which the answers do not say.
+    contents_ask_for_a_sign_in: bool,
     asked: Vec<Asked>,
     /// Done one after the other, each when the server is asked for addresses.
     meanwhile: Vec<Box<dyn FnOnce() + Send>>,
@@ -107,7 +109,12 @@ fn serve(stream: TcpStream, port: u16, shared: &Mutex<Shared>) -> Option<()> {
             let head = format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\n\r\n", body.len());
             to.write_all(head.as_bytes()).and_then(|()| to.write_all(body)).ok()
         };
+        let has_none = headers.get("authorization").map(String::as_str) != Some(PAIR);
         if let Some(oid) = path.strip_prefix("/object/") {
+            if shared.contents_ask_for_a_sign_in && has_none {
+                answer("401 No", "WWW-Authenticate: Basic realm=\"x\"\r\n", b"{\"message\":\"sign in\"}")?;
+                continue;
+            }
             let bytes = shared.objects[oid].clone();
             let fault = shared.faults.get(oid).copied();
             drop(shared);
@@ -132,7 +139,7 @@ fn serve(stream: TcpStream, port: u16, shared: &Mutex<Shared>) -> Option<()> {
             continue;
         }
         let kind = format!("Content-Type: {TYPE}\r\n");
-        if shared.asks_for_a_sign_in && headers.get("authorization").map(String::as_str) != Some(PAIR) {
+        if shared.asks_for_a_sign_in && has_none {
             answer("401 No", &format!("{kind}WWW-Authenticate: Basic realm=\"x\"\r\n"), b"{\"message\":\"sign in\"}")?;
             continue;
         }
@@ -480,6 +487,44 @@ fn a_sign_in_is_asked_for_with_nothing_changed() {
     assert!(asked.iter().any(|asked| asked.headers.get("authorization").map(String::as_str) == Some(PAIR)));
 }
 
+/// The server asks for a sign-in at the addresses of the contents too, and its answers do not give one for there.
+#[test]
+fn a_content_is_asked_for_with_the_sign_in_where_git_lfs_sends_it_along() {
+    let case = case("lfs_download_signed_in");
+    let (theirs, ours) = (case.clone("theirs"), case.clone("ours"));
+    case.server.with(|shared| (shared.asks_for_a_sign_in, shared.contents_ask_for_a_sign_in) = (true, true));
+    let signed_in = || {
+        let asked = case.server.asked().into_iter();
+        let with_it = asked.filter(|asked| asked.headers.get("authorization").map(String::as_str) == Some(PAIR));
+        let mut paths: Vec<String> = with_it.map(|asked| asked.path).filter(|path| path.contains("/object/")).collect();
+        paths.sort();
+        paths
+    };
+    let helper = "credential.helper=!f() { echo username=ann; echo password=not-a-real-password; }; f";
+    run(&theirs, &["-c", helper, "switch", "--quiet", "side"]);
+    let of_git_lfs = signed_in();
+    let git = engine();
+    git.set_session_credential(&case.server.remote(), "ann", "not-a-real-password");
+    switch(&git, &ours).unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(signed_in(), of_git_lfs);
+    assert_eq!(of_git_lfs.len(), 2, "the premise");
+    assert_eq!(files(&ours), files(&theirs));
+}
+
+/// The question needs no sign-in, and the address of the content asks for one. (git-lfs 3.8.1 signs in there.)
+#[test]
+fn a_server_that_asks_for_a_sign_in_only_at_the_content_is_named_with_nothing_changed() {
+    let case = case("lfs_download_asks_there");
+    let ours = case.clone("ours");
+    case.server.with(|shared| shared.contents_ask_for_a_sign_in = true);
+    let git = engine();
+    git.set_session_credential(&case.server.remote(), "ann", "not-a-real-password");
+    let there = "asks for a sign-in at the address of the content itself";
+    let error = stops(&git, &ours, &["HTTP 401", there, "at the question for the large files", "Nothing was changed"]);
+    assert!(sgd_core::needs_sign_in(&error).is_none(), "{error:#}");
+    assert!(stored(&ours).is_empty());
+}
+
 #[test]
 fn a_person_who_goes_on_without_a_file_gets_its_pointer_and_a_notice() {
     let case = case("lfs_download_skip");
@@ -701,6 +746,63 @@ fn the_server_is_the_one_of_the_commit_that_is_switched_to() {
     git.set_session_credential(&asks.url, "ann", "not-a-real-password");
     switch(&git, &ours).unwrap();
     assert_eq!(run(&ours, &["status", "--porcelain"]), "");
+}
+
+/// The remote of the branch is asked for when something is missing, and only then: one that can't be used stops the switch or
+/// the merge before the first change, in the same words as before, while nothing stands in the way of a branch whose large files
+/// are here. (Git asks for no remote then. It has switched when it says that the value is missing.)
+#[test]
+fn the_remote_of_the_branch_is_asked_only_for_files_that_are_missing() {
+    const NONE: &[u8] = b"[branch \"side\"]\n\tremote\n";
+    const NO_TEXT: &[u8] = b"[branch \"side\"]\n\tremote = \xff\n";
+    let case = case("lfs_download_remote");
+    let git = engine();
+    let rows = [
+        (NONE, "fatal: missing value for 'branch.side.remote'. Nothing was sent. Correct it, or remove it."),
+        (NO_TEXT, "The value of branch.side.remote can't be read: it is not UTF-8 text. Nothing was sent."),
+    ];
+    for (at, (setting, words)) in rows.into_iter().enumerate() {
+        let ours = case.clone(&format!("ours-{at}"));
+        run(&ours, &["branch", "--quiet", "--no-track", "side", "origin/side"]);
+        let config = ours.join(".git").join("config");
+        let plain = std::fs::read(&config).unwrap();
+        let spoil = || std::fs::write(&config, [plain.as_slice(), setting].concat()).unwrap();
+        let mend = || std::fs::write(&config, &plain).unwrap();
+        for merges in [false, true] {
+            spoil();
+            let before = (state_of_head(&ours), files(&ours));
+            let error = if merges { merge(&git, &ours) } else { switch(&git, &ours).map(drop) }.unwrap_err();
+            assert!(format!("{error:#}").contains(words), "{merges}: {error:#}");
+            assert_eq!((state_of_head(&ours), files(&ours)), before, "{merges}: {words}");
+            assert!(case.server.asked().is_empty(), "{merges}");
+            mend();
+        }
+        // (now all contents are here)
+        switch(&git, &ours).unwrap();
+        run(&ours, &["switch", "--quiet", "main"]);
+        case.server.asked();
+        let theirs = case.clone(&format!("theirs-{at}"));
+        run(&theirs, &["switch", "--quiet", "side"]);
+        let of_git = files(&theirs);
+        run(&theirs, &["switch", "--quiet", "main"]);
+        case.server.asked();
+        for merges in [false, true] {
+            spoil();
+            if merges { merge(&git, &ours) } else { switch(&git, &ours).map(drop) }.unwrap();
+            assert!(case.server.asked().is_empty(), "{merges}: nothing was missing");
+            mend();
+            assert_eq!(files(&ours), of_git, "{merges}: {words}");
+            assert_eq!(state_of_head(&ours).0.contains("side"), !merges);
+            run(&ours, &["status"]);
+            run(&ours, &["diff", "--quiet", "HEAD"]);
+            run(&ours, &["switch", "--quiet", "main"]);
+        }
+    }
+}
+
+fn state_of_head(folder: &Path) -> (String, Vec<u8>) {
+    let git = folder.join(".git");
+    (std::fs::read_to_string(git.join("HEAD")).unwrap(), std::fs::read(git.join("index")).unwrap())
 }
 
 /// Another program moves the branch while the files of its old commit are downloaded. The switch looks at everything anew:

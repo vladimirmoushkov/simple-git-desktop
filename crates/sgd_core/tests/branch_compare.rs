@@ -266,8 +266,10 @@ fn check_lists(git: &Git, location: &RepositoryLocation, shape: &Shape, one: &st
     let found = git.compare_commits(location, one, two, &Cancel::new()).unwrap();
     for (tip, without, total) in [(one, two, found.ahead), (two, one, found.behind)] {
         let what = format!("{}: {without}..{tip}", shape.name);
-        let ours = all_commits(git, location, tip, without, 200, total);
+        // Small pages, so that every list here is read in several: together they are the count, each commit once.
+        let ours = all_commits(git, location, tip, without, 7, total);
         assert_eq!(ours.len(), total, "{what}");
+        assert_eq!(ours.iter().map(|commit| commit.id.as_str()).collect::<HashSet<_>>().len(), total, "{what}");
         let theirs = log_of_git(&shape.folder, without, tip);
         if theirs.len() == total {
             assert_eq!(ours, theirs, "{what}");
@@ -368,6 +370,36 @@ fn the_pages_together_are_the_whole_range() {
     let all = all_commits(&git, &location, one, two, 200, 450);
     assert_eq!(all, log_of_git(&shape.folder, two, one));
     assert_eq!(all.iter().map(|commit| commit.id.as_str()).collect::<HashSet<_>>().len(), 450);
+}
+
+#[test]
+fn where_dates_are_out_of_order_the_commits_the_parents_give_are_counted() {
+    let sandbox = Sandbox::new("compare_dates");
+    let commits: Vec<(i64, Vec<usize>)> = [
+        (1000, vec![]),
+        (1844, vec![0]),
+        (1020, vec![1]),
+        (89, vec![2, 0]),
+        (1462, vec![3]),
+        (1050, vec![4]),
+        (1060, vec![3]),
+        (1090, vec![5, 6]),
+        (1100, vec![7]),
+        (1995, vec![8, 1]),
+    ]
+    .into_iter()
+    .map(|(date, parents)| (DAY + date, parents))
+    .collect();
+    let shape = drawn(&sandbox, "r", false, &commits, &[(9, 8)]);
+    let (git, location) = open(&shape.folder);
+    let (one, two) = &shape.pairs[0];
+    // `one` is a child of `two`, and its other parent is in `two`'s history too: it has one commit that `two` lacks.
+    // Git 2.56.1 stops its walk early here and says two.
+    assert_eq!(counts_of_git(&shape.folder, one, two), (2, 0));
+    let found = git.compare_commits(&location, one, two, &Cancel::new()).unwrap();
+    assert_eq!((found.ahead, found.behind), (1, 0));
+    let listed = all_commits(&git, &location, one, two, 1, found.ahead);
+    assert_eq!(listed.iter().map(|commit| &commit.id).collect::<Vec<_>>(), [one]);
 }
 
 #[test]
@@ -828,6 +860,33 @@ fn a_file_is_shown_between_any_two_commits_as_git_shows_it() {
         }
     }
     assert!(['A', 'D', 'M', 'R', 'S'].iter().all(|code| seen.contains(code)), "{seen:?}");
+
+    // With a rule that hides the submodule it has no row, and the patches of all rows together are Git's text.
+    assert!(git_says(&folder, &["config", "diff.ignoreSubmodules", "all"]).status.success());
+    let listed = git.list_changed_files(&location, &main, &one, &Cancel::new()).unwrap();
+    assert!(listed.iter().all(|file| file.path != "sub"), "{listed:?}");
+    let mut together = Vec::new();
+    for file in listed {
+        let request = DiffRequest {
+            directory: folder.clone(),
+            path: file.path,
+            old_path: file.old_path,
+            kind: DiffKind::Commit,
+            commit: Some(one.clone()),
+            parent: Some(main.clone()),
+            ignore_whitespace: false,
+            full_context: false,
+        };
+        git.export_patch(&location, &request, &mut together, None).unwrap();
+    }
+    let plain = git_says(&folder, &["diff", "-M", &main, &one]).stdout;
+    assert_eq!(String::from_utf8_lossy(&together), String::from_utf8_lossy(&plain));
+
+    // A word that Git does not know is named with the setting.
+    assert!(git_says(&folder, &["config", "diff.ignoreSubmodules", "sometimes"]).status.success());
+    let error = git.list_changed_files(&location, &main, &one, &Cancel::new()).unwrap_err().to_string();
+    let error = error.to_lowercase();
+    assert!(error.contains("sometimes") && error.contains("diff.ignoresubmodules"), "{error}");
 }
 
 fn file(path: &str, content: &str) -> Entry<'static> {

@@ -75,12 +75,13 @@ pub(super) enum Cleanup {
     Whitespace,
     Strip,
     Verbatim,
+    /// Of a message that is taken as if it had been edited: up to its scissors line, then as `Whitespace`.
+    Scissors,
 }
 
 /// `commit.cleanup` as Git reads it: exactly `default`, `whitespace`, `strip`, `scissors` or `verbatim` (case matters),
 /// anything else is `fatal: Invalid cleanup mode <value>`, exit 128, before anything is changed (`git commit` and
-/// `git merge` alike; a cherry-pick only warns). `scissors` is a valid mode that is not done here, which the commit
-/// settings check answers by name.
+/// `git merge` alike; a cherry-pick only warns).
 pub(super) fn check_cleanup_value(config: &git2::Config) -> Result<()> {
     if let Ok(value) = config.get_string("commit.cleanup")
         && !matches!(value.as_str(), "default" | "whitespace" | "strip" | "scissors" | "verbatim")
@@ -90,7 +91,8 @@ pub(super) fn check_cleanup_value(config: &git2::Config) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_mode(config: &git2::Config) -> Result<Cleanup> {
+/// How a message that is given is cleaned: `scissors` cuts only one that is edited.
+pub(super) fn cleanup_mode(config: &git2::Config) -> Result<Cleanup> {
     check_cleanup_value(config)?;
     match config.get_string("commit.cleanup") {
         Err(_) => Ok(Cleanup::Whitespace),
@@ -131,8 +133,11 @@ fn kept_message(repo: &Repository) -> Result<Vec<u8>> {
         .map_err(|e| git_error(format!("fatal: could not read MERGE_MSG: {}", super::path_removal::reason(&e)), 128))
 }
 
+/// What follows the comment text in the line that cuts a message (`scissors`).
+const SCISSORS: &str = " ------------------------ >8 ------------------------";
+
 /// The message as it is recorded: tidied unless it is taken `Verbatim`, for `Strip` without the lines that begin with the
-/// comment text. A scissors line is a line like any other. (tests: `the_message_is_recorded_as_git_records_it`)
+/// comment text. A scissors line is a line like any other but for `Scissors`. (tests: `the_message_is_recorded_as_git_records_it`)
 pub(super) fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<String> {
     if text.contains('\0') {
         return Err(git_error("error: a NUL byte in commit log message not allowed.", 128));
@@ -144,6 +149,10 @@ pub(super) fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<St
             let comment = comment_text(&repo.config()?).unwrap_or_else(|| "#".to_string());
             let kept: String = text.split_inclusive('\n').filter(|line| !line.starts_with(&comment)).collect();
             tidied(&kept)
+        }
+        Cleanup::Scissors => {
+            let line = comment_text(&repo.config()?).unwrap_or_else(|| "#".to_string()) + SCISSORS + "\n";
+            tidied(&text.split_inclusive('\n').take_while(|one| *one != line).collect::<String>())
         }
     })
 }
@@ -170,7 +179,7 @@ pub(super) fn editmsg_text(bytes: &[u8], mode: Cleanup) -> Vec<u8> {
     };
     match mode {
         Cleanup::Verbatim => complete_line(text),
-        Cleanup::Whitespace | Cleanup::Strip => tidied(text),
+        Cleanup::Whitespace | Cleanup::Strip | Cleanup::Scissors => tidied(text),
     }
     .into_bytes()
 }
@@ -235,7 +244,6 @@ impl Git {
         }
         let text = text_as_recorded(&bytes);
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        const SCISSORS: &str = " ------------------------ >8 ------------------------";
         // With `auto` Git chooses a character that starts no line of the message, so only what it added itself can
         // be told from the message: from its scissors line, or from its list of conflicts, on.
         let mut from = 0;
@@ -321,7 +329,13 @@ fn commit_cleaning(
     super::interrupted_merge::before_write(&repo, "commit")?;
     super::stopped_switch::before_write(git, &repo, cancel)?;
     let head = HeadState::read_to_write(&repo)?;
-    guards::refuse_commit_settings(&repo, "commit", cleanup.is_some())?;
+    // (all of them from before the first hook, as Git: tests/native_settings_one_state.rs)
+    let config = crate::config_value::as_they_are(&repo)?;
+    // (the message that Git kept is taken as if it had been edited: Git strips comments from it, or cuts it)
+    let from_merge_msg = holds_nothing(&request.message);
+    let edited = config.get_string("commit.cleanup").ok().filter(|_| from_merge_msg);
+    let is_cut = edited.as_deref() == Some("scissors");
+    guards::refuse_commit_settings(&repo, "commit", cleanup.is_some() || is_cut)?;
     guards::refuse_state_for_commit(&repo)?;
     // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept
     let pick = pick_in_progress(&repo)?;
@@ -331,7 +345,6 @@ fn commit_cleaning(
         refuse_other_operation(repo.path(), seen)?;
         refuse_other_branch(&head, seen)?;
     }
-    let from_merge_msg = holds_nothing(&request.message);
     if from_merge_msg && !(pick.is_some() && repo.path().join("MERGE_MSG").is_file()) {
         anyhow::bail!("A commit message is required.");
     }
@@ -339,8 +352,6 @@ fn commit_cleaning(
         // (read again after `pre-commit`, as Git does)
         kept_message(&repo)?;
     }
-    // (all of them from before the first hook, as Git: tests/native_settings_one_state.rs)
-    let config = crate::config_value::as_they_are(&repo)?;
     let author_id = identity::resolve(git, &config, request.default_identity.as_ref(), Role::Author)?;
     let committer_id = identity::resolve(git, &config, request.default_identity.as_ref(), Role::Committer)?;
     let author = match &pick {
@@ -348,10 +359,11 @@ fn commit_cleaning(
         None => identity::signature(git, Role::Author, &author_id)?,
     };
     let committer = identity::signature(git, Role::Committer, &committer_id)?;
-    // Git strips comments from a message it takes from MERGE_MSG, as it does from one that is edited
     let mode = if let Some(cleanup) = cleanup {
         cleanup
-    } else if from_merge_msg && config.get_string("commit.cleanup").is_err() {
+    } else if is_cut {
+        Cleanup::Scissors
+    } else if from_merge_msg && edited.is_none() {
         Cleanup::Strip
     } else {
         cleanup_mode(&config)?
@@ -375,8 +387,8 @@ fn commit_cleaning(
     drop(config);
 
     // 2. the index lock: tree objects, the cache tree, post-index-change
-    let (rewritten, repo, made) = {
-        let mut txn = IndexTxn::begin_index_only(repo, "commit")?;
+    let (rewritten, made) = {
+        let mut txn = IndexTxn::begin_index_only(&repo, "commit")?;
         // In a sparse checkout every entry is compared with its file, as Git does before each commit. Whether that renews one
         // decides whether Git writes the index, and with it that files outside the checkout are there. (Elsewhere the entries
         // are left as they are: it makes no difference that a status sees.)
@@ -406,10 +418,9 @@ fn commit_cleaning(
         if !idle {
             super::staging::smudge_racy_entries(&mut txn, git, "commit").map_err(|e| super::fatal(&e))?;
         }
-        let (rewritten, repo, bytes) =
-            if idle { txn.into_handle().map(|repo| (false, repo, None)) } else { txn.commit_if_changed_in() }
-                .map_err(|e| super::fatal(&e))?;
-        (rewritten, repo, (tree, bytes))
+        let (rewritten, bytes) = if idle { txn.leave().map(|()| (false, None)) } else { txn.commit_if_changed_in() }
+            .map_err(|e| super::fatal(&e))?;
+        (rewritten, (tree, bytes))
     };
     cancel.check()?;
     if rewritten

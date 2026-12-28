@@ -43,7 +43,7 @@ fn a_linear_branch_ahead_by_three() {
         sandbox.write(&local, "a.txt", &format!("{index}\n"));
         sandbox.commit(&local, &format!("local {index}"));
     }
-    let git = common::git();
+    let git = common::native([]);
     let result = read(&git, &local, UNPUSHED_COMMIT_LIMIT);
     assert_eq!(result.ids, expected(&local, None));
     assert_eq!(result.ids.len(), 3);
@@ -63,7 +63,7 @@ fn a_merge_brings_its_side_commits() {
     sandbox.write(&local, "main.txt", "m\n");
     sandbox.commit(&local, "main");
     run(&local, &["merge", "--quiet", "--no-edit", "side"]);
-    let git = common::git();
+    let git = common::native([]);
     let result = read(&git, &local, UNPUSHED_COMMIT_LIMIT);
     assert_eq!(result.ids, expected(&local, None));
     assert_eq!(result.ids.len(), 4); // merge, main, side 2, side 1
@@ -72,7 +72,7 @@ fn a_merge_brings_its_side_commits() {
 #[test]
 fn no_upstream_detached_and_unborn_are_empty() {
     let sandbox = Sandbox::new("no_upstream_detached_and_unborn_are_empty");
-    let git = common::git();
+    let git = common::native([]);
     let unborn = sandbox.init("unborn");
     assert_eq!(*read(&git, &unborn, UNPUSHED_COMMIT_LIMIT), UnpushedCommits::default());
     sandbox.write(&unborn, "a.txt", "a\n");
@@ -103,7 +103,7 @@ fn a_diverged_branch_lists_only_its_own_commits() {
         sandbox.commit(&local, &format!("local {index}"));
     }
     run(&local, &["fetch", "--quiet"]);
-    let git = common::git();
+    let git = common::native([]);
     let location = git.open(&local).unwrap();
     let status = git.status(&location).unwrap();
     assert_eq!((status.ahead, status.behind), (2, 3));
@@ -120,7 +120,7 @@ fn more_commits_than_the_cap_are_truncated_like_max_count_and_cached_until_refs_
         sandbox.write(&local, "a.txt", &format!("{index}\n"));
         sandbox.commit(&local, &format!("local {index}"));
     }
-    let git = common::git();
+    let git = common::native([]);
     let result = read(&git, &local, 10);
     assert!(result.truncated);
     assert_eq!(result.ids, expected(&local, Some(10)));

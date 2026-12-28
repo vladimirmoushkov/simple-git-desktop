@@ -48,8 +48,8 @@ fn write_alike(repo: &Path, options: &[&str]) {
     assert_eq!(std::fs::metadata(&index).unwrap().len(), before.len(), "the fixture");
 }
 
-fn comparison(git: &Git, location: &RepositoryLocation, repo: &Path, path: &str, kind: DiffKind) -> String {
-    let request = DiffRequest {
+fn request(repo: &Path, path: &str, kind: DiffKind) -> DiffRequest {
+    DiffRequest {
         directory: repo.into(),
         path: path.into(),
         old_path: None,
@@ -58,8 +58,11 @@ fn comparison(git: &Git, location: &RepositoryLocation, repo: &Path, path: &str,
         parent: None,
         ignore_whitespace: false,
         full_context: false,
-    };
-    format!("{:?}", git.patch(location, &request).unwrap())
+    }
+}
+
+fn comparison(git: &Git, location: &RepositoryLocation, repo: &Path, path: &str, kind: DiffKind) -> String {
+    format!("{:?}", git.patch(location, &request(repo, path, kind)).unwrap())
 }
 
 #[test]
@@ -76,8 +79,8 @@ fn an_index_of_the_same_length_and_time_is_read_again() {
         assert_eq!(expected, [".M a.txt", "M. b.txt"], "{name}: Git");
         assert_eq!(rows(&git, &location), expected, "{name}: the status");
         assert_eq!(comparison(&git, &location, &repo, "a.txt", DiffKind::Index), "[]", "{name}: a.txt is not staged");
-        let oracle = common::git();
-        let theirs = comparison(&oracle, &oracle.open(&repo).unwrap(), &repo, "b.txt", DiffKind::Index);
+        let theirs = common::oracle::patch(&request(&repo, "b.txt", DiffKind::Index)).unwrap();
+        let theirs = format!("{theirs:?}");
         assert!(theirs.contains("changed"), "{theirs}");
         assert_eq!(comparison(&git, &location, &repo, "b.txt", DiffKind::Index), theirs, "{name}: b.txt is staged");
     }

@@ -55,7 +55,7 @@ fn texts(items: &[&str]) -> Vec<String> {
 #[test]
 fn initialize_creates_a_repository_whose_initial_branch_is_main() {
     let sandbox = Sandbox::new("initialize_creates_a_repository_whose_initial_branch_is_main");
-    let git = common::git();
+    let git = common::native([]);
     let path = sandbox.path(&["main checkout"]);
     let location = git.initialize(&path).unwrap();
     assert!(same_path(location.worktree_path.as_deref().unwrap(), &path));
@@ -67,7 +67,7 @@ fn initialize_creates_a_repository_whose_initial_branch_is_main() {
 #[test]
 fn stage_and_unstage_a_selection_in_an_unborn_repository() {
     let sandbox = Sandbox::new("stage_and_unstage_a_selection_in_an_unborn_repository");
-    let git = common::git();
+    let git = common::native([]);
     let location = git.initialize(&sandbox.path(&["project"])).unwrap();
     let project = location.worktree_path.clone().unwrap();
     let file = "nested folder/zażółć test.cs";
@@ -91,7 +91,7 @@ fn stage_and_unstage_a_selection_in_an_unborn_repository() {
 #[test]
 fn stage_and_unstage_take_a_renamed_files_old_path_along() {
     let sandbox = Sandbox::new("stage_and_unstage_take_a_renamed_files_old_path_along");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "old.txt", "content that is long enough to be recognised as a rename\n");
     sandbox.commit(&repo, "initial");
@@ -113,7 +113,7 @@ fn stage_and_unstage_take_a_renamed_files_old_path_along() {
 #[test]
 fn stage_and_unstage_need_at_least_one_file() {
     let sandbox = Sandbox::new("stage_and_unstage_need_at_least_one_file");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let location = open(&git, &repo);
     assert!(git.stage(&location, &[]).is_err());
@@ -148,7 +148,7 @@ fn a_bare_repository_has_no_working_checkout_to_write_in() {
 #[test]
 fn commit_with_and_without_a_default_identity() {
     let sandbox = Sandbox::new("commit_with_and_without_a_default_identity");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let location = open(&git, &repo);
     sandbox.write(&repo, "a.txt", "a\n");
@@ -179,7 +179,7 @@ fn commit_with_and_without_a_default_identity() {
 #[test]
 fn a_newline_in_an_identity_name_stays_in_the_name_and_injects_no_configuration() {
     let sandbox = Sandbox::new("a_newline_in_an_identity_name_stays_in_the_name_and_injects_no_configuration");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let location = open(&git, &repo);
     // A hook that marks the commit had `core.hooksPath` reached Git as configuration of its own: the identity's name
@@ -210,7 +210,7 @@ fn a_newline_in_an_identity_name_stays_in_the_name_and_injects_no_configuration(
 #[test]
 fn a_branch_name_git_would_read_as_an_option_is_refused() {
     let sandbox = Sandbox::new("a_branch_name_git_would_read_as_an_option_is_refused");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     add_and_commit(&sandbox, &repo, "a.txt", "one");
     let location = open(&git, &repo);
@@ -225,7 +225,7 @@ fn a_branch_name_git_would_read_as_an_option_is_refused() {
 #[test]
 fn switch_create_and_delete_branches() {
     let sandbox = Sandbox::new("switch_create_and_delete_branches");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     add_and_commit(&sandbox, &repo, "a.txt", "one");
     let location = open(&git, &repo);
@@ -245,7 +245,7 @@ fn switch_create_and_delete_branches() {
 #[test]
 fn worktrees_add_lock_move_and_remove() {
     let sandbox = Sandbox::new("worktrees_add_lock_move_and_remove");
-    let git = common::git();
+    let git = common::native([]);
     let main = sandbox.init("main checkout");
     add_and_commit(&sandbox, &main, "a.txt", "one");
     let location = open(&git, &main);
@@ -302,7 +302,7 @@ fn worktrees_add_lock_move_and_remove() {
 #[test]
 fn add_worktree_for_an_existing_branch() {
     let sandbox = Sandbox::new("add_worktree_for_an_existing_branch");
-    let git = common::git();
+    let git = common::native([]);
     let main = sandbox.init("main");
     add_and_commit(&sandbox, &main, "a.txt", "one");
     run(&main, &["branch", "existing"]);
@@ -314,7 +314,7 @@ fn add_worktree_for_an_existing_branch() {
 #[test]
 fn read_pending_tip_and_count_commits() {
     let sandbox = Sandbox::new("read_pending_tip_and_count_commits");
-    let git = common::git();
+    let git = common::native([]);
     let remote = sandbox.path(&["remote.git"]);
     run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", &remote.to_string_lossy()]);
     let repo = sandbox.init("repo");
@@ -342,7 +342,7 @@ fn read_pending_tip_and_count_commits() {
 #[test]
 fn undo_of_the_first_commit_returns_its_files_to_unstaged() {
     let sandbox = Sandbox::new("undo_of_the_first_commit_returns_its_files_to_unstaged");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let root = "Initial commit\n\nRoot message body";
     sandbox.write(&repo, "a.txt", "a\n");
@@ -365,7 +365,7 @@ fn undo_of_the_first_commit_returns_its_files_to_unstaged() {
 #[test]
 fn undo_with_a_clean_index_leaves_a_tracked_file_unstaged() {
     let sandbox = Sandbox::new("undo_with_a_clean_index_leaves_a_tracked_file_unstaged");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let initial = add_and_commit(&sandbox, &repo, "a.txt", "initial");
     sandbox.write(&repo, "a.txt", "changed\n");
@@ -384,7 +384,7 @@ fn undo_with_a_clean_index_leaves_a_tracked_file_unstaged() {
 #[test]
 fn undo_keeps_what_is_already_staged_and_refuses_a_stale_head() {
     let sandbox = Sandbox::new("undo_keeps_what_is_already_staged_and_refuses_a_stale_head");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let base = add_and_commit(&sandbox, &repo, "a.txt", "base");
     let tip = add_and_commit(&sandbox, &repo, "b.txt", "second");
@@ -411,7 +411,7 @@ fn undo_keeps_what_is_already_staged_and_refuses_a_stale_head() {
 #[test]
 fn squash_combines_consecutive_commits_and_replays_the_later_ones() {
     let sandbox = Sandbox::new("squash_combines_consecutive_commits_and_replays_the_later_ones");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let base = add_and_commit(&sandbox, &repo, "base.txt", "base");
     run(&repo, &["checkout", "--quiet", "-b", "git-history-edit"]);
@@ -479,7 +479,7 @@ fn squash_combines_consecutive_commits_and_replays_the_later_ones() {
 #[test]
 fn squash_refuses_merges_selections_it_cannot_follow_and_a_stale_head() {
     let sandbox = Sandbox::new("squash_refuses_merges_selections_it_cannot_follow_and_a_stale_head");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let base = add_and_commit(&sandbox, &repo, "base.txt", "base");
     let one = add_and_commit(&sandbox, &repo, "one.txt", "one");
@@ -505,7 +505,7 @@ fn squash_refuses_merges_selections_it_cannot_follow_and_a_stale_head() {
 #[test]
 fn merge_a_branch_fast_forward_into_the_checked_out_one() {
     let sandbox = Sandbox::new("merge_a_branch_fast_forward_into_the_checked_out_one");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     add_and_commit(&sandbox, &repo, "a.txt", "one");
     run(&repo, &["checkout", "--quiet", "-b", "feature"]);
@@ -528,7 +528,7 @@ fn merge_a_branch_fast_forward_into_the_checked_out_one() {
 #[test]
 fn prepare_remote_rewrite_records_the_lease_and_limits_the_difference() {
     let sandbox = Sandbox::new("prepare_remote_rewrite_records_the_lease_and_limits_the_difference");
-    let git = common::git();
+    let git = common::native([]);
     let bare = sandbox.path(&["remote.git"]);
     run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", &bare.to_string_lossy()]);
     let repo = sandbox.init("local");
@@ -568,7 +568,7 @@ fn prepare_remote_rewrite_records_the_lease_and_limits_the_difference() {
 #[test]
 fn take_conflict_side_resolves_with_ours_theirs_or_the_deletion() {
     let sandbox = Sandbox::new("take_conflict_side_resolves_with_ours_theirs_or_the_deletion");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "both.txt", "base\n");
     sandbox.write(&repo, "ours-deleted.txt", "base\n");
@@ -608,7 +608,7 @@ fn take_conflict_side_resolves_with_ours_theirs_or_the_deletion() {
 #[test]
 fn configured_author_reports_the_scope_of_each_part() {
     let sandbox = Sandbox::new("configured_author_reports_the_scope_of_each_part");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let location = open(&git, &repo);
     let author = git.configured_author(Some(&location)).unwrap();
@@ -633,7 +633,7 @@ fn the_version_is_the_first_line_git_prints() {
 #[test]
 fn remotes_are_read_without_credentials_and_saved_with_their_account() {
     let sandbox = Sandbox::new("remotes_are_read_without_credentials_and_saved_with_their_account");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     let location = open(&git, &repo);
     let remote =
@@ -686,7 +686,7 @@ fn history_search_arguments() {
 #[test]
 fn layout_locates_plain_checkouts_and_linked_worktrees_without_git() {
     let sandbox = Sandbox::new("layout_locates_plain_checkouts_and_linked_worktrees_without_git");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     add_and_commit(&sandbox, &repo, "a.txt", "one");
     let location = sgd_core::layout::locate(&repo).unwrap();
@@ -711,7 +711,7 @@ fn layout_locates_plain_checkouts_and_linked_worktrees_without_git() {
 #[test]
 fn a_cancelled_token_stops_a_write_before_it_starts() {
     let sandbox = Sandbox::new("a_cancelled_token_stops_a_write_before_it_starts");
-    let git = common::git();
+    let git = common::native([]);
     let repo = sandbox.init("repo");
     add_and_commit(&sandbox, &repo, "a.txt", "one");
     run(&repo, &["branch", "other"]);

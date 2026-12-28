@@ -191,7 +191,7 @@ fn waiting<'a>(
             left.push(format!("{path} also has a text encoding set, so “Download LFS files” leaves it as it is"));
             continue;
         };
-        let is_waiting = match worktree_lfs::state(repo, &converter, &file, entry.id, plan, reading) {
+        let is_waiting = match worktree_lfs::state(&odb, &converter, &file, entry.id, plan, reading) {
             Ok(State::Blob) => true,
             Ok(State::Content(_)) => and_half_done && meta.len() != u64::from(entry.size),
             Ok(State::Changed) | Err(_) => false,
@@ -242,7 +242,7 @@ fn download(
     if let Some(reason) = settings::foreign(&config) {
         return Err(unsupported_error(OP, format!("Git LFS: {reason}; nothing was changed")));
     }
-    let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), OP)?;
+    let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
     let reading = Reading::that_wants_contents(cancel);
     let (mut files, notices) =
         waiting(git, &txn.repo, entries_of(&txn.index), &IndexView::new(&txn.repo, &txn.index), true, &reading)?;
@@ -305,7 +305,7 @@ fn download(
     let ids = Format::of(&txn.repo).map_err(|error| fatal(&error))?;
     // (the server is that of the branch the person is on)
     let head = txn.repo.head().and_then(|head| head.peel_to_commit()).map_or_else(|_| ids.zero(), |head| head.id());
-    let from = bring::From { commit: head, reference: None, remote: None, stays: bring::NOTHING };
+    let from = bring::From { commit: head, reference: None, remote: bring::Remote::AsSet, stays: bring::NOTHING };
     let request = MoveRequest { git, location, operation: OP, wording: WORDING, changes: &changes, reading };
     let token = bring::listed_or_partly(&request.reading, &from, round, || {
         worktree_guard::prove_move(&request, &txn.repo, &txn.index)

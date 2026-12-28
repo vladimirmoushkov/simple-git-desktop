@@ -930,3 +930,9 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 | `A_screen_with_room_keeps_the_design_minimum_and_the_size` | `sgd_workspace/src/shell/window_sizing.rs::a_screen_with_room_keeps_the_design_minimum_and_the_size` |
 | `Scale_two_on_a_1920_by_1080_screen_shrinks_the_minimum_and_the_size_to_the_working_area` | `sgd_workspace/src/shell/window_sizing.rs::scale_two_on_a_1920_by_1080_screen_shrinks_the_minimum_and_the_size_to_the_working_area` |
 | `A_window_partly_off_its_screen_moves_inside_it_and_a_small_one_keeps_its_place` | `sgd_workspace/src/shell/window_sizing.rs::a_window_partly_off_its_screen_moves_inside_it_and_a_small_one_keeps_its_place` |
+
+## Compare branches (new in the Rust edition)
+
+No C# tests. `sgd_core/tests/branch_compare.rs` sets counts, base, commits, files and patches beside Git's own output;
+`sgd_workspace/tests/compare.rs` is the page's state over real repositories; `sgd_app/src/views/history/compare_tests.rs`
+is the page in the window (layout, keyboard, names).

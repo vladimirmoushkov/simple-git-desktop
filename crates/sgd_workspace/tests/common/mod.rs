@@ -301,6 +301,29 @@ pub fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &s
 #[path = "../../../sgd_core/tests/common/no_ssh.rs"]
 pub mod no_ssh;
 
+/// Whether this program runs where names that differ only in capitals are one, as on the disks of Windows and macOS.
+/// On Linux `row` is run once more in such a folder (`sgd_core`'s `one_name.c`), and false is answered here.
+pub fn on_a_disk_that_ignores_capitals(row: &str) -> bool {
+    if !cfg!(target_os = "linux") || std::env::var_os("SGD_ONE_NAME").is_some() {
+        return true;
+    }
+    let sandbox = Sandbox::new("one-name");
+    let library = sandbox.path(&["one_name.so"]);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sgd_core/tests/common/one_name.c");
+    let mut compiler = Command::new("cc");
+    compiler.args(["-shared", "-fPIC", "-w", "-o"]).arg(&library).arg(source).arg("-ldl");
+    let built = compiler.output().expect("a C compiler builds the disk that ignores capitals");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let place = sandbox.path(&["disk"]);
+    std::fs::create_dir_all(&place).unwrap();
+    let mut program = Command::new(std::env::current_exe().expect("this program"));
+    program.env("LD_PRELOAD", &library).env("SGD_ONE_NAME", &place).env("TMPDIR", &place);
+    let output = program.args(["--exact", row, "--nocapture"]).output().expect("start this program again");
+    let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+    assert!(output.status.success() && said.contains("test result: ok. 1 passed"), "{said}");
+    false
+}
+
 #[path = "pump.rs"]
 mod pump_support;
 pub use pump_support::{drain, pump, try_delete};

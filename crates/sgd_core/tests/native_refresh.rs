@@ -12,7 +12,7 @@ use sgd_core::Cancel;
 use sgd_core::native_write::index_txn::IndexTxn;
 use sgd_core::native_write::refresh::{Refreshed, refresh_index};
 use sgd_core::native_write::worktree_writer::set_workers;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use support::*;
 
@@ -74,21 +74,35 @@ fn fill(d: &Path) {
     assert!(std::fs::read(d.join("keep.id")).unwrap().starts_with(b"$Id: "), "fixture: ident");
 }
 
-/// Every working file as Git writes it. All of them within half a second, however busy the computer is: `index_time` goes by the
-/// time of one of them.
+/// Every working file as Git writes it. All of them within half a second, however busy or slow the computer is: `index_time` goes
+/// by the time of one of them.
 fn rewrite(d: &Path) {
     for _ in 0..50 {
         git_ok(d, &["rm", "-q", "--cached", "-r", "."]);
         git_ok(d, &["reset", "-q", "--hard"]);
         let files = git_ok(d, &["ls-files"]);
-        let times: Vec<SystemTime> =
-            files.lines().map(|file| std::fs::symlink_metadata(d.join(file)).unwrap().modified().unwrap()).collect();
-        let (first, last) = (times.iter().min().unwrap(), times.iter().max().unwrap());
-        if last.duration_since(*first).unwrap() < Duration::from_millis(500) {
+        let files: Vec<PathBuf> = files.lines().map(|file| d.join(file)).collect();
+        let first_and_last = || {
+            let times: Vec<SystemTime> = files.iter().map(|file| time_of(file)).collect();
+            (*times.iter().min().unwrap(), *times.iter().max().unwrap())
+        };
+        let half_a_second = Duration::from_millis(500);
+        let (first, last) = first_and_last();
+        if last.duration_since(first).unwrap() < half_a_second {
+            return;
+        }
+        // Thousands of files take longer than that on a slow disk. Then all get the time of the last, and the index knows it.
+        // (Not a link: the file that it leads to would get it.)
+        for file in files.iter().filter(|file| !std::fs::symlink_metadata(file).unwrap().is_symlink()) {
+            set_time(file, last);
+        }
+        git_ok(d, &["update-index", "-q", "--refresh"]);
+        let (first, last) = first_and_last();
+        if last.duration_since(first).unwrap() < half_a_second {
             return;
         }
     }
-    panic!("fixture: Git never wrote the files within half a second");
+    panic!("fixture: the times of the files are never within half a second");
 }
 
 /// What people and programs do to files between two moves. `trouble` false: only what leaves the content as it was.

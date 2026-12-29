@@ -352,11 +352,6 @@ impl Harness {
         Self::open_in(cx, git(), checkout, watcher, Rc::new(Sandbox::new("settings")), |_| {})
     }
 
-    /// `open` over `command_git`, only for the tests that are about the command route.
-    pub fn open_with_command_git(cx: &mut TestAppContext, checkout: &Path) -> Harness {
-        Self::open_in(cx, command_git(), checkout, None, Rc::new(Sandbox::new("settings")), |_| {})
-    }
-
     /// As `open`, with `configure` applied to the loaded settings first (C#: `ChangesHarness.OpenAsync`'s `configure`).
     pub fn open_configured(
         cx: &mut TestAppContext,

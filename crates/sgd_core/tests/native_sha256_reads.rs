@@ -6,7 +6,7 @@ mod common;
 #[path = "common/formats.rs"]
 mod formats;
 
-use common::{oracle, run, run_input};
+use common::{oracle, run, run_input, search_words::search_words};
 use formats::{Fixture, Kind};
 use sgd_core::*;
 use std::fmt::Debug;
@@ -141,8 +141,7 @@ fn the_history_is_gits_however_the_objects_are_stored() {
                     format!("{:#?}", ours.iter().map(|commit| commit.id.clone()).collect::<Vec<_>>()),
                     format!("{:#?}", lines(&run(repo, &["rev-list", &tip]))),
                 );
-                // History-search patterns from the engine (history_arguments): to be written out at the removal.
-                let words = common::git().history_arguments(&at, &tip, Some("file")).expect("the search");
+                let words = search_words(repo, &tip, "file");
                 let words: Vec<&str> = words.iter().map(String::as_str).collect();
                 let search = |git: &Git| git.history_search_page(&at, &tip, "file", 0, 50);
                 twins.ask(format!("search in {branch}"), search, oracle::page(repo, &words, 0, 50));

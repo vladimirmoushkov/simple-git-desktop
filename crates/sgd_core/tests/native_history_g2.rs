@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Sandbox, oracle, run};
+use common::{Sandbox, oracle, run, search_words::search_words};
 use sgd_core::{Commit, Git};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -75,11 +75,7 @@ fn pages(git: &Git, checkout: &Path, search: Option<&str>) -> String {
 fn gits_pages(checkout: &Path, search: Option<&str>) -> String {
     let tip = run(checkout, &["rev-parse", "main"]).trim().to_string();
     let criteria = match search {
-        // History-search patterns from the engine (history_arguments): to be written out at the removal.
-        Some(search) => {
-            let git = native();
-            git.history_arguments(&git.open(checkout).expect("open"), &tip, Some(search)).expect("the search")
-        }
+        Some(search) => search_words(checkout, &tip, search),
         None => vec![tip],
     };
     let mut args = vec!["--max-count=50"];

@@ -143,8 +143,11 @@ typedef struct {
 	DWORD bytes;
 	/* why TLS failed (WINHTTP_CALLBACK_STATUS_FLAG_*) */
 	DWORD secure_failure;
-	/* counts what WinHTTP reports: the time a server may be silent begins again with each */
+	/* counts what WinHTTP reports: the time a server may be silent begins again with each (but for `answer_began`) */
 	volatile LONG reports;
+	/* README.md, patch 132: this request made a connection; there was a byte of an answer to it */
+	volatile LONG connecting;
+	volatile LONG answer_began;
 	volatile LONG sending_request_reached;
 	volatile LONG another_certificate;
 	/*
@@ -169,6 +172,7 @@ typedef struct {
 	DWORD post_body_len;
 	winhttp_exchange *exchange;
 	git_str push; /* Simple Git Desktop: what is pushed, while it can be sent again */
+	git_str question; /* Simple Git Desktop: the body of a POST that asks for objects (as `body` in http.c) */
 	size_t keep; /* Simple Git Desktop: how much of it `push` may hold */
 	size_t handed; /* Simple Git Desktop: how much of `push` WinHTTP was given, the part that failed included */
 	unsigned sent_request : 1,
@@ -179,7 +183,9 @@ typedef struct {
 		answered : 1, /* the answer to a push is there: nothing more is sent */
 		resend : 1, /* WinHTTP wants the request again, for its sign-in */
 		signed_in : 1, /* a sign-in was asked for, and there is one */
-		cut_off : 1; /* the push broke off once, and was looked into */
+		cut_off : 1, /* the push broke off once, and was looked into */
+		was_closed : 1, /* the last call failed, as a kept connection had ended (patch 132) */
+		asked_again : 1; /* ... and the question went once more */
 } winhttp_stream;
 
 typedef struct {
@@ -544,6 +550,22 @@ static void winhttp_stream_close(winhttp_stream *s)
 	s->sent_request = 0;
 	s->answered = 0;
 	s->resend = 0;
+	s->was_closed = 0;
+}
+
+/*
+ * Simple Git Desktop: how a call ended (README.md, patch 132). WinHTTP has no
+ * error of its own for a kept connection that the server had ended: the same
+ * ones say that an answer was broken. What it reported tells them apart. This
+ * request went on a connection from before, and no byte came back.
+ */
+static int winhttp_ended(winhttp_stream *s, DWORD code)
+{
+	s->was_closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
+		!s->exchange->connecting && !s->exchange->answer_began;
+
+	SetLastError(code);
+	return code ? -1 : 0;
 }
 
 /*
@@ -564,8 +586,14 @@ static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
 	DWORD waited;
 	int error;
 
-	if (!begun)
+	if (!begun) {
+		/* (the trial) */
+		DWORD refused = GetLastError();
+		fprintf(stderr, "EVIDENCE|winhttp|request %p|refused at once|for an answer %d, error %lu|at %lu ms\n",
+			(void *)x, (int)for_answer, (unsigned long)refused, (unsigned long)GetTickCount());
+		winhttp_ended(s, refused);
 		return -1;
+	}
 
 	if (!asynchronous)
 		return 0;
@@ -602,8 +630,7 @@ static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
 		return -1;
 	}
 
-	SetLastError(x->error);
-	return x->error ? -1 : 0;
+	return winhttp_ended(s, x->error);
 }
 
 /* Before a call is begun: a transfer that never has to wait is asked, too. */
@@ -1122,6 +1149,7 @@ static int winhttp_failure(int error, const char *what, DWORD code)
 static int winhttp_write_failure(winhttp_stream *s, int error, const char *what, DWORD code)
 {
 	DWORD status_code = 0, status_code_length = sizeof(status_code);
+	bool was_closed = s->was_closed;
 
 	if (error == GIT_EUSER)
 		return error;
@@ -1137,6 +1165,10 @@ static int winhttp_write_failure(winhttp_stream *s, int error, const char *what,
 		git_error_set(GIT_ERROR_HTTP, "request failed with status code: %lu", status_code);
 		return -1;
 	}
+
+	/* (there was no answer: what the write had met stands) */
+	if (was_closed && !s->exchange->answer_began)
+		s->was_closed = 1;
 
 	return winhttp_failure(error, what, code);
 }
@@ -1325,9 +1357,30 @@ static void CALLBACK winhttp_status(
 	if (!x)
 		return;
 
-	InterlockedIncrement(&x->reports);
+	/* (not these two, which are asked for since patch 132: the limits stay as they were) */
+	if (code != WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE && code != WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED)
+		InterlockedIncrement(&x->reports);
+
+	/* (the trial: all that is reported of a request) */
+	if (code == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
+		fprintf(stderr, "EVIDENCE|winhttp|request %p|status %08lx|call %lu, error %lu|at %lu ms\n",
+			(void *)x, (unsigned long)code, (unsigned long)((WINHTTP_ASYNC_RESULT *)info)->dwResult,
+			(unsigned long)((WINHTTP_ASYNC_RESULT *)info)->dwError, (unsigned long)GetTickCount());
+	else
+		fprintf(stderr, "EVIDENCE|winhttp|request %p|status %08lx|number %lu|at %lu ms\n",
+			(void *)x, (unsigned long)code,
+			(unsigned long)((info && info_len == sizeof(DWORD)) ? *((DWORD *)info) : 0), (unsigned long)GetTickCount());
 
 	switch (code) {
+		case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
+			InterlockedExchange(&x->connecting, 1);
+			break;
+
+		case WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED:
+			if (info && *((DWORD *)info) > 0)
+				InterlockedExchange(&x->answer_began, 1);
+			break;
+
 		case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
 			x->secure_failure = *((DWORD *)info);
 			break;
@@ -1543,6 +1596,7 @@ static int winhttp_connect(
 			winhttp_status,
 			WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_SEND_REQUEST |
 				WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER |
+				WINHTTP_CALLBACK_FLAG_RECEIVE_RESPONSE |
 				WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
 			0
 		) == WINHTTP_INVALID_STATUS_CALLBACK) {
@@ -1781,6 +1835,40 @@ static int push_reconnect(winhttp_subtransport *t)
 	return winhttp_connect(t);
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 132. The server had ended the kept
+ * connection a question went on. As http.c does, it goes once more, on a new
+ * one: 0, and winhttp_stream_read sends it, or `error`. A question changes
+ * nothing: the list of references, also that before a push, and the one for
+ * objects. What is pushed is none.
+ */
+static int ask_again(winhttp_stream *s, int error)
+{
+	bool is_question = (s->verb == get_verb || s->service == upload_pack_service);
+
+	if (error != -1 || !s->was_closed || s->asked_again || !is_question)
+		return error;
+
+	s->asked_again = 1;
+	git_error_clear();
+	winhttp_stream_close(s);
+
+	return push_reconnect(OWNING_SUBTRANSPORT(s));
+}
+
+/* Simple Git Desktop: a question, all of it */
+static int send_question(winhttp_stream *s)
+{
+	int error;
+
+	if ((error = send_request(s, s->question.size, false)) < 0)
+		return error;
+
+	s->sent_request = 1;
+
+	return send_data(s, s->question.ptr, s->question.size);
+}
+
 static int push_ask(winhttp_stream *s);
 
 /*
@@ -1855,7 +1943,15 @@ replay:
 		if (s->is_push)
 			git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
 
-		if (!s->sent_request) {
+		if (!s->sent_request && !s->is_push && !s->post_body) {
+			/* Simple Git Desktop: README.md, patch 132 */
+			if ((error = send_question(s)) < 0) {
+				if ((error = ask_again(s, error)) < 0)
+					return error;
+
+				goto replay;
+			}
+		} else if (!s->sent_request) {
 
 			if ((error = send_request(s, s->is_push ? s->push.size : s->post_body_len, false)) < 0)
 				return error;
@@ -1933,8 +2029,14 @@ replay:
 		}
 
 		if (!s->answered &&
-		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0)
-			return winhttp_failure(error, "failed to receive response", GetLastError());
+		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0) {
+			error = winhttp_failure(error, "failed to receive response", GetLastError());
+
+			if ((error = ask_again(s, error)) < 0)
+				return error;
+
+			goto replay;
+		}
 
 		if (s->resend) {
 			s->resend = 0;
@@ -2243,12 +2345,11 @@ static int winhttp_stream_write_single(
 		return -1;
 	}
 
-	if ((error = send_request(s, len, false)) < 0)
+	/* Simple Git Desktop: kept, as it may have to go once more (README.md, patch 132) */
+	if ((error = git_str_set(&s->question, buffer, len)) < 0)
 		return error;
 
-	s->sent_request = 1;
-
-	return send_data(s, buffer, len);
+	return (error = send_question(s)) < 0 ? ask_again(s, error) : 0;
 }
 
 static int put_uuid_string(LPWSTR buffer, size_t buffer_len_cch)
@@ -2427,6 +2528,7 @@ static void winhttp_stream_free(git_smart_subtransport_stream *stream)
 
 	winhttp_stream_close(s);
 	git_str_dispose(&s->push);
+	git_str_dispose(&s->question);
 	git__free(s);
 }
 
@@ -2446,6 +2548,7 @@ static int winhttp_stream_alloc(winhttp_subtransport *t, winhttp_stream **stream
 	s->parent.free = winhttp_stream_free;
 
 	git_str_init(&s->push, 0);
+	git_str_init(&s->question, 0);
 
 	*stream = s;
 

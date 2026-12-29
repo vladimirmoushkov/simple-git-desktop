@@ -564,8 +564,14 @@ static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
 	DWORD waited;
 	int error;
 
-	if (!begun)
+	if (!begun) {
+		/* (the trial) */
+		DWORD refused = GetLastError();
+		fprintf(stderr, "EVIDENCE|winhttp|request %p|refused at once|for an answer %d, error %lu|at %lu ms\n",
+			(void *)x, (int)for_answer, (unsigned long)refused, (unsigned long)GetTickCount());
+		SetLastError(refused);
 		return -1;
+	}
 
 	if (!asynchronous)
 		return 0;
@@ -1327,6 +1333,16 @@ static void CALLBACK winhttp_status(
 
 	InterlockedIncrement(&x->reports);
 
+	/* (the trial: all that WinHTTP reports of a request) */
+	if (code == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
+		fprintf(stderr, "EVIDENCE|winhttp|request %p|status %08lx|call %lu, error %lu|at %lu ms\n",
+			(void *)x, (unsigned long)code, (unsigned long)((WINHTTP_ASYNC_RESULT *)info)->dwResult,
+			(unsigned long)((WINHTTP_ASYNC_RESULT *)info)->dwError, (unsigned long)GetTickCount());
+	else
+		fprintf(stderr, "EVIDENCE|winhttp|request %p|status %08lx|number %lu|at %lu ms\n",
+			(void *)x, (unsigned long)code,
+			(unsigned long)((info && info_len == sizeof(DWORD)) ? *((DWORD *)info) : 0), (unsigned long)GetTickCount());
+
 	switch (code) {
 		case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
 			x->secure_failure = *((DWORD *)info);
@@ -1541,9 +1557,7 @@ static int winhttp_connect(
 	if (WinHttpSetStatusCallback(
 			t->connection,
 			winhttp_status,
-			WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_SEND_REQUEST |
-				WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER |
-				WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+			WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS,
 			0
 		) == WINHTTP_INVALID_STATUS_CALLBACK) {
 		git_error_set(GIT_ERROR_OS, "failed to set status callback");

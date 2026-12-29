@@ -282,6 +282,7 @@
 - Stashing and applying a stash work in a sparse checkout. A change to a file outside it is brought back as a file, also where Git would leave it out and delete it with the stash, and a notice names it. Where Git would overwrite a file of yours, the app refuses and names it.
 - Switching to a branch without a submodule, and merging, pulling or cherry-picking its removal, works while the submodule is checked out: its folder stays with everything in it, as with Git, and a notice says so. Before, this was refused. Where a file would take the folder's place it is still refused, because the folder would be deleted.
 - Initializing or adding a submodule in a linked worktree makes a repository of its own for it, as Git does. It took over the one of the main worktree, where the submodule then showed no changes although files in it were edited.
+- A fetch or a clone over https or through a proxy ends at the time limit when the server closes a connection it had kept open and then does not answer on the next one. Before, it waited until it was cancelled.
 - Windows: a fetch, a clone or a push over http or https ends at the time limit when the server stops in the middle of a short answer. Before, it waited until it was cancelled.
 - Taking a side of a conflict and aborting a cherry-pick show the download of large files with Cancel.
 - Skip and Abort of a cherry-pick name the files in conflict whose edits they remove.

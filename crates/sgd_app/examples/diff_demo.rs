@@ -63,7 +63,7 @@ fn main() {
         cx.set_global(if dark { Palette::dark() } else { Palette::light() });
         comparison::init(cx);
 
-        let git = Git::find().expect("git");
+        let git = Git::native(Vec::new());
         let location = git.open(&checkout).expect("open");
         let bounds = Bounds::centered(None, size(px(1270.), px(810.)), cx);
         let started = Instant::now();

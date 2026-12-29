@@ -79,10 +79,8 @@ extern "C" fn answer(what: c_int, value: c_int) -> c_int {
             match what {
                 STOP => Some(c_int::from(now.cancel.is_cancelled())),
                 LIMIT => Some(if now.works { now.work_limit } else { value }),
-                TALKS | WORKS => {
-                    now.works = what == WORKS;
-                    Some(0)
-                }
+                // (what stood before: whoever sends while an answer is awaited puts it back)
+                TALKS | WORKS => Some(c_int::from(std::mem::replace(&mut now.works, what == WORKS))),
                 PUSH_NOTHING | PUSH_SENDING | PUSH_SENT | PUSH_CLOSED => {
                     now.push = match what {
                         PUSH_NOTHING => PushRequest::Nothing,
@@ -216,8 +214,9 @@ mod tests {
         assert_eq!((answer(LIMIT, 7), answer(STOP, 0)), (0, 1));
         let usual = Duration::from_millis(7);
         assert_eq!(silence_allowed(usual), None, "the ssh program's pipes, the same");
-        answer(TALKS, 0);
+        assert_eq!(answer(TALKS, 0), 1, "it was at work until then");
         assert_eq!(answer(LIMIT, 7), 7, "a new connection");
+        assert_eq!(answer(TALKS, 0), 0);
         assert_eq!(silence_allowed(usual), Some(usual));
         drop(outer);
         assert_eq!((answer(LIMIT, 7), answer(STOP, 0)), (7, 0));

@@ -1101,6 +1101,46 @@ fn a_refused_abort_of_a_merge_changes_nothing() {
     }
 }
 
+/// A stated difference: where a folder of HEAD comes back and the person has a file of that name, Git deletes the file.
+#[test]
+fn an_untracked_file_in_the_place_of_a_folder_that_comes_back_is_refused_by_name() {
+    let sb = Sandbox::new("abort_merge_file_for_a_folder");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        two_branches(d);
+        let commit = |at: i64, message: &str| {
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + at, &["commit", "-q", "-m", message]);
+        };
+        write(d, "folder/x.txt", "one\n");
+        commit(21, "a folder");
+        git_ok(d, &["switch", "-q", "-c", "without"]);
+        git_ok(d, &["rm", "-q", "-r", "folder"]);
+        commit(22, "no folder");
+        git_ok(d, &["switch", "-q", "main"]);
+        write(d, "folder/x.txt", "two\n");
+        commit(23, "changed in the folder");
+        assert_eq!(git_dated_try(d, T0 + 30, &["merge", "-q", "without"]).code, 1);
+        std::fs::remove_dir_all(d.join("folder")).unwrap();
+        write(d, "folder", "mine\n");
+    });
+    let start = whole(&pair.native);
+    let lost = count(&pair.native);
+
+    let by_git = abort_by_git(&pair.git);
+    assert_eq!(by_git.code, 0, "Git refuses it now, and ours need not differ: {}", by_git.text());
+    assert_eq!(read(&pair.git, "folder/x.txt"), "two\n");
+    let mine = git_ok(&pair.native, &["hash-object", "folder"]);
+    assert_ne!(git_try(&pair.git, &["cat-file", "-e", mine.trim()]).code, 0, "the text is in Git's repository");
+
+    let error = format!("{:#}", abort_merge(&pair.native, &lost).expect_err("the person's file is in the way"));
+    assert!(error.contains("folder is not tracked, and it is where a file comes back."), "{error}");
+    assert_eq!(whole(&pair.native), start);
+    std::fs::rename(pair.native.join("folder"), pair.native.join("mine.txt")).unwrap();
+    abort_merge(&pair.native, &lost).expect("with the file moved away, as the refusal says");
+    assert_eq!((read(&pair.native, "folder/x.txt"), read(&pair.native, "mine.txt")), ("two\n".into(), "mine\n".into()));
+}
+
 /// Stated differences: Git overwrites an ignored file, and here everything that cannot be done is refused by name first.
 #[test]
 fn what_is_not_done_is_refused_by_name_with_nothing_changed() {

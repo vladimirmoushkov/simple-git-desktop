@@ -22,6 +22,8 @@ What a server may do with the connection a list of references went out on (nativ
 when no request follows for so long (0: at once), --say-close and --http-1-0 say in the answer that it is not to be used
 again or what an older server says, --stray writes bytes nobody asked for. --drop-push gives a push to Git and closes the
 connection without an answer; --open-list asks for the sign-in only when objects are sent or asked for.
+--hang-up-on METHOD closes a connection when a request of that kind comes on it, read and without an answer, if it had an answer
+before; that once, or with --hang-up-always each time and on a new connection too; with --hang-up-unread the body isn't read.
 --reset WHEN ends every connection with a reset: once it is there, after a request, or after a 403 to it.
 
 How a push may be refused (native_push_connection/sign_in.rs): --push-status STATUS after it was read; --refuse-unread STATUS
@@ -132,6 +134,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # (how many pushes came: for what happens to the first ones only)
     pushes = 0
+    # (of this connection, and how many connections were closed on a request)
+    requests = 0
+    hung_up = 0
 
     def _hang_up(self):
         self.close_connection = True
@@ -212,6 +217,12 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         if ARGS.reset == "request":
             return
+        self.requests += 1
+        if ARGS.hang_up_on == self.command and (ARGS.hang_up_always or (self.requests > 1 and not Handler.hung_up)):
+            Handler.hung_up += 1
+            if not ARGS.hang_up_unread:
+                self._body()
+            return self._hang_up()
         if ARGS.reset == "answer":
             self.send_response(403)
             self.send_header("Content-Length", "0")
@@ -504,6 +515,9 @@ def main():
     p.add_argument("--push-status", type=int, help="the answer to every request that carries a push")
     for name in ("--say-close", "--http-1-0", "--stray", "--drop-push", "--open-list"):
         p.add_argument(name, action="store_true")
+    p.add_argument("--hang-up-on", choices=["GET", "POST"])
+    p.add_argument("--hang-up-always", action="store_true")
+    p.add_argument("--hang-up-unread", action="store_true")
     p.add_argument("--reset", choices=["connection", "request", "answer"])
     p.add_argument("--refuse-unread", type=int)
     p.add_argument("--refuse-in-pack", type=int)

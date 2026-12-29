@@ -214,6 +214,8 @@ fn names_the_lost(what: &str, notices: &[String], lost: &[&str]) {
     let mut named: Vec<&str> = notices
         .iter()
         .map(|n| n.split_once(" differs only in capitals").unwrap_or_else(|| panic!("{what}: {n}")).0)
+        // ("B/x is in B, which": the folder is what differs)
+        .map(|n| n.split_once(" is in ").map_or(n, |(path, _)| path))
         .collect();
     named.sort();
     assert_eq!(named, lost, "{what}: {notices:?}");

@@ -8,7 +8,8 @@
 //! is noticed by TCP's keepalive, and the person can cancel.
 //!
 //! A push over http tells here, too, what has become of its request (patch 54): nothing is out, it is being sent, all of it is
-//! out. Only from its first byte on can a push that ends badly have changed the remote.
+//! out. Only from its first byte on can a push that ends badly have changed the remote, and on Windows from its last write on:
+//! no server can take a push without its end, and WinHTTP's client knows when that goes out (patch 135).
 //!
 //! libgit2 asks on the thread that waits, which is the one that started the operation, so what it needs is kept per thread:
 //! an operation that is cancelled stops no other one.
@@ -35,7 +36,7 @@ const NO_TLS: c_int = 11;
 /// What the server may have got of the request that carries a push.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PushRequest {
-    /// Nothing, or all that went out was refused for want of a sign-in.
+    /// Nothing that it could take for a push, or all that went out was refused for want of a sign-in.
     Nothing,
     Sending,
     Sent,

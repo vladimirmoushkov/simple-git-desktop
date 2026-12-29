@@ -217,10 +217,15 @@ fn a_push_ends_while_the_server_takes_nothing_more() {
     );
     let error = ended.unwrap_err();
     is_soon("sending a pack", waited);
-    assert_eq!(push_unsure(&error).map(|unsure| &unsure.end), Some(&PushEnd::Cancelled), "{error:#}");
     let text = format!("{error:#}");
-    assert!(text.starts_with("Push stopped; it may have reached the remote. Fetch to check.\n\n"), "{text}");
-    assert!(!text.contains("Nothing was changed"), "{text}");
+    if cfg!(windows) {
+        // (WinHTTP's client knows that the end of the pack was never given out, and that the server can't have the push)
+        assert!(sgd_core::is_cancelled(&error) && push_unsure(&error).is_none(), "{text}");
+    } else {
+        assert_eq!(push_unsure(&error).map(|unsure| &unsure.end), Some(&PushEnd::Cancelled), "{text}");
+        assert!(text.starts_with("Push stopped; it may have reached the remote. Fetch to check.\n\n"), "{text}");
+        assert!(!text.contains("Nothing was changed"), "{text}");
+    }
     assert_eq!(posts.load(Ordering::SeqCst), 1, "the pack was sent again");
 }
 

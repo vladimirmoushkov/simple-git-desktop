@@ -476,8 +476,8 @@ fn push_goes_over(
 /// The first report of a push with numbers comes before the first byte of the pack. A small pack is one write, so a cancel at a
 /// report after that write came when the push was already on its way, and could only be told as "may have arrived". Over http
 /// with `http.postBuffer = 1` the request is out by then with the list of references, and the answer stays the careful one. With
-/// WinHTTP a list of up to 4 KB waits for the first of the pack, and only the head of the request is out: nothing of the push. A
-/// longer list goes out at once there, too, so the last row has one.
+/// WinHTTP the end of what was written so far always waits, also of a list longer than the 4 KB that are collected (the
+/// last row), and before the end of a push is out the server has nothing.
 #[test]
 fn a_cancel_at_the_first_number_leaves_the_remote_as_it_was() {
     if !harness::enabled() {
@@ -533,7 +533,7 @@ fn a_cancel_at_the_first_number_leaves_the_remote_as_it_was() {
             }
             assert_eq!(numbers.len(), 1, "{way}: {numbers:?}");
             let error = ended.expect_err(way);
-            if way == LONG || (way == "http in pieces" && !cfg!(windows)) {
+            if way.starts_with("http in pieces") && !cfg!(windows) {
                 let end = sgd_core::push_unsure(&error).map(|unsure| &unsure.end);
                 assert_eq!(end, Some(&sgd_core::PushEnd::Cancelled), "{way}: {error:#}");
             } else {

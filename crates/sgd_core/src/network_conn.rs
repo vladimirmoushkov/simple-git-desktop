@@ -747,7 +747,7 @@ impl<'a> Link<'a> {
         self.network().confirm_sent(&url);
     }
 
-    /// Whether the remote may have got something of the push. Over http libgit2 says so itself (patches 54 and 55), from the
+    /// Whether the remote may have got something of the push. Over http libgit2 says so itself (patches 54, 55 and 135), from the
     /// first byte that can change something, and takes it back when that was refused for want of a sign-in. Of the other ways
     /// only what they were given is known.
     pub(crate) fn is_pack_sent(&self) -> bool {

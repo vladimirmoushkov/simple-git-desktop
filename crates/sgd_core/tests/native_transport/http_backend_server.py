@@ -26,6 +26,9 @@ connection without an answer; --open-list asks for the sign-in only when objects
 before; that once, or with --hang-up-always each time and on a new connection too; with --hang-up-unread the body isn't read, and
 --hang-up-saying nonsense|half sends a line that is no answer first, or the beginning of an answer. With --hang-up-signed only a
 request with a sign-in counts; with --hang-up-then-silent the next one after that gets no answer.
+--take-of-push NAME: the file NAME in the root says how many bytes of a push are read (`1000`, or `1000 reset`). Git gets those,
+and the connection is closed without an answer, or reset. `.taken` has a line `reads` when a push begins, and then one with how
+many bytes came. (A push that ends before that is given to Git as far as it came, as a server does that passes on what it reads.)
 --endless-question: the 401 to a POST says that it has a body, and that never ends. `.own` has a line for each request with the
 headers that begin with X-.
 --reset WHEN ends every connection with a reset: once it is there, after a request, or after a 403 to it.
@@ -117,6 +120,41 @@ class Handler(BaseHTTPRequestHandler):
         if len(data) != length:
             raise EOFError("short body")
         return data
+
+    def _beginning(self, size):
+        """So many bytes of the body, or as many as came."""
+        data = bytearray()
+
+        def take(end):
+            while len(data) < end and (part := self.rfile.read1(end - len(data))):
+                data.extend(part)
+            return len(data) == end
+
+        try:
+            if self.headers.get("Transfer-Encoding", "").lower() != "chunked":
+                take(min(size, int(self.headers.get("Content-Length") or 0)))
+            else:
+                while len(data) < size and (chunk := int(self.rfile.readline().strip() or b"0", 16)):
+                    if not take(min(len(data) + chunk, size)):
+                        break
+                    if len(data) < size:
+                        self._take(2)
+        except OSError:
+            pass  # (a reset)
+        return bytes(data)
+
+    def _take_of_push(self):
+        with open(os.path.join(ARGS.root, ARGS.take_of_push), encoding="ascii") as f:
+            size, *how = f.read().split()
+        log("reads", ".taken")
+        body = self._beginning(int(size))
+        subprocess.run([ARGS.git, "http-backend"], input=body, env=self._environment(len(body)), capture_output=True)
+        log(str(len(body)), ".taken")
+        if how:
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.close_connection = True
+        else:
+            self._hang_up()
 
     def _authorized(self):
         if not ARGS.user:
@@ -244,6 +282,8 @@ class Handler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         push = self.command == "POST" and parts.path.endswith("/git-receive-pack")
         chunked = self.headers.get("Transfer-Encoding", "").lower() == "chunked"
+        if push and ARGS.take_of_push and self.headers.get("Content-Length") != "4":
+            return self._take_of_push()
         if push and ARGS.refuse_unread and not (ARGS.refuse_unread == 401 and self._authorized()):
             return self._refuse(ARGS.refuse_unread)
         if push and ARGS.refuse_in_pack and chunked:
@@ -343,33 +383,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
-            "GIT_PROJECT_ROOT": ARGS.root,
-            "GIT_HTTP_EXPORT_ALL": "1",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "http.receivepack",
-            "GIT_CONFIG_VALUE_0": "true",
-            "REQUEST_METHOD": self.command,
-            "PATH_INFO": unquote(parts.path),
-            "QUERY_STRING": parts.query,
-            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
-            "CONTENT_LENGTH": str(len(body)),
-            "REMOTE_ADDR": "127.0.0.1",
-            "REMOTE_USER": ARGS.user or "",
-            "SERVER_PROTOCOL": "HTTP/1.1",
-        }
-        if self.headers.get("Content-Encoding"):
-            env["HTTP_CONTENT_ENCODING"] = self.headers["Content-Encoding"]
-        if self.headers.get("Git-Protocol"):
-            env["HTTP_GIT_PROTOCOL"] = self.headers["Git-Protocol"]
-        # (the harness's own global settings, as the other servers have them)
-        if os.environ.get("GIT_CONFIG_GLOBAL"):
-            env["GIT_CONFIG_GLOBAL"] = os.environ["GIT_CONFIG_GLOBAL"]
-        if not env["REMOTE_USER"]:
-            del env["REMOTE_USER"]
+        env = self._environment(len(body))
         asked = time.monotonic()
         result = subprocess.run([ARGS.git, "http-backend"], input=body, env=env, capture_output=True)
         if self.command == "POST":
@@ -438,6 +452,38 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
             else:
                 self.connection.settimeout(ARGS.idle_ms / 1000)
+
+    def _environment(self, length):
+        """What `git http-backend` is told of the request, whose body has `length` bytes."""
+        parts = urlsplit(self.path)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+            "GIT_PROJECT_ROOT": ARGS.root,
+            "GIT_HTTP_EXPORT_ALL": "1",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.receivepack",
+            "GIT_CONFIG_VALUE_0": "true",
+            "REQUEST_METHOD": self.command,
+            "PATH_INFO": unquote(parts.path),
+            "QUERY_STRING": parts.query,
+            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+            "CONTENT_LENGTH": str(length),
+            "REMOTE_ADDR": "127.0.0.1",
+            "REMOTE_USER": ARGS.user or "",
+            "SERVER_PROTOCOL": "HTTP/1.1",
+        }
+        if self.headers.get("Content-Encoding"):
+            env["HTTP_CONTENT_ENCODING"] = self.headers["Content-Encoding"]
+        if self.headers.get("Git-Protocol"):
+            env["HTTP_GIT_PROTOCOL"] = self.headers["Git-Protocol"]
+        # (the harness's own global settings, as the other servers have them)
+        if os.environ.get("GIT_CONFIG_GLOBAL"):
+            env["GIT_CONFIG_GLOBAL"] = os.environ["GIT_CONFIG_GLOBAL"]
+        if not env["REMOTE_USER"]:
+            del env["REMOTE_USER"]
+        return env
 
     def _large_file(self, path, body):
         """A Git LFS server with its objects in <root>/lfs: the batch request and the objects themselves."""
@@ -537,6 +583,7 @@ def main():
     for name in ("always", "unread", "signed", "then-silent"):
         p.add_argument(f"--hang-up-{name}", action="store_true")
     p.add_argument("--endless-question", action="store_true")
+    p.add_argument("--take-of-push")
     p.add_argument("--hang-up-saying", choices=["nonsense", "half"])
     p.add_argument("--reset", choices=["connection", "request", "answer"])
     p.add_argument("--refuse-unread", type=int)

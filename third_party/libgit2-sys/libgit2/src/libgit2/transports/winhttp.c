@@ -132,6 +132,12 @@ static const int asynchronous = 1;
 #define PUSH_KEEP     (1024 * 1024)      /* usually */
 #define PUSH_KEEP_MAX (16 * 1024 * 1024) /* ... and at most */
 
+/*
+ * ... and the end of a larger one, which goes out in the last write only (README.md, patch 135): as long as the longest
+ * checksum a pack ends with (SHA-256). A list without a pack ends with 4 bytes that a server needs as well.
+ */
+#define PUSH_TAIL GIT_HASH_MAX_SIZE
+
 typedef struct {
 	volatile LONG owners;
 	/* the request's handle until somebody closes it */
@@ -180,6 +186,7 @@ typedef struct {
 		chunked : 1,
 		is_push : 1,
 		is_ask : 1, /* the small request before a large push */
+		is_end : 1, /* what is written now is the end of a push in chunks */
 		answered : 1, /* the answer to a push is there: nothing more is sent */
 		resend : 1, /* WinHTTP wants the request again, for its sign-in */
 		signed_in : 1, /* a sign-in was asked for, and there is one */
@@ -1191,6 +1198,20 @@ static int push_receive(winhttp_stream *s)
 	return error;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 135. The one place that decides whether a server may have a push. It can take one only
+ * with its end: the checksum of the pack, or where there is none, the end of the list. So before the write that has the end
+ * the server has nothing, whatever fails and whoever cancels. From the moment that write begins the push may have arrived,
+ * also when the write itself fails. (Only a request for a sign-in takes that back: whoever asks has taken nothing.)
+ */
+static void push_tell(winhttp_stream *s, size_t len)
+{
+	bool has_end = s->chunked ? s->is_end : len >= s->push.size - s->handed;
+
+	if (has_end && !s->is_ask)
+		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
+}
+
 /* One part of a push. When it can't be sent the server may have answered already, and that says why. */
 static int push_buffer(winhttp_stream *s, size_t len, const char *what)
 {
@@ -1202,9 +1223,7 @@ static int push_buffer(winhttp_stream *s, size_t len, const char *what)
 		return 0;
 
 	if ((error = winhttp_begin(s)) == 0) {
-		if (!s->is_ask)
-			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
-
+		push_tell(s, len);
 		s->handed += len;
 		error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false);
 	}
@@ -1277,19 +1296,25 @@ static int send_data(winhttp_stream *s, const char *data, size_t len)
 	return filled ? send_buffer(s, filled, "failed to write data") : 0;
 }
 
-/* (its size, its bytes and its end in one piece: one wait for each chunk) */
-static int write_chunk(winhttp_stream *s, const char *buffer, size_t len)
+/*
+ * What was collected of a push, and `len` bytes more, as one chunk (its size, its bytes and its end in one piece: one wait for
+ * each). When it is the end of the push, the end of the request goes in the same write.
+ */
+static int write_chunk(winhttp_stream *s, size_t collected, const char *buffer, size_t len, bool is_end)
 {
 	const char *what = "failed to write chunk";
 	char header[32];
 	size_t filled = 0;
 	int error;
 
-	p_snprintf(header, sizeof(header), "%"PRIXZ"\r\n", len);
+	s->is_end = is_end;
+	p_snprintf(header, sizeof(header), "%"PRIXZ"\r\n", collected + len);
 
 	if ((error = send_buffered(s, &filled, header, strlen(header), what)) < 0 ||
+	    (error = send_buffered(s, &filled, s->chunk_buffer, collected, what)) < 0 ||
 	    (error = send_buffered(s, &filled, buffer, len, what)) < 0 ||
-	    (error = send_buffered(s, &filled, "\r\n", 2, what)) < 0)
+	    (error = send_buffered(s, &filled, "\r\n", 2, what)) < 0 ||
+	    (is_end && (error = send_buffered(s, &filled, "0\r\n\r\n", 5, what)) < 0))
 		return error;
 
 	return filled ? send_buffer(s, filled, what) : 0;
@@ -1875,8 +1900,6 @@ static int push_cut_off(winhttp_stream *s, int error)
 	if (error != -1 || s->is_ask || s->handed >= s->push.size)
 		return error;
 
-	git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
-
 	if (s->cut_off || git_error_save(&first) < 0)
 		return error;
 
@@ -1948,18 +1971,13 @@ replay:
 		}
 
 		if (s->chunked) {
-			GIT_ASSERT(s->verb == post_verb);
+			GIT_ASSERT(s->verb == post_verb && s->chunk_buffer_len);
 
-			/* Flush, if necessary */
-			if (s->chunk_buffer_len > 0 &&
-				(error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
+			/* Simple Git Desktop: what waits is the end of the push */
+			if ((error = write_chunk(s, s->chunk_buffer_len, NULL, 0, true)) < 0)
 				return error;
 
 			s->chunk_buffer_len = 0;
-
-			/* Write the final chunk. */
-			if ((error = send_data(s, "0\r\n\r\n", 5)) < 0)
-				return error;
 		}
 		else if (s->is_push) {
 			s->handed = 0;
@@ -2441,7 +2459,12 @@ static int winhttp_stream_write_buffered(
 	return 0;
 }
 
-static int winhttp_stream_write_chunked(
+/*
+ * Simple Git Desktop: a part of a push that goes in chunks (README.md, patch 135). Short parts are collected, and the last
+ * PUSH_TAIL bytes so far always wait, so that they are never in what goes out here: more follows, or they are the end of the
+ * push, which goes out in winhttp_stream_read.
+ */
+static int push_write_chunked(
 	git_smart_subtransport_stream *stream,
 	const char *buffer,
 	size_t len)
@@ -2467,46 +2490,28 @@ static int winhttp_stream_write_chunked(
 		s->sent_request = 1;
 	}
 
-	if (len > CACHED_POST_BODY_BUF_SIZE) {
-		/* Flush, if necessary */
-		if (s->chunk_buffer_len > 0) {
-			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
-				return error;
+	if (!s->chunk_buffer) {
+		s->chunk_buffer = git__malloc(CACHED_POST_BODY_BUF_SIZE);
+		GIT_ERROR_CHECK_ALLOC(s->chunk_buffer);
+	}
 
-			s->chunk_buffer_len = 0;
-		}
+	if (len > CACHED_POST_BODY_BUF_SIZE - s->chunk_buffer_len) {
+		/* (behind a part shorter than the tail some of what was collected waits on) */
+		size_t old_tail = PUSH_TAIL - min(len, PUSH_TAIL);
+		size_t collected = s->chunk_buffer_len - old_tail;
+		size_t now = len - (PUSH_TAIL - old_tail);
 
-		/* Write chunk directly */
-		if ((error = write_chunk(s, buffer, len)) < 0)
+		if ((error = write_chunk(s, collected, buffer, now, false)) < 0)
 			return error;
-	}
-	else {
-		/* Append as much to the buffer as we can */
-		int count = (int)min(CACHED_POST_BODY_BUF_SIZE - s->chunk_buffer_len, len);
 
-		if (!s->chunk_buffer) {
-			s->chunk_buffer = git__malloc(CACHED_POST_BODY_BUF_SIZE);
-			GIT_ERROR_CHECK_ALLOC(s->chunk_buffer);
-		}
-
-		memcpy(s->chunk_buffer + s->chunk_buffer_len, buffer, count);
-		s->chunk_buffer_len += count;
-		buffer += count;
-		len -= count;
-
-		/*
-		 * Is the buffer full? If so, then flush. Simple Git Desktop: only when
-		 * more follows, so what is flushed here is never the end of a push.
-		 */
-		if (CACHED_POST_BODY_BUF_SIZE == s->chunk_buffer_len && len > 0) {
-			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
-				return error;
-
-			memcpy(s->chunk_buffer, buffer, len);
-			s->chunk_buffer_len = (unsigned int)len;
-		}
+		memmove(s->chunk_buffer, s->chunk_buffer + collected, old_tail);
+		s->chunk_buffer_len = (unsigned)old_tail;
+		buffer += now;
+		len -= now;
 	}
 
+	memcpy(s->chunk_buffer + s->chunk_buffer_len, buffer, len);
+	s->chunk_buffer_len += (unsigned)len;
 	return 0;
 }
 
@@ -2594,24 +2599,6 @@ static int push_ask(winhttp_stream *s)
 		if ((error = push_reconnect(t)) < 0 || settled)
 			return error;
 	} while (tries++ == 0);
-
-	return error;
-}
-
-/*
- * Simple Git Desktop: a pack ends with its checksum, which is written by itself
- * and goes out in winhttp_stream_read. So whatever fails here, the server has no
- * whole pack. (A deletion has none, and is so short that it goes out there, too.)
- */
-static int push_write_chunked(
-	git_smart_subtransport_stream *stream,
-	const char *buffer,
-	size_t len)
-{
-	int error = winhttp_stream_write_chunked(stream, buffer, len);
-
-	if (error == -1)
-		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
 
 	return error;
 }

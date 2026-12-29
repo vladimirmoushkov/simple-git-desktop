@@ -13553,7 +13553,8 @@ the client asked for it and sent the request again without the pack, so the push
   (`ERROR_WINHTTP_RESEND_REQUEST`), because the server has only gone on with the sign-in. The same bytes go then. A large push that
   is asked so after its small request is told as refused.
 - The application is told what the server may have got, as in patch 54: from the first byte of the pack request's body (its head
-  alone changes nothing) until it is out, and nothing again after a 401 or 407.
+  alone changes nothing) until it is out, and nothing again after a 401 or 407. (Since patch 135 from the write that has the end of
+  the push.)
 - When a part can't be sent, the answer is read if there is one, and nothing more goes out. WinHTTP does not let a program look for
   an answer while it sends, so one that comes early is seen only then or at the end.
 - A redirect of a push is never followed, a large push's included, and is refused with the messages of `http.c`.
@@ -14700,8 +14701,8 @@ sent.
   the push goes again, once, in the same way as the first time. When it is refused, that is the reason that is told. When it is
   not, the connection was at fault, and the push is not sent again.
 - A large one is not kept, and the reason can be lost: then the error of the connection is told.
-- What is collected for a chunk goes out only when more follows. So the checksum a pack ends with is never in a chunk that fails
-  while the pack is still being written.
+- What is collected for a chunk goes out only when more follows. (That is not enough to know that the checksum a pack ends with is
+  still here when a chunk fails, as this said before: longer parts are not collected. Patch 135 holds the end back.)
 
 Compiled, and not run on Windows yet. Test there: `native_push_connection` (`sign_in`).
 
@@ -31528,6 +31529,332 @@ index 1e2787ce..6b409367 100644
  
  		if (response.status == GIT_HTTP_STATUS_OK)
  			goto done;
+```
+
+### 135. transports/winhttp.c (the end of a push goes out last, on Windows)
+
+What the application says of a push that broke off was decided by which call had failed. A write of a large push that failed counted
+as "nothing arrived", because a pack ends with its checksum, and that was written by itself (patch 68). Since the short parts of a
+pack go out together (patch 31), the last of them can have the end of the objects and the checksum in one write, and a list of
+deletions longer than 4 KB is one write as well. The server can have all of the push then, and close the connection before the write
+has ended here. The application would have said that nothing had arrived.
+
+A server can take a push only with its end. So that is what decides now:
+
+- A push that goes in chunks holds back its last 32 bytes (`PUSH_TAIL`), whatever is written, until libgit2 asks for the answer. They
+  go out there, in a write of their own, with the empty chunk that ends the request (`write_chunk`).
+- For a pack that is at least its checksum: 32 bytes long in a repository with SHA-256 names, 20 with SHA-1. A push without a pack
+  only deletes; it ends with the 4 bytes that end its list, however long that is, and without them Git deletes nothing.
+- A push that goes as one request has its end in the last of its writes, and its length is known.
+- When the write with the end begins, the application is told that the push may have arrived, and not before. One function decides it
+  (`push_tell`), and no failure takes it back, only a server that asks for a sign-in. So a cancel, a time limit or a broken connection
+  before that write is told as what it is, and one from then on as a push that may have arrived.
+
+There are as many writes as before, or fewer: what waits goes with the next part, and at the end with the empty chunk, which was
+a write of its own. The memory is the 4 KB that were there.
+
+Looked at with the same question:
+
+- `http.c` never takes a failed write for "nothing arrived". It says that a push may have arrived from the first byte of the request on
+  (`git_http_client_send_request`), and takes it back only for an answer: a sign-in that is asked for, or a 408 that can only mean this
+  push.
+- Over ssh, with libssh2 and with the person's own program, the application says it from the first bytes of the pack on
+  (`mark_pack_sent` in `network_native.rs`), before they are written. What goes out before that is the list, and Git changes nothing for
+  a list whose pack is missing.
+
+Tests, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: `cargo test -p sgd_core --test native_push_connection last_part` (the server closes
+the connection after each number of bytes around the end; a cancel at each number of the progress) and `--test native_push_end`
+(deletions, stopped at each place where libgit2 asks whether it may go on), with names of both lengths.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/socket.h b/libgit2/src/libgit2/streams/socket.h
+index f4a6827a..8c7064be 100644
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -41,7 +41,8 @@ enum {
+ 	/* News of a push over http (patch 54): nothing of the request with the
+ 	 * pack is out, or all of it was refused for want of a sign-in; */
+ 	GIT_SERVER_WAIT_PUSH_NOTHING = 4,
+-	/* its first byte goes out now; */
++	/* its first byte goes out now, or with WinHTTP its end (patch 135): from
++	 * here on the server may have the push; */
+ 	GIT_SERVER_WAIT_PUSH_SENDING = 5,
+ 	/* its last byte is out. */
+ 	GIT_SERVER_WAIT_PUSH_SENT = 6,
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index a38a3ea5..54ae5396 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -132,6 +132,12 @@ static const int asynchronous = 1;
+ #define PUSH_KEEP     (1024 * 1024)      /* usually */
+ #define PUSH_KEEP_MAX (16 * 1024 * 1024) /* ... and at most */
+ 
++/*
++ * ... and the end of a larger one, which goes out in the last write only (README.md, patch 135): as long as the longest
++ * checksum a pack ends with (SHA-256). A list without a pack ends with 4 bytes that a server needs as well.
++ */
++#define PUSH_TAIL GIT_HASH_MAX_SIZE
++
+ typedef struct {
+ 	volatile LONG owners;
+ 	/* the request's handle until somebody closes it */
+@@ -180,6 +186,7 @@ typedef struct {
+ 		chunked : 1,
+ 		is_push : 1,
+ 		is_ask : 1, /* the small request before a large push */
++		is_end : 1, /* what is written now is the end of a push in chunks */
+ 		answered : 1, /* the answer to a push is there: nothing more is sent */
+ 		resend : 1, /* WinHTTP wants the request again, for its sign-in */
+ 		signed_in : 1, /* a sign-in was asked for, and there is one */
+@@ -1191,6 +1198,20 @@ static int push_receive(winhttp_stream *s)
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 135. The one place that decides whether a server may have a push. It can take one only
++ * with its end: the checksum of the pack, or where there is none, the end of the list. So before the write that has the end
++ * the server has nothing, whatever fails and whoever cancels. From the moment that write begins the push may have arrived,
++ * also when the write itself fails. (Only a request for a sign-in takes that back: whoever asks has taken nothing.)
++ */
++static void push_tell(winhttp_stream *s, size_t len)
++{
++	bool has_end = s->chunked ? s->is_end : len >= s->push.size - s->handed;
++
++	if (has_end && !s->is_ask)
++		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
++}
++
+ /* One part of a push. When it can't be sent the server may have answered already, and that says why. */
+ static int push_buffer(winhttp_stream *s, size_t len, const char *what)
+ {
+@@ -1202,9 +1223,7 @@ static int push_buffer(winhttp_stream *s, size_t len, const char *what)
+ 		return 0;
+ 
+ 	if ((error = winhttp_begin(s)) == 0) {
+-		if (!s->is_ask)
+-			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_SENDING);
+-
++		push_tell(s, len);
+ 		s->handed += len;
+ 		error = winhttp_wait(s, WinHttpWriteData(s->request, x->buffer, (DWORD)len, moved_bytes(s)), false);
+ 	}
+@@ -1277,19 +1296,25 @@ static int send_data(winhttp_stream *s, const char *data, size_t len)
+ 	return filled ? send_buffer(s, filled, "failed to write data") : 0;
+ }
+ 
+-/* (its size, its bytes and its end in one piece: one wait for each chunk) */
+-static int write_chunk(winhttp_stream *s, const char *buffer, size_t len)
++/*
++ * What was collected of a push, and `len` bytes more, as one chunk (its size, its bytes and its end in one piece: one wait for
++ * each). When it is the end of the push, the end of the request goes in the same write.
++ */
++static int write_chunk(winhttp_stream *s, size_t collected, const char *buffer, size_t len, bool is_end)
+ {
+ 	const char *what = "failed to write chunk";
+ 	char header[32];
+ 	size_t filled = 0;
+ 	int error;
+ 
+-	p_snprintf(header, sizeof(header), "%"PRIXZ"\r\n", len);
++	s->is_end = is_end;
++	p_snprintf(header, sizeof(header), "%"PRIXZ"\r\n", collected + len);
+ 
+ 	if ((error = send_buffered(s, &filled, header, strlen(header), what)) < 0 ||
++	    (error = send_buffered(s, &filled, s->chunk_buffer, collected, what)) < 0 ||
+ 	    (error = send_buffered(s, &filled, buffer, len, what)) < 0 ||
+-	    (error = send_buffered(s, &filled, "\r\n", 2, what)) < 0)
++	    (error = send_buffered(s, &filled, "\r\n", 2, what)) < 0 ||
++	    (is_end && (error = send_buffered(s, &filled, "0\r\n\r\n", 5, what)) < 0))
+ 		return error;
+ 
+ 	return filled ? send_buffer(s, filled, what) : 0;
+@@ -1875,8 +1900,6 @@ static int push_cut_off(winhttp_stream *s, int error)
+ 	if (error != -1 || s->is_ask || s->handed >= s->push.size)
+ 		return error;
+ 
+-	git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+-
+ 	if (s->cut_off || git_error_save(&first) < 0)
+ 		return error;
+ 
+@@ -1948,18 +1971,13 @@ replay:
+ 		}
+ 
+ 		if (s->chunked) {
+-			GIT_ASSERT(s->verb == post_verb);
++			GIT_ASSERT(s->verb == post_verb && s->chunk_buffer_len);
+ 
+-			/* Flush, if necessary */
+-			if (s->chunk_buffer_len > 0 &&
+-				(error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
++			/* Simple Git Desktop: what waits is the end of the push */
++			if ((error = write_chunk(s, s->chunk_buffer_len, NULL, 0, true)) < 0)
+ 				return error;
+ 
+ 			s->chunk_buffer_len = 0;
+-
+-			/* Write the final chunk. */
+-			if ((error = send_data(s, "0\r\n\r\n", 5)) < 0)
+-				return error;
+ 		}
+ 		else if (s->is_push) {
+ 			s->handed = 0;
+@@ -2441,7 +2459,12 @@ static int winhttp_stream_write_buffered(
+ 	return 0;
+ }
+ 
+-static int winhttp_stream_write_chunked(
++/*
++ * Simple Git Desktop: a part of a push that goes in chunks (README.md, patch 135). Short parts are collected, and the last
++ * PUSH_TAIL bytes so far always wait, so that they are never in what goes out here: more follows, or they are the end of the
++ * push, which goes out in winhttp_stream_read.
++ */
++static int push_write_chunked(
+ 	git_smart_subtransport_stream *stream,
+ 	const char *buffer,
+ 	size_t len)
+@@ -2467,46 +2490,28 @@ static int winhttp_stream_write_chunked(
+ 		s->sent_request = 1;
+ 	}
+ 
+-	if (len > CACHED_POST_BODY_BUF_SIZE) {
+-		/* Flush, if necessary */
+-		if (s->chunk_buffer_len > 0) {
+-			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
+-				return error;
+-
+-			s->chunk_buffer_len = 0;
+-		}
+-
+-		/* Write chunk directly */
+-		if ((error = write_chunk(s, buffer, len)) < 0)
+-			return error;
++	if (!s->chunk_buffer) {
++		s->chunk_buffer = git__malloc(CACHED_POST_BODY_BUF_SIZE);
++		GIT_ERROR_CHECK_ALLOC(s->chunk_buffer);
+ 	}
+-	else {
+-		/* Append as much to the buffer as we can */
+-		int count = (int)min(CACHED_POST_BODY_BUF_SIZE - s->chunk_buffer_len, len);
+-
+-		if (!s->chunk_buffer) {
+-			s->chunk_buffer = git__malloc(CACHED_POST_BODY_BUF_SIZE);
+-			GIT_ERROR_CHECK_ALLOC(s->chunk_buffer);
+-		}
+ 
+-		memcpy(s->chunk_buffer + s->chunk_buffer_len, buffer, count);
+-		s->chunk_buffer_len += count;
+-		buffer += count;
+-		len -= count;
++	if (len > CACHED_POST_BODY_BUF_SIZE - s->chunk_buffer_len) {
++		/* (behind a part shorter than the tail some of what was collected waits on) */
++		size_t old_tail = PUSH_TAIL - min(len, PUSH_TAIL);
++		size_t collected = s->chunk_buffer_len - old_tail;
++		size_t now = len - (PUSH_TAIL - old_tail);
+ 
+-		/*
+-		 * Is the buffer full? If so, then flush. Simple Git Desktop: only when
+-		 * more follows, so what is flushed here is never the end of a push.
+-		 */
+-		if (CACHED_POST_BODY_BUF_SIZE == s->chunk_buffer_len && len > 0) {
+-			if ((error = write_chunk(s, s->chunk_buffer, s->chunk_buffer_len)) < 0)
+-				return error;
++		if ((error = write_chunk(s, collected, buffer, now, false)) < 0)
++			return error;
+ 
+-			memcpy(s->chunk_buffer, buffer, len);
+-			s->chunk_buffer_len = (unsigned int)len;
+-		}
++		memmove(s->chunk_buffer, s->chunk_buffer + collected, old_tail);
++		s->chunk_buffer_len = (unsigned)old_tail;
++		buffer += now;
++		len -= now;
+ 	}
+ 
++	memcpy(s->chunk_buffer + s->chunk_buffer_len, buffer, len);
++	s->chunk_buffer_len += (unsigned)len;
+ 	return 0;
+ }
+ 
+@@ -2598,24 +2603,6 @@ static int push_ask(winhttp_stream *s)
+ 	return error;
+ }
+ 
+-/*
+- * Simple Git Desktop: a pack ends with its checksum, which is written by itself
+- * and goes out in winhttp_stream_read. So whatever fails here, the server has no
+- * whole pack. (A deletion has none, and is so short that it goes out there, too.)
+- */
+-static int push_write_chunked(
+-	git_smart_subtransport_stream *stream,
+-	const char *buffer,
+-	size_t len)
+-{
+-	int error = winhttp_stream_write_chunked(stream, buffer, len);
+-
+-	if (error == -1)
+-		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+-
+-	return error;
+-}
+-
+ static int winhttp_push_write(
+ 	git_smart_subtransport_stream *stream,
+ 	const char *buffer,
+```
+
+### 136. streams/openssl.c (a connection over https is closed also when its end can't be announced)
+
+TLS ends a session with a message of its own (`SSL_shutdown`), and the connection is closed after it. When that message could not be
+sent, `openssl_close` returned with the error, and the socket stayed open. Nothing else closes it: the stream is freed next, and with it
+the last thing that knows the socket. The connection was then open until the application ended, and the server or whatever stands
+between kept its side for as long.
+
+The message can't be sent after a cancel, since a cancelled operation writes nothing more (patch 30), nor in a session that has failed.
+Seen on Linux with OpenSSL 3.0.2, one connection each: a fetch and a push that are cancelled while the answer is awaited, a push that is
+cancelled at its first number, a fetch or a push that ends with a reset, and a fetch that goes well from a server that closes without
+TLS's own goodbye. None stayed after a fetch or a push with an orderly end, after a certificate that is refused, after a handshake that
+broke off or was cancelled, or over http.
+
+Now the socket is closed in each case. A connection that isn't this stream's own (`owned`) is left to its owner, as before, and a second
+close finds nothing to do. `close_stream` in httpclient.c keeps the error that was there first.
+
+`streams/schannel.c` and the plain `socket.c` close always. `streams/mbedtls.c` and `stransport.c` have the old form; neither is built
+here.
+
+`closes.rs` in `crates/sgd_core/tests/native_push_connection` counts the open sockets of the process before and after each of these.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/openssl.c b/libgit2/src/libgit2/streams/openssl.c
+index 3e65d9a5..1ce4323b 100644
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -804,14 +804,21 @@ static ssize_t openssl_read(git_stream *stream, void *data, size_t len)
+ static int openssl_close(git_stream *stream)
+ {
+ 	openssl_stream *st = (openssl_stream *) stream;
+-	int ret;
++	int error = 0;
+ 
+-	if (st->connected && (ret = ssl_teardown(st->ssl)) < 0)
+-		return -1;
++	if (st->connected && ssl_teardown(st->ssl) < 0)
++		error = -1;
+ 
+ 	st->connected = false;
+ 
+-	return st->owned ? git_stream_close(st->io) : 0;
++	/*
++	 * Simple Git Desktop: README.md, patch 136. TLS can't end a session that
++	 * was broken off; its connection is closed all the same.
++	 */
++	if (st->owned && git_stream_close(st->io) < 0)
++		error = -1;
++
++	return error;
+ }
+ 
+ #ifndef GIT_HTTPS_OPENSSL_DYNAMIC
 ```
 
 ## Upgrading libgit2-sys

@@ -41,7 +41,8 @@ enum {
 	/* News of a push over http (patch 54): nothing of the request with the
 	 * pack is out, or all of it was refused for want of a sign-in; */
 	GIT_SERVER_WAIT_PUSH_NOTHING = 4,
-	/* its first byte goes out now; */
+	/* its first byte goes out now, or with WinHTTP its end (patch 135): from
+	 * here on the server may have the push; */
 	GIT_SERVER_WAIT_PUSH_SENDING = 5,
 	/* its last byte is out. */
 	GIT_SERVER_WAIT_PUSH_SENT = 6,

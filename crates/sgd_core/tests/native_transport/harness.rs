@@ -1429,8 +1429,13 @@ fn server_git_for(oracle: &Path) -> PathBuf {
 /// Runs this test program once more in repositories with SHA-256 names, on servers with such repositories; without the tests
 /// named in `skip`.
 pub fn again_with_sha256_names(skip: &[&str]) {
+    these_with_sha256_names(&[], skip);
+}
+
+/// The same, only the tests with one of `names` in their name (all without any).
+pub fn these_with_sha256_names(names: &[&str], skip: &[&str]) {
     let mut program = std::process::Command::new(std::env::current_exe().unwrap());
-    program.env("GIT_DEFAULT_HASH", "sha256").args(["--skip", "with_sha256_names"]);
+    program.env("GIT_DEFAULT_HASH", "sha256").args(names).args(["--skip", "with_sha256_names"]);
     for name in skip {
         program.args(["--skip", name]);
     }

@@ -804,14 +804,21 @@ static ssize_t openssl_read(git_stream *stream, void *data, size_t len)
 static int openssl_close(git_stream *stream)
 {
 	openssl_stream *st = (openssl_stream *) stream;
-	int ret;
+	int error = 0;
 
-	if (st->connected && (ret = ssl_teardown(st->ssl)) < 0)
-		return -1;
+	if (st->connected && ssl_teardown(st->ssl) < 0)
+		error = -1;
 
 	st->connected = false;
 
-	return st->owned ? git_stream_close(st->io) : 0;
+	/*
+	 * Simple Git Desktop: README.md, patch 136. TLS can't end a session that
+	 * was broken off; its connection is closed all the same.
+	 */
+	if (st->owned && git_stream_close(st->io) < 0)
+		error = -1;
+
+	return error;
 }
 
 #ifndef GIT_HTTPS_OPENSSL_DYNAMIC

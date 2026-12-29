@@ -521,7 +521,7 @@ fn a_linked_worktree_reads_its_own_attributes() {
     let main_root = main.root.clone();
     let linked_root = main.root.parent().expect("a parent").join("linked");
     run_git(&main_root, &["worktree", "add", "--quiet", &linked_root.to_string_lossy(), "-b", "linked"], None);
-    let linked = Repo { root: linked_root, git: common::git(), _sandbox: main._sandbox };
+    let linked = Repo { root: linked_root, git: crate::config_context::unit_test_git(), _sandbox: main._sandbox };
     let commit = linked.run(&["rev-parse", "HEAD"]).trim().to_string();
     let request = |kind: DiffKind| {
         let mut request = linked.request(kind, "a.png");

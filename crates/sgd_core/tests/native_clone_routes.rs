@@ -1,7 +1,7 @@
 //! Where the time of a clone goes, by the way it is made (a folder, `file://`, http, https, ssh), of a fetch and of a push,
-//! next to Git, over the fixtures' servers on 127.0.0.1. A measurement, not a check: `#[ignore]`, run through the build slot
-//! with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 SGD_ROUTES_FROM=<bare repository>[:<bare repository>...]`, `--ignored` and
-//! `--nocapture`. `SGD_ROUTES_ROUNDS` (3) rounds in turns; `SGD_ROUTES` names some of the ways.
+//! next to Git, over the fixtures' servers on 127.0.0.1. All but one test are measurements (`#[ignore]`), run through the
+//! build slot with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 SGD_ROUTES_FROM=<bare repository>[:<bare repository>...]`,
+//! `--ignored` and `--nocapture`. `SGD_ROUTES_ROUNDS` (3) rounds in turns; `SGD_ROUTES` names some of the ways.
 //!
 //! The parts, medians in seconds: until the first object arrives (the server counts and packs; the test's web server sends
 //! nothing before its Git is done), receiving, resolving the deltas, what follows until the first file, and the files. Git's come from

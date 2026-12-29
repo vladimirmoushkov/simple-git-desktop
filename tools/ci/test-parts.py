@@ -31,7 +31,8 @@ NETWORK = {
     "native_http_settings", "native_http_retries", "native_first_https", "native_shallow",
     "native_slow_server", "native_silent_server", "native_cancel_waits", "native_server_at_work",
     "native_push_connection", "native_deep_folders_net", "native_installer_settings", "native_tls_versions",
-    "native_clone_sign_in",
+    "native_clone_sign_in", "native_closed_connection",
+    "native_clone_routes",  # (measurements but for one test)
     "native_ssh_questions_windows",  # (builds empty elsewhere)
     "native_ssh_behaviour", "native_ssh_program",  # (both build empty on Windows: their stand-ins are sh scripts)
 }
@@ -42,8 +43,7 @@ if os.name != "nt":
     NETWORK |= NOT_ON_WINDOWS
 # Ask for the variable too, but hold measurements only, every test of them `#[ignore]`: run by hand.
 MEASUREMENTS = {
-    "https_transfer_speed", "native_clone_bench", "native_clone_routes", "native_network_costs", "native_pull_bench",
-    "native_reference_costs",
+    "https_transfer_speed", "native_clone_bench", "native_network_costs", "native_pull_bench", "native_reference_costs",
 }
 # What a test program says when it asks for that variable.
 GATED = re.compile(r"gated!\(|(?:harness|https_server)::enabled\(")
@@ -78,6 +78,7 @@ SECONDS = {
     "native_settings_meanwhile": 64, "native_http_retries": 63, "native_lfs_upload": 63, "native_stash_round3": 63,
     "branch_compare": 60, "native_whole_history": 60, "native_held_files": 56, "native_flush_rules": 54,
     "native_status_g2": 54, "native_push_into_folder": 53, "native_move_objects": 51, "native_clone_random": 49,
+    "native_closed_connection": 130, "native_clone_sign_in": 130,
     "native_lfs_switch": 49, "native_silent_server": 49, "native_unreadable_references": 48, "native_patterns": 47,
     "native_damaged_source": 46, "native_reflog_setting": 46, "native_server_at_work": 46, "native_http_settings": 41,
     "native_integrate_racy": 41, "native_worktree_add": 38, "native_lfs_stash": 37, "patch_equivalence": 36,
@@ -134,13 +135,27 @@ def members(part, everything):
     return shares[int(match[1]) - 1]
 
 
-def asks_for_the_fixture_servers(name):
+def text_of(name):
     tests = os.path.join(os.path.dirname(__file__), "..", "..", "crates", CORE, "tests")
     for path in (os.path.join(tests, f"{name}.rs"), os.path.join(tests, name, "main.rs")):
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as text:
-                return GATED.search(text.read()) is not None
-    return False
+                return text.read()
+    return ""
+
+
+def asks_for_the_fixture_servers(name):
+    return GATED.search(text_of(name)) is not None
+
+
+def tests_that_nobody_runs(name):
+    """The tests of a program of MEASUREMENTS that are not `#[ignore]`: no step sets the variable for them."""
+    found = []
+    for test in text_of(name).split("#[test]\n")[1:]:
+        attributes, _, rest = test.partition("fn ")
+        if "#[ignore" not in attributes:
+            found.append(re.match(r"\w+", rest)[0])
+    return found
 
 
 def check(workflow):
@@ -158,6 +173,10 @@ def check(workflow):
                 bad = True
                 print(f"{name}: its tests return at once without SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1, and it is in no "
                       "list of test-parts.py: add it to NETWORK")
+        for test in tests_that_nobody_runs(name) if package == CORE and name in MEASUREMENTS else []:
+            bad = True
+            print(f"{name}: {test} is no measurement (`#[ignore]`), and passes without having tested anything: move "
+                  "the program to NETWORK of test-parts.py")
     for os_name, parts in sorted(systems.items()):
         tested = [p for p in parts if p != "lint"]
         count = {u: 0 for u in everything}

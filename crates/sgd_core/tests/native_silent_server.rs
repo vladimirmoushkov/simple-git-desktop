@@ -88,9 +88,8 @@ impl Row {
         let rows = table.iter().flat_map(|&(at, ways, operations)| {
             ways.iter().flat_map(move |&via| operations.iter().map(move |&operation| Row { at, via, operation }))
         });
-        // (on Windows WinHTTP makes no second connection by itself: the operation ends with an error when the kept one is closed.
-        // And it goes to a server on this computer without the proxy)
-        rows.filter(|row| cfg!(not(windows)) || row.at != At::Again).collect()
+        // (WinHTTP goes to a server on this computer without the proxy)
+        rows.filter(|row| cfg!(not(windows)) || (row.at, row.via) != (At::Again, Via::Proxy)).collect()
     }
 
     /// A push over http whose server stops reading: on Windows its buffers took more bytes for up to 1.7 s, whatever the limit,

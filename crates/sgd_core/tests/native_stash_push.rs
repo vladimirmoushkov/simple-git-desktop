@@ -848,6 +848,11 @@ fn with_sha256_names() {
     common::again_with_sha256_names(&[]);
 }
 
+#[test]
+fn where_capitals_do_not_count() {
+    common::these_on_both_disks_that_ignore_capitals(&["with_ignorecase_"]);
+}
+
 /// `h` as nothing, a file, or a folder with the file `h/x` in it.
 fn put_h(dir: &Path, kind: &str, text: &str) {
     let place = dir.join("h");

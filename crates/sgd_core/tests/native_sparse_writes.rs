@@ -2613,14 +2613,13 @@ fn a_submodule_that_takes_the_name_of_a_folder_outside_keeps_its_folder() {
                 let done = git_dated_try(&pair.git, START, by_git);
                 let said = ours(&native_dated(START), &pair.native);
                 // (a stash that adds a submodule where files are is refused, also when it takes those files away itself)
-                let known: &[&str] = match (is_in_capitals, *how) {
-                    (true, _) => {
-                        &["differs from another path only in capitals", "is spelled differently from the name"]
-                    }
-                    (false, "stash") => &["is a submodule the stash adds, and its folder is there"],
-                    (false, _) => &[],
-                };
-                let is_known = said.as_ref().is_err_and(|error| known.iter().any(|k| error.to_string().contains(k)));
+                let in_other_capitals =
+                    ["differs from another path only in capitals", "is spelled differently from the name"];
+                let known = in_other_capitals.iter().filter(|_| is_in_capitals);
+                let known = known.chain(
+                    ["is a submodule the stash adds, and its folder is there"].iter().filter(|_| *how == "stash"),
+                );
+                let is_known = said.as_ref().is_err_and(|error| known.clone().any(|k| error.to_string().contains(k)));
                 // (a pull has brought the commits by then)
                 let but_the_remotes = |state: &str| -> Vec<String> {
                     state.lines().filter(|line| !line.starts_with("refs/remotes/")).map(str::to_string).collect()
@@ -2654,7 +2653,14 @@ fn a_submodule_that_takes_the_name_of_a_folder_outside_keeps_its_folder() {
     println!("in other capitals {} refused, {} compared", in_capitals[0], in_capitals[1]);
     assert_eq!((compared, refused, in_capitals[0] + in_capitals[1]), (142, 8, 30));
     // (how many depends on the disk)
-    assert!(in_capitals[1] > 0 && (in_capitals[1] == 15 || !cfg!(target_os = "linux")), "{in_capitals:?}");
+    let tells_capitals_apart = cfg!(target_os = "linux") && std::env::var_os("SGD_ONE_NAME").is_none();
+    assert!(in_capitals[1] > 0 && (in_capitals[1] == 15 || !tells_capitals_apart), "{in_capitals:?}");
+}
+
+/// The rows in other capitals above, on a disk that has one folder for both names.
+#[test]
+fn where_capitals_do_not_count() {
+    common::these_on_both_disks_that_ignore_capitals(&["a_submodule_that_takes_the_name_of_a_folder_outside"]);
 }
 
 /// A file outside that is there all the same goes with a move, and one that the move turns into a submodule goes too: the

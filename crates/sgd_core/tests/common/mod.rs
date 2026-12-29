@@ -215,6 +215,12 @@ pub fn again_on_both_disks_that_ignore_capitals(skip: &[&str]) {
     again_on_one_name_disks(&[false, true], &[], skip);
 }
 
+/// As [`again_on_both_disks_that_ignore_capitals`], only the tests with one of `names` in their name.
+#[allow(dead_code)]
+pub fn these_on_both_disks_that_ignore_capitals(names: &[&str]) {
+    again_on_one_name_disks(&[false, true], names, &[]);
+}
+
 /// Runs only the test `name` of this program on both kinds, and `body` when that is where it runs already.
 #[allow(dead_code)]
 pub fn on_both_disks_that_ignore_capitals(name: &str, body: impl FnOnce()) {

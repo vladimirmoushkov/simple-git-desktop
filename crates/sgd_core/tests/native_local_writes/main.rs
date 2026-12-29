@@ -74,3 +74,9 @@ fn with_sha256_names() {
         &["removing_a_worktree_names"],
     );
 }
+
+/// Those that have something to show only on a disk that holds one of two clashing names.
+#[test]
+fn where_capitals_do_not_count() {
+    common::these_on_both_disks_that_ignore_capitals(&["l1_twins::"]);
+}

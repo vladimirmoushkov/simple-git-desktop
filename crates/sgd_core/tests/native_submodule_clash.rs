@@ -124,3 +124,8 @@ fn a_submodule_with_clashing_names_is_checked_out_as_git_does() {
         }
     }
 }
+
+#[test]
+fn where_capitals_do_not_count() {
+    common::again_on_both_disks_that_ignore_capitals(&[]);
+}

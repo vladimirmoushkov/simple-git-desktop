@@ -1200,10 +1200,12 @@ fn read_status_from(
     }
     // Git applies replace refs and grafts to every commit it reads (the ahead and behind counts, the tree it compares
     // the index with); libgit2 applies neither, so every row could be wrong.
-    if location.common_directory.join("info").join("grafts").exists() || crate::ref_store::replaces_an_object(repo) {
-        return Err(Decline::new(
-            "the repository has replace refs or grafts, which libgit2 does not apply as Git does",
-        ));
+    let replaced = "the repository has replace refs or grafts, which libgit2 does not apply as Git does";
+    if location.common_directory.join("info").join("grafts").exists() {
+        return Err(Decline::new(replaced));
+    }
+    if let Some(why) = crate::ref_store::why_replaced(repo, replaced) {
+        return Err(Decline::new(why));
     }
     status_settings_supported(&config)?;
     let mut exceptions = IndexExceptions::default();
@@ -1509,16 +1511,18 @@ fn branch_state(
     without_packed: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<BranchState, Decline> {
+    let unread =
+        |error: git2::Error| Decline::new(format!("HEAD cannot be read ({})", crate::config_value::said(&error)));
     // HEAD must exist (an unborn branch is Git's, except for the built-in engine), and a detached HEAD has no branch.
     let (tip, branch, head_name) = match repo.head() {
         Ok(head) => {
             let tip = head.peel_to_commit().or_decline("HEAD does not point to a commit")?.id();
-            let detached = repo.head_detached().or_decline("HEAD cannot be read")?;
+            let detached = repo.head_detached().map_err(unread)?;
             let branch = if detached { None } else { head.shorthand().ok().map(str::to_string) };
             (Some(tip), branch, head.name().ok().map(str::to_string))
         }
         Err(error) if unborn_ok && error.code() == git2::ErrorCode::UnbornBranch => {
-            let reference = repo.find_reference("HEAD").or_decline("HEAD cannot be read")?;
+            let reference = repo.find_reference("HEAD").map_err(unread)?;
             let target = reference
                 .symbolic_target()
                 .or_decline("HEAD cannot be read")?
@@ -1527,6 +1531,7 @@ fn branch_state(
             let branch = target.strip_prefix("refs/heads/").map(str::to_string);
             (None, branch, Some(target))
         }
+        Err(error) if error.code() != git2::ErrorCode::UnbornBranch => return Err(unread(error)),
         Err(_) => return Err(Decline::new("HEAD does not point to a commit (an unborn branch)")),
     };
     let mut bad_rule = None;
@@ -3168,13 +3173,28 @@ pub(crate) fn can_read_commit_objects(repo: &Repository, location: &RepositoryLo
 /// As `can_read_commit_objects`; a shallow repository is allowed where only the commits that exist are walked: the
 /// history ends at the boundary, as Git's does.
 pub(crate) fn can_read_objects(repo: &Repository, location: &RepositoryLocation, allow_shallow: bool) -> bool {
+    objects_or_why(repo, location, allow_shallow).is_ok()
+}
+
+/// [`can_read_objects`], with the reason in the error when it is that the references cannot be read.
+pub(crate) fn objects_or_why(
+    repo: &Repository,
+    location: &RepositoryLocation,
+    allow_shallow: bool,
+) -> std::result::Result<(), Option<String>> {
     let at_git_directory = same_path(repo.path(), &location.git_directory) && repo.is_bare() == location.is_bare;
     let at_common = same_path(repo.path(), &location.common_directory)
         && !same_path(&location.common_directory, &location.git_directory);
-    (at_git_directory || at_common)
+    let is_plain = (at_git_directory || at_common)
         && (allow_shallow || !repo.is_shallow())
-        && !location.common_directory.join("info").join("grafts").exists()
-        && !crate::ref_store::replaces_an_object(repo)
+        && !location.common_directory.join("info").join("grafts").exists();
+    if !is_plain {
+        return Err(None);
+    }
+    match crate::ref_store::why_replaced(repo, "") {
+        Some(why) => Err(Some(why).filter(|why| !why.is_empty())),
+        None => Ok(()),
+    }
 }
 
 /// How `%aI` prints UTC for this Git: `Some(true)` is `Z` (Git 2.46 and later), `Some(false)` is `+00:00` (before
@@ -3393,19 +3413,18 @@ pub(crate) fn commit_record(repo: &Repository, id: Oid, zulu: Option<bool>) -> O
     })
 }
 
-/// A handle for reading commits, or None where Git could answer differently (a replaced or grafted commit;
-/// `log.showSignature` does not matter: the reads never ask for signatures). A shallow repository's history ends at its boundary, as Git's does.
-pub(crate) fn commit_reader<'a>(git: &'a Git, location: &RepositoryLocation) -> Option<(Lease<'a>, Option<bool>)> {
-    git.standard_attribute_files()?;
-    let zulu = date_zulu(git)?;
-    let lease = git.engine().open(git, &object_directory(location), location)?;
-    {
-        let repo = lease.repository();
-        if !can_read_objects(repo, location, true) {
-            return None;
-        }
-    }
-    Some((lease, zulu))
+/// A handle for reading commits, or an error where Git could answer differently (a replaced or grafted commit;
+/// `log.showSignature` does not matter: the reads never ask for signatures), with the reason when the references cannot
+/// be read. A shallow repository's history ends at its boundary, as Git's does.
+pub(crate) fn commit_reader<'a>(
+    git: &'a Git,
+    location: &RepositoryLocation,
+) -> std::result::Result<(Lease<'a>, Option<bool>), Option<String>> {
+    git.standard_attribute_files().ok_or(None)?;
+    let zulu = date_zulu(git).ok_or(None)?;
+    let lease = git.engine().open(git, &object_directory(location), location).ok_or(None)?;
+    objects_or_why(lease.repository(), location, true)?;
+    Ok((lease, zulu))
 }
 
 /// One page of History from `tip`: the `wanted` commits after the first `skip` that `keep` accepts (all when None).
@@ -3416,12 +3435,15 @@ pub(crate) fn try_read_history(
     skip: usize,
     wanted: usize,
     keep: Option<&dyn Fn(&str) -> bool>,
-) -> Option<Vec<Commit>> {
+) -> std::result::Result<Vec<Commit>, Option<String>> {
     let (lease, zulu) = commit_reader(git, location)?;
     let repo = lease.repository();
-    let first = id_in(repo, tip)?;
-    repo.find_commit(first).ok()?;
-    walk_order(repo, first, None, skip, wanted, keep)?.into_iter().map(|id| commit_record(repo, id, zulu)).collect()
+    let read = || -> Option<Vec<Commit>> {
+        let first = id_in(repo, tip)?;
+        repo.find_commit(first).ok()?;
+        walk_order(repo, first, None, skip, wanted, keep)?.into_iter().map(|id| commit_record(repo, id, zulu)).collect()
+    };
+    read().ok_or(None)
 }
 
 /// What a range excludes: the commits of one commit, or of every remote-tracking branch (`--not --remotes`).
@@ -3513,7 +3535,7 @@ pub(crate) fn try_read_range(
     limit: usize,
     cancel: &Cancel,
 ) -> anyhow::Result<Option<(Vec<Commit>, usize)>> {
-    let Some((lease, zulu)) = commit_reader(git, location) else { return Ok(None) };
+    let Ok((lease, zulu)) = commit_reader(git, location) else { return Ok(None) };
     let repo = lease.repository();
     let Some(range) = id_in(repo, include).and_then(|first| read_range(repo, first, &exclude, limit, cancel)) else {
         return Ok(None);
@@ -3536,7 +3558,7 @@ pub(crate) fn try_read_range_page(
     take: usize,
     cancel: &Cancel,
 ) -> anyhow::Result<Option<Vec<Commit>>> {
-    let Some((lease, zulu)) = commit_reader(git, location) else { return Ok(None) };
+    let Ok((lease, zulu)) = commit_reader(git, location) else { return Ok(None) };
     let repo = lease.repository();
     let exclude = RangeExclude::Commit(without);
     let limit = skip.saturating_add(take);
@@ -3601,7 +3623,7 @@ pub(crate) fn try_pending_tip(
     local_only: bool,
     cancel: &Cancel,
 ) -> anyhow::Result<Option<Option<Commit>>> {
-    let Some((lease, zulu)) = commit_reader(git, location) else { return Ok(None) };
+    let Ok((lease, zulu)) = commit_reader(git, location) else { return Ok(None) };
     let repo = lease.repository();
     let Some(first) = id_in(repo, tip) else { return Ok(None) };
     let mut heavy = false;
@@ -3801,13 +3823,13 @@ pub(crate) fn tree_deltas(
 }
 
 /// Why [`can_read_objects`] says no, where the person can do something about it.
-pub(crate) fn other_objects_in(git: &Git, location: &RepositoryLocation) -> Option<&'static str> {
+pub(crate) fn other_objects_in(git: &Git, location: &RepositoryLocation) -> Option<String> {
     if location.common_directory.join("info").join("grafts").exists() {
-        return Some("the repository has grafted commits (info/grafts), which are not reproduced yet");
+        return Some("the repository has grafted commits (info/grafts), which are not reproduced yet".into());
     }
     let lease = git.engine().open(git, &object_directory(location), location)?;
-    crate::ref_store::replaces_an_object(lease.repository())
-        .then_some("the repository has replaced objects (git replace), which are not reproduced yet")
+    let replaced = "the repository has replaced objects (git replace), which are not reproduced yet";
+    crate::ref_store::why_replaced(lease.repository(), replaced)
 }
 
 /// Files changed by a commit, as `git diff --name-status -z -M -l500` (or `diff-tree --root -r` for a root commit)
@@ -3981,20 +4003,34 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
 }
 
 /// A commit name (a branch, a tag, `HEAD`, a short ID) resolved as `git rev-parse --verify --quiet <name>^{commit}`:
-/// `Some(Some(id))`, `Some(None)` when it names no commit, None where this read cannot answer (the repository cannot
-/// be opened, or has replaced or grafted commits).
-pub(crate) fn try_resolve_commit(git: &Git, location: &RepositoryLocation, name: &str) -> Option<Option<String>> {
-    git.standard_attribute_files()?;
+/// `Ok(None)` when it names no commit, an error where this read cannot answer: with the reason when the references cannot
+/// be read, without one when the repository cannot be opened, or has replaced or grafted commits.
+pub(crate) fn try_resolve_commit(
+    git: &Git,
+    location: &RepositoryLocation,
+    name: &str,
+) -> std::result::Result<Option<String>, Option<String>> {
+    git.standard_attribute_files().ok_or(None)?;
     // A handle on the checkout (not the common folder): `HEAD` is the worktree's own.
-    let lease = git.engine().open(git, location.command_directory(), location)?;
+    let lease = git.engine().open(git, location.command_directory(), location).ok_or(None)?;
     let repo = lease.repository();
-    if location.common_directory.join("info").join("grafts").exists() || crate::ref_store::replaces_an_object(repo) {
-        return None;
+    if location.common_directory.join("info").join("grafts").exists() {
+        return Err(None);
+    }
+    if let Some(why) = crate::ref_store::why_replaced(repo, "") {
+        return Err(Some(why).filter(|why| !why.is_empty()));
     }
     match repo.revparse_single(&format!("{name}^{{commit}}")) {
-        Ok(object) => Some(Some(object.peel_to_commit().ok()?.id().to_string())),
-        Err(error) if error.code() == git2::ErrorCode::NotFound => Some(None),
-        Err(_) => Some(None),
+        Ok(object) => Ok(Some(object.peel_to_commit().map_err(|_| None)?.id().to_string())),
+        // (tables that cannot be read say nothing about the name)
+        Err(error)
+            if error.class() == git2::ErrorClass::Reference
+                && matches!(error.code(), git2::ErrorCode::GenericError | git2::ErrorCode::Locked)
+                && crate::ref_store::has_tables(&location.common_directory) =>
+        {
+            Err(Some(crate::config_value::said(&error)))
+        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -4002,7 +4038,7 @@ pub(crate) fn try_resolve_commit(git: &Git, location: &RepositoryLocation, name:
 /// print its dates.
 pub(crate) fn reader_at<'a>(git: &'a Git, directory: &Path) -> Option<(Lease<'a>, Option<bool>)> {
     let location = git.open(directory).ok()?;
-    commit_reader(git, &location)
+    commit_reader(git, &location).ok()
 }
 
 /// The commits of `include` that `exclude` does not contain, newest first, at most `limit`.

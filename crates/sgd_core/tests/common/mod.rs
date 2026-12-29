@@ -10,6 +10,7 @@ pub mod cache_tree;
 pub mod marked;
 pub mod no_ssh;
 pub mod oracle;
+pub mod search_words;
 pub mod test_git;
 
 use sgd_core::Git;

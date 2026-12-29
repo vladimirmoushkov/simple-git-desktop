@@ -10,9 +10,11 @@ license.workspace = true
 # build: the shipped app has no code that starts Git. The tests that compare the engine with Git turn it on through the
 # dev-dependency below (a dev-dependency feature reaches `cargo test` and examples only, never `cargo build`).
 command-git = []
+# Compiles `pattern_probe`, which lets tests ask what a path pattern matches. OFF in every shipped build, for tests only.
+pattern-probe = []
 
 [dev-dependencies]
-sgd_core = { path = ".", features = ["command-git"] }
+sgd_core = { path = ".", features = ["command-git", "pattern-probe"] }
 
 [dependencies]
 anyhow.workspace = true

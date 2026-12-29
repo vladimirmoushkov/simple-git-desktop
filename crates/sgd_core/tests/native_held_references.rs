@@ -642,3 +642,50 @@ fn a_held_file_never_changes_what_is_not_pushed() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The references in tables: the list of them or one that it names. A read waits as long as for `HEAD`, and says the
+/// file when it stays held.
+#[test]
+fn a_read_waits_for_a_table_that_is_held_for_a_moment() {
+    let sandbox = Sandbox::new("held_tables");
+    let folder = sandbox.path("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+    git_ok(&folder, &["init", "-q", "--initial-branch=main", "--ref-format=reftable"]);
+    write(&folder, "f", "one\n");
+    git_ok(&folder, &["add", "f"]);
+    git_dated_ok(&folder, T0, &["commit", "-q", "-m", "one"]);
+    write(&folder, "f", "two\n");
+    git_dated_ok(&folder, T0 + 60, &["stash", "push", "-q"]);
+    let at = location(&folder);
+    let store = at.common_directory.join("reftable");
+    type Read = fn(&sgd_core::Git, &sgd_core::RepositoryLocation) -> anyhow::Result<bool>;
+    let reads: [(&str, Read); 5] = [
+        ("branches", |git, at| Ok(git.read_inventory(at, None)?.branches.len() == 1)),
+        ("worktrees", |git, at| Ok(git.worktrees(at)?.iter().all(|one| !one.is_locked))),
+        ("status", |git, at| Ok(git.status(at)?.branch.as_deref() == Some("main"))),
+        ("history", |git, at| Ok(git.history_page(at, "main", 0, 5)?.items.len() == 1)),
+        ("stashes", |git, at| Ok(git.stashes(at)?.len() == 1)),
+    ];
+    let mut wrong = Vec::new();
+    for (what, read) in reads {
+        for is_list in [true, false] {
+            let list = std::fs::read_to_string(store.join("tables.list")).unwrap();
+            let name = if is_list { "tables.list" } else { list.lines().next().unwrap() };
+            let holder = hold(&store.join(name), LONGER);
+            let answer = read(&native(), &at);
+            holder.join().unwrap();
+            if !matches!(answer, Ok(true)) {
+                wrong.push(format!("{what}, {name} held for a moment: {answer:?}"));
+            }
+            let holder = hold(&store.join(name), Duration::from_secs(4));
+            let answer = read(&native(), &at);
+            let is_told =
+                answer.as_ref().is_err_and(|error| format!("{error:#}").contains(&format!("reftable/{name}")));
+            holder.join().unwrap();
+            if !is_told {
+                wrong.push(format!("{what}, {name} held for good: {answer:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

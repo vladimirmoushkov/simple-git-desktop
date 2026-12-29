@@ -30728,6 +30728,357 @@ index b6579e1d3..aa990040e 100644
  	for (i = 0; i < told.count; i++) {
 ```
 
+### 131. streams/socket.h, transports/http.c and transports/smart.c (a connection that is made again has its time limits)
+
+While a server may be at work, the wait for its answer has no limit (patch 32). A fetch or a clone can have to begin again in that
+wait: its request goes on the connection that was kept, and when that turns out to be closed without an answer, it goes once more on a
+new one (patch 14). That happened inside the wait, without a limit. A server that took the new connection and then said nothing, not even
+its part of the TLS handshake, was waited for until the person cancelled, and so was a proxy that did not answer the question for a
+tunnel. Patch 32 had lifted the limit in the wrong place: nobody is at work on a request that he does not have.
+
+Now a fetch's request is sent with the usual limits wherever that happens (`http_stream_write`: the connection, TLS, the proxy, the
+question for a sign-in, the request itself), and what stood before is put back after it. For that `GIT_SERVER_WAIT_TALKS` is answered
+with whether the server was at work until then. It is one place for all of that, and not only the connecting, as a server that does not
+take the request is not at work either; the ways of a push say it for themselves. And `git_smart__recv` ends with the read what was
+said for it, whoever said it: a push over http says itself when its server is at work.
+
+Over http the new connection is made at once, the request goes out, and then there is no limit. That is not this fault: the server has
+the request and may be counting, as after the first sending, and Git waits there, too.
+
+What waits while the server may be at work, and the limit it has:
+
+| wait | limit |
+|---|---|
+| the next packet of an answer, before the pack or the report has begun | none, as with Git |
+| the rest of a packet, and everything after the first byte of the pack | the usual one |
+| a fetch's request that goes once more: connection, TLS, the answer of a proxy, the sending | the usual one; it had none |
+| then its answer | none, as with Git |
+| a push: the small request before it, each beginning, also after a sign-in, and the sending (patches 51, 54 and 122) | the usual one |
+| the answer to a push when all of it is out | none, as with Git |
+| the lookup of a name | the system's own, as everywhere |
+| http and https on Windows: WinHTTP makes no connection while an answer is awaited, it ends with an error (seen in a run) | the usual one for each sending |
+| SSH: one connection for all; what libssh2 has to say for itself (a new key) goes inside a read | none |
+
+Cancel ends each of them. After a 429 (patch 52) and after a push that has to go once more (patch 122) the operation begins again on
+a connection of its own, with all limits.
+
+Tests, on Linux and macOS: `cargo test -p sgd_core --test native_silent_server` (`Again`), with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: a fetch and a clone
+over https, a fetch through a proxy's tunnel, and over http the two that have no limit. With a limit of 3 s the first three had not
+ended after 30 s without the patch. `cargo test -p sgd_core --lib network_wait` for the answer.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/socket.h b/libgit2/src/libgit2/streams/socket.h
+index 5716a4c2..f4a6827a 100644
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -32,7 +32,8 @@ enum {
+ 	/* How long may the server be silent now? `value` (milliseconds) is the
+ 	 * usual limit; the answer is the one that counts, 0 for no limit. */
+ 	GIT_SERVER_WAIT_LIMIT = 1,
+-	/* News: from here silence is what a dead server or connection does. */
++	/* News: from here silence is what a dead server or connection does. The
++	 * answer is 1 when the server was at work until now (patch 131). */
+ 	GIT_SERVER_WAIT_TALKS = 2,
+ 	/* News: what is waited for now can take the server long, in silence: it
+ 	 * counts the objects of a fetch, or checks a pack it was sent. */
+diff --git a/libgit2/src/libgit2/transports/http.c b/libgit2/src/libgit2/transports/http.c
+index efce3d28..1e2787ce 100644
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -597,12 +597,20 @@ static int http_stream_write(
+ 	git_net_url url = GIT_NET_URL_INIT;
+ 	git_http_request request = {0};
+ 	git_http_response response = {0};
++	bool works;
+ 	int error;
+ 
+ 	if (!stream->service->chunked && buffer != stream->body.ptr &&
+ 	    (error = git_str_set(&stream->body, buffer, len)) < 0)
+ 		return error;
+ 
++	/*
++	 * Simple Git Desktop: README.md, patch 131. A server that has no request
++	 * can't be at work on it. This may run while an answer is awaited, when
++	 * the request goes once more; the wait for the answer goes on after it.
++	 */
++	works = git_server_wait__ask(GIT_SERVER_WAIT_TALKS, 0) != 0;
++
+ again:
+ 	while (stream->state == HTTP_STATE_NONE &&
+ 	       stream->replay_count < GIT_HTTP_REPLAY_MAX) {
+@@ -678,6 +686,9 @@ again:
+ 	}
+ 
+ done:
++	if (works)
++		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
++
+ 	git_http_response_dispose(&response);
+ 	git_net_url_dispose(&url);
+ 	return error;
+diff --git a/libgit2/src/libgit2/transports/smart.c b/libgit2/src/libgit2/transports/smart.c
+index 93504a08..a9c320cf 100644
+--- a/libgit2/src/libgit2/transports/smart.c
++++ b/libgit2/src/libgit2/transports/smart.c
+@@ -43,8 +43,8 @@ int git_smart__recv(transport_smart *t)
+ 		git_staticstr_remain(&t->buffer),
+ 		&bytes_read);
+ 
+-	if (may_be_silent)
+-		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
++	/* (always: a push over http says itself when its server is at work) */
++	git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+ 
+ 	if (ret < 0)
+ 		return ret;
+```
+
+### 133. deps/reftable/stack.c, blocksource.c, reftable-system.h, system.c and refdb_reftable.c (a store is read while another program replaces its tables)
+
+Every read of references in reftables opens the tables that `tables.list` names. Another program can write meanwhile: it puts a new list in
+the place of the old one, and deletes the old tables after that. A reader that comes too late finds a table missing, reads the list again
+and goes on when it is another one. There were four gaps:
+
+| what a reader meets | before | now |
+|---|---|---|
+| no list, but tables | an error at once: "has tables, but no list of them", or "corrupt reftable file" for a store that was read before | the list is being replaced: it is looked for again each millisecond, for LIST_AWAY_MS. Then both say "has tables, but no list of them" |
+| a table that it cannot open or read (`REFTABLE_IO_ERROR`; the opening of a file gave -1, "general error") | an error at once | as for a missing one: the list is read again, and it goes on only when the list is another one. Else the error stays, without a wait |
+| a list that was another one at each look for three seconds | success, without a table that was read | `REFTABLE_LOCK_ERROR`, in the words "another program is changing them; try again in a moment" (`GIT_ELOCKED`) |
+| a pause between two looks, on Windows | `WSAPoll` without a socket | `Sleep` |
+
+The first two are for Windows, where they were measured beside a Git that replaces the list all the time (MEASURED). There the list is
+missing for a moment while the new one takes its place. And a file that was deleted while another program has it open can be refused
+("access denied") until that program closes it. Such a table was in no list any more, so nothing has to be waited for. A file system of a
+server can answer in a similar way.
+
+What stays an error at once: a table that is damaged (`REFTABLE_FORMAT_ERROR`), and a list without names (patches 11, 13 and 18). A store
+without any table is a new one, as before.
+
+Tests: `cargo test -p sgd_core --test native_reftable_reads`: `a_list_that_is_away_for_a_moment_is_waited_for`,
+`a_list_that_is_gone_is_the_answer_of_every_read`, `an_old_table_that_is_refused_is_let_go`, `a_list_that_changes_at_every_look_is_said` and
+`a_table_that_cannot_be_opened_is_the_answer_of_every_read`. `what_is_answered_while_git_replaces_the_tables` is the measurement.
+
+```diff
+diff --git a/libgit2/deps/reftable/blocksource.c b/libgit2/deps/reftable/blocksource.c
+index 7f7441f75..125a63763 100644
+--- a/libgit2/deps/reftable/blocksource.c
++++ b/libgit2/deps/reftable/blocksource.c
+@@ -140,7 +140,8 @@ int reftable_block_source_from_file(struct reftable_block_source *bs,
+ 	if (fd < 0) {
+ 		if (errno == ENOENT)
+ 			return REFTABLE_NOT_EXIST_ERROR;
+-		err = -1;
++		/* Simple Git Desktop: README.md, patch 133 */
++		err = REFTABLE_IO_ERROR;
+ 		goto out;
+ 	}
+ 
+diff --git a/libgit2/deps/reftable/reftable-system.h b/libgit2/deps/reftable/reftable-system.h
+index 96f77a324..943d5c42f 100644
+--- a/libgit2/deps/reftable/reftable-system.h
++++ b/libgit2/deps/reftable/reftable-system.h
+@@ -45,7 +45,15 @@ GIT_INLINE(int) reftable_flush(int fd)
+ }
+ #define fsync(fd) reftable_flush(fd)
+ 
+-#define poll(fds, fds_len, timeout) p_poll(fds, fds_len, timeout)
++/*
++ * Simple Git Desktop: this library calls it only to pause. WSAPoll() is not made
++ * for that: it wants a socket. See third_party/libgit2-sys/README.md, patch 133.
++ */
++#ifdef GIT_WIN32
++#  define poll(fds, fds_len, timeout) Sleep((DWORD) (timeout))
++#else
++#  define poll(fds, fds_len, timeout) p_poll(fds, fds_len, timeout)
++#endif
+ 
+ #define REFTABLE_ALLOW_BANNED_ALLOCATORS
+ 
+diff --git a/libgit2/deps/reftable/stack.c b/libgit2/deps/reftable/stack.c
+index d61403419..2703aded4 100644
+--- a/libgit2/deps/reftable/stack.c
++++ b/libgit2/deps/reftable/stack.c
+@@ -337,13 +337,37 @@ done:
+ 	return err;
+ }
+ 
++/*
++ * Simple Git Desktop: for how long a list that is missing beside its tables is
++ * taken for one that is being replaced. See third_party/libgit2-sys/README.md,
++ * patch 133.
++ */
++#define LIST_AWAY_MS 500
++
++static int is_table_name(const char *s);
++
++/* Whether the folder has a table, listed or not. */
++static int stack_has_table_files(struct reftable_stack *st)
++{
++	DIR *dir = opendir(st->reftable_dir);
++	struct dirent *d;
++	int found = 0;
++
++	if (!dir)
++		return 0;
++	while (!found && (d = readdir(dir)))
++		found = is_table_name(d->d_name);
++	closedir(dir);
++	return found;
++}
++
+ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 					     int reuse_open)
+ {
+ 	char **names = NULL, **names_after = NULL;
+-	uint64_t deadline;
++	uint64_t deadline, away_since = 0;
+ 	int64_t delay = 0;
+-	int tries = 0, err;
++	int tries = 0, err, failed;
+ 	int fd = -1;
+ 
+ 	deadline = reftable_time_ms() + 3000;
+@@ -356,8 +380,15 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 		 * simplifies debugging in GDB.
+ 		 */
+ 		tries++;
+-		if (tries > 3 && now >= deadline)
++		if (tries > 3 && now >= deadline) {
++			/*
++			 * Simple Git Desktop: the list was another one at each
++			 * look. This was success, without any table. See
++			 * third_party/libgit2-sys/README.md, patch 133.
++			 */
++			err = REFTABLE_LOCK_ERROR;
+ 			goto out;
++		}
+ 
+ 		fd = open(st->list_file, O_RDONLY);
+ 		if (fd < 0) {
+@@ -366,6 +397,23 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 				goto out;
+ 			}
+ 
++			/*
++			 * Simple Git Desktop: on Windows the list is missing
++			 * for a moment while a writer replaces it. A store
++			 * without any table is a new one. The looks follow each
++			 * other closely: at the growing distance below they
++			 * could all miss a list that comes and goes. See
++			 * third_party/libgit2-sys/README.md, patch 133.
++			 */
++			if (st->tables_len || stack_has_table_files(st)) {
++				if (!away_since)
++					away_since = now;
++				if (now - away_since < LIST_AWAY_MS) {
++					poll(NULL, 0, 1);
++					continue;
++				}
++			}
++
+ 			/*
+ 			 * Simple Git Desktop: a list that was there when the
+ 			 * tables were loaded is never removed by a writer, it
+@@ -385,6 +433,7 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 				goto out;
+ 			}
+ 		} else {
++			away_since = 0;
+ 			err = fd_read_lines(fd, &names);
+ 			if (err < 0)
+ 				goto out;
+@@ -403,20 +452,26 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 		err = reftable_stack_reload_once(st, (const char **) names, reuse_open);
+ 		if (!err)
+ 			break;
+-		if (err != REFTABLE_NOT_EXIST_ERROR)
++		if (err != REFTABLE_NOT_EXIST_ERROR && err != REFTABLE_IO_ERROR)
+ 			goto out;
+ 
+ 		/*
+ 		 * REFTABLE_NOT_EXIST_ERROR can be caused by a concurrent
+ 		 * writer. Check if there was one by checking if the name list
+ 		 * changed.
++		 *
++		 * Simple Git Desktop: so can REFTABLE_IO_ERROR. Windows refuses
++		 * a file that was deleted for as long as another program has it
++		 * open. A table is deleted when the list no longer names it. See
++		 * third_party/libgit2-sys/README.md, patch 133.
+ 		 */
++		failed = err;
+ 		err = read_lines(st->list_file, &names_after);
+ 		if (err < 0)
+ 			goto out;
+ 		if (names_equal((const char **) names_after,
+ 				(const char **) names)) {
+-			err = REFTABLE_NOT_EXIST_ERROR;
++			err = failed;
+ 			goto out;
+ 		}
+ 
+diff --git a/libgit2/deps/reftable/system.c b/libgit2/deps/reftable/system.c
+index 58c51152d..b1a454bdd 100644
+--- a/libgit2/deps/reftable/system.c
++++ b/libgit2/deps/reftable/system.c
+@@ -151,7 +151,8 @@ int flock_acquire(struct reftable_flock *l, const char *target_path,
+ 		else
+ 			n++;
+ 
+-		p_poll(NULL, 0, (int) wait_ms);
++		/* Simple Git Desktop: README.md, patch 133 */
++		poll(NULL, 0, (int) wait_ms);
+ 	}
+ 
+ 	/* Simple Git Desktop: README.md, patch 41 */
+diff --git a/libgit2/src/libgit2/refdb_reftable.c b/libgit2/src/libgit2/refdb_reftable.c
+index 4ff644950..a0ac3f79c 100644
+--- a/libgit2/src/libgit2/refdb_reftable.c
++++ b/libgit2/src/libgit2/refdb_reftable.c
+@@ -132,6 +132,27 @@ static int refdb_reftable_is_table(void *payload, git_str *path)
+ 	return git__suffixcmp(path->ptr, ".ref") == 0;
+ }
+ 
++/*
++ * Simple Git Desktop: whether the list of a store that was read before is gone;
++ * then the error says so, as for one that is read first. See
++ * third_party/libgit2-sys/README.md, patch 133.
++ */
++static int refdb_reftable_list_is_gone(const char *parent_directory)
++{
++	git_str list = GIT_STR_INIT;
++	int gone;
++
++	gone = git_str_joinpath(&list, parent_directory, "reftable/tables.list") == 0 &&
++		!git_fs_path_exists(list.ptr);
++	if (gone) {
++		git_str_rtruncate_at_char(&list, '/');
++		git_error_set(GIT_ERROR_REFERENCE, "failed loading the reference tables: "
++			"'%s/' has tables, but no list of them", list.ptr);
++	}
++	git_str_dispose(&list);
++	return gone;
++}
++
+ /*
+  * Simple Git Desktop: a store that cannot be read is an error, never an empty
+  * store and never "this reference does not exist": the caller would go on as if
+@@ -145,6 +166,14 @@ static int refdb_reftable_stack_check(struct reftable_stack *stack,
+ 	struct stat st;
+ 
+ 	if (error < 0) {
++		/* README.md, patch 133: in words that a person can act on */
++		if (error == REFTABLE_LOCK_ERROR) {
++			git_error_set(GIT_ERROR_REFERENCE, "failed loading the reference tables: "
++				"another program is changing them; try again in a moment");
++			return GIT_ELOCKED;
++		}
++		if (error == REFTABLE_FORMAT_ERROR && refdb_reftable_list_is_gone(parent_directory))
++			return GIT_ERROR;
+ 		error = refdb_reftable_error(error, "failed loading the reference tables");
+ 		return error == GIT_ENOTFOUND ? GIT_ERROR : error;
+ 	}
+```
+
 ## Upgrading libgit2-sys
 
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out

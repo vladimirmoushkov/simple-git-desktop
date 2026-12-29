@@ -215,8 +215,8 @@ fn compared(what: &str, at: &Path, gits: &Path, steps: &[Step]) -> (usize, Vec<S
     (count, refused)
 }
 
-/// What is refused in every repository, and is here, too: a file that became a link; and by a rule, the saved patch of a file
-/// whose driver chooses the words after `@@`, and a file with NUL bytes that is to be shown as text.
+/// What is refused in every repository, and is here, too, by a rule: the saved patch of a file whose driver chooses the words
+/// after `@@`, and a file with NUL bytes that is to be shown as text.
 fn as_everywhere(refused: &[String], rules: bool) -> bool {
     let is = |said: &String, start: &str, words: &str| said.starts_with(start) && said.contains(words);
     let by_a_rule = |said: &String| {
@@ -225,9 +225,7 @@ fn as_everywhere(refused: &[String], rules: bool) -> bool {
             || is(said, "binary.bin: ", "content with a NUL byte as text")
     };
     let (ruled, others): (Vec<&String>, Vec<&String>) = refused.iter().partition(|said| by_a_rule(said));
-    ruled.is_empty() != rules
-        && !others.is_empty()
-        && others.iter().all(|said| is(said, "to-link: ", "the path changed between a file, a link"))
+    ruled.is_empty() != rules && others.is_empty()
 }
 
 /// A bare clone, one that has a linked worktree (seen from both), and a repository that was made bare where it is.

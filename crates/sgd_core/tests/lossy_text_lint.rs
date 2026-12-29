@@ -114,6 +114,7 @@ const LOSSY: &[Place] = &[
     ("native_ignore.rs", "look_at", 1, SHOWN),
     ("native_lfs.rs", "key", 1, OPENED),
     ("native_open.rs", "ownership_message", 1, SHOWN),
+    ("native_patch.rs", "goal_of", 1, SHOWN),
     ("native_patch.rs", "io_stop", 3, SHOWN),
     ("native_patch.rs", "read_working", 1, SHOWN),
     (
@@ -650,14 +651,13 @@ const IDS: &str = "holds ids, numbers or ASCII words; anything else is no valid 
 const FILES: &[Place] = &[
     ("commit_graph.rs", "open", 1, IDS),
     ("config_context.rs", "include_directory", 1, OURS),
-    ("held_file.rs", "read_to_string", 1, "gives the error to its callers, which are judged here themselves"),
     (
-        "inventory.rs",
-        "head",
+        "held_file.rs",
+        "files_of_tables",
         1,
-        "the lists are refused by name for the main worktree, and a linked one is listed as unreadable",
+        "a list that cannot be read is in the answer itself, and is asked whether it is held",
     ),
-    ("inventory.rs", "read_head_ref", 1, "only adds the branch of a bare repository to the ones in use"),
+    ("held_file.rs", "read_to_string", 1, "gives the error to its callers, which are judged here themselves"),
     ("layout.rs", "locate", 2, "None: not found here; nothing in the app asks it"),
     ("lfs/owner.rs", "system", 1, "nothing is known of the owner then, and its files stay for a day"),
     ("locations.rs", "read_cache", 1, COMMAND),

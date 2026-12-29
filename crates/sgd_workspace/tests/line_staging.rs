@@ -304,6 +304,37 @@ fn the_commands_say_why_lines_cannot_be_picked(cx: &mut TestAppContext) {
     );
 }
 
+/// A link's text is one thing, and so is a change from one kind of thing to another. (Without links on this disk, as on most
+/// Windows computers: a link is a plain file then, so the test runs everywhere.)
+#[gpui::test]
+fn the_lines_of_a_link_cannot_be_picked(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_links");
+    let repo = sandbox.repository("repo", &[("file.txt", FIVE)]);
+    run(&repo, &["config", "core.symlinks", "false"]);
+    let goal = repo.join(".git").join("goal");
+    std::fs::write(&goal, "f.txt").unwrap();
+    let blob = run(&repo, &["hash-object", "-w", "--no-filters", "--", &goal.to_string_lossy()]).trim().to_string();
+    run(&repo, &["update-index", "--add", "--cacheinfo", &format!("120000,{blob},link")]);
+    run(&repo, &["commit", "-q", "-m", "a link"]);
+    run(&repo, &["update-index", "--cacheinfo", &format!("120000,{blob},file.txt")]);
+    sandbox.write(&repo, "file.txt", "f.txt");
+    sandbox.write(&repo, "link", "other.txt");
+    let app = Harness::open(cx, &repo);
+    let doc = wait_shown(&app, cx, "link", DiffKind::Worktree);
+    assert_eq!((doc.removals, doc.additions, doc.state_label()), (1, 1, None));
+    let lines = lines(&app, cx);
+    assert_eq!(command(&app, cx, changes_commands::STAGE_LINES).2, "A symbolic link is staged whole");
+    assert!(!lines.read_with(cx, |lines, _| lines.enabled()));
+
+    let file = app.staged(cx, "file.txt");
+    assert_eq!(file.status_word, "Type changed");
+    app.changes.update(cx, |changes, cx| changes.select(Some(&file), cx));
+    let doc = wait_shown(&app, cx, "file.txt", DiffKind::Index);
+    assert_eq!((doc.removals, doc.additions, doc.state_label().as_deref()), (5, 1, Some("Type changed")));
+    assert_eq!(command(&app, cx, changes_commands::UNSTAGE_LINES).2, "A symbolic link is staged whole");
+    assert!(!lines.read_with(cx, |lines, _| lines.enabled()));
+}
+
 #[gpui::test]
 fn a_converted_file_clears_its_picked_lines_and_says_why(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lines_converted");

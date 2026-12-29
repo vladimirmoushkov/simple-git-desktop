@@ -516,13 +516,16 @@ impl Git {
     fn branch_tips(&self, location: &RepositoryLocation) -> Result<Vec<BranchTip>> {
         crate::ref_store::packed_order::check(&location.common_directory)?;
         if self.is_native() {
-            if let Some(tips) = self.try_branch_tips(location) {
-                return Ok(tips);
-            }
+            let why = match self.try_branch_tips(location) {
+                Ok(tips) => return Ok(tips),
+                Err(why) => why,
+            };
             self.no_command_route("read the branches", || {
-                "the repository's layout or configuration (an included configuration file, a symbolic branch or a \
-                 link in its path) is not one that is read exactly yet"
-                    .to_string()
+                why.unwrap_or_else(|| {
+                    "the repository's layout or configuration (an included configuration file, a symbolic branch or a \
+                     link in its path) is not one that is read exactly yet"
+                        .to_string()
+                })
             })?;
         }
         let result = self.run(

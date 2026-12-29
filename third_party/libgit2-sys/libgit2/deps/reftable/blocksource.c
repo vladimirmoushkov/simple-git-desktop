@@ -140,7 +140,8 @@ int reftable_block_source_from_file(struct reftable_block_source *bs,
 	if (fd < 0) {
 		if (errno == ENOENT)
 			return REFTABLE_NOT_EXIST_ERROR;
-		err = -1;
+		/* Simple Git Desktop: README.md, patch 133 */
+		err = REFTABLE_IO_ERROR;
 		goto out;
 	}
 

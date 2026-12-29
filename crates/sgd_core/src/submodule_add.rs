@@ -28,7 +28,7 @@ use crate::native_write::sharing;
 use crate::native_write::sparse::Rules;
 use crate::process::{full_path, git_error};
 use crate::progress::Progress;
-use crate::submodule_clone::{Created, Place, checked_git_dir, pointer_to};
+use crate::submodule_clone::{Created, Place, cancel_that_left, checked_git_dir, pointer_to};
 use crate::submodule_config::{
     Recorded, check_submodule_name, recorded_gitmodules, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported,
 };
@@ -354,9 +354,10 @@ submodule; the kept repository is in .git/modules.",
                 if left.is_empty() {
                     return Err(error);
                 }
+                let said = cancel_that_left(&error).map_or_else(|| format!("{error:#}"), str::to_string);
                 Err(git_error(
                     format!(
-                        "{error:#}\n\nThe submodule was not added, and this was left behind. Review it before \
+                        "{said}\n\nThe submodule was not added, and this was left behind. Review it before \
                          retrying.\n\n{}",
                         left.join("\n")
                     ),

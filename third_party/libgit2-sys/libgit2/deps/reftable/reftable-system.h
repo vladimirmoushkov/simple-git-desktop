@@ -45,7 +45,15 @@ GIT_INLINE(int) reftable_flush(int fd)
 }
 #define fsync(fd) reftable_flush(fd)
 
-#define poll(fds, fds_len, timeout) p_poll(fds, fds_len, timeout)
+/*
+ * Simple Git Desktop: this library calls it only to pause. WSAPoll() is not made
+ * for that: it wants a socket. See third_party/libgit2-sys/README.md, patch 133.
+ */
+#ifdef GIT_WIN32
+#  define poll(fds, fds_len, timeout) Sleep((DWORD) (timeout))
+#else
+#  define poll(fds, fds_len, timeout) p_poll(fds, fds_len, timeout)
+#endif
 
 #define REFTABLE_ALLOW_BANNED_ALLOCATORS
 

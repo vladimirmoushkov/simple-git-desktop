@@ -43,8 +43,8 @@ int git_smart__recv(transport_smart *t)
 		git_staticstr_remain(&t->buffer),
 		&bytes_read);
 
-	if (may_be_silent)
-		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+	/* (always: a push over http says itself when its server is at work) */
+	git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
 
 	if (ret < 0)
 		return ret;

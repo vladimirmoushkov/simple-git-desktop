@@ -133,6 +133,27 @@ static int refdb_reftable_is_table(void *payload, git_str *path)
 }
 
 /*
+ * Simple Git Desktop: whether the list of a store that was read before is gone;
+ * then the error says so, as for one that is read first. See
+ * third_party/libgit2-sys/README.md, patch 133.
+ */
+static int refdb_reftable_list_is_gone(const char *parent_directory)
+{
+	git_str list = GIT_STR_INIT;
+	int gone;
+
+	gone = git_str_joinpath(&list, parent_directory, "reftable/tables.list") == 0 &&
+		!git_fs_path_exists(list.ptr);
+	if (gone) {
+		git_str_rtruncate_at_char(&list, '/');
+		git_error_set(GIT_ERROR_REFERENCE, "failed loading the reference tables: "
+			"'%s/' has tables, but no list of them", list.ptr);
+	}
+	git_str_dispose(&list);
+	return gone;
+}
+
+/*
  * Simple Git Desktop: a store that cannot be read is an error, never an empty
  * store and never "this reference does not exist": the caller would go on as if
  * there were no references, and a write would replace the list of tables. See
@@ -145,6 +166,14 @@ static int refdb_reftable_stack_check(struct reftable_stack *stack,
 	struct stat st;
 
 	if (error < 0) {
+		/* README.md, patch 133: in words that a person can act on */
+		if (error == REFTABLE_LOCK_ERROR) {
+			git_error_set(GIT_ERROR_REFERENCE, "failed loading the reference tables: "
+				"another program is changing them; try again in a moment");
+			return GIT_ELOCKED;
+		}
+		if (error == REFTABLE_FORMAT_ERROR && refdb_reftable_list_is_gone(parent_directory))
+			return GIT_ERROR;
 		error = refdb_reftable_error(error, "failed loading the reference tables");
 		return error == GIT_ENOTFOUND ? GIT_ERROR : error;
 	}

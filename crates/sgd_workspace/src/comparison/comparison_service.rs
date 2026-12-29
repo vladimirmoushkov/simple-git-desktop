@@ -27,7 +27,8 @@ pub struct FileStamp {
 /// `state` is what the engine says of the file's content.
 fn stamp(path: &Path, state: Option<String>) -> Option<FileStamp> {
     let state = state?;
-    let readonly = std::fs::metadata(path).is_ok_and(|meta| meta.permissions().readonly());
+    // (of a link its own: where it leads to is not looked at)
+    let readonly = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.permissions().readonly());
     Some(FileStamp { state, readonly })
 }
 
@@ -103,7 +104,7 @@ impl ComparisonService {
     pub fn read_stamp(checkout: &RepositoryLocation, request: &DiffRequest, head: Option<&str>) -> WorktreeStamp {
         let index = checkout.git_directory.join("index");
         let index = stamp(&index, sgd_core::index_state(&index));
-        let of_file = |file: PathBuf| stamp(&file, sgd_core::file_state(&file));
+        let of_file = |file: PathBuf| stamp(&file, sgd_core::file_state(&request.directory, &file));
         let head = head.map(str::to_string);
         if request.kind == DiffKind::Index {
             return WorktreeStamp { index, file: None, old_file: None, head };

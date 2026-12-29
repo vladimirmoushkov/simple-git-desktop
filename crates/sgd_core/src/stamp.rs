@@ -175,10 +175,16 @@ fn content_digest(path: &Path, metadata: &Metadata) -> Option<u64> {
     Some(digest.finish())
 }
 
-/// For the caches outside this crate: a text that is another one when the file at `path` was written. None when there is none.
+/// For the caches outside this crate: a text that is another one when the file at `path` in `checkout` was written. None when
+/// there is none. A link is told by its own words and time, whatever it leads to; behind a link to a full path there is nothing.
 #[doc(hidden)]
-pub fn file_state(path: &Path) -> Option<String> {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()).then(|| file_stamp_of(path))
+pub fn file_state(checkout: &Path, path: &Path) -> Option<String> {
+    let found = crate::inside::look_inside(checkout, path);
+    if found.is_link {
+        let (goal, own) = (std::fs::read_link(path).ok()?, std::fs::symlink_metadata(path).ok()?);
+        return Some(format!("link {}:{goal:?}", ticks(own.modified())));
+    }
+    (found.stands == crate::inside::Stands::File).then(|| file_stamp_of(path))
 }
 
 /// The same for the index of a checkout.
@@ -415,6 +421,42 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link has a state of its own, the same one whether something is behind it or not.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_told_by_itself_and_not_by_what_it_leads_to() {
+        let top = std::env::temp_dir().join(format!("sgd-link-state-{}", crate::revisions::unique_name()));
+        let (checkout, outside) = (top.join("co"), top.join("outside"));
+        std::fs::create_dir_all(checkout.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        for file in [checkout.join("d/f"), outside.join("f")] {
+            std::fs::write(file, "one").unwrap();
+        }
+        let link = |goal: &Path, name: &str| std::os::unix::fs::symlink(goal, checkout.join(name)).unwrap();
+        link(Path::new("d/f"), "inside");
+        link(Path::new("d"), "folder");
+        link(&outside.join("f"), "full");
+        link(&outside, "full-folder");
+        let state = |path: &str| file_state(&checkout, &checkout.join(path));
+        assert_eq!((state("none"), state("d"), state("full-folder/f")), (None, None, None));
+        assert_eq!(state("d/f"), state("folder/f"));
+        let links = ["inside", "folder", "full", "full-folder"];
+        let before = links.map(state);
+        assert!(before.iter().all(Option::is_some), "{before:?}");
+        let file = state("d/f");
+        for file in [checkout.join("d/f"), outside.join("f")] {
+            std::fs::write(file, "another one").unwrap();
+        }
+        assert_ne!(state("d/f"), file, "the control");
+        assert_eq!(links.map(state), before);
+        std::fs::remove_dir_all(&outside).unwrap();
+        assert_eq!(links.map(state), before);
+        std::fs::remove_file(checkout.join("full")).unwrap();
+        link(Path::new("d/f"), "full");
+        assert_ne!(state("full"), before[2]);
+        std::fs::remove_dir_all(&top).unwrap();
+    }
 
     #[test]
     fn quoted_includes_need_a_closing_quote_and_preserve_escaped_characters() {

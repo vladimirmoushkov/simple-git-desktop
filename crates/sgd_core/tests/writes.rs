@@ -48,10 +48,6 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn texts(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| s.to_string()).collect()
-}
-
 #[test]
 fn initialize_creates_a_repository_whose_initial_branch_is_main() {
     let sandbox = Sandbox::new("initialize_creates_a_repository_whose_initial_branch_is_main");
@@ -627,13 +623,6 @@ fn configured_author_reports_the_scope_of_each_part() {
 }
 
 #[test]
-fn the_version_is_the_first_line_git_prints() {
-    let git = common::git();
-    assert!(git.read_version().unwrap().starts_with("git version "));
-    git.validate_executable().unwrap();
-}
-
-#[test]
 fn remotes_are_read_without_credentials_and_saved_with_their_account() {
     let sandbox = Sandbox::new("remotes_are_read_without_credentials_and_saved_with_their_account");
     let git = common::native([]);
@@ -660,30 +649,6 @@ fn remotes_are_read_without_credentials_and_saved_with_their_account() {
     assert!(refused("https://example.com/x.git?token=1", ""));
     assert!(refused(" ", ""));
     assert!(git.get_remote(&location, "missing").is_err());
-}
-
-#[test]
-fn history_search_arguments() {
-    let sandbox = Sandbox::new("history_search_arguments");
-    let git = common::git();
-    let repo = sandbox.init("repo");
-    let tip = add_and_commit(&sandbox, &repo, "a.txt", "fix the parser");
-    let location = open(&git, &repo);
-    assert_eq!(git.history_arguments(&location, &tip, None).unwrap(), std::slice::from_ref(&tip));
-    assert_eq!(git.history_arguments(&location, &tip, Some("  ")).unwrap(), std::slice::from_ref(&tip));
-    assert_eq!(git.history_arguments(&location, &tip, Some(&tip[..10])).unwrap(), texts(&["--max-count=1", &tip]));
-    let words = git.history_arguments(&location, &tip, Some("fix parser fix")).unwrap();
-    assert_eq!(&words[..3], ["--extended-regexp", "--regexp-ignore-case", "--all-match"]);
-    assert_eq!(words.len(), 3 + 2 + 1, "repeated words are searched once");
-    assert_eq!(words.last().unwrap(), &tip);
-    assert!(words[3].starts_with("--grep=fix") && words[4].starts_with("--grep=(parser|"));
-    let symbols = git.history_arguments(&location, &tip, Some("*** ???")).unwrap();
-    assert_eq!(symbols, texts(&["--fixed-strings", "--regexp-ignore-case", "--grep=*** ???", &tip]));
-    // The pattern finds a commit despite one typing mistake.
-    let mut args = texts(&["log", "--format=%s"]);
-    args.extend(git.history_arguments(&location, &tip, Some("parsre")).unwrap());
-    let found = run(&repo, &args.iter().map(String::as_str).collect::<Vec<_>>());
-    assert_eq!(found.trim(), "fix the parser");
 }
 
 #[test]

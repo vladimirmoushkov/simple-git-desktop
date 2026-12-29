@@ -907,6 +907,99 @@ fn the_file_commands_follow_the_visible_comparison(cx: &mut TestAppContext) {
     assert!(normalized(&editor[0].1).ends_with("src/a.txt"));
 }
 
+/// Waits until the comparison of `path` has ended, with lines or without: the engine doesn't compare a new link.
+fn is_asked_for(h: &Harness, cx: &mut TestAppContext, path: &str) {
+    let mut last = None;
+    let ended = pump(cx, |cx| {
+        let comparison = h.controller.read_with(cx, |controller, cx| controller.active_comparison(cx));
+        comparison.read_with(cx, |c, _| {
+            last = c.request().map(|request| request.path.clone());
+            c.is_idle() && last.as_deref() == Some(path)
+        })
+    });
+    assert!(ended, "{last:?} is asked for, not {path}");
+}
+
+/// A link in the checkout is shown in the file manager as itself, wherever it leads. One to a full path is not looked at by the
+/// app, so nothing says that its goal is missing: on Windows it doesn't open, elsewhere the click opens it.
+#[gpui::test]
+fn the_file_commands_show_a_link_and_look_at_a_full_path_only_by_a_click(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("files_links");
+    let repo = sandbox.repository("repo", &[("d/f.txt", "one\n"), ("keep.txt", "keep\n")]);
+    let outside = sandbox.path(&["outside.txt"]);
+    std::fs::write(&outside, "outside\n").unwrap();
+    let link = |goal: &Path, name: &str| {
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(goal, repo.join(name));
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(goal, repo.join(name));
+    };
+    let missing = "The file does not exist in this checkout";
+    let full = cfg!(windows).then_some("This link leads to a full path, so it is not opened from here.");
+    // the name, what it leads to, why it doesn't open
+    let links = [
+        ("inside", PathBuf::from("d").join("f.txt"), None),
+        ("dangling", PathBuf::from("none"), Some(missing)),
+        ("full", outside, full),
+        ("gone", sandbox.path(&["nothing.txt"]), full),
+    ];
+    // committed ones, each in a commit of its own, and new ones
+    for (name, goal, _) in &links {
+        if let Err(error) = link(goal, name) {
+            eprintln!("not run: this account may not make links ({error})");
+            return;
+        }
+        sandbox.commit(&repo, &format!("link {name}"));
+    }
+    for (name, goal, _) in &links {
+        link(goal, &format!("new-{name}")).unwrap();
+    }
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    let mut wrong = Vec::new();
+    for place in ["Changes", "History"] {
+        if place == "History" {
+            h.enter_history(cx);
+        }
+        for (name, _, closed) in &links {
+            let path = if place == "History" { name.to_string() } else { format!("new-{name}") };
+            if place == "History" {
+                select(&h, cx, &[&format!("link {name}")]);
+                shows(&h, cx, &path, place);
+            } else {
+                let item = h.unstaged(cx, &path);
+                h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
+                is_asked_for(&h, cx, &path);
+            }
+            assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::REVEAL_FILE)), "{place}, {path}");
+            for id in [history_commands::OPEN_FILE_EXTERNALLY, history_commands::OPEN_IN_EDITOR] {
+                let why = blocked(&h, cx, id);
+                if why.as_deref() != *closed {
+                    wrong.push(format!("{place}, {path}: {id} is off because of {why:?}, not {closed:?}"));
+                }
+            }
+            for (id, call) in [
+                (history_commands::REVEAL_FILE, "reveal_file "),
+                (history_commands::OPEN_FILE_EXTERNALLY, "open_file "),
+            ] {
+                if !can_execute(&h, cx, id) {
+                    continue;
+                }
+                fakes.shell.calls.lock().unwrap().clear();
+                assert!(execute(&h, cx, id), "{place}, {path}: {id}");
+                assert!(pump(cx, |_| !fakes.shell.calls.lock().unwrap().is_empty()), "{place}, {path}: {id}");
+                let made = normalized(&fakes.shell.calls.lock().unwrap()[0]);
+                // (the link itself, not what it leads to)
+                if !made.starts_with(call) || !made.ends_with(&format!("repo/{path}")) {
+                    let made = made.rsplit_once("files_links").map_or(made.as_str(), |(_, end)| end).to_string();
+                    wrong.push(format!("{place}, {path}: {id} did not {call}the link but {made}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The history of a bare repository: the lines of each file, and its patch to save. Nothing opens or copies a file that is not
 /// there, also when the repository's own folder has one of the same name (`config`, `HEAD`, a hook).
 #[gpui::test]

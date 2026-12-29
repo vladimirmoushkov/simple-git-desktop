@@ -343,10 +343,11 @@ pub(crate) fn read_index_unless(path: &Path, ids: Format, stops: &dyn Fn() -> bo
     Some(index)
 }
 
-/// From this size of an index on its checksum is computed beside the reading of its entries: about 44,000 to 48,000 files, fewer
-/// with longer paths. At 50,000 files it was a gain in every round on a busy computer, with both kinds of ids. At 20,000 there was
-/// none to rely on: now and then the second thread waits longer for a core than it saves.
-const BYTES_FOR_A_THREAD: usize = 4 << 20;
+/// From this size of an index on its checksum is computed beside the reading of its entries: about 11,000 to 12,000 files, fewer
+/// with longer paths. On a quiet computer, as a person's mostly is, a reading of 15,000 files took two fifths less time with SHA-1
+/// ids and a sixth less with SHA-256. On one that is busy with other work the second thread waits for a core: up to 20,000 files a
+/// reading took some tenths of a millisecond longer, now and then several, and from 50,000 on it was a gain there too.
+pub(crate) const BYTES_FOR_A_THREAD: usize = 1 << 20;
 
 /// The entries, and whether the checksum at the end of the file is right. None when the entries cannot be read, whatever the
 /// checksum is, and when `stops` says so.

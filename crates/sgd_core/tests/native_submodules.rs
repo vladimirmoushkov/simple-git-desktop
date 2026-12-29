@@ -724,6 +724,43 @@ fn add_refuses_an_ignored_path_and_a_folder_that_is_not_empty() {
     );
 }
 
+/// A new submodule in the place of a link, or behind one, whatever the link leads to: refused before the clone, as with Git.
+#[cfg(unix)]
+#[test]
+fn add_refuses_a_link_and_a_folder_behind_one_as_git_does() {
+    let fixture = fixture("sm_add_links");
+    let outside = fixture.sandbox.path(&["outside"]);
+    std::fs::create_dir_all(&outside).unwrap();
+    let full = [outside.clone(), fixture.sandbox.path(&["none"])];
+    let goals = ["d", "nothing", full[0].to_str().unwrap(), full[1].to_str().unwrap()];
+    for (row, goal) in goals.into_iter().enumerate() {
+        for path in ["l", "l/sub"] {
+            let what = format!("{path}, {goal}");
+            let sides = ["git", "ours"].map(|side| fixture.copy(&format!("{side}-{row}-{}", path.len())));
+            for copy in &sides {
+                std::fs::create_dir(copy.join("d")).unwrap();
+                std::os::unix::fs::symlink(goal, copy.join("l")).unwrap();
+            }
+            let [oracle, ours] = &sides;
+            let before = [snapshot(oracle), snapshot(ours)];
+            let address = text(&fixture.sandbox.path(&["inner"]));
+            let (fine, said) =
+                try_git(oracle, &["-c", "protocol.file.allow=always", "submodule", "add", &address, path]);
+            assert!(!fine && said.contains("not to be a symbolic link"), "{what}: {said}");
+            let git = native();
+            let answer = git.add_submodule(&location(&git, ours), &address, path, None, None, &Cancel::new());
+            let error = format!("{:#}", answer.expect_err(&what));
+            assert!(error.contains("not to be a symbolic link"), "{what}: {error}");
+            assert_eq!([snapshot(oracle), snapshot(ours)], before, "{what}");
+            for copy in &sides {
+                let is_empty = |folder: &Path| std::fs::read_dir(folder).unwrap().next().is_none();
+                assert!(is_empty(&copy.join("d")) && is_empty(&outside), "{what}");
+                assert!(!copy.join(".git/modules/l").exists(), "{what}");
+            }
+        }
+    }
+}
+
 /// The index is locked by somebody else when the clone is done: the engine takes back the repository, the folder, the
 /// `.gitmodules` as it was and both settings, and leaves the other writer's lock.
 #[test]

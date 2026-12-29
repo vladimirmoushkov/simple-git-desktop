@@ -204,7 +204,7 @@ Not ported:
 | `Dirt_inside_a_submodule_is_read_separately_and_together_matches_git` | `sgd_core/tests/submodule_status.rs::dirt_inside_a_submodule_is_read_separately_and_together_matches_git` |
 | `A_clean_submodule_has_no_changes_inside_and_its_stamp_follows_commits_not_edits` | `sgd_core/tests/submodule_status.rs::a_clean_submodule_has_no_changes_inside_and_its_stamp_follows_commits_not_edits` |
 | `An_ignore_rule_reads_gits_own_answer` | `sgd_core/tests/submodule_status.rs::an_ignore_rule_in_gitmodules_reads_gits_own_answer`<br>`sgd_core/tests/submodule_status.rs::an_ignore_rule_in_the_configuration_reads_gits_own_answer` |
-| `A_private_global_configuration_is_the_one_checked_for_ignore_rules` | `sgd_core/tests/submodule_status.rs::a_private_global_configuration_without_a_rule_leaves_the_content_out`<br>`sgd_core/tests/submodule_status.rs::a_private_global_configuration_with_a_rule_reads_gits_own_answer` |
+| `A_private_global_configuration_is_the_one_checked_for_ignore_rules` | `sgd_core/tests/native_submodule_content_global.rs::a_global_ignore_rule_makes_the_built_in_status_report_the_whole_status_as_the_command_route_does` |
 | `A_checkout_without_submodules_lists_none` | `sgd_core/tests/submodule_status.rs::a_checkout_without_submodules_lists_none` |
 
 ## SyncCommitsTests (Core tests, `SyncCommitsTests.cs`)

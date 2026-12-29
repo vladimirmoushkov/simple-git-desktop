@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Sandbox, oracle, run, run_input};
+use common::{Sandbox, oracle, run, run_input, search_words::search_words};
 use sgd_core::Git;
 use std::path::{Path, PathBuf};
 
@@ -94,11 +94,7 @@ fn gits_pages(checkout: &Path, tip: &str, search: Option<&str>, page_size: usize
             let id = oracle::id(checkout, &format!("{search}^{{commit}}")).expect("the searched commit");
             vec!["--max-count=1".to_string(), id]
         }
-        // History-search patterns from the engine (history_arguments): to be written out at the removal.
-        Some(search) => {
-            let git = native();
-            git.history_arguments(&git.open(checkout).expect("open"), tip, Some(search)).expect("the search")
-        }
+        Some(search) => search_words(checkout, tip, search),
     };
     let mut text = Vec::new();
     for page in 0..40 {

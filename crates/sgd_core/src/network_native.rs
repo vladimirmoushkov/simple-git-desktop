@@ -32,7 +32,7 @@ use crate::network_conn::Link;
 use crate::network_current::Current;
 use crate::network_error::{PushEnd, PushUnsure, http_status};
 use crate::network_policy::protections::{check_passwords, has_password};
-use crate::network_policy::{Denial, check_local_push_target, local_path, repository_address};
+use crate::network_policy::{Denial, allowed_address, check_local_push_target, local_path, repository_address};
 use crate::network_push_notes::PushNotes;
 use crate::network_refs::{self, Plan, RemoteRef, Spec, TagMode, Update, apply, followed_tags, plan, stale};
 use crate::network_sign_in_scope::{repository_key, scope_for};
@@ -81,7 +81,7 @@ struct Engine<'a> {
     /// A clone's own fetch takes every tag in the first transfer, as `git clone` does (no later request for tags the pack
     /// did not carry), whatever `remote.<name>.tagopt` says.
     all_tags: std::cell::Cell<bool>,
-    /// `GIT_PROTOCOL_FROM_USER` for this fetch's protocol check: a submodule's clone is not the person's own request.
+    /// `GIT_PROTOCOL_FROM_USER` for this fetch's protocol check: a submodule's clone or update is not the person's own request.
     from_user: Option<bool>,
     /// The repository is a clone's, still empty, and takes the object format of the server.
     follow_format: bool,
@@ -649,7 +649,6 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         };
         // FETCH_HEAD shows the address as it is written in the configuration
         let written = url.clone();
-        let url = self.connected_address(url);
         let tags = match config_value::bytes(&self.config, &format!("remote.{name}.tagopt")).refused()?.as_deref() {
             _ if self.all_tags.get() => TagMode::All,
             Some(b"--tags") => TagMode::All,
@@ -665,7 +664,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             (flag("prune", "fetch.prune").refused()?, flag("pruneTags", "fetch.pruneTags").refused()?);
         // (it is about a saved remote)
         let prune_tags = prune_tags && saved;
-        crate::network_policy::check_protocol_allowed_as(self.git, &self.config, &url, self.from_user)?;
+        let url = self.connected_address(url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         crate::network_policy::check_remote_side_program(&self.config, &name, &url, false)?;
         self.notices.borrow_mut().extend(self.passwords_in_addresses(&name, &url)?);
@@ -1190,8 +1189,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         } else {
             return Err(is_missing_remote(name));
         };
-        let url = self.connected_address(url);
-        crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
+        let url = self.connected_address(url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         crate::network_policy::check_remote_side_program(&self.config, name, &url, false)?;
         self.passwords_in_addresses(name, &url)?;
@@ -1250,14 +1248,16 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         check_passwords(&self.config, place)
     }
 
-    /// The address to connect to. A relative local path names a place from the worktree's top folder, as Git reads it, whatever
-    /// folder the app runs in, and a local address leads to the repository that Git finds there.
-    fn connected_address(&self, url: String) -> String {
-        repository_address(match local_path(&url) {
-            Some(path) if path.is_relative() && !url.contains("://") => {
-                full_path(self.repo.workdir().unwrap_or(self.repo.path()).join(path)).to_string_lossy().into_owned()
-            }
-            _ => url,
+    /// The address to connect to, if its transport is allowed. A relative local path names a place from the worktree's top
+    /// folder, as Git reads it, whatever folder the app runs in, and a local address leads to the repository that Git finds there.
+    fn connected_address(&self, url: String) -> Result<String> {
+        allowed_address(self.git, &self.config, self.from_user, url, |url| {
+            repository_address(match local_path(&url) {
+                Some(path) if path.is_relative() && !url.contains("://") => {
+                    full_path(self.repo.workdir().unwrap_or(self.repo.path()).join(path)).to_string_lossy().into_owned()
+                }
+                _ => url,
+            })
         })
     }
 
@@ -1485,8 +1485,7 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
         let spec = Spec::parse(refspec).ok_or_else(|| invalid_argument("The refspec is not valid."))?;
         // (what the pre-push hook is given: the address after `insteadOf` and `pushInsteadOf`, a relative folder still relative)
         let told_url = url.clone();
-        let url = self.connected_address(url);
-        crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
+        let url = self.connected_address(url)?;
         crate::network_policy::check_transfer_settings(&self.config, true, false)?;
         crate::network_policy::check_remote_side_program(&self.config, remote_name, &url, true)?;
         notes.password.replace(self.passwords_in_addresses(remote_name, &url)?);
@@ -2315,8 +2314,22 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         profiles: Option<&AuthenticationProfiles>,
     ) -> Result<Vec<String>> {
+        self.fetch_asked_by(None, location, cancel, progress, profiles)
+    }
+
+    /// `native_fetch` with the value of `GIT_PROTOCOL_FROM_USER` for the policy (`None`: the variable says it). The fetch that an
+    /// update of the submodules makes is not the person's own request (`Some(false)`, tests/native_submodule_transport.rs).
+    pub(crate) fn fetch_asked_by(
+        &self,
+        from_user: Option<bool>,
+        location: &RepositoryLocation,
+        cancel: &Cancel,
+        progress: Option<&dyn Fn(Progress)>,
+        profiles: Option<&AuthenticationProfiles>,
+    ) -> Result<Vec<String>> {
         cancel.check()?;
-        let engine = Engine::new(self, location, cancel, progress)?;
+        let mut engine = Engine::new(self, location, cancel, progress)?;
+        engine.from_user = from_user;
         engine.fetch(None, profiles)?;
         Ok(engine.notices.take())
     }

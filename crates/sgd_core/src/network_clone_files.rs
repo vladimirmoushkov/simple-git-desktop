@@ -1,4 +1,4 @@
-//! The first checkout of a clone, by one of two routes ([`own_writer`] says which).
+//! The first checkout of a clone, by one of two routes ([`Facts`] says which).
 //!
 //! **The engine's own writer** ([`first_checkout`]): the names of the whole tree are checked before the first file is
 //! written (`worktree_guard::prove_first_checkout`), every file is written once, with the bytes Git gives it
@@ -6,7 +6,9 @@
 //! and there is no index then, as after a `git clone` whose checkout failed.
 //!
 //! **libgit2's checkout and a second pass over its files** ([`after_checkout`]), described in the rest of this text. It
-//! also stays the route of a tree with names the writer cannot take (see [`tree_changes`]).
+//! also stays the route of a tree with names the writer cannot take (see [`tree_changes`]). A tree that has a link is not
+//! written by it on Windows, where a link is made for a file or for a folder: which of the two, the engine's writer finds out
+//! inside the checkout (`inside.rs`).
 //!
 //! libgit2 writes the files of a clone. It reads `.gitattributes` itself and misreads quoted patterns and `!` lines, and
 //! it knows no `filter` (Git LFS, a person's own) and no `working-tree-encoding`. After the checkout this reads the
@@ -20,6 +22,7 @@
 //!
 //! Nothing here fails the clone. What cannot be read or written becomes a line of the notice.
 
+use crate::config_value::Choose;
 use crate::lfs::{self, left_out::By, left_out::LeftOut};
 use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, ReadOrder, Sources};
 use crate::native_patch::convert::{Converter, Plan};
@@ -69,15 +72,55 @@ pub fn set_clone_own_writer_for_tests(on: Option<bool>) {
     ROUTE.with(|route| route.set(on));
 }
 
-/// Whether a clone's files are written by the engine's own writer. `SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT=writer` turns it
-/// on (read once); without it, or with anything else, libgit2 writes them. A tree with names that are one name on this disk
-/// is the exception: libgit2 would lose all but one of them, so the engine's own writer has it in any case.
+/// Whether the engine's own writer is asked for. `SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT=writer` turns it on (read once); without
+/// it, or with anything else, libgit2 writes the files, but for the exceptions of [`Facts`].
 pub(crate) fn own_writer() -> bool {
     if let Some(on) = ROUTE.with(std::cell::Cell::get) {
         return on;
     }
     static FROM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FROM_ENV.get_or_init(|| std::env::var_os("SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT").is_some_and(|v| v == "writer"))
+}
+
+/// What decides who writes the files of a clone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Facts {
+    asked_for: bool,
+    /// Names of the tree are one name on this disk: libgit2 would lose all but one of them.
+    one_name: bool,
+    windows: bool,
+    /// The tree has a link, and `core.symlinks` is on, so that one is made (else it is a file with the text of the link).
+    makes_links: bool,
+}
+
+impl Facts {
+    /// A tree that only the engine's own writer may write.
+    fn only_ours(self) -> bool {
+        self.one_name || self.windows && self.makes_links
+    }
+
+    fn are_ours(self) -> bool {
+        self.asked_for || self.only_ours()
+    }
+}
+
+/// The first link of `tree`.
+fn first_link(repo: &Repository, tree: &git2::Tree<'_>) -> Result<Option<String>> {
+    let mut folders = vec![(String::new(), tree.id())];
+    let mut looked_at = HashSet::from([tree.id()]);
+    while let Some((folder, id)) = folders.pop() {
+        let tree = repo.find_tree(id).map_err(|error| native_write::fatal(&error))?;
+        for entry in tree.iter() {
+            let name = String::from_utf8_lossy(entry.name_bytes());
+            if entry.filemode() == i32::from(git2::FileMode::Link) {
+                return Ok(Some(format!("{folder}{name}")));
+            }
+            if entry.kind() == Some(git2::ObjectType::Tree) && looked_at.insert(entry.id()) {
+                folders.push((format!("{folder}{name}/"), entry.id()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Every file, link and submodule of HEAD's tree as an addition, in the order of Git's index. The error is a name the writer
@@ -112,8 +155,8 @@ fn tree_changes(repo: &Repository) -> Result<std::result::Result<Vec<Change>, St
 }
 
 /// Writes the files of HEAD and the index of `repo`, a clone whose folder holds nothing but `.git`, with the engine's own
-/// writer when it is asked for, or when names of the tree are one name on this disk. The notice lines, or `None` with nothing
-/// done: libgit2 writes them then. (A tree of the second kind with a name this writer cannot take is refused.)
+/// writer where [`Facts`] gives them to it. The notice lines, or `None` with nothing done: libgit2 writes them then. (A tree that
+/// is only for this writer is refused when it has a name this writer cannot take.)
 pub(crate) fn first_checkout(
     git: &Git,
     repo: &Repository,
@@ -121,17 +164,24 @@ pub(crate) fn first_checkout(
 ) -> Result<Option<Vec<String>>> {
     let head = repo.head().and_then(|head| head.peel_to_tree());
     // (a tree that cannot be read is the checkout's to report)
-    let same = match &head {
-        Ok(tree) => crate::same_names::one_on_disk(repo, tree, OP)?,
-        Err(_) => None,
+    let (same, link) = match &head {
+        Ok(tree) => (crate::same_names::one_on_disk(repo, tree, OP)?, link_to_make(repo, tree)?),
+        Err(_) => (None, None),
     };
-    if same.is_none() && !own_writer() {
+    let facts = Facts {
+        asked_for: own_writer(),
+        one_name: same.is_some(),
+        windows: cfg!(windows),
+        makes_links: link.is_some(),
+    };
+    if !facts.are_ours() {
         return Ok(None);
     }
-    let changes = match (tree_changes(repo)?, same) {
-        (Ok(changes), _) => changes,
-        (Err(_), None) => return Ok(None),
-        (Err(name), Some(same)) => return Err(crate::same_names::refused(OP, &same, &name)),
+    let changes = match (tree_changes(repo)?, same, link) {
+        (Ok(changes), ..) => changes,
+        (Err(name), Some(same), _) => return Err(crate::same_names::refused(OP, &same, &name)),
+        (Err(name), None, Some(link)) if facts.only_ours() => return Err(refused_beside_a_link(&link, &name)),
+        (Err(_), ..) => return Ok(None),
     };
     // a panic of a worker is an error of this clone; what was held (the lock, its owner file) goes on the way up
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_files(git, repo, &changes, progress)));
@@ -140,6 +190,27 @@ pub(crate) fn first_checkout(
             Err(git_error("error: a part of the checkout stopped unexpectedly; no index was written", 1))
         })
         .map(Some)
+}
+
+/// The first link of a tree that the checkout makes on Windows (elsewhere it decides nothing, and is not looked for).
+fn link_to_make(repo: &Repository, tree: &git2::Tree<'_>) -> Result<Option<String>> {
+    if !cfg!(windows) {
+        return Ok(None);
+    }
+    let config = repo.config().map_err(|error| native_write::fatal(&error))?;
+    if crate::config_value::flag(&config, "core.symlinks").unsupported(OP)? == Some(false) {
+        return Ok(None);
+    }
+    first_link(repo, tree)
+}
+
+/// The refusal where the tree has a link and a name that the engine's own writer cannot write. (No name of a file on Windows is
+/// anything but text, so nobody else writes it there either.)
+fn refused_beside_a_link(link: &str, name: &str) -> anyhow::Error {
+    crate::process::unsupported_error(
+        OP,
+        format!("the name '{name}' is not UTF-8 text, and '{link}' is a link; no file was written"),
+    )
 }
 
 fn write_files(
@@ -836,6 +907,42 @@ mod tests {
     fn names_list_the_first_three_and_count_the_rest() {
         assert_eq!(names(["a", "b"].into_iter()), " (a, b)");
         assert_eq!(names(["a", "b", "c", "d", "e"].into_iter()), " (a, b, c and 2 more)");
+    }
+
+    #[test]
+    fn a_tree_that_makes_a_link_is_ours_on_windows() {
+        for bits in 0..16u8 {
+            let [asked_for, one_name, windows, makes_links] = [1, 2, 4, 8].map(|bit| bits & bit != 0);
+            let facts = Facts { asked_for, one_name, windows, makes_links };
+            // the only two where nobody else may write
+            let expected = matches!((one_name, windows, makes_links), (true, ..) | (_, true, true));
+            assert_eq!(facts.only_ours(), expected, "{facts:?}");
+            assert_eq!(facts.are_ours(), expected || asked_for, "{facts:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_is_found_in_any_folder_of_a_tree() {
+        let folder = std::env::temp_dir().join(format!("simplegit-clone-links-{}", crate::revisions::unique_name()));
+        let repo = Repository::init(&folder).unwrap();
+        let blob = repo.blob(b"x").unwrap();
+        let tree = |entries: &[(&str, git2::Oid, i32)]| {
+            let mut builder = repo.treebuilder(None).unwrap();
+            for (name, id, mode) in entries {
+                builder.insert(name, *id, *mode).unwrap();
+            }
+            builder.write().unwrap()
+        };
+        const FILE: i32 = 0o100644;
+        const FOLDER: i32 = 0o040000;
+        let first = |id| first_link(&repo, &repo.find_tree(id).unwrap()).unwrap();
+        let plain = tree(&[("120000", blob, FILE), ("run", blob, 0o100755), ("sub", blob, 0o160000)]);
+        assert_eq!(first(plain), None);
+        let deep = tree(&[("a", plain, FOLDER), ("b", plain, FOLDER), ("z", tree(&[("l", blob, 0o120000)]), FOLDER)]);
+        assert_eq!(first(deep).as_deref(), Some("z/l"));
+        assert_eq!(first(tree(&[("top", blob, 0o120000), ("z", deep, FOLDER)])).as_deref(), Some("top"));
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// The names are compared after a clone: a folder that cannot be read is not one without files.

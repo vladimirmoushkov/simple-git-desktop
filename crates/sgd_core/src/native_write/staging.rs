@@ -53,6 +53,7 @@ use super::leading_link::leading_link;
 use super::resolved_folder;
 use super::sparse::Rules as SparseRules;
 use crate::IgnoreAnswer;
+use crate::inside::{Stands, stands_at};
 use crate::lfs::entering::{Entered, Entering};
 use crate::lfs::{digest, pointer, settings, store::Reading};
 use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
@@ -696,9 +697,17 @@ fn no_match(path: &str) -> anyhow::Error {
     git_error(format!("fatal: pathspec '{path}' did not match any files"), 128)
 }
 
+/// The folders above `path`, from the top down to the last one that is there.
+fn folders_still_there(workdir: &Path, path: &str) -> impl Iterator<Item = String> {
+    let is_there = move |folder: &String| stands_at(workdir, &workdir.join(folder)) == Stands::Folder;
+    ancestor_folders(path).into_iter().take_while(is_there)
+}
+
 fn is_embedded_repository(workdir: &Path, path: &str) -> bool {
     let inner = workdir.join(path);
-    inner.join(".git").exists() && other_repository::is_repository(&inner)
+    stands_at(workdir, &inner) == Stands::Folder
+        && inner.join(".git").exists()
+        && other_repository::is_repository(&inner)
 }
 
 /// With `core.ignorecase`: whether the index tracks `path` under a spelling that differs only in ASCII case.
@@ -814,12 +823,7 @@ fn plan_stage(
         }
         let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else {
             // A path that is gone: Git still walks the folders above it that exist.
-            for folder in ancestor_folders(path) {
-                if !workdir.join(&folder).is_dir() {
-                    break;
-                }
-                asked.insert(folder);
-            }
+            asked.extend(folders_still_there(workdir, path));
             continue;
         };
         if super::leading_link::is_folder(&workdir.join(path), &meta) {
@@ -1079,7 +1083,9 @@ fn plan_folder(
         let gone = status.contains(Status::WT_DELETED);
         let touched =
             status.intersects(Status::WT_MODIFIED | Status::WT_TYPECHANGE) || status.contains(Status::CONFLICTED);
-        if gone || (status.contains(Status::CONFLICTED) && !workdir.join(found).exists()) {
+        // (a link that leads nowhere is there)
+        let is_there = || std::fs::symlink_metadata(workdir.join(found)).is_ok();
+        if gone || (status.contains(Status::CONFLICTED) && !is_there()) {
             // a skip-worktree file is absent on purpose: it is not a deletion
             if is_skip_worktree(&txn.index, found) {
                 continue;
@@ -2482,5 +2488,24 @@ mod tests {
         }
         assert_eq!(what_is_left(&folder, "file\u{e9}", false), Left::Nothing);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Behind a link to a full path is neither a repository of the checkout nor a folder of it, whatever is there.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_behind_a_link_to_a_full_path_is_not_of_the_checkout() {
+        let top = std::env::temp_dir().join(format!("sgd-staging-links-{}", crate::revisions::unique_name()));
+        let (checkout, outside) = (top.join("co"), top.join("outside"));
+        for repository in [checkout.join("own"), outside.clone()] {
+            Repository::init(&repository).unwrap();
+            std::fs::create_dir(repository.join("x")).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, checkout.join("full")).unwrap();
+        let repositories = ["own", "full", "own/x"].map(|path| is_embedded_repository(&checkout, path));
+        let there = |path: &str| folders_still_there(&checkout, path).collect::<Vec<_>>();
+        let folders = [there("own/x/gone/f"), there("full/x/f"), there("gone/f")];
+        std::fs::remove_dir_all(&top).unwrap();
+        assert_eq!(repositories, [true, false, false]);
+        assert_eq!(folders, [vec!["own/", "own/x/"], vec![], vec![]]);
     }
 }

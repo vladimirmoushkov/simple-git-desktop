@@ -30756,14 +30756,14 @@ What waits while the server may be at work, and the limit it has:
 | a push: the small request before it, each beginning, also after a sign-in, and the sending (patches 51, 54 and 122) | the usual one |
 | the answer to a push when all of it is out | none, as with Git |
 | the lookup of a name | the system's own, as everywhere |
-| http and https on Windows: WinHTTP makes no connection while an answer is awaited, it ends with an error (seen in a run) | the usual one for each sending |
+| http and https on Windows: WinHTTP makes no connection while an answer is awaited, it ends with an error (seen in a run); a question then goes once more, outside that wait (patch 132) | the usual one for each sending |
 | SSH: one connection for all; what libssh2 has to say for itself (a new key) goes inside a read | none |
 
 Cancel ends each of them. After a 429 (patch 52) and after a push that has to go once more (patch 122) the operation begins again on
 a connection of its own, with all limits.
 
-Tests, on Linux and macOS: `cargo test -p sgd_core --test native_silent_server` (`Again`), with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: a fetch and a clone
-over https, a fetch through a proxy's tunnel, and over http the two that have no limit. With a limit of 3 s the first three had not
+Tests: `cargo test -p sgd_core --test native_silent_server` (`Again`), with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: a fetch and a clone
+over https, a fetch through a proxy's tunnel (on Linux and macOS), and over http the two that have no limit. With a limit of 3 s the first three had not
 ended after 30 s without the patch. `cargo test -p sgd_core --lib network_wait` for the answer.
 
 ```diff
@@ -30831,6 +30831,703 @@ index 93504a08..a9c320cf 100644
  
  	if (ret < 0)
  		return ret;
+```
+
+### 132. transports/winhttp.c (a question goes once more when the kept connection had ended, on Windows too)
+
+A server, or a proxy, may end a connection it had kept open at any moment, and that shows only when the next request comes on it. curl
+sends the request again then, and so does libgit2's own client since patch 14. WinHTTP does it only when it sees the end before it
+sends. When the two crossed, a fetch or a clone failed with "The server returned an invalid or unrecognized response" (error 12152) or
+"The connection with the server was terminated abnormally" (12030), where Git got through.
+
+Neither error says what happened: 12152 also stands for an answer that is broken. What WinHTTP reports while it works says more. In a
+run on Windows without this patch, 84 fetches and clones failed like that, each on a request for which WinHTTP had reported neither
+that it connects nor that anything was received. So this is the rule (`winhttp_ended`), the one of patch 14 in WinHTTP's words:
+
+- the call failed with 12152 or 12030, and not with a time limit or a cancel;
+- WinHTTP did not make a connection for this request (`CONNECTING_TO_SERVER`): it went on one from before;
+- no byte of an answer came (`RESPONSE_RECEIVED`, with their number).
+
+Then the request goes once more (`ask_again`), on a new connection: `push_reconnect` begins a new session, which has no connection of
+the old one. The sign-ins for the server and for the proxy are kept outside the request and are set on the new one. Every wait of the
+second request has its limits from the beginning, and Cancel ends it. When it fails, too, its error is the result, as before.
+
+Only a question goes again: a GET (the list of references, also the one before a push) and the POST to `git-upload-pack`. Its body is
+kept for that (`send_question`), whatever its length, as `http.c` keeps it: it grows with the number of references that are asked for,
+about 50 bytes for each. So there is no size above which a question does not go again. What is pushed never goes again here; the POST to
+`git-receive-pack` fails as it did, and the app says that the push may have arrived.
+
+- A server that ends every connection gets the question twice, and then the error is told.
+- The end of a new connection, or a broken answer on it, is an error at once.
+- WinHTTP reports neither a line that is no answer nor an answer that ends within its head (seen on Windows: sending, receiving, then
+  error 12152). So on a kept connection each counts as the end of that connection, and the question goes once more, where Git and
+  `http.c` end with an error at a line that is no answer. Nothing tells the cases apart, and a question changes nothing. A push that got
+  such an answer does not go again: the app says that it may have arrived.
+- When the connection ends within a sign-in with several steps (NTLM, Negotiate), something was received before, and it stays an error.
+- When sending fails, the question goes again as well, by the same rule. Git does not send it again then (curl's error 55).
+- The two reports that are new (`RECEIVE_RESPONSE`) don't count as a sign of life: the limits of patches 32 and 96 are as they were.
+
+As the body is kept, it also goes with the second request when a server asks for the sign-in only at the POST. That one had no body
+before.
+
+Tests: `cargo test -p sgd_core --test native_closed_connection`, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, on all systems, with Git
+beside most rows; and the rows `Again` of `native_silent_server` for the limits of the second request (patch 131).
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index 30662bff..a38a3ea5 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -143,8 +143,11 @@ typedef struct {
+ 	DWORD bytes;
+ 	/* why TLS failed (WINHTTP_CALLBACK_STATUS_FLAG_*) */
+ 	DWORD secure_failure;
+-	/* counts what WinHTTP reports: the time a server may be silent begins again with each */
++	/* counts what WinHTTP reports: the time a server may be silent begins again with each (but for `answer_began`) */
+ 	volatile LONG reports;
++	/* README.md, patch 132: this request made a connection; there was a byte of an answer to it */
++	volatile LONG connecting;
++	volatile LONG answer_began;
+ 	volatile LONG sending_request_reached;
+ 	volatile LONG another_certificate;
+ 	/*
+@@ -169,6 +172,7 @@ typedef struct {
+ 	DWORD post_body_len;
+ 	winhttp_exchange *exchange;
+ 	git_str push; /* Simple Git Desktop: what is pushed, while it can be sent again */
++	git_str question; /* Simple Git Desktop: the body of a POST that asks for objects (as `body` in http.c) */
+ 	size_t keep; /* Simple Git Desktop: how much of it `push` may hold */
+ 	size_t handed; /* Simple Git Desktop: how much of `push` WinHTTP was given, the part that failed included */
+ 	unsigned sent_request : 1,
+@@ -179,7 +183,9 @@ typedef struct {
+ 		answered : 1, /* the answer to a push is there: nothing more is sent */
+ 		resend : 1, /* WinHTTP wants the request again, for its sign-in */
+ 		signed_in : 1, /* a sign-in was asked for, and there is one */
+-		cut_off : 1; /* the push broke off once, and was looked into */
++		cut_off : 1, /* the push broke off once, and was looked into */
++		was_closed : 1, /* the last call failed, as a kept connection had ended (patch 132) */
++		asked_again : 1; /* ... and the question went once more */
+ } winhttp_stream;
+ 
+ typedef struct {
+@@ -544,6 +550,24 @@ static void winhttp_stream_close(winhttp_stream *s)
+ 	s->sent_request = 0;
+ 	s->answered = 0;
+ 	s->resend = 0;
++	s->was_closed = 0;
++}
++
++/*
++ * Simple Git Desktop: how a call ended (README.md, patch 132). WinHTTP has no
++ * error of its own for a kept connection that the server had ended. What it
++ * reported tells: this request went on a connection from before, and no byte
++ * came back. (Nor does it report a line that is no answer, or an answer that
++ * ends within its head. So a question that got one on a kept connection goes
++ * once more, too: once, and it changes nothing.)
++ */
++static int winhttp_ended(winhttp_stream *s, DWORD code)
++{
++	s->was_closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
++		!s->exchange->connecting && !s->exchange->answer_began;
++
++	SetLastError(code);
++	return code ? -1 : 0;
+ }
+ 
+ /*
+@@ -564,8 +588,10 @@ static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
+ 	DWORD waited;
+ 	int error;
+ 
+-	if (!begun)
++	if (!begun) {
++		winhttp_ended(s, GetLastError());
+ 		return -1;
++	}
+ 
+ 	if (!asynchronous)
+ 		return 0;
+@@ -602,8 +628,7 @@ static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
+ 		return -1;
+ 	}
+ 
+-	SetLastError(x->error);
+-	return x->error ? -1 : 0;
++	return winhttp_ended(s, x->error);
+ }
+ 
+ /* Before a call is begun: a transfer that never has to wait is asked, too. */
+@@ -1122,6 +1147,7 @@ static int winhttp_failure(int error, const char *what, DWORD code)
+ static int winhttp_write_failure(winhttp_stream *s, int error, const char *what, DWORD code)
+ {
+ 	DWORD status_code = 0, status_code_length = sizeof(status_code);
++	bool was_closed = s->was_closed;
+ 
+ 	if (error == GIT_EUSER)
+ 		return error;
+@@ -1138,6 +1164,10 @@ static int winhttp_write_failure(winhttp_stream *s, int error, const char *what,
+ 		return -1;
+ 	}
+ 
++	/* (there was no answer: what the write had met stands) */
++	if (was_closed && !s->exchange->answer_began)
++		s->was_closed = 1;
++
+ 	return winhttp_failure(error, what, code);
+ }
+ 
+@@ -1325,9 +1355,20 @@ static void CALLBACK winhttp_status(
+ 	if (!x)
+ 		return;
+ 
+-	InterlockedIncrement(&x->reports);
++	/* (not these two, which are asked for since patch 132: the limits stay as they were) */
++	if (code != WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE && code != WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED)
++		InterlockedIncrement(&x->reports);
+ 
+ 	switch (code) {
++		case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
++			InterlockedExchange(&x->connecting, 1);
++			break;
++
++		case WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED:
++			if (info && *((DWORD *)info) > 0)
++				InterlockedExchange(&x->answer_began, 1);
++			break;
++
+ 		case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+ 			x->secure_failure = *((DWORD *)info);
+ 			break;
+@@ -1543,6 +1584,7 @@ static int winhttp_connect(
+ 			winhttp_status,
+ 			WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_SEND_REQUEST |
+ 				WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER |
++				WINHTTP_CALLBACK_FLAG_RECEIVE_RESPONSE |
+ 				WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+ 			0
+ 		) == WINHTTP_INVALID_STATUS_CALLBACK) {
+@@ -1781,6 +1823,40 @@ static int push_reconnect(winhttp_subtransport *t)
+ 	return winhttp_connect(t);
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 132. The server had ended the kept
++ * connection a question went on. As http.c does, it goes once more, on a new
++ * one: 0, and winhttp_stream_read sends it, or `error`. A question changes
++ * nothing: the list of references, also that before a push, and the one for
++ * objects. What is pushed is none.
++ */
++static int ask_again(winhttp_stream *s, int error)
++{
++	bool is_question = (s->verb == get_verb || s->service == upload_pack_service);
++
++	if (error != -1 || !s->was_closed || s->asked_again || !is_question)
++		return error;
++
++	s->asked_again = 1;
++	git_error_clear();
++	winhttp_stream_close(s);
++
++	return push_reconnect(OWNING_SUBTRANSPORT(s));
++}
++
++/* Simple Git Desktop: a question, all of it */
++static int send_question(winhttp_stream *s)
++{
++	int error;
++
++	if ((error = send_request(s, s->question.size, false)) < 0)
++		return error;
++
++	s->sent_request = 1;
++
++	return send_data(s, s->question.ptr, s->question.size);
++}
++
+ static int push_ask(winhttp_stream *s);
+ 
+ /*
+@@ -1855,7 +1931,15 @@ replay:
+ 		if (s->is_push)
+ 			git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+ 
+-		if (!s->sent_request) {
++		if (!s->sent_request && !s->is_push && !s->post_body) {
++			/* Simple Git Desktop: README.md, patch 132 */
++			if ((error = send_question(s)) < 0) {
++				if ((error = ask_again(s, error)) < 0)
++					return error;
++
++				goto replay;
++			}
++		} else if (!s->sent_request) {
+ 
+ 			if ((error = send_request(s, s->is_push ? s->push.size : s->post_body_len, false)) < 0)
+ 				return error;
+@@ -1933,8 +2017,14 @@ replay:
+ 		}
+ 
+ 		if (!s->answered &&
+-		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0)
+-			return winhttp_failure(error, "failed to receive response", GetLastError());
++		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0) {
++			error = winhttp_failure(error, "failed to receive response", GetLastError());
++
++			if ((error = ask_again(s, error)) < 0)
++				return error;
++
++			goto replay;
++		}
+ 
+ 		if (s->resend) {
+ 			s->resend = 0;
+@@ -2243,12 +2333,11 @@ static int winhttp_stream_write_single(
+ 		return -1;
+ 	}
+ 
+-	if ((error = send_request(s, len, false)) < 0)
++	/* Simple Git Desktop: kept, as it may have to go once more (README.md, patch 132) */
++	if ((error = git_str_set(&s->question, buffer, len)) < 0)
+ 		return error;
+ 
+-	s->sent_request = 1;
+-
+-	return send_data(s, buffer, len);
++	return (error = send_question(s)) < 0 ? ask_again(s, error) : 0;
+ }
+ 
+ static int put_uuid_string(LPWSTR buffer, size_t buffer_len_cch)
+@@ -2427,6 +2516,7 @@ static void winhttp_stream_free(git_smart_subtransport_stream *stream)
+ 
+ 	winhttp_stream_close(s);
+ 	git_str_dispose(&s->push);
++	git_str_dispose(&s->question);
+ 	git__free(s);
+ }
+ 
+@@ -2446,6 +2536,7 @@ static int winhttp_stream_alloc(winhttp_subtransport *t, winhttp_stream **stream
+ 	s->parent.free = winhttp_stream_free;
+ 
+ 	git_str_init(&s->push, 0);
++	git_str_init(&s->question, 0);
+ 
+ 	*stream = s;
+ 
+```
+
+### 133. deps/reftable/stack.c, blocksource.c, reftable-system.h, system.c and refdb_reftable.c (a store is read while another program replaces its tables)
+
+Every read of references in reftables opens the tables that `tables.list` names. Another program can write meanwhile: it puts a new list in
+the place of the old one, and deletes the old tables after that. A reader that comes too late finds a table missing, reads the list again
+and goes on when it is another one. There were four gaps:
+
+| what a reader meets | before | now |
+|---|---|---|
+| no list, but tables | an error at once: "has tables, but no list of them", or "corrupt reftable file" for a store that was read before | the list is being replaced: it is looked for again each millisecond, for LIST_AWAY_MS. Then both say "has tables, but no list of them" |
+| a table that it cannot open or read (`REFTABLE_IO_ERROR`; the opening of a file gave -1, "general error") | an error at once | as for a missing one: the list is read again, and it goes on only when the list is another one. Else the error stays, without a wait |
+| a list that was another one at each look for three seconds | success, without a table that was read | `REFTABLE_LOCK_ERROR`, in the words "another program is changing them; try again in a moment" (`GIT_ELOCKED`) |
+| a pause between two looks, on Windows | `WSAPoll` without a socket | `Sleep` |
+
+The first two are for Windows. There the list is missing for a moment while the new one takes its place. And a file that was deleted while
+another program has it open can be refused ("access denied") until that program closes it. Such a table was in no list any more, so nothing
+has to be waited for. A file system of a server can answer in a similar way.
+
+Measured on a Windows runner of GitHub, for ten minutes beside a Git that replaced the list 3,795 times: the list was away 11 times, each
+time while its lock was there, half of the times up to 90 ms, the longest 194 ms. LIST_AWAY_MS is 500, two and a half times the longest.
+A deleted table was refused 26 times, for at most 0.2 ms, and was never named by the list any more. With this patch 3.2 million reads of the
+store and 100 runs over the whole inventory had no error. `WSAPoll` without a socket gave -1 at once where 50 ms were wanted: the loop did
+not pause there at all.
+
+What stays an error at once: a table that is damaged (`REFTABLE_FORMAT_ERROR`), and a list without names (patches 11, 13 and 18). A store
+without any table is a new one, as before.
+
+Tests: `cargo test -p sgd_core --test native_reftable_reads`: `a_list_that_is_away_for_a_moment_is_waited_for`,
+`a_list_that_is_gone_is_the_answer_of_every_read`, `an_old_table_that_is_refused_is_let_go`, `a_list_that_changes_at_every_look_is_said` and
+`a_table_that_cannot_be_opened_is_the_answer_of_every_read`. `what_is_answered_while_git_replaces_the_tables` is the measurement.
+
+```diff
+diff --git a/libgit2/deps/reftable/blocksource.c b/libgit2/deps/reftable/blocksource.c
+index 7f7441f7..125a6376 100644
+--- a/libgit2/deps/reftable/blocksource.c
++++ b/libgit2/deps/reftable/blocksource.c
+@@ -140,7 +140,8 @@ int reftable_block_source_from_file(struct reftable_block_source *bs,
+ 	if (fd < 0) {
+ 		if (errno == ENOENT)
+ 			return REFTABLE_NOT_EXIST_ERROR;
+-		err = -1;
++		/* Simple Git Desktop: README.md, patch 133 */
++		err = REFTABLE_IO_ERROR;
+ 		goto out;
+ 	}
+ 
+diff --git a/libgit2/deps/reftable/reftable-system.h b/libgit2/deps/reftable/reftable-system.h
+index 96f77a32..943d5c42 100644
+--- a/libgit2/deps/reftable/reftable-system.h
++++ b/libgit2/deps/reftable/reftable-system.h
+@@ -45,7 +45,15 @@ GIT_INLINE(int) reftable_flush(int fd)
+ }
+ #define fsync(fd) reftable_flush(fd)
+ 
+-#define poll(fds, fds_len, timeout) p_poll(fds, fds_len, timeout)
++/*
++ * Simple Git Desktop: this library calls it only to pause. WSAPoll() is not made
++ * for that: it wants a socket. See third_party/libgit2-sys/README.md, patch 133.
++ */
++#ifdef GIT_WIN32
++#  define poll(fds, fds_len, timeout) Sleep((DWORD) (timeout))
++#else
++#  define poll(fds, fds_len, timeout) p_poll(fds, fds_len, timeout)
++#endif
+ 
+ #define REFTABLE_ALLOW_BANNED_ALLOCATORS
+ 
+diff --git a/libgit2/deps/reftable/stack.c b/libgit2/deps/reftable/stack.c
+index d6140341..9538ce89 100644
+--- a/libgit2/deps/reftable/stack.c
++++ b/libgit2/deps/reftable/stack.c
+@@ -337,13 +337,37 @@ done:
+ 	return err;
+ }
+ 
++/*
++ * Simple Git Desktop: for how long a list that is missing beside its tables is
++ * taken for one that is being replaced. On Windows it was away for up to 194 ms.
++ * See third_party/libgit2-sys/README.md, patch 133.
++ */
++#define LIST_AWAY_MS 500
++
++static int is_table_name(const char *s);
++
++/* Whether the folder has a table, listed or not. */
++static int stack_has_table_files(struct reftable_stack *st)
++{
++	DIR *dir = opendir(st->reftable_dir);
++	struct dirent *d;
++	int found = 0;
++
++	if (!dir)
++		return 0;
++	while (!found && (d = readdir(dir)))
++		found = is_table_name(d->d_name);
++	closedir(dir);
++	return found;
++}
++
+ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 					     int reuse_open)
+ {
+ 	char **names = NULL, **names_after = NULL;
+-	uint64_t deadline;
++	uint64_t deadline, away_since = 0;
+ 	int64_t delay = 0;
+-	int tries = 0, err;
++	int tries = 0, err, failed;
+ 	int fd = -1;
+ 
+ 	deadline = reftable_time_ms() + 3000;
+@@ -356,8 +380,15 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 		 * simplifies debugging in GDB.
+ 		 */
+ 		tries++;
+-		if (tries > 3 && now >= deadline)
++		if (tries > 3 && now >= deadline) {
++			/*
++			 * Simple Git Desktop: the list was another one at each
++			 * look. This was success, without any table. See
++			 * third_party/libgit2-sys/README.md, patch 133.
++			 */
++			err = REFTABLE_LOCK_ERROR;
+ 			goto out;
++		}
+ 
+ 		fd = open(st->list_file, O_RDONLY);
+ 		if (fd < 0) {
+@@ -366,6 +397,23 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 				goto out;
+ 			}
+ 
++			/*
++			 * Simple Git Desktop: on Windows the list is missing
++			 * for a moment while a writer replaces it. A store
++			 * without any table is a new one. The looks follow each
++			 * other closely: at the growing distance below they
++			 * could all miss a list that comes and goes. See
++			 * third_party/libgit2-sys/README.md, patch 133.
++			 */
++			if (st->tables_len || stack_has_table_files(st)) {
++				if (!away_since)
++					away_since = now;
++				if (now - away_since < LIST_AWAY_MS) {
++					poll(NULL, 0, 1);
++					continue;
++				}
++			}
++
+ 			/*
+ 			 * Simple Git Desktop: a list that was there when the
+ 			 * tables were loaded is never removed by a writer, it
+@@ -385,6 +433,7 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 				goto out;
+ 			}
+ 		} else {
++			away_since = 0;
+ 			err = fd_read_lines(fd, &names);
+ 			if (err < 0)
+ 				goto out;
+@@ -403,20 +452,26 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
+ 		err = reftable_stack_reload_once(st, (const char **) names, reuse_open);
+ 		if (!err)
+ 			break;
+-		if (err != REFTABLE_NOT_EXIST_ERROR)
++		if (err != REFTABLE_NOT_EXIST_ERROR && err != REFTABLE_IO_ERROR)
+ 			goto out;
+ 
+ 		/*
+ 		 * REFTABLE_NOT_EXIST_ERROR can be caused by a concurrent
+ 		 * writer. Check if there was one by checking if the name list
+ 		 * changed.
++		 *
++		 * Simple Git Desktop: so can REFTABLE_IO_ERROR. Windows refuses
++		 * a file that was deleted for as long as another program has it
++		 * open. A table is deleted when the list no longer names it. See
++		 * third_party/libgit2-sys/README.md, patch 133.
+ 		 */
++		failed = err;
+ 		err = read_lines(st->list_file, &names_after);
+ 		if (err < 0)
+ 			goto out;
+ 		if (names_equal((const char **) names_after,
+ 				(const char **) names)) {
+-			err = REFTABLE_NOT_EXIST_ERROR;
++			err = failed;
+ 			goto out;
+ 		}
+ 
+diff --git a/libgit2/deps/reftable/system.c b/libgit2/deps/reftable/system.c
+index 58c51152..b1a454bd 100644
+--- a/libgit2/deps/reftable/system.c
++++ b/libgit2/deps/reftable/system.c
+@@ -151,7 +151,8 @@ int flock_acquire(struct reftable_flock *l, const char *target_path,
+ 		else
+ 			n++;
+ 
+-		p_poll(NULL, 0, (int) wait_ms);
++		/* Simple Git Desktop: README.md, patch 133 */
++		poll(NULL, 0, (int) wait_ms);
+ 	}
+ 
+ 	/* Simple Git Desktop: README.md, patch 41 */
+diff --git a/libgit2/src/libgit2/refdb_reftable.c b/libgit2/src/libgit2/refdb_reftable.c
+index 4ff64495..a0ac3f79 100644
+--- a/libgit2/src/libgit2/refdb_reftable.c
++++ b/libgit2/src/libgit2/refdb_reftable.c
+@@ -132,6 +132,27 @@ static int refdb_reftable_is_table(void *payload, git_str *path)
+ 	return git__suffixcmp(path->ptr, ".ref") == 0;
+ }
+ 
++/*
++ * Simple Git Desktop: whether the list of a store that was read before is gone;
++ * then the error says so, as for one that is read first. See
++ * third_party/libgit2-sys/README.md, patch 133.
++ */
++static int refdb_reftable_list_is_gone(const char *parent_directory)
++{
++	git_str list = GIT_STR_INIT;
++	int gone;
++
++	gone = git_str_joinpath(&list, parent_directory, "reftable/tables.list") == 0 &&
++		!git_fs_path_exists(list.ptr);
++	if (gone) {
++		git_str_rtruncate_at_char(&list, '/');
++		git_error_set(GIT_ERROR_REFERENCE, "failed loading the reference tables: "
++			"'%s/' has tables, but no list of them", list.ptr);
++	}
++	git_str_dispose(&list);
++	return gone;
++}
++
+ /*
+  * Simple Git Desktop: a store that cannot be read is an error, never an empty
+  * store and never "this reference does not exist": the caller would go on as if
+@@ -145,6 +166,14 @@ static int refdb_reftable_stack_check(struct reftable_stack *stack,
+ 	struct stat st;
+ 
+ 	if (error < 0) {
++		/* README.md, patch 133: in words that a person can act on */
++		if (error == REFTABLE_LOCK_ERROR) {
++			git_error_set(GIT_ERROR_REFERENCE, "failed loading the reference tables: "
++				"another program is changing them; try again in a moment");
++			return GIT_ELOCKED;
++		}
++		if (error == REFTABLE_FORMAT_ERROR && refdb_reftable_list_is_gone(parent_directory))
++			return GIT_ERROR;
+ 		error = refdb_reftable_error(error, "failed loading the reference tables");
+ 		return error == GIT_ENOTFOUND ? GIT_ERROR : error;
+ 	}
+```
+
+### 134. transports/http.c (a sign-in that is asked for only with the objects)
+
+A server, or a proxy in front of it, can show the list of references to everybody and ask for a sign-in only at the POST to
+`git-upload-pack`. libgit2 answered a 401 or a 407 to a GET, and to a push (patch 54), but not here: the answer was "unexpected
+authentication failure" ("proxy authentication required again" for a proxy). The credentials callback was not asked, so no saved
+sign-in was used, and a person who typed one was asked for it again and again. Nobody could fetch from such a server or clone from it.
+
+Now the same question goes again with the sign-in (`ask_signed_in`). Its body is there already: patch 14 keeps it. What answers is the
+code that a push uses (`answer_auth_question`), so the rules are the same: the callback decides which sign-in goes, and none is sent
+before the server has asked. The number of tries is limited where it was for every request (`GIT_HTTP_REPLAY_MAX`).
+
+- The rest of the answer that asks is read, with the usual limit for a silent server; when that is over, its connection is given up and
+  the question goes on a new one (`leave_answer`, as for a push).
+- A kept connection that ends when the question with the sign-in comes on it: once more, by patch 14, and no more than that.
+- When no sign-in is known, or the known one is refused, the error is the one of a refusal at the GET.
+- A header of the person's own (`http.extraHeader`) goes with each request, once. One with a sign-in stays the only one.
+
+On Windows `winhttp.c` answered a 401 there before; the body goes with the second request since patch 132.
+
+A server or a proxy that offers only NTLM or Negotiate at this POST was not tried: there is no such server among the tests.
+
+Tests: `cargo test -p sgd_core --test native_clone_sign_in at_the_objects`, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, on all
+systems, with Git beside most rows.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/http.c b/libgit2/src/libgit2/transports/http.c
+index 1e2787ce..6b409367 100644
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -694,6 +694,63 @@ done:
+ 	return error;
+ }
+ 
++/* Simple Git Desktop: does the answer ask for a sign-in? */
++static bool is_auth_question(git_http_response *response)
++{
++	return response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
++	       response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED;
++}
++
++/* The sign-in for the request that goes again. With NTLM and Negotiate the next step is there already. */
++static int answer_auth_question(http_stream *stream, git_http_response *response)
++{
++	if (response->resend_credentials)
++		return 0;
++
++	return response->status == GIT_HTTP_STATUS_UNAUTHORIZED ?
++		handle_remote_auth(stream, response) :
++		handle_proxy_auth(stream, response);
++}
++
++/* An answer whose rest nobody needs is read to its end, or its connection given up. */
++static int leave_answer(git_http_client *client)
++{
++	int error = git_http_client_skip_body(client);
++
++	if (error < 0 && error != GIT_EUSER) {
++		git_error_clear();
++		git_http_client_drop_connection(client);
++		error = 0;
++	}
++
++	return error;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 134. A server may show its list to
++ * everybody and ask for a sign-in only when objects are asked for. The same
++ * question goes again with it. (http_stream_write counts how often.)
++ */
++static int ask_signed_in(http_stream *stream, git_http_response *response)
++{
++	git_http_client *client = OWNING_SUBTRANSPORT(stream)->http_client;
++	bool works = git_server_wait__ask(GIT_SERVER_WAIT_TALKS, 0) != 0;
++	int error;
++
++	/* (a server that has answered is not at work: the rest of its answer has the usual limit) */
++	if ((error = answer_auth_question(stream, response)) == 0)
++		error = leave_answer(client);
++
++	if (works)
++		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
++
++	if (error < 0)
++		return error;
++
++	stream->state = HTTP_STATE_NONE;
++	return http_stream_write(&stream->parent, stream->body.ptr, stream->body.size);
++}
++
+ /*
+ * Read from an HTTP transport after it has been written to.  This is the
+ * response from a POST request made by http_stream_write.
+@@ -713,7 +770,8 @@ static int http_stream_read_response(
+ 
+ 	*out_len = 0;
+ 
+-	if (stream->state == HTTP_STATE_SENDING_REQUEST) {
++	while (stream->state == HTTP_STATE_SENDING_REQUEST) {
++		git_http_response_dispose(&response);
+ 		error = git_http_client_read_response(&response, client);
+ 
+ 		/*
+@@ -731,6 +789,13 @@ static int http_stream_read_response(
+ 			error = git_http_client_read_response(&response, client);
+ 		}
+ 
++		if (!error && !stream->service->chunked && is_auth_question(&response)) {
++			if ((error = ask_signed_in(stream, &response)) < 0)
++				goto done;
++
++			continue;
++		}
++
+ 		if (error < 0 ||
+ 		    (error = handle_response(&complete, stream, &response, false)) < 0)
+ 		    goto done;
+@@ -781,24 +846,12 @@ static int push_answer(
+ 	http_stream *stream,
+ 	git_http_response *response)
+ {
+-	int error = 0;
+-
+ 	*again = true;
+ 
+-	if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
+-	    response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
++	if (is_auth_question(response)) {
+ 		/* Whoever asks has taken nothing. */
+ 		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+-
+-		if (response->resend_credentials)
+-			return 0;
+-
+-		if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED)
+-			error = handle_remote_auth(stream, response);
+-		else
+-			error = handle_proxy_auth(stream, response);
+-
+-		return error;
++		return answer_auth_question(stream, response);
+ 	}
+ 
+ 	*again = false;
+@@ -854,15 +907,8 @@ static int push_ask(http_stream *stream)
+ 			goto done;
+ 		}
+ 
+-		/* The answer is read to its end, or its connection given up. */
+-		if ((error = git_http_client_skip_body(client)) < 0) {
+-			if (error == GIT_EUSER)
+-				goto done;
+-
+-			git_error_clear();
+-			git_http_client_drop_connection(client);
+-			error = 0;
+-		}
++		if ((error = leave_answer(client)) < 0)
++			goto done;
+ 
+ 		if (response.status == GIT_HTTP_STATUS_OK)
+ 			goto done;
 ```
 
 ## Upgrading libgit2-sys

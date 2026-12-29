@@ -22,6 +22,12 @@ What a server may do with the connection a list of references went out on (nativ
 when no request follows for so long (0: at once), --say-close and --http-1-0 say in the answer that it is not to be used
 again or what an older server says, --stray writes bytes nobody asked for. --drop-push gives a push to Git and closes the
 connection without an answer; --open-list asks for the sign-in only when objects are sent or asked for.
+--hang-up-on METHOD closes a connection when a request of that kind comes on it, read and without an answer, if it had an answer
+before; that once, or with --hang-up-always each time and on a new connection too; with --hang-up-unread the body isn't read, and
+--hang-up-saying nonsense|half sends a line that is no answer first, or the beginning of an answer. With --hang-up-signed only a
+request with a sign-in counts; with --hang-up-then-silent the next one after that gets no answer.
+--endless-question: the 401 to a POST says that it has a body, and that never ends. `.own` has a line for each request with the
+headers that begin with X-.
 --reset WHEN ends every connection with a reset: once it is there, after a request, or after a 403 to it.
 
 How a push may be refused (native_push_connection/sign_in.rs): --push-status STATUS after it was read; --refuse-unread STATUS
@@ -132,6 +138,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # (how many pushes came: for what happens to the first ones only)
     pushes = 0
+    # (of this connection, and how many connections were closed on a request)
+    requests = 0
+    hung_up = 0
 
     def _hang_up(self):
         self.close_connection = True
@@ -212,6 +221,21 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         if ARGS.reset == "request":
             return
+        self.requests += 1
+        own = [f"{name}: {value}" for name, value in self.headers.items() if name.lower().startswith("x-")]
+        if own:
+            log(", ".join(own), ".own")
+        counts = ARGS.hang_up_on == self.command and (self.headers.get("Authorization") or not ARGS.hang_up_signed)
+        if counts and ARGS.hang_up_then_silent and Handler.hung_up:
+            time.sleep(3600)
+        if counts and (ARGS.hang_up_always or (self.requests > 1 and not Handler.hung_up)):
+            Handler.hung_up += 1
+            if not ARGS.hang_up_unread:
+                self._body()
+            if ARGS.hang_up_saying:
+                self.wfile.write({"nonsense": b"this is no answer\r\n\r\n",
+                                  "half": b"HTTP/1.1 200 OK\r\nContent-Ty"}[ARGS.hang_up_saying])
+            return self._hang_up()
         if ARGS.reset == "answer":
             self.send_response(403)
             self.send_header("Content-Length", "0")
@@ -301,6 +325,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._push(401, body)
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="sgd test"')
+            if ARGS.endless_question and self.command == "POST":
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"sign in")
+                time.sleep(3600)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -504,6 +533,11 @@ def main():
     p.add_argument("--push-status", type=int, help="the answer to every request that carries a push")
     for name in ("--say-close", "--http-1-0", "--stray", "--drop-push", "--open-list"):
         p.add_argument(name, action="store_true")
+    p.add_argument("--hang-up-on", choices=["GET", "POST"])
+    for name in ("always", "unread", "signed", "then-silent"):
+        p.add_argument(f"--hang-up-{name}", action="store_true")
+    p.add_argument("--endless-question", action="store_true")
+    p.add_argument("--hang-up-saying", choices=["nonsense", "half"])
     p.add_argument("--reset", choices=["connection", "request", "answer"])
     p.add_argument("--refuse-unread", type=int)
     p.add_argument("--refuse-in-pack", type=int)

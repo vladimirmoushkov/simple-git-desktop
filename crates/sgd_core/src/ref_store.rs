@@ -22,7 +22,7 @@ pub(crate) use logs::{
     StagedLog, log_file, log_identity, logs_head, record_orig_head, record_reset_line, record_reset_to_head,
     remove_log, remove_logs, take_back_ref,
 };
-pub(crate) use replaced::{has_replaced, replaces_an_object};
+pub(crate) use replaced::{has_replaced, replaces_an_object, why_replaced};
 
 // what the modules below reach as `super::..`
 use crate::native_write::flush::Own;
@@ -83,7 +83,8 @@ const HEAD_BESIDE_TABLES: &[u8] = b"ref: refs/heads/.invalid";
 /// What a table has for `name`, in the words of a reference's file.
 pub(crate) fn record(git_dir: &Path, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
     let ids = Format::named_in(&crate::object_id::own_extensions(git_dir)).map_err(unread_table)?;
-    let value = git2::reftable_read(git_dir, ids.to_git2(), name).map_err(unread_table)?;
+    let read = || git2::reftable_read(git_dir, ids.to_git2(), name);
+    let value = crate::held_file::read_tables(git_dir, read).map_err(unread_table)?;
     Ok(value.map(|value| match value {
         git2::RefValue::Symbolic(name) => [b"ref: ", name.as_slice(), b"\n"].concat(),
         git2::RefValue::Id(id) => format!("{id}\n").into_bytes(),

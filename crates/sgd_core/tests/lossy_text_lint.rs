@@ -651,14 +651,13 @@ const IDS: &str = "holds ids, numbers or ASCII words; anything else is no valid 
 const FILES: &[Place] = &[
     ("commit_graph.rs", "open", 1, IDS),
     ("config_context.rs", "include_directory", 1, OURS),
-    ("held_file.rs", "read_to_string", 1, "gives the error to its callers, which are judged here themselves"),
     (
-        "inventory.rs",
-        "head",
+        "held_file.rs",
+        "files_of_tables",
         1,
-        "the lists are refused by name for the main worktree, and a linked one is listed as unreadable",
+        "a list that cannot be read is in the answer itself, and is asked whether it is held",
     ),
-    ("inventory.rs", "read_head_ref", 1, "only adds the branch of a bare repository to the ones in use"),
+    ("held_file.rs", "read_to_string", 1, "gives the error to its callers, which are judged here themselves"),
     ("layout.rs", "locate", 2, "None: not found here; nothing in the app asks it"),
     ("lfs/owner.rs", "system", 1, "nothing is known of the owner then, and its files stay for a day"),
     ("locations.rs", "read_cache", 1, COMMAND),

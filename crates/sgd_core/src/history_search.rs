@@ -49,22 +49,27 @@ impl Git {
         }
         let wanted = page_size + 1;
         let skip = page * page_size;
+        let mut why = None;
         if self.read_options().history != native::ReadRoute::Command {
             let matcher = MessageSearch::new(search);
-            if let Some(mut commits) =
-                native::try_read_history(self, location, tip, skip, wanted, Some(&|message| matcher.matches(message)))
+            match native::try_read_history(self, location, tip, skip, wanted, Some(&|message| matcher.matches(message)))
             {
-                self.used("history", true);
-                let has_next = commits.len() > page_size;
-                commits.truncate(page_size);
-                return Ok(StreamPage { number: page, items: commits, has_next });
+                Ok(mut commits) => {
+                    self.used("history", true);
+                    let has_next = commits.len() > page_size;
+                    commits.truncate(page_size);
+                    return Ok(StreamPage { number: page, items: commits, has_next });
+                }
+                Err(reason) => why = reason,
             }
         }
         self.used("history", false);
         self.no_command_route("search the commit messages", || {
-            "the messages could not be searched here (a replaced or grafted commit, a message in another encoding, or a \
-             setting that changes what Git shows)"
-                .to_string()
+            why.unwrap_or_else(|| {
+                "the messages could not be searched here (a replaced or grafted commit, a message in another encoding, \
+                 or a setting that changes what Git shows)"
+                    .to_string()
+            })
         })?;
         let criteria = self.history_arguments(location, tip, Some(search))?;
         let mut args: Vec<String> =

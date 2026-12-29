@@ -416,6 +416,174 @@ fn the_status_beside_other_capitals_has_one_row_for_each_path() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The names of files that the index has in several capitals, each of its spellings.
+fn in_several_capitals(dir: &Path) -> Vec<String> {
+    let names = git_ok(dir, &["ls-files"]);
+    let names: Vec<&str> = names.lines().collect();
+    let has_another = |name: &&&str| names.iter().any(|other| other != *name && other.eq_ignore_ascii_case(name));
+    names.iter().filter(has_another).map(|name| name.to_string()).collect()
+}
+
+/// A name that HEAD has in one spelling and the index in another, on a disk that still lists the one of HEAD, as after a merge that
+/// is not committed yet and brings the new spelling: both halves of what is staged are shown, "Unstage" of what is shown takes
+/// both back, and a commit holds nothing that was not shown. (The disk of `where_capitals_do_not_count` has one file for both
+/// names; the state is made in the index, so that the disk keeps its spelling.)
+#[test]
+fn both_halves_of_a_staged_rename_in_capitals_are_shown() {
+    type Names<'a> = &'a [&'a str];
+    // (what HEAD and the disk have, what the index has)
+    let states: [(Names<'_>, Names<'_>); 4] = [
+        (&["Readme"], &["README"]),
+        (&["Docs/a"], &["docs/a"]),
+        // one file of the folder has the new spelling, or both
+        (&["Docs/a", "Docs/b"], &["Docs/b", "docs/a"]),
+        (&["Docs/a", "Docs/b"], &["docs/a", "docs/b"]),
+    ];
+    let shown = |mut rows: Vec<Change>| {
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        let row = |row: &Change| {
+            let old = row.old_path.as_deref().unwrap_or("-");
+            format!("{}{} {} from {old}", row.index_code, row.worktree_code, row.path)
+        };
+        rows.iter().map(row).collect::<Vec<_>>()
+    };
+    let is_staged = |row: &Change| !matches!(row.index_code, '.' | '?' | ' ');
+    let plain = Plain::with(Vec::new());
+    let mut wrong = Vec::new();
+    let mut count = 0;
+    for ignore in ["true", "false"] {
+        if ignore == "false" && has_one_file_for_two_names() {
+            common::not_run("a staged rename in capitals with core.ignorecase off: wrong for this disk");
+            continue;
+        }
+        for (in_head, in_index) in &states {
+            // what the index has of it: the same content, another one, one that Git still pairs; and an edit after that
+            for staged in ["the same", "another", "alike", "the same, edited"] {
+                let what = format!("ignorecase {ignore}: HEAD {in_head:?}, index {in_index:?}, {staged}");
+                let make = |name: &str| {
+                    let sb = Sandbox::new(name);
+                    let dir = sb.path("repo");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+                    for (key, value) in
+                        [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.ignorecase", ignore)]
+                    {
+                        git_ok(&dir, &["config", key, value]);
+                    }
+                    for path in in_head.iter().chain(&["z.txt"]) {
+                        write(&dir, path, &format!("{path}\n{LONG}"));
+                    }
+                    git_ok(&dir, &["add", "-A"]);
+                    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "one"]);
+                    for (old, new) in in_head
+                        .iter()
+                        .map(|old| (*old, *in_index.iter().find(|new| new.eq_ignore_ascii_case(old)).unwrap()))
+                    {
+                        if old == new {
+                            continue;
+                        }
+                        let content = match staged {
+                            "another" => format!("nothing of {old}\n"),
+                            "alike" => format!("{old}\n{}", LONG.replace('2', "two")),
+                            _ => format!("{old}\n{LONG}"),
+                        };
+                        std::fs::write(sb.path("text"), content).unwrap();
+                        let id = git_ok(&dir, &["hash-object", "-w", sb.path("text").to_str().unwrap()]);
+                        let entry = format!("100644,{},{new}", id.trim());
+                        let exact = ["-c", "core.ignorecase=false", "update-index"];
+                        git_ok(&dir, &[&exact[..], &["--force-remove", old]].concat());
+                        git_ok(&dir, &[&exact[..], &["--add", "--cacheinfo", &entry]].concat());
+                        if staged == "the same, edited" {
+                            write(&dir, old, &format!("{old}\n{}", LONG.replace('8', "eight")));
+                        }
+                    }
+                    (sb, dir)
+                };
+                for action in ["unstage all", "unstage the first", "commit", "a watch"] {
+                    count += 1;
+                    let (ours, theirs) = (make("capitals_halves"), make("capitals_halves_git"));
+                    let git = native();
+                    let run = |git: &dyn Writes, dir: &Path| {
+                        let at = location(dir);
+                        let rows = git.rows(&at).unwrap();
+                        let mut staged: Vec<Change> = rows.iter().filter(|row| is_staged(row)).cloned().collect();
+                        staged.sort_by(|a, b| a.path.cmp(&b.path));
+                        let done = match action {
+                            "unstage all" => git.unstage(&at, &staged),
+                            "unstage the first" => git.unstage(&at, &staged[..1]),
+                            "commit" => git.commit(&at, "two", None, None, &Cancel::new()),
+                            _ => Ok(()),
+                        };
+                        assert!(done.is_ok(), "{what}, {action}: {done:?}");
+                        let state = git_ok(dir, &["ls-files", "-s"]) + &git_ok(dir, &["rev-parse", "HEAD^{tree}"]);
+                        // (after one half is taken back, both names are in the index: ours names them and does not compare them)
+                        let several = if ignore == "true" { in_several_capitals(dir) } else { Vec::new() };
+                        let after = git.rows(&at).unwrap().into_iter().filter(|row| !several.contains(&row.path));
+                        (shown(rows), state, shown(after.collect()), several)
+                    };
+                    let (we, they) = (run(&git, &ours.1), run(&plain, &theirs.1));
+                    if we != they {
+                        wrong.push(format!("{what}, {action}\n  ours {we:?}\n  Git  {they:?}"));
+                    }
+                    let unread = git.status(&location(&ours.1)).unwrap().unread;
+                    assert_eq!(unread.iter().map(|one| &one.path).collect::<Vec<_>>(), we.3.iter().collect::<Vec<_>>());
+                    match action {
+                        // nothing is in the commit that was not shown
+                        "commit" => {
+                            let changed =
+                                git_ok(&ours.1, &["show", "--no-renames", "--name-only", "--format=", "HEAD"]);
+                            let unshown: Vec<&str> = changed
+                                .lines()
+                                .filter(|path| !we.0.iter().any(|row| row.split(' ').any(|word| word == *path)))
+                                .collect();
+                            if !unshown.is_empty() {
+                                wrong.push(format!("{what}: committed and not shown: {unshown:?}, shown {:?}", we.0));
+                            }
+                        }
+                        // one of the two spellings is reported, or the folder: the same rows as from a full status
+                        "a watch" => {
+                            let (dir, at) = (&ours.1, location(&ours.1));
+                            let git = native();
+                            let all = WatchJournal { since: u64::MAX, now: 0, paths: None };
+                            git.status_since(&at, &all).unwrap();
+                            let reports = in_head.iter().chain(in_index.iter()).copied().chain(["docs", "Docs"]);
+                            // (a watch reports only what the disk has)
+                            let reports = reports.filter(|report| dir.join(report).exists());
+                            for (n, report) in (0..).zip(reports) {
+                                let there = in_head[0];
+                                write(dir, there, &format!("{there}\n{LONG}line {n}\n"));
+                                let journal =
+                                    WatchJournal { since: n, now: n + 1, paths: Some(vec![report.to_string()]) };
+                                // (only a report that names the file that was changed has to know of it)
+                                let small = |path: &str| match ignore {
+                                    "true" => format!("{}/", path.to_ascii_lowercase()),
+                                    _ => format!("{path}/"),
+                                };
+                                let names_it = small(there).starts_with(&small(report));
+                                let since = shown(git.status_since(&at, &journal).unwrap().changes);
+                                assert_eq!(git.last_route("status"), Some("incremental"), "{what}, {report}");
+                                if !names_it {
+                                    git.status_since(&at, &WatchJournal { paths: None, ..journal }).unwrap();
+                                    continue;
+                                }
+                                let git_says = shown(plain.rows(&at).unwrap());
+                                if since != git_says {
+                                    wrong.push(format!(
+                                        "{what}, a report of {report}\n  ours {since:?}\n  Git  {git_says:?}"
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {count}\n{}", wrong.len(), wrong.join("\n"));
+    println!("{count} states");
+}
+
 /// What the actions do with a change to the other name, which the status can only name: none of them loses it, and none ends
 /// with a status that says nothing of it. (There is no "discard all"; what throws changes away is the abort.)
 #[test]

@@ -4,7 +4,7 @@
 //   dotnet run packaging/windows/msix/make-assets.cs -- --check # compares instead of writing; exit 1 on a difference
 //
 // - Square44x44Logo.targetsize-N.png and its _altform-unplated twin: the N px frame of
-//   src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico, byte for byte, so the taskbar and Start show the exe's icon.
+//   packaging/windows/SimpleGitDesktop.ico, byte for byte, so the taskbar and Start show the exe's icon.
 // - Every other asset is rendered from the SVG master of the size band its icon falls in (small up to 24 px,
 //   medium up to 55 px, large from 56 px) on a transparent canvas. The bands of design/icon/README.md
 //   leave 25-27 and 49-63 px open; no asset here is in the first gap, and the second is split at its middle.
@@ -21,7 +21,7 @@ using System.Xml.Linq;
 var check = args.Contains("--check");
 var root = FindRepositoryRoot(Directory.GetCurrentDirectory());
 var output = Path.Combine(root, "packaging", "windows", "msix", "Assets");
-var ico = Path.Combine(root, "src", "SimpleGit.Desktop", "Assets", "SimpleGitDesktop.ico");
+var ico = Path.Combine(root, "packaging", "windows", "SimpleGitDesktop.ico");
 var icon = Path.Combine(root, "design", "icon");
 
 int[] targetSizes = [16, 20, 24, 32, 40, 48, 64, 96, 256];
@@ -126,7 +126,7 @@ static Dictionary<int, byte[]> IcoFrames(string path)
 static string FindRepositoryRoot(string start)
 {
     for (var directory = new DirectoryInfo(start); directory != null; directory = directory.Parent)
-        if (File.Exists(Path.Combine(directory.FullName, "SimpleGit.sln")))
+        if (File.Exists(Path.Combine(directory.FullName, "Cargo.toml")) && Directory.Exists(Path.Combine(directory.FullName, "packaging")))
             return directory.FullName;
     throw new InvalidOperationException("Run this from inside the repository.");
 }

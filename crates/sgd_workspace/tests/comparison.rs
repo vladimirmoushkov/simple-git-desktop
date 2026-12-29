@@ -220,15 +220,14 @@ fn a_link_that_leads_somewhere_else_is_not_shown_as_it_was() {
         let service = ComparisonService::default();
         // both are made before the first is read, and only their names are changed then
         let made = goals.map(|goal| repo.join(".git").join(goal.replace('/', "-")));
+        for (goal, made) in goals.iter().zip(&made) {
+            std::os::unix::fs::symlink(goal, made).unwrap();
+        }
+        // (a disk may tell times apart that are nanoseconds from each other: the links are given one)
+        let touched = std::process::Command::new("touch").args(["-h", "-t", "202601020304"]).args(&made).status();
+        assert!(touched.unwrap().success());
         let time = |path: &Path| path.symlink_metadata().unwrap().modified().unwrap();
-        let one_moment = (0..1_000).any(|_| {
-            for (goal, made) in goals.iter().zip(&made) {
-                let _ = std::fs::remove_file(made);
-                std::os::unix::fs::symlink(goal, made).unwrap();
-            }
-            time(&made[0]) == time(&made[1])
-        });
-        assert!(one_moment, "two links of one moment");
+        assert_eq!(time(&made[0]), time(&made[1]), "two links of one moment");
         let mut keys = Vec::new();
         for (goal, made) in goals.iter().zip(&made) {
             std::fs::rename(made, &link).unwrap();

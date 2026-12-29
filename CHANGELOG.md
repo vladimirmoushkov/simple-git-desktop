@@ -162,6 +162,7 @@
 - A symbolic link shows its change: a new one, one that leads somewhere else, one that is gone, and one in conflict. Its text is where it leads to; that place is never opened. The app refused to compare it before. The same holds where links are plain files (`core.symlinks=false`, usual on Windows).
 - A file that became a symbolic link, or the reverse, is compared too: what was there is shown as deleted and what is there as added, as Git does. So is one that became a submodule, once that is staged or committed. Both were refused before.
 - In a repository whose `.gitattributes` names a filter that isn't set up on this computer, as after a clone of a project that uses git-crypt or nbstripout, the files with the filter can be compared, staged, stashed, switched and merged. Git has no filter there and goes on; the app refused all of it. With a command in the settings the filter is still named and refused.
+- In a repository that keeps its references in a reftable, the app could say on Windows that it can't read the branches, just while Git wrote there. It waits for that moment now. When tables can't be read, the app says why, where it spoke of replaced commits or of a layout that it doesn't read, and it doesn't show a worktree as locked for that.
 - With `commit.cleanup = scissors`, which people set who commit with `git commit -v`, commits and merges can be made. Before, both were refused. A merge follows `strip` and `verbatim` too.
 - With a sparse or a split index (`index.sparse`, `core.splitIndex`), which the app does not read, it names the two commands that write the index in full. They leave what is staged, your files and the sparse checkout as they are.
 - After Abort or Skip of a cherry-pick that Git had stopped at a conflict with `rerere` on, Git could later take the old content of the file for the resolution: the same cherry-pick then left the picked change out without a word. Abort and Skip take Git's note of the conflict away now, as Git's own do.
@@ -251,6 +252,7 @@
 - With a `reference-transaction` hook, two branches on the server whose names differ only in capitals no longer stop the whole fetch where capitals do not count: only the name that cannot be kept is left out, and the notice names it. The same with a branch whose name cannot be a file, such as `aux` on Windows.
 - With a `reference-transaction` hook, a fetch that had written every branch when you pressed Cancel said that it was cancelled. It is shown as done now. A pull is still cancelled then, before it changes your branch or a file.
 - In a repository that is set to ignore capitals (`core.ignorecase`), a conflicted file beside another one whose name differs only in capitals is listed once, and changes to the other one are no longer left out without a word: it is named as a file that could not be compared.
+- On Windows and macOS, a file or folder that is renamed only in its capitals (`Readme` to `README`) shows both halves under "Staged". While the disk still had the old name, the old one could be missing there as deleted: "Unstage" then left its deletion staged, and a commit deleted a file that the list did not name.
 - Adding a submodule in a folder that the repository has in other capitals is refused before anything is downloaded, with the path to use.
 - An interrupted download of a large file could start again from the beginning instead of going on, when another program was being started at the same moment.
 - Removing a worktree whose folder is gone no longer deletes the repositories of its submodules, with commits that were never pushed. It is refused, and the message names the submodules and where their repositories are. (`git worktree remove` and `git worktree prune` delete them.)
@@ -289,6 +291,8 @@
 - Switching to a branch without a submodule, and merging, pulling or cherry-picking its removal, works while the submodule is checked out: its folder stays with everything in it, as with Git, and a notice says so. Before, this was refused. Where a file would take the folder's place it is still refused, because the folder would be deleted.
 - Initializing or adding a submodule in a linked worktree makes a repository of its own for it, as Git does. It took over the one of the main worktree, where the submodule then showed no changes although files in it were edited.
 - A fetch or a clone over https or through a proxy ends at the time limit when the server closes a connection it had kept open and then does not answer on the next one. Before, it waited until it was cancelled.
+- A fetch or a clone works with a server, or a proxy, that shows its list of branches to everybody and asks for the sign-in only when objects are asked for. On Linux and macOS the saved sign-in was not used there, and the app asked for it again after each answer.
+- On Windows a fetch or a clone goes on when the server closes a connection it had kept open just as the next request comes on it: the request is sent once more on a new connection, as Git does. Before, it failed with "The server returned an invalid or unrecognized response". The same for the list of references that is read before a push; what is pushed is never sent again like that.
 - Windows: a fetch, a clone or a push over http or https ends at the time limit when the server stops in the middle of a short answer. Before, it waited until it was cancelled.
 - Taking a side of a conflict and aborting a cherry-pick show the download of large files with Cancel.
 - Skip and Abort of a cherry-pick name the files in conflict whose edits they remove.
@@ -697,6 +701,7 @@
 - Switching to a branch, or merging it, with the built-in engine is no longer refused because `branch.<name>.remote` has no usable value when none of its Git LFS files has to be downloaded. When one is missing it is still refused before anything changes, with the setting named.
 - On Windows a new link in the checkout is listed as with Git: one that was made for a file is a file, whatever it leads to.
 - Staging a folder with a conflict on a link that leads nowhere records the link, as with Git. It was staged as deleted.
+- The manual page of the Linux packages no longer says that the app uses an installed Git or includes the .NET runtime.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 

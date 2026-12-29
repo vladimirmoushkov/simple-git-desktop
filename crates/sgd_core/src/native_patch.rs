@@ -799,7 +799,7 @@ fn objects_problem(repo: &Repository, location: &RepositoryLocation) -> Option<S
     if location.common_directory.join("info").join("grafts").exists() {
         return Some("the repository has a grafts file".into());
     }
-    crate::ref_store::replaces_an_object(repo).then(|| "the repository has replacement refs".to_string())
+    crate::ref_store::why_replaced(repo, "the repository has replacement refs")
 }
 
 /// The folder a request is about: the checkout, and for a request that reads only objects also a repository without one.
@@ -868,9 +868,9 @@ fn prepare<'a>(
         && same_path(repo.path(), &location.git_directory))
     {
         return unsupported("the repository was opened at another folder than the one the request is about");
-    } else if crate::ref_store::replaces_an_object(repo) {
+    } else if let Some(problem) = crate::ref_store::why_replaced(repo, "the repository has replacement refs") {
         // (the staged file, or HEAD's, can be the replaced one)
-        return unsupported("the repository has replacement refs");
+        return unsupported(problem);
     }
     if let Some(problem) = plain_config_problem(&config) {
         return unsupported(problem);
@@ -1156,8 +1156,9 @@ fn untold(why: impl std::fmt::Display) -> Stop {
 /// The commit checked out in the submodule at `folder`; None: no commit yet.
 fn commit_in(git: &Git, folder: &Path) -> Route<Option<Oid>> {
     let inside = git.open(folder).map_err(|error| untold(format!("{error:#}")))?;
-    let head =
-        crate::native::try_resolve_commit(git, &inside, "HEAD").ok_or_else(|| untold("its HEAD cannot be read"))?;
+    let head = crate::native::try_resolve_commit(git, &inside, "HEAD").map_err(|why| {
+        untold(format!("its HEAD cannot be read{}", why.map(|why| format!(": {why}")).unwrap_or_default()))
+    })?;
     let ids = git.format_for(&inside).map_err(|error| untold(format!("{error:#}")))?;
     head.map(|head| ids.parse(&head)).transpose().map_err(|error| untold(error.message()))
 }
@@ -1470,8 +1471,10 @@ pub(crate) fn explain_side_decline(git: &Git, location: &RepositoryLocation, req
             return Some(decline.reason().to_string());
         }
         let lease = git.engine().open(git, &object_directory(location), location)?;
-        if !can_read_commit_objects(lease.repository(), location) {
-            return Some("the repository is shallow or uses grafts or replacement refs".to_string());
+        if let Err(why) = crate::native::objects_or_why(lease.repository(), location, false) {
+            return Some(
+                why.unwrap_or_else(|| "the repository is shallow or uses grafts or replacement refs".to_string()),
+            );
         }
         let index = git
             .engine()

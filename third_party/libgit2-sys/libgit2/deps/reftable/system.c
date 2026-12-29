@@ -151,7 +151,8 @@ int flock_acquire(struct reftable_flock *l, const char *target_path,
 		else
 			n++;
 
-		p_poll(NULL, 0, (int) wait_ms);
+		/* Simple Git Desktop: README.md, patch 133 */
+		poll(NULL, 0, (int) wait_ms);
 	}
 
 	/* Simple Git Desktop: README.md, patch 41 */

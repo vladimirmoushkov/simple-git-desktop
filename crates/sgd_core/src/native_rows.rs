@@ -78,9 +78,25 @@ pub(crate) struct Known {
 impl Known {
     /// The rows of the paths `asked` does not cover. (One can be without a change, as a row of `corrected`.)
     pub(crate) fn rows(&self, asked: &Scope) -> Vec<Row> {
+        self.rows_where(|path| !asked.covers(path))
+    }
+
+    /// What is staged under a name that `asked` covers only by its other capitals, and that `answered` has no row of: the disk
+    /// lists `Readme`, HEAD has it, and the index has `README`. libgit2 is asked about the name of the index then.
+    /// (`both_halves_of_a_staged_rename_in_capitals_are_shown`)
+    pub(crate) fn staged_in_other_capitals(&self, asked: &Scope, answered: &[Row]) -> Vec<Row> {
+        let Some(is_left_out) = asked.covers_by_other_capitals() else { return Vec::new() };
+        if !self.staged.keys().any(|path| is_left_out(path)) {
+            return Vec::new();
+        }
+        let answered: HashSet<&str> = answered.iter().filter_map(|row| row.path.as_deref().ok()).collect();
+        self.rows_where(|path| self.staged.contains_key(path) && is_left_out(path) && !answered.contains(path))
+    }
+
+    fn rows_where(&self, is_wanted: impl Fn(&str) -> bool) -> Vec<Row> {
         if self.gone.is_empty() && self.changed.is_empty() {
             let mut rows = Vec::with_capacity(self.staged.len());
-            rows.extend(self.staged.iter().filter(|(path, _)| !asked.covers(path)).map(|(path, staged)| Row {
+            rows.extend(self.staged.iter().filter(|(path, _)| is_wanted(path)).map(|(path, staged)| Row {
                 path: Ok(path.clone()),
                 state: staged.status().unwrap_or(Status::CURRENT),
                 staged: Some(*staged),
@@ -99,7 +115,7 @@ impl Known {
         }
         states
             .into_iter()
-            .filter(|(path, _)| !asked.covers(path))
+            .filter(|(path, _)| is_wanted(path))
             .map(|(path, state)| Row { path: Ok(path.to_string()), state, staged: self.staged.get(path).copied() })
             .collect()
     }

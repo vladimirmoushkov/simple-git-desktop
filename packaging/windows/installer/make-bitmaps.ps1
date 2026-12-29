@@ -12,7 +12,7 @@
   Both are 24-bit BMP files at 96 DPI. Windows Installer stretches them to the dialog size (2x at 200 % scaling),
   so keep them flat: solid fills, the icon, no gradients, no thin detail.
 
-  Colours come from design/palette.json (light theme). The icon comes from src/SimpleGit.Desktop/Assets/
+  Colours come from design/palette.json (light theme). The icon comes from packaging/windows/
   SimpleGitDesktop.ico, using the frame made for each size: the 40 px frame in the banner and the 96 px frame in the
   dialog, drawn 1:1. Change the layout values below and run the script again; it rewrites the two files next to
   it, and with -Preview it also renders mock wizard pages at 100, 150 and 200 % (bitmaps stretched with nearest
@@ -31,7 +31,7 @@ Add-Type -AssemblyName System.Drawing
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $palette = (Get-Content (Join-Path $root 'design/palette.json') -Raw | ConvertFrom-Json).light
-$iconPath = Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico'
+$iconPath = Join-Path $root 'packaging/windows/SimpleGitDesktop.ico'
 
 # ---------------------------------------------------------------- layout (pixels at 100 %)
 $Layout = @{

@@ -9,7 +9,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
 use crate::native::{
-    RangeExclude, can_read_objects, charset_of, commit_record, date_zulu, decode_text, object_directory, walk_order,
+    RangeExclude, charset_of, commit_record, date_zulu, decode_text, object_directory, objects_or_why, walk_order,
 };
 use crate::object_id::{Format, IdSet};
 use crate::process::{Decline, OrDecline};
@@ -33,12 +33,11 @@ fn commit_handle<'a>(
 }
 
 fn refuse_replaced(repo: &Repository, location: &RepositoryLocation) -> Result<(), Decline> {
-    match can_read_objects(repo, location, true) {
-        true => Ok(()),
-        false => {
-            Err(Decline::new("the repository has replace refs or grafts, which libgit2 does not apply as Git does"))
-        }
-    }
+    objects_or_why(repo, location, true).map_err(|why| {
+        Decline::new(why.unwrap_or_else(|| {
+            "the repository has replace refs or grafts, which libgit2 does not apply as Git does".to_string()
+        }))
+    })
 }
 
 fn format_of(repo: &Repository) -> Result<Format, Decline> {
@@ -427,11 +426,7 @@ pub(crate) fn upstream(
 /// `git rev-parse --verify --quiet <spec>^{commit}` in `directory`: Some(None) when it names no commit.
 pub(crate) fn rev_parse_commit(git: &Git, directory: &Path, name: &str) -> Result<Option<String>, Decline> {
     let (location, repo) = config_handle(git, directory)?;
-    if !can_read_objects(&repo, &location, true) {
-        return Err(Decline::new(
-            "the repository has replace refs or grafts, which libgit2 does not apply as Git does",
-        ));
-    }
+    refuse_replaced(&repo, &location)?;
     Ok(repo
         .revparse_single(&format!("{name}^{{commit}}"))
         .ok()
@@ -448,11 +443,7 @@ pub(crate) fn divergence(
     limit: usize,
 ) -> Result<(usize, usize), Decline> {
     let (location, repo) = config_handle(git, directory)?;
-    if !can_read_objects(&repo, &location, true) {
-        return Err(Decline::new(
-            "the repository has replace refs or grafts, which libgit2 does not apply as Git does",
-        ));
-    }
+    refuse_replaced(&repo, &location)?;
     let ids = format_of(&repo)?;
     let local = ids.parse(local).or_decline("a commit ID is not valid")?;
     let remote = ids.parse(remote).or_decline("a commit ID is not valid")?;

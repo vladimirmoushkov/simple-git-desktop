@@ -1,8 +1,8 @@
 //! A push that went as one request on the connection of the list, and that connection ended without a byte of an answer. It may
 //! have ended before the push came, or after the server took it. Git sends the push again. The engine reads the server's list
 //! first: everything as before, the same push goes once more, on a connection of its own; everything as pushed, it has arrived;
-//! anything else stays "may have arrived". The server compares the old values, so it never takes both. (WinHTTP looks after its
-//! connections itself and does not say on which one a request went.)
+//! anything else stays "may have arrived". The server compares the old values, so it never takes both. (Not with WinHTTP, which
+//! looks after its connections itself.)
 
 use super::sign_in::{Size, through};
 use super::*;

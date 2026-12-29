@@ -142,7 +142,26 @@ fn mode_is(line: &[u8], mode: &[u8]) -> bool {
     without_line_feed(line).ends_with(mode)
 }
 
-/// Parses the patch of one file. Errors when it is not a patch of exactly one file.
+/// `patch` with what the `rest` of the lines, a second part, says of its kind.
+fn with_another_part<'a>(mut patch: FilePatch<'a>, rest: &[&[u8]]) -> Result<FilePatch<'a>> {
+    rest.iter().for_each(|line| note_kind(&mut patch, line));
+    if patch.submodule || patch.symlink {
+        return Ok(patch);
+    }
+    Err(git_error("The comparison holds more than one file.", -1))
+}
+
+/// Whether `line` of a patch's header says that the file is a submodule, or a link.
+fn note_kind(patch: &mut FilePatch<'_>, line: &[u8]) {
+    let names_a_mode = [&b"index "[..], b"new file mode ", b"deleted file mode ", b"old mode ", b"new mode "]
+        .iter()
+        .any(|start| line.starts_with(start));
+    patch.submodule |= names_a_mode && mode_is(line, b" 160000");
+    patch.symlink |= names_a_mode && mode_is(line, b" 120000");
+}
+
+/// Parses the patch of one file. Errors when it is not a patch of exactly one file. A path that became another kind of thing
+/// has two parts, a deletion and an addition: such a patch only says what it is, for nothing is cut out of it.
 pub(crate) fn parse(bytes: &[u8]) -> Result<FilePatch<'_>> {
     let lines = split_lines(bytes);
     let Some(first) = lines.first().filter(|line| line.starts_with(b"diff --git ")) else {
@@ -163,7 +182,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<FilePatch<'_>> {
     while index < lines.len() && !lines[index].starts_with(b"@@ ") {
         let line = lines[index];
         if line.starts_with(b"diff --git ") {
-            return Err(git_error("The comparison holds more than one file.", -1));
+            return with_another_part(patch, &lines[index..]);
         }
         if line.starts_with(b"new file mode ") {
             patch.new_file_mode = Some(line);
@@ -176,22 +195,13 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<FilePatch<'_>> {
         } else if line.starts_with(b"Binary files ") || without_line_feed(line) == b"GIT binary patch" {
             patch.binary = true;
         }
-        if (line.starts_with(b"index ")
-            || line.starts_with(b"new file mode ")
-            || line.starts_with(b"deleted file mode ")
-            || line.starts_with(b"old mode ")
-            || line.starts_with(b"new mode "))
-            && (mode_is(line, b" 160000") || mode_is(line, b" 120000"))
-        {
-            if mode_is(line, b" 160000") {
-                patch.submodule = true;
-            } else {
-                patch.symlink = true;
-            }
-        }
+        note_kind(&mut patch, line);
         index += 1;
     }
     while index < lines.len() {
+        if lines[index].starts_with(b"diff --git ") {
+            return with_another_part(patch, &lines[index..]);
+        }
         let header = String::from_utf8_lossy(without_line_feed(lines[index]));
         let Some((old_start, old_count, new_start, new_count)) = hunk_header(&header) else {
             return Err(git_error("Git's patch could not be read.", -1));
@@ -783,6 +793,15 @@ mod tests {
         assert!(binary.binary && binary.hunks.is_empty());
         let link = parse(b"diff --git a/l b/l\nindex 1..2 120000\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-x\n+y\n").unwrap();
         assert!(link.symlink);
+        let (deleted, new) =
+            ("deleted file mode 100644\n--- a/l\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", "new file mode ");
+        for (mode, kind) in [("120000", (true, false)), ("160000", (false, true))] {
+            let both = format!("diff --git a/l b/l\n{deleted}diff --git a/l b/l\n{new}{mode}\n@@ -0,0 +1 @@\n+y\n");
+            let both = parse(both.as_bytes()).unwrap();
+            assert_eq!((both.symlink, both.submodule), kind);
+        }
+        let two_files = format!("diff --git a/l b/l\n{deleted}diff --git a/m b/m\n{new}100644\n@@ -0,0 +1 @@\n+y\n");
+        assert!(parse(two_files.as_bytes()).is_err());
         let module = parse(b"diff --git a/m b/m\nindex 1..2 160000\n--- a/m\n+++ b/m\n@@ -1 +1 @@\n-x\n+y\n").unwrap();
         assert!(module.submodule);
     }

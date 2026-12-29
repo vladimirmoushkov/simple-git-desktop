@@ -453,40 +453,94 @@ fn sync_copies_the_url_from_gitmodules() {
     assert_eq!(run(&sup.join("libs").join("web"), &["config", "remote.origin.url"]).trim(), moved_text);
 }
 
+/// A person saves new files in both places of a submodule while its repository is downloaded, then cancels the add.
 #[test]
 fn cancelling_a_submodule_add_preserves_new_files_in_both_destinations() {
     let sandbox = Sandbox::new("cancel_add_files");
+    let source = sandbox.init("upstreams/big");
+    // (some MB that do not compress, so that the download reports while it runs)
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for file in 0..8 {
+        let data: Vec<u8> = std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        })
+        .take(125_000)
+        .flatten()
+        .collect();
+        sandbox.write_bytes(&source, &format!("data/{file}.bin"), &data);
+    }
+    sandbox.commit(&source, "big");
     let sup = sandbox.init("super");
     sandbox.commit(&sup, "Start");
-    let git = Git::with_environment(common::git_executable(), [("GIT_ALLOW_PROTOCOL".into(), "ext".into())]);
+    let git = core(&sandbox);
     let location = open(&git, &sup);
-    let cancel = Cancel::new();
     let folder = sup.join("libs/web");
     let modules = location.git_directory.join("modules/libs/web");
     let index = run(&sup, &["ls-files", "--stage"]);
+    let config = std::fs::read_to_string(location.common_directory.join("config")).unwrap();
 
-    // The local transport announces itself only after Git has started the clone. Another writer
-    // creates both files during the transfer, after the app checked the paths. No timing race.
-    let remote = "ext::sh -c echo% submodule-ready% >&2;% sleep% 60";
-    let progress = |report: sgd_core::Progress| {
-        if report.detail.as_deref() == Some("submodule-ready") {
-            sandbox.write(&folder, "notes/draft.txt", "unfinished work\n");
-            sandbox.write(&modules, "notes/review.txt", "keep this too\n");
-            cancel.cancel();
-        }
+    // adds `source` at `relative` and cancels at the first report of the download; `meanwhile` runs just before
+    let address = source.to_str().unwrap();
+    let cancelled_add = |relative: &str, meanwhile: &dyn Fn()| {
+        let cancel = Cancel::new();
+        let progress = |report: sgd_core::Progress| {
+            if report.phase == "Receiving objects" && report.can_cancel && !cancel.is_cancelled() {
+                meanwhile();
+                cancel.cancel();
+            }
+        };
+        let error = git.add_submodule(&location, address, relative, None, Some(&progress), &cancel).unwrap_err();
+        assert!(cancel.is_cancelled(), "{error:?}");
+        error
     };
-    let error = git.add_submodule(&location, remote, "libs/web", None, Some(&progress), &cancel).unwrap_err();
 
-    assert!(cancel.is_cancelled(), "{error:?}");
+    let error = cancelled_add("libs/web", &|| {
+        sandbox.write(&folder, "notes/draft.txt", "unfinished work\n");
+        sandbox.write(&modules, "notes/review.txt", "keep this too\n");
+    });
     assert_eq!(std::fs::read(folder.join("notes/draft.txt")).unwrap(), b"unfinished work\n");
     assert_eq!(std::fs::read(modules.join("notes/review.txt")).unwrap(), b"keep this too\n");
     assert_eq!(run(&sup, &["ls-files", "--stage"]), index);
     assert!(!sup.join(".gitmodules").exists());
-    let details = &error.downcast_ref::<sgd_core::GitError>().unwrap().message;
-    assert!(details.contains("before retrying"), "{details}");
-    for expected in [folder, modules] {
-        assert!(details.lines().skip(2).any(|line| same_path(Path::new(line), &expected)), "{details}");
-    }
+    assert_eq!(std::fs::read_to_string(location.common_directory.join("config")).unwrap(), config);
+    let said = format!("{error:#}").replace('\\', "/");
+    assert!(said.contains("These paths were left in place. Review them before retrying."), "{said:?}");
+    // named: the folder of the call's own that stays because of the file in it. The checkout folder is made only after
+    // the download, so the one there now is the person's and not the call's.
+    let holds = modules.parent().unwrap().to_string_lossy().replace('\\', "/");
+    assert_eq!(said.lines().next(), Some("Cancelled, but not everything could be taken back. See Details."));
+    let named = said.split_once("before retrying.\n\n").unwrap().1;
+    assert!(named.lines().count() == 1 && named.ends_with(&holds), "one line, {holds}: {said:?}");
+    assert!(!said.contains("libs/web"), "{said:?}");
+
+    // once the person has moved them away, the same add goes through
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::remove_dir_all(&modules).unwrap();
+    git.add_submodule(&location, address, "libs/web", None, None, &Cancel::new()).unwrap();
+    assert!(folder.join("data/0.bin").is_file());
+
+    // with nothing of anybody else in them, a cancel stays the plain cancel
+    let error = cancelled_add("libs/other", &|| {});
+    assert!(sgd_core::is_cancelled(&error), "{error:?}");
+    assert!(!format!("{error:#}").contains("left in place"), "{error:#}");
+    assert!(!sup.join("libs/other").exists());
+    assert!(!location.git_directory.join("modules/libs/other").exists());
+
+    // an empty folder that the person made before the add is not the call's, and stays
+    std::fs::create_dir_all(sup.join("given/web")).unwrap();
+    let error = cancelled_add("given/web", &|| {});
+    assert!(sgd_core::is_cancelled(&error), "{error:?}");
+    assert!(sup.join("given/web").is_dir());
+    assert!(!location.git_directory.join("modules/given").exists());
+    // (nor when the add fails after its files began: a branch that the source does not have)
+    git.add_submodule(&location, address, "given/web", Some("none"), None, &Cancel::new()).unwrap_err();
+    assert_eq!(std::fs::read_dir(sup.join("given/web")).expect("the person's folder").count(), 0);
+    assert!(!location.git_directory.join("modules/given").exists());
+    git.add_submodule(&location, address, "given/web", None, None, &Cancel::new()).unwrap();
+    assert!(sup.join("given/web/data/0.bin").is_file());
 }
 
 #[test]

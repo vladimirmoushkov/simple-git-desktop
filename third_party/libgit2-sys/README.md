@@ -30728,6 +30728,556 @@ index b6579e1d3..aa990040e 100644
  	for (i = 0; i < told.count; i++) {
 ```
 
+### 131. streams/socket.h, transports/http.c and transports/smart.c (a connection that is made again has its time limits)
+
+While a server may be at work, the wait for its answer has no limit (patch 32). A fetch or a clone can have to begin again in that
+wait: its request goes on the connection that was kept, and when that turns out to be closed without an answer, it goes once more on a
+new one (patch 14). That happened inside the wait, without a limit. A server that took the new connection and then said nothing, not even
+its part of the TLS handshake, was waited for until the person cancelled, and so was a proxy that did not answer the question for a
+tunnel. Patch 32 had lifted the limit in the wrong place: nobody is at work on a request that he does not have.
+
+Now a fetch's request is sent with the usual limits wherever that happens (`http_stream_write`: the connection, TLS, the proxy, the
+question for a sign-in, the request itself), and what stood before is put back after it. For that `GIT_SERVER_WAIT_TALKS` is answered
+with whether the server was at work until then. It is one place for all of that, and not only the connecting, as a server that does not
+take the request is not at work either; the ways of a push say it for themselves. And `git_smart__recv` ends with the read what was
+said for it, whoever said it: a push over http says itself when its server is at work.
+
+Over http the new connection is made at once, the request goes out, and then there is no limit. That is not this fault: the server has
+the request and may be counting, as after the first sending, and Git waits there, too.
+
+What waits while the server may be at work, and the limit it has:
+
+| wait | limit |
+|---|---|
+| the next packet of an answer, before the pack or the report has begun | none, as with Git |
+| the rest of a packet, and everything after the first byte of the pack | the usual one |
+| a fetch's request that goes once more: connection, TLS, the answer of a proxy, the sending | the usual one; it had none |
+| then its answer | none, as with Git |
+| a push: the small request before it, each beginning, also after a sign-in, and the sending (patches 51, 54 and 122) | the usual one |
+| the answer to a push when all of it is out | none, as with Git |
+| the lookup of a name | the system's own, as everywhere |
+| http and https on Windows: WinHTTP makes no connection while an answer is awaited, it ends with an error (seen in a run); a question then goes once more, outside that wait (patch 132) | the usual one for each sending |
+| SSH: one connection for all; what libssh2 has to say for itself (a new key) goes inside a read | none |
+
+Cancel ends each of them. After a 429 (patch 52) and after a push that has to go once more (patch 122) the operation begins again on
+a connection of its own, with all limits.
+
+Tests: `cargo test -p sgd_core --test native_silent_server` (`Again`), with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: a fetch and a clone
+over https, a fetch through a proxy's tunnel (on Linux and macOS), and over http the two that have no limit. With a limit of 3 s the first three had not
+ended after 30 s without the patch. `cargo test -p sgd_core --lib network_wait` for the answer.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/socket.h b/libgit2/src/libgit2/streams/socket.h
+index 5716a4c2..f4a6827a 100644
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -32,7 +32,8 @@ enum {
+ 	/* How long may the server be silent now? `value` (milliseconds) is the
+ 	 * usual limit; the answer is the one that counts, 0 for no limit. */
+ 	GIT_SERVER_WAIT_LIMIT = 1,
+-	/* News: from here silence is what a dead server or connection does. */
++	/* News: from here silence is what a dead server or connection does. The
++	 * answer is 1 when the server was at work until now (patch 131). */
+ 	GIT_SERVER_WAIT_TALKS = 2,
+ 	/* News: what is waited for now can take the server long, in silence: it
+ 	 * counts the objects of a fetch, or checks a pack it was sent. */
+diff --git a/libgit2/src/libgit2/transports/http.c b/libgit2/src/libgit2/transports/http.c
+index efce3d28..1e2787ce 100644
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -597,12 +597,20 @@ static int http_stream_write(
+ 	git_net_url url = GIT_NET_URL_INIT;
+ 	git_http_request request = {0};
+ 	git_http_response response = {0};
++	bool works;
+ 	int error;
+ 
+ 	if (!stream->service->chunked && buffer != stream->body.ptr &&
+ 	    (error = git_str_set(&stream->body, buffer, len)) < 0)
+ 		return error;
+ 
++	/*
++	 * Simple Git Desktop: README.md, patch 131. A server that has no request
++	 * can't be at work on it. This may run while an answer is awaited, when
++	 * the request goes once more; the wait for the answer goes on after it.
++	 */
++	works = git_server_wait__ask(GIT_SERVER_WAIT_TALKS, 0) != 0;
++
+ again:
+ 	while (stream->state == HTTP_STATE_NONE &&
+ 	       stream->replay_count < GIT_HTTP_REPLAY_MAX) {
+@@ -678,6 +686,9 @@ again:
+ 	}
+ 
+ done:
++	if (works)
++		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
++
+ 	git_http_response_dispose(&response);
+ 	git_net_url_dispose(&url);
+ 	return error;
+diff --git a/libgit2/src/libgit2/transports/smart.c b/libgit2/src/libgit2/transports/smart.c
+index 93504a08..a9c320cf 100644
+--- a/libgit2/src/libgit2/transports/smart.c
++++ b/libgit2/src/libgit2/transports/smart.c
+@@ -43,8 +43,8 @@ int git_smart__recv(transport_smart *t)
+ 		git_staticstr_remain(&t->buffer),
+ 		&bytes_read);
+ 
+-	if (may_be_silent)
+-		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
++	/* (always: a push over http says itself when its server is at work) */
++	git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+ 
+ 	if (ret < 0)
+ 		return ret;
+```
+
+### 132. transports/winhttp.c (a question goes once more when the kept connection had ended, on Windows too)
+
+A server, or a proxy, may end a connection it had kept open at any moment, and that shows only when the next request comes on it. curl
+sends the request again then, and so does libgit2's own client since patch 14. WinHTTP does it only when it sees the end before it
+sends. When the two crossed, a fetch or a clone failed with "The server returned an invalid or unrecognized response" (error 12152) or
+"The connection with the server was terminated abnormally" (12030), where Git got through.
+
+Neither error says what happened: 12152 also stands for an answer that is broken. What WinHTTP reports while it works says more. In a
+run on Windows without this patch, 84 fetches and clones failed like that, each on a request for which WinHTTP had reported neither
+that it connects nor that anything was received. So this is the rule (`winhttp_ended`), the one of patch 14 in WinHTTP's words:
+
+- the call failed with 12152 or 12030, and not with a time limit or a cancel;
+- WinHTTP did not make a connection for this request (`CONNECTING_TO_SERVER`): it went on one from before;
+- no byte of an answer came (`RESPONSE_RECEIVED`, with their number).
+
+Then the request goes once more (`ask_again`), on a new connection: `push_reconnect` begins a new session, which has no connection of
+the old one. The sign-ins for the server and for the proxy are kept outside the request and are set on the new one. Every wait of the
+second request has its limits from the beginning, and Cancel ends it. When it fails, too, its error is the result, as before.
+
+Only a question goes again: a GET (the list of references, also the one before a push) and the POST to `git-upload-pack`. Its body is
+kept for that (`send_question`), whatever its length, as `http.c` keeps it: it grows with the number of references that are asked for,
+about 50 bytes for each. So there is no size above which a question does not go again. What is pushed never goes again here; the POST to
+`git-receive-pack` fails as it did, and the app says that the push may have arrived.
+
+- A server that ends every connection gets the question twice, and then the error is told.
+- The end of a new connection, or a broken answer on it, is an error at once.
+- A line that is no answer is not among WinHTTP's reports (seen on Windows: sending, receiving, then error 12152). So on a kept
+  connection it counts as the end of that connection, and the question goes once more. Git, and `http.c`, end with an error there. The
+  engine gets the list when the second answer is a good one. Nothing tells the two cases apart, and a question changes nothing.
+- When the connection ends within a sign-in with several steps (NTLM, Negotiate), something was received before, and it stays an error.
+- When sending fails, the question goes again as well, by the same rule. Git does not send it again then (curl's error 55).
+- The two reports that are new (`RECEIVE_RESPONSE`) don't count as a sign of life: the limits of patches 32 and 96 are as they were.
+
+As the body is kept, it also goes with the second request when a server asks for the sign-in only at the POST. That one had no body
+before.
+
+Tests: `cargo test -p sgd_core --test native_closed_connection`, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, on all systems, with Git
+beside most rows; and the rows `Again` of `native_silent_server` for the limits of the second request (patch 131).
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index 30662bff..a93f2fce 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -143,8 +143,11 @@ typedef struct {
+ 	DWORD bytes;
+ 	/* why TLS failed (WINHTTP_CALLBACK_STATUS_FLAG_*) */
+ 	DWORD secure_failure;
+-	/* counts what WinHTTP reports: the time a server may be silent begins again with each */
++	/* counts what WinHTTP reports: the time a server may be silent begins again with each (but for `answer_began`) */
+ 	volatile LONG reports;
++	/* README.md, patch 132: this request made a connection; there was a byte of an answer to it */
++	volatile LONG connecting;
++	volatile LONG answer_began;
+ 	volatile LONG sending_request_reached;
+ 	volatile LONG another_certificate;
+ 	/*
+@@ -169,6 +172,7 @@ typedef struct {
+ 	DWORD post_body_len;
+ 	winhttp_exchange *exchange;
+ 	git_str push; /* Simple Git Desktop: what is pushed, while it can be sent again */
++	git_str question; /* Simple Git Desktop: the body of a POST that asks for objects (as `body` in http.c) */
+ 	size_t keep; /* Simple Git Desktop: how much of it `push` may hold */
+ 	size_t handed; /* Simple Git Desktop: how much of `push` WinHTTP was given, the part that failed included */
+ 	unsigned sent_request : 1,
+@@ -179,7 +183,9 @@ typedef struct {
+ 		answered : 1, /* the answer to a push is there: nothing more is sent */
+ 		resend : 1, /* WinHTTP wants the request again, for its sign-in */
+ 		signed_in : 1, /* a sign-in was asked for, and there is one */
+-		cut_off : 1; /* the push broke off once, and was looked into */
++		cut_off : 1, /* the push broke off once, and was looked into */
++		was_closed : 1, /* the last call failed, as a kept connection had ended (patch 132) */
++		asked_again : 1; /* ... and the question went once more */
+ } winhttp_stream;
+ 
+ typedef struct {
+@@ -544,6 +550,24 @@ static void winhttp_stream_close(winhttp_stream *s)
+ 	s->sent_request = 0;
+ 	s->answered = 0;
+ 	s->resend = 0;
++	s->was_closed = 0;
++}
++
++/*
++ * Simple Git Desktop: how a call ended (README.md, patch 132). WinHTTP has no
++ * error of its own for a kept connection that the server had ended. What it
++ * reported tells: this request went on a connection from before, and no byte
++ * came back. (Nor does it report a line that is no answer. So a question that
++ * got one on a kept connection goes once more, too: once, and it changes
++ * nothing.)
++ */
++static int winhttp_ended(winhttp_stream *s, DWORD code)
++{
++	s->was_closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
++		!s->exchange->connecting && !s->exchange->answer_began;
++
++	SetLastError(code);
++	return code ? -1 : 0;
+ }
+ 
+ /*
+@@ -564,8 +588,10 @@ static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
+ 	DWORD waited;
+ 	int error;
+ 
+-	if (!begun)
++	if (!begun) {
++		winhttp_ended(s, GetLastError());
+ 		return -1;
++	}
+ 
+ 	if (!asynchronous)
+ 		return 0;
+@@ -602,8 +628,7 @@ static int winhttp_wait(winhttp_stream *s, BOOL begun, bool for_answer)
+ 		return -1;
+ 	}
+ 
+-	SetLastError(x->error);
+-	return x->error ? -1 : 0;
++	return winhttp_ended(s, x->error);
+ }
+ 
+ /* Before a call is begun: a transfer that never has to wait is asked, too. */
+@@ -1122,6 +1147,7 @@ static int winhttp_failure(int error, const char *what, DWORD code)
+ static int winhttp_write_failure(winhttp_stream *s, int error, const char *what, DWORD code)
+ {
+ 	DWORD status_code = 0, status_code_length = sizeof(status_code);
++	bool was_closed = s->was_closed;
+ 
+ 	if (error == GIT_EUSER)
+ 		return error;
+@@ -1138,6 +1164,10 @@ static int winhttp_write_failure(winhttp_stream *s, int error, const char *what,
+ 		return -1;
+ 	}
+ 
++	/* (there was no answer: what the write had met stands) */
++	if (was_closed && !s->exchange->answer_began)
++		s->was_closed = 1;
++
+ 	return winhttp_failure(error, what, code);
+ }
+ 
+@@ -1325,9 +1355,20 @@ static void CALLBACK winhttp_status(
+ 	if (!x)
+ 		return;
+ 
+-	InterlockedIncrement(&x->reports);
++	/* (not these two, which are asked for since patch 132: the limits stay as they were) */
++	if (code != WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE && code != WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED)
++		InterlockedIncrement(&x->reports);
+ 
+ 	switch (code) {
++		case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
++			InterlockedExchange(&x->connecting, 1);
++			break;
++
++		case WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED:
++			if (info && *((DWORD *)info) > 0)
++				InterlockedExchange(&x->answer_began, 1);
++			break;
++
+ 		case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+ 			x->secure_failure = *((DWORD *)info);
+ 			break;
+@@ -1543,6 +1584,7 @@ static int winhttp_connect(
+ 			winhttp_status,
+ 			WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_SEND_REQUEST |
+ 				WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER |
++				WINHTTP_CALLBACK_FLAG_RECEIVE_RESPONSE |
+ 				WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+ 			0
+ 		) == WINHTTP_INVALID_STATUS_CALLBACK) {
+@@ -1781,6 +1823,40 @@ static int push_reconnect(winhttp_subtransport *t)
+ 	return winhttp_connect(t);
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 132. The server had ended the kept
++ * connection a question went on. As http.c does, it goes once more, on a new
++ * one: 0, and winhttp_stream_read sends it, or `error`. A question changes
++ * nothing: the list of references, also that before a push, and the one for
++ * objects. What is pushed is none.
++ */
++static int ask_again(winhttp_stream *s, int error)
++{
++	bool is_question = (s->verb == get_verb || s->service == upload_pack_service);
++
++	if (error != -1 || !s->was_closed || s->asked_again || !is_question)
++		return error;
++
++	s->asked_again = 1;
++	git_error_clear();
++	winhttp_stream_close(s);
++
++	return push_reconnect(OWNING_SUBTRANSPORT(s));
++}
++
++/* Simple Git Desktop: a question, all of it */
++static int send_question(winhttp_stream *s)
++{
++	int error;
++
++	if ((error = send_request(s, s->question.size, false)) < 0)
++		return error;
++
++	s->sent_request = 1;
++
++	return send_data(s, s->question.ptr, s->question.size);
++}
++
+ static int push_ask(winhttp_stream *s);
+ 
+ /*
+@@ -1855,7 +1931,15 @@ replay:
+ 		if (s->is_push)
+ 			git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+ 
+-		if (!s->sent_request) {
++		if (!s->sent_request && !s->is_push && !s->post_body) {
++			/* Simple Git Desktop: README.md, patch 132 */
++			if ((error = send_question(s)) < 0) {
++				if ((error = ask_again(s, error)) < 0)
++					return error;
++
++				goto replay;
++			}
++		} else if (!s->sent_request) {
+ 
+ 			if ((error = send_request(s, s->is_push ? s->push.size : s->post_body_len, false)) < 0)
+ 				return error;
+@@ -1933,8 +2017,14 @@ replay:
+ 		}
+ 
+ 		if (!s->answered &&
+-		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0)
+-			return winhttp_failure(error, "failed to receive response", GetLastError());
++		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0) {
++			error = winhttp_failure(error, "failed to receive response", GetLastError());
++
++			if ((error = ask_again(s, error)) < 0)
++				return error;
++
++			goto replay;
++		}
+ 
+ 		if (s->resend) {
+ 			s->resend = 0;
+@@ -2243,12 +2333,11 @@ static int winhttp_stream_write_single(
+ 		return -1;
+ 	}
+ 
+-	if ((error = send_request(s, len, false)) < 0)
++	/* Simple Git Desktop: kept, as it may have to go once more (README.md, patch 132) */
++	if ((error = git_str_set(&s->question, buffer, len)) < 0)
+ 		return error;
+ 
+-	s->sent_request = 1;
+-
+-	return send_data(s, buffer, len);
++	return (error = send_question(s)) < 0 ? ask_again(s, error) : 0;
+ }
+ 
+ static int put_uuid_string(LPWSTR buffer, size_t buffer_len_cch)
+@@ -2427,6 +2516,7 @@ static void winhttp_stream_free(git_smart_subtransport_stream *stream)
+ 
+ 	winhttp_stream_close(s);
+ 	git_str_dispose(&s->push);
++	git_str_dispose(&s->question);
+ 	git__free(s);
+ }
+ 
+@@ -2446,6 +2536,7 @@ static int winhttp_stream_alloc(winhttp_subtransport *t, winhttp_stream **stream
+ 	s->parent.free = winhttp_stream_free;
+ 
+ 	git_str_init(&s->push, 0);
++	git_str_init(&s->question, 0);
+ 
+ 	*stream = s;
+ 
+```
+
+### 134. transports/http.c (a sign-in that is asked for only with the objects)
+
+A server, or a proxy in front of it, can show the list of references to everybody and ask for a sign-in only at the POST to
+`git-upload-pack`. libgit2 answered a 401 or a 407 to a GET, and to a push (patch 54), but not here: the answer was "unexpected
+authentication failure" ("proxy authentication required again" for a proxy). The credentials callback was not asked, so no saved
+sign-in was used, and a person who typed one was asked for it again and again. Nobody could fetch from such a server or clone from it.
+
+Now the same question goes again with the sign-in (`ask_signed_in`). Its body is there already: patch 14 keeps it. What answers is the
+code that a push uses (`answer_auth_question`), so the rules are the same: the callback decides which sign-in goes, and none is sent
+before the server has asked. The number of tries is limited where it was for every request (`GIT_HTTP_REPLAY_MAX`).
+
+- The rest of the answer that asks is read, with the usual limit for a silent server; when that is over, its connection is given up and
+  the question goes on a new one (`leave_answer`, as for a push).
+- A kept connection that ends when the question with the sign-in comes on it: once more, by patch 14, and no more than that.
+- When no sign-in is known, or the known one is refused, the error is the one of a refusal at the GET.
+- A header of the person's own (`http.extraHeader`) goes with each request, once. One with a sign-in stays the only one.
+
+On Windows `winhttp.c` answered a 401 there before; the body goes with the second request since patch 132.
+
+A server or a proxy that offers only NTLM or Negotiate at this POST was not tried: there is no such server among the tests.
+
+Tests: `cargo test -p sgd_core --test native_clone_sign_in at_the_objects`, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, on all
+systems, with Git beside most rows.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/http.c b/libgit2/src/libgit2/transports/http.c
+index 1e2787ce..6b409367 100644
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -694,6 +694,63 @@ done:
+ 	return error;
+ }
+ 
++/* Simple Git Desktop: does the answer ask for a sign-in? */
++static bool is_auth_question(git_http_response *response)
++{
++	return response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
++	       response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED;
++}
++
++/* The sign-in for the request that goes again. With NTLM and Negotiate the next step is there already. */
++static int answer_auth_question(http_stream *stream, git_http_response *response)
++{
++	if (response->resend_credentials)
++		return 0;
++
++	return response->status == GIT_HTTP_STATUS_UNAUTHORIZED ?
++		handle_remote_auth(stream, response) :
++		handle_proxy_auth(stream, response);
++}
++
++/* An answer whose rest nobody needs is read to its end, or its connection given up. */
++static int leave_answer(git_http_client *client)
++{
++	int error = git_http_client_skip_body(client);
++
++	if (error < 0 && error != GIT_EUSER) {
++		git_error_clear();
++		git_http_client_drop_connection(client);
++		error = 0;
++	}
++
++	return error;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 134. A server may show its list to
++ * everybody and ask for a sign-in only when objects are asked for. The same
++ * question goes again with it. (http_stream_write counts how often.)
++ */
++static int ask_signed_in(http_stream *stream, git_http_response *response)
++{
++	git_http_client *client = OWNING_SUBTRANSPORT(stream)->http_client;
++	bool works = git_server_wait__ask(GIT_SERVER_WAIT_TALKS, 0) != 0;
++	int error;
++
++	/* (a server that has answered is not at work: the rest of its answer has the usual limit) */
++	if ((error = answer_auth_question(stream, response)) == 0)
++		error = leave_answer(client);
++
++	if (works)
++		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
++
++	if (error < 0)
++		return error;
++
++	stream->state = HTTP_STATE_NONE;
++	return http_stream_write(&stream->parent, stream->body.ptr, stream->body.size);
++}
++
+ /*
+ * Read from an HTTP transport after it has been written to.  This is the
+ * response from a POST request made by http_stream_write.
+@@ -713,7 +770,8 @@ static int http_stream_read_response(
+ 
+ 	*out_len = 0;
+ 
+-	if (stream->state == HTTP_STATE_SENDING_REQUEST) {
++	while (stream->state == HTTP_STATE_SENDING_REQUEST) {
++		git_http_response_dispose(&response);
+ 		error = git_http_client_read_response(&response, client);
+ 
+ 		/*
+@@ -731,6 +789,13 @@ static int http_stream_read_response(
+ 			error = git_http_client_read_response(&response, client);
+ 		}
+ 
++		if (!error && !stream->service->chunked && is_auth_question(&response)) {
++			if ((error = ask_signed_in(stream, &response)) < 0)
++				goto done;
++
++			continue;
++		}
++
+ 		if (error < 0 ||
+ 		    (error = handle_response(&complete, stream, &response, false)) < 0)
+ 		    goto done;
+@@ -781,24 +846,12 @@ static int push_answer(
+ 	http_stream *stream,
+ 	git_http_response *response)
+ {
+-	int error = 0;
+-
+ 	*again = true;
+ 
+-	if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
+-	    response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
++	if (is_auth_question(response)) {
+ 		/* Whoever asks has taken nothing. */
+ 		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
+-
+-		if (response->resend_credentials)
+-			return 0;
+-
+-		if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED)
+-			error = handle_remote_auth(stream, response);
+-		else
+-			error = handle_proxy_auth(stream, response);
+-
+-		return error;
++		return answer_auth_question(stream, response);
+ 	}
+ 
+ 	*again = false;
+@@ -854,15 +907,8 @@ static int push_ask(http_stream *stream)
+ 			goto done;
+ 		}
+ 
+-		/* The answer is read to its end, or its connection given up. */
+-		if ((error = git_http_client_skip_body(client)) < 0) {
+-			if (error == GIT_EUSER)
+-				goto done;
+-
+-			git_error_clear();
+-			git_http_client_drop_connection(client);
+-			error = 0;
+-		}
++		if ((error = leave_answer(client)) < 0)
++			goto done;
+ 
+ 		if (response.status == GIT_HTTP_STATUS_OK)
+ 			goto done;
+```
+
 ## Upgrading libgit2-sys
 
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out

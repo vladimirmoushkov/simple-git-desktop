@@ -101,7 +101,7 @@ mod partial_clone;
 mod patchformat;
 mod path_rule;
 mod paths;
-#[cfg(feature = "command-git")]
+#[cfg(feature = "pattern-probe")]
 #[doc(hidden)]
 pub mod pattern_probe;
 mod plain_file;

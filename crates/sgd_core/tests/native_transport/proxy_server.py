@@ -8,11 +8,12 @@ Every request line is appended to --log, so a spike can tell whether a client us
 With --auth basic:USER:PASSWORD or --auth negotiate every request without the right Proxy-Authorization is answered 407
 (Basic, or the Negotiate and NTLM challenges of a corporate proxy), and the log gets an `AUTH <scheme>` line for every
 request that carries one (the scheme only, never the value), so a test can tell what a client sent on its own.
-With --open-list it asks only for the sign-in of a push. With --cert and --key it speaks TLS itself (an https proxy). With --log-heads every request head goes to `<log>.heads`, one
+With --open-list it asks only for the sign-in of a push, or with --asks-for git-upload-pack of a question for objects. With --cert and --key it speaks TLS itself (an https proxy). With --log-heads every request head goes to `<log>.heads`, one
 JSON list a line: the number of the connection, then the lines as they came (with the sign-in: test values only). With
 --keep-alive a connection stays open after a forwarded request and after a 407; with --close-silently it is closed, and the
 answer does not say so; with --close-late MS too, that long after the answer. --map-port FROM:TO sends a fictional name's port
-elsewhere, so an address without a port (80, 443) can be served. Forwarded requests get a `Via` line: a server that sees none
+elsewhere, so an address without a port (80, 443) can be served. With --silent-after-an-end it says nothing to a CONNECT any more
+once a server has ended its tunnel before the client did, and logs `STALL`. Forwarded requests get a `Via` line: a server that sees none
 was reached without the proxy.
 Targets are limited to loopback. Names given with --map-host (fictional, e.g. git.example.test) and 127.0.0.2 are
 forwarded to 127.0.0.1, so a client can be pointed at a non-loopback name without any DNS lookup.
@@ -31,6 +32,7 @@ import time
 ARGS = None
 LOCK = threading.Lock()
 COUNT = [0]
+SERVER_ENDED_ONE = threading.Event()
 
 
 def log(line):
@@ -38,7 +40,7 @@ def log(line):
         f.write(line + "\n")
 
 
-def pump(src, dst):
+def pump(src, dst, at_end=lambda: None):
     try:
         while True:
             data = src.recv(65536)
@@ -48,6 +50,7 @@ def pump(src, dst):
     except Exception:
         pass
     finally:
+        at_end()
         try:
             dst.shutdown(socket.SHUT_WR)
         except Exception:
@@ -175,7 +178,7 @@ def handle_one(conn, number, data):
     if ARGS.log_heads:
         with LOCK, open(ARGS.log + ".heads", "a", encoding="utf-8") as f:
             f.write(json.dumps([str(number), *head.split("\r\n")]) + "\n")
-    asks = ARGS.auth and not (ARGS.open_list and not (first.startswith("POST ") and "/git-receive-pack " in first))
+    asks = ARGS.auth and not (ARGS.open_list and not (first.startswith("POST ") and f"/{ARGS.asks_for} " in first))
     if asks and not authorised(head):
         challenge = (
             ["Proxy-Authenticate: Basic realm=\"test\""]
@@ -197,6 +200,9 @@ def handle_one(conn, number, data):
         return None
     method, target, _ = first.split(" ", 2)
     if method == "CONNECT":
+        if ARGS.silent_after_an_end and SERVER_ENDED_ONE.is_set():
+            log("STALL after the CONNECT that follows the closed connection")
+            time.sleep(3600)
         host, _, port = target.rpartition(":")
         up = upstream_host(host)
         if up is None:
@@ -211,8 +217,14 @@ def handle_one(conn, number, data):
         if ARGS.cert:
             relay(conn, upstream)
             return None
-        threading.Thread(target=pump, args=(upstream, conn), daemon=True).start()
-        pump(conn, upstream)
+        client_ended = threading.Event()
+
+        def server_ended():
+            if not client_ended.is_set():
+                SERVER_ENDED_ONE.set()
+
+        threading.Thread(target=pump, args=(upstream, conn, server_ended), daemon=True).start()
+        pump(conn, upstream, client_ended.set)
         return None
     # plain forward: http://host:port/path
     if not target.startswith("http://"):
@@ -268,6 +280,7 @@ def main():
     p.add_argument("--log", required=True)
     p.add_argument("--map-host", action="append", default=[])
     p.add_argument("--auth", default="")
+    p.add_argument("--asks-for", default="git-receive-pack")
     p.add_argument("--map-port", action="append", default=[])
     p.add_argument("--bind", default="127.0.0.1", choices=["127.0.0.1", "127.0.0.2"])
     p.add_argument("--cert")
@@ -279,6 +292,7 @@ def main():
     p.add_argument("--close-silently", action="store_true")
     p.add_argument("--close-late", type=float, default=0)
     p.add_argument("--interim", action="store_true")
+    p.add_argument("--silent-after-an-end", action="store_true")
     ARGS = p.parse_args()
     watch_parent()
     listener = socket.socket()

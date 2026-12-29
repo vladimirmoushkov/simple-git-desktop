@@ -1,5 +1,5 @@
 //! The answers of the pattern rules on their own, for `tests/native_patterns.rs`: a twin asks thousands of patterns, and the
-//! public calls would read a whole checkout for each. Compiled for tests only (`command-git`).
+//! public calls would read a whole checkout for each. Compiled for tests only (`pattern-probe`).
 
 use crate::native_patch::attributes::{Attributes, IndexFallback, NoIndex, ReadOrder, Resolved, Setting, Sources};
 use crate::{Git, IgnoreAnswer, RepositoryLocation};

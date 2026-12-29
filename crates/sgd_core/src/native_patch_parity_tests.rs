@@ -562,7 +562,7 @@ fn staged_modes_and_symlinks() {
         &repo,
         "file replaced by a symlink (type change)",
         &repo.request(DiffKind::Index, "plain.txt"),
-        Expect::NotHandled(true),
+        Expect::Match,
     );
 }
 
@@ -681,7 +681,7 @@ fn untracked_unix_only_cases() {
     std::os::unix::fs::symlink("seed.txt", repo.root.join("link")).unwrap();
     untracked(&repo, "executable", &repo.request(DiffKind::Untracked, "run.sh"), Expect::Match);
     untracked(&repo, "quoted path", &repo.request(DiffKind::Untracked, "quote\"d.txt"), Expect::Match);
-    untracked(&repo, "symlink", &repo.request(DiffKind::Untracked, "link"), Expect::NotHandled(true));
+    untracked(&repo, "symlink", &repo.request(DiffKind::Untracked, "link"), Expect::Match);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -929,15 +929,10 @@ fn unstaged_modes_and_links() {
         &repo.request(DiffKind::Worktree, "tool.sh"),
         Expect::Match,
     );
-    // A link where a file was: not made in-process.
+    // A link where a file was: Git prints what was there as deleted and the link as new.
     std::fs::remove_file(repo.root.join("plain.txt")).unwrap();
     std::os::unix::fs::symlink("target.txt", repo.root.join("plain.txt")).unwrap();
-    unstaged(
-        &repo,
-        "a link in place of a file",
-        &repo.request(DiffKind::Worktree, "plain.txt"),
-        Expect::NotHandled(true),
-    );
+    unstaged(&repo, "a link in place of a file", &repo.request(DiffKind::Worktree, "plain.txt"), Expect::Match);
 }
 
 /// The staged side is made of blobs, already converted by `git add`: the conversion rules do not matter to it.

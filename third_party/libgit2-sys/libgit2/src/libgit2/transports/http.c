@@ -597,11 +597,19 @@ static int http_stream_write(
 	git_net_url url = GIT_NET_URL_INIT;
 	git_http_request request = {0};
 	git_http_response response = {0};
+	bool works;
 	int error;
 
 	if (!stream->service->chunked && buffer != stream->body.ptr &&
 	    (error = git_str_set(&stream->body, buffer, len)) < 0)
 		return error;
+
+	/*
+	 * Simple Git Desktop: README.md, patch 131. A server that has no request
+	 * can't be at work on it. This may run while an answer is awaited, when
+	 * the request goes once more; the wait for the answer goes on after it.
+	 */
+	works = git_server_wait__ask(GIT_SERVER_WAIT_TALKS, 0) != 0;
 
 again:
 	while (stream->state == HTTP_STATE_NONE &&
@@ -678,9 +686,69 @@ again:
 	}
 
 done:
+	if (works)
+		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
+
 	git_http_response_dispose(&response);
 	git_net_url_dispose(&url);
 	return error;
+}
+
+/* Simple Git Desktop: does the answer ask for a sign-in? */
+static bool is_auth_question(git_http_response *response)
+{
+	return response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
+	       response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED;
+}
+
+/* The sign-in for the request that goes again. With NTLM and Negotiate the next step is there already. */
+static int answer_auth_question(http_stream *stream, git_http_response *response)
+{
+	if (response->resend_credentials)
+		return 0;
+
+	return response->status == GIT_HTTP_STATUS_UNAUTHORIZED ?
+		handle_remote_auth(stream, response) :
+		handle_proxy_auth(stream, response);
+}
+
+/* An answer whose rest nobody needs is read to its end, or its connection given up. */
+static int leave_answer(git_http_client *client)
+{
+	int error = git_http_client_skip_body(client);
+
+	if (error < 0 && error != GIT_EUSER) {
+		git_error_clear();
+		git_http_client_drop_connection(client);
+		error = 0;
+	}
+
+	return error;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 134. A server may show its list to
+ * everybody and ask for a sign-in only when objects are asked for. The same
+ * question goes again with it. (http_stream_write counts how often.)
+ */
+static int ask_signed_in(http_stream *stream, git_http_response *response)
+{
+	git_http_client *client = OWNING_SUBTRANSPORT(stream)->http_client;
+	bool works = git_server_wait__ask(GIT_SERVER_WAIT_TALKS, 0) != 0;
+	int error;
+
+	/* (a server that has answered is not at work: the rest of its answer has the usual limit) */
+	if ((error = answer_auth_question(stream, response)) == 0)
+		error = leave_answer(client);
+
+	if (works)
+		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
+
+	if (error < 0)
+		return error;
+
+	stream->state = HTTP_STATE_NONE;
+	return http_stream_write(&stream->parent, stream->body.ptr, stream->body.size);
 }
 
 /*
@@ -702,7 +770,8 @@ static int http_stream_read_response(
 
 	*out_len = 0;
 
-	if (stream->state == HTTP_STATE_SENDING_REQUEST) {
+	while (stream->state == HTTP_STATE_SENDING_REQUEST) {
+		git_http_response_dispose(&response);
 		error = git_http_client_read_response(&response, client);
 
 		/*
@@ -718,6 +787,13 @@ static int http_stream_read_response(
 				goto done;
 
 			error = git_http_client_read_response(&response, client);
+		}
+
+		if (!error && !stream->service->chunked && is_auth_question(&response)) {
+			if ((error = ask_signed_in(stream, &response)) < 0)
+				goto done;
+
+			continue;
 		}
 
 		if (error < 0 ||
@@ -770,24 +846,12 @@ static int push_answer(
 	http_stream *stream,
 	git_http_response *response)
 {
-	int error = 0;
-
 	*again = true;
 
-	if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
-	    response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
+	if (is_auth_question(response)) {
 		/* Whoever asks has taken nothing. */
 		git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
-
-		if (response->resend_credentials)
-			return 0;
-
-		if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED)
-			error = handle_remote_auth(stream, response);
-		else
-			error = handle_proxy_auth(stream, response);
-
-		return error;
+		return answer_auth_question(stream, response);
 	}
 
 	*again = false;
@@ -843,15 +907,8 @@ static int push_ask(http_stream *stream)
 			goto done;
 		}
 
-		/* The answer is read to its end, or its connection given up. */
-		if ((error = git_http_client_skip_body(client)) < 0) {
-			if (error == GIT_EUSER)
-				goto done;
-
-			git_error_clear();
-			git_http_client_drop_connection(client);
-			error = 0;
-		}
+		if ((error = leave_answer(client)) < 0)
+			goto done;
 
 		if (response.status == GIT_HTTP_STATUS_OK)
 			goto done;

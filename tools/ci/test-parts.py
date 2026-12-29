@@ -31,7 +31,7 @@ NETWORK = {
     "native_http_settings", "native_http_retries", "native_first_https", "native_shallow",
     "native_slow_server", "native_silent_server", "native_cancel_waits", "native_server_at_work",
     "native_push_connection", "native_deep_folders_net", "native_installer_settings", "native_tls_versions",
-    "native_clone_sign_in",
+    "native_clone_sign_in", "native_closed_connection",
     "native_ssh_questions_windows",  # (builds empty elsewhere)
     "native_ssh_behaviour", "native_ssh_program",  # (both build empty on Windows: their stand-ins are sh scripts)
 }
@@ -78,6 +78,7 @@ SECONDS = {
     "native_settings_meanwhile": 64, "native_http_retries": 63, "native_lfs_upload": 63, "native_stash_round3": 63,
     "branch_compare": 60, "native_whole_history": 60, "native_held_files": 56, "native_flush_rules": 54,
     "native_status_g2": 54, "native_push_into_folder": 53, "native_move_objects": 51, "native_clone_random": 49,
+    "native_closed_connection": 90, "native_clone_sign_in": 90,
     "native_lfs_switch": 49, "native_silent_server": 49, "native_unreadable_references": 48, "native_patterns": 47,
     "native_damaged_source": 46, "native_reflog_setting": 46, "native_server_at_work": 46, "native_http_settings": 41,
     "native_integrate_racy": 41, "native_worktree_add": 38, "native_lfs_stash": 37, "patch_equivalence": 36,

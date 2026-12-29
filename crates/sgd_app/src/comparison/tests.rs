@@ -314,6 +314,38 @@ mod selection_tests {
         assert!(!copied.contains('\u{22ef}'), "the collapsed bands are not text");
     }
 
+    /// A file that became a link: what a screen reader finds are its name, the counts of both parts and what happened, and
+    /// Copy takes the lines of both parts.
+    #[cfg(unix)]
+    #[sgd_selfcheck_macros::view_test]
+    fn a_file_that_became_a_link_is_told_and_copied_in_both_parts(cx: &mut TestAppContext) {
+        use crate::controls::a11y::testing::A11yTree;
+        use gpui::Role;
+        let sandbox = Sandbox::new("view_cmp_link");
+        let dir = sandbox.repository("repo", &[("README.md", "# Orchard\n"), ("notes.txt", "one\ntwo\n")]);
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink("README.md", dir.join("notes.txt")).unwrap();
+        sandbox.commit(&dir, "A link");
+        let mut view = ViewHarness::open(cx, &dir);
+        view.click("tab:history");
+        assert!(view.wait_until(|workspace, cx| workspace.commit_file_paths(cx) == ["notes.txt"]));
+        view.settle();
+        let tree = A11yTree::of(&mut view.cx);
+        tree.expect(Role::ListBoxOption, "notes.txt, Type changed");
+        for text in ["notes.txt", "\u{2212}2", "+1", "Type changed"] {
+            tree.expect(Role::Label, text);
+        }
+        view.click("layout:unified");
+        view.settle();
+        let row = row_of(&mut view, 0, "two");
+        assert_eq!((row, row_of(&mut view, 0, "README.md")), (1, 2), "nothing is between the two parts");
+        let at = cell(&mut view, 0, row, 0);
+        click(&mut view, at, Modifiers::none(), 1);
+        pressed(&mut view, "a");
+        pressed(&mut view, "c");
+        assert_eq!(clipboard(&mut view).as_deref(), Some(nl("one\ntwo\nREADME.md").as_str()));
+    }
+
     // C#: Avalonia opens the focused diff's `ContextFlyout` with the menu key and Shift+F10.
     #[sgd_selfcheck_macros::view_test]
     fn the_menu_key_and_shift_f10_open_the_diffs_menu_when_the_diff_has_focus(cx: &mut TestAppContext) {

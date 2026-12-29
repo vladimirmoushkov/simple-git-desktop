@@ -1063,7 +1063,7 @@ pub fn made_once(name: &str, make: impl FnOnce(&Path)) -> PathBuf {
 /// own); the test still has its turn (`serial`), so nothing else runs beside them. Every row is run, also when one fails, and the
 /// test fails with the first failure; each has printed its own.
 pub fn side_by_side<T: Sync>(rows: &[T], row: impl Fn(&T) + Sync) {
-    const AT_ONCE: usize = 4;
+    const AT_ONCE: usize = 1; // (the trial: what WinHTTP reports belongs to one row)
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = Mutex::new(None);
     std::thread::scope(|scope| {

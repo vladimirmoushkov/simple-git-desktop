@@ -37,6 +37,10 @@ enum At {
     AfterAPacket,
     /// In the middle of what a push is answered.
     Report,
+    /// The server has closed the kept connection when the request came on it, without an answer, and the request goes once more.
+    /// The new connection is silent from its beginning (through a proxy: from the question for a tunnel on). Over http it is
+    /// made all the same, and the server has the request: it may be counting.
+    Again,
 }
 
 /// How the server is reached.
@@ -48,6 +52,8 @@ enum Via {
     Https,
     HttpsChunks,
     Ssh,
+    /// https in a proxy's tunnel.
+    Proxy,
 }
 
 const VIA_ALL: &[Via] = &[Via::Http, Via::Chunks, Via::Https, Via::HttpsChunks, Via::Ssh];
@@ -76,11 +82,14 @@ impl Row {
             (At::AfterAPacket, VIA_ALL, &["fetch"]),
             (At::BeforeThePack, VIA_ALL, &["fetch"]),
             (At::BeforeThePack, &[Via::Http], &["push"]),
+            (At::Again, &[Via::Https, Via::Http], &["fetch", "clone"]),
+            (At::Again, &[Via::Proxy], &["fetch"]),
         ];
         let rows = table.iter().flat_map(|&(at, ways, operations)| {
             ways.iter().flat_map(move |&via| operations.iter().map(move |&operation| Row { at, via, operation }))
         });
-        rows.collect()
+        // (WinHTTP goes to a server on this computer without the proxy)
+        rows.filter(|row| cfg!(not(windows)) || (row.at, row.via) != (At::Again, Via::Proxy)).collect()
     }
 
     /// A push over http whose server stops reading: on Windows its buffers took more bytes for up to 1.7 s, whatever the limit,
@@ -89,6 +98,11 @@ impl Row {
     /// and 20 s), so that twice the limit is allowed for this row: a second wait doesn't fit into that either.
     fn sends(self) -> bool {
         self.at == At::Middle && self.via == Via::Http && self.operation == "push"
+    }
+
+    /// The server may be at work for as long as that takes: only a cancel ends the wait, as with Git.
+    fn has_no_limit(self) -> bool {
+        self.at == At::BeforeThePack || (self.at == At::Again && self.via == Via::Http)
     }
 
     fn limit(self) -> Duration {
@@ -154,13 +168,14 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     let Row { at, via, operation } = row;
     let name = row.to_string().replace(' ', "_");
     let scratch = Scratch::new(&format!("silent_{name}"));
-    let secure = matches!(via, Via::Https | Via::HttpsChunks);
+    let secure = matches!(via, Via::Https | Via::HttpsChunks | Via::Proxy);
     let tls = init().root.join("tls");
     let (cert, key) = (tls.join("cert.pem"), tls.join("key.pem"));
     let word = match at {
         At::Connect | At::Handshake => "connect",
         At::AfterTls => "tls",
         At::Request => "request",
+        At::Again => "again",
         _ => "middle",
     };
     let place = match at {
@@ -204,7 +219,7 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     copy_all(&made.join(served), &server.root.join("a.git"));
     let scheme = match via {
         Via::Ssh => "ssh",
-        Via::Https | Via::HttpsChunks => "https",
+        Via::Https | Via::HttpsChunks | Via::Proxy => "https",
         Via::Http | Via::Chunks => "http",
     };
     let user = if via == Via::Ssh { "git@" } else { "" };
@@ -225,6 +240,11 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     let profiles = profile.clone().map(|profile| HashMap::from([("origin".to_string(), profile)]));
     run_git(&work, &["remote", "add", "origin", &url]);
     run_git(&reader, &["remote", "add", "origin", &url]);
+    let proxy = (via == Via::Proxy).then(|| harness::proxy(&format!("stall-{name}"), &["--silent-after-an-end"]));
+    if let Some(proxy) = &proxy {
+        run_git(&reader, &["config", "http.proxy", &format!("http://127.0.0.1:{}", proxy.port)]);
+    }
+    let silent = proxy.as_ref().unwrap_or(&server);
 
     let git = harness::git(harness::engine_variables());
     if secure {
@@ -243,7 +263,7 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     let (result, ended, stopped) = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                if server.log_lines().iter().any(|line| line.starts_with("STALL")) {
+                if silent.log_lines().iter().any(|line| line.starts_with("STALL")) {
                     let stopped = Instant::now();
                     let wait = cancel_after.unwrap_or(NO_END);
                     while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -273,7 +293,7 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
         (result, ended, watcher.join().unwrap())
     });
     let error = result.expect_err("the server never finishes");
-    let log = server.log_lines();
+    let log = silent.log_lines();
     let stopped = stopped.unwrap_or_else(|| panic!("{row}: the server did not get there: {error:#}: {log:?}"));
     let begins = went.get().filter(|_| cancel_after.is_none()).map_or(stopped, |went| went.max(stopped));
     Ended {
@@ -322,8 +342,7 @@ fn table(cancel_it: bool) {
     repositories();
     let check = |row: &Row, limit: Duration| {
         // (where the limit doesn't count, twice its time goes by before the cancel)
-        let has_no_limit = row.at == At::BeforeThePack;
-        let cancel_after = match (cancel_it, has_no_limit) {
+        let cancel_after = match (cancel_it, row.has_no_limit()) {
             (true, _) => Some(Duration::from_millis(200)),
             (false, true) => Some(limit * 2),
             (false, false) => None,

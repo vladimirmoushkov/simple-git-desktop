@@ -32,7 +32,8 @@ enum {
 	/* How long may the server be silent now? `value` (milliseconds) is the
 	 * usual limit; the answer is the one that counts, 0 for no limit. */
 	GIT_SERVER_WAIT_LIMIT = 1,
-	/* News: from here silence is what a dead server or connection does. */
+	/* News: from here silence is what a dead server or connection does. The
+	 * answer is 1 when the server was at work until now (patch 131). */
 	GIT_SERVER_WAIT_TALKS = 2,
 	/* News: what is waited for now can take the server long, in silence: it
 	 * counts the objects of a fetch, or checks a pack it was sent. */

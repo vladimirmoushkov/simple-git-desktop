@@ -264,11 +264,14 @@ for a working file, `text`, `eol`, `crlf`, `filter`, `ident`, `working-tree-enco
 applies to regular files only (a link and a submodule get none). The `.gitattributes` files are the request's own
 worktree's: a commit diff in a linked worktree reads that worktree's, with the index's copy used only where the Git
 command loads the index (an attributes file that exists only in the index is declined for a comparison of two trees).
+A symbolic link is read (`goal_of`), never followed: its text is where it leads to, and nothing looks at that place. A path
+that became another kind of thing (a file, a link, a submodule) is printed as Git does, what was there as deleted and what is
+there as new (`native_link_comparison`).
 A repository without a working folder answers for its commits (`top_folder`), and takes rules from `info/attributes` and the
 files outside only: Git reads no `.gitattributes` there from an index, from a commit or from the repository's own folder
 (`native_bare_patches`).
 What is declined, each with its reason: a text file over
-4 MiB, a name Git writes in quotes, a lone carriage return, a type change, an intent-to-add file, a split or sparse index,
+4 MiB, a name Git writes in quotes, a lone carriage return, an intent-to-add file, a split or sparse index,
 an incremental multi-pack index, a filter (Git LFS) on a working file, a diff driver or `core.bigFileThreshold`
 that changes what Git prints (an export of a file with a function-name driver; the preview shows the default function
 text), `attr.tree`, and an export from a repository whose multi-pack index would make Git count packed

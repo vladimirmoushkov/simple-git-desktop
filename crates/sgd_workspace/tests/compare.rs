@@ -622,6 +622,47 @@ fn a_file_of_a_bare_repository_is_compared(cx: &mut TestAppContext) {
     assert_eq!((old, new), (strings(&["a"]), strings(&["changed"])));
 }
 
+/// Puts a link into the index at `path`; nothing is made in the working folder, so no right to make links is needed.
+fn put_link(checkout: &Path, path: &str, goal: &str) {
+    let file = checkout.join(".git").join("goal");
+    std::fs::write(&file, goal).unwrap();
+    let blob = run(checkout, &["hash-object", "-w", "--no-filters", "--", &file.to_string_lossy()]).trim().to_string();
+    run(checkout, &["update-index", "--add", "--cacheinfo", &format!("120000,{blob},{path}")]);
+}
+
+/// A file that is a link on the other branch: the list names the change, and the comparison has both parts.
+#[gpui::test]
+fn a_file_that_is_a_link_on_the_other_branch_shows_both(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("compare");
+    let checkout = repository(&sandbox, "links");
+    put_link(&checkout, "a.txt", "feature.txt");
+    run(&checkout, &["commit", "-q", "-m", "A link"]);
+    run(&checkout, &["reset", "-q", "--hard"]);
+    let page = Page::open(cx, &checkout, None);
+    for (view, swapped) in
+        [(CompareView::Ahead, false), (CompareView::Differences, false), (CompareView::Differences, true)]
+    {
+        page.do_(cx, |compare, cx| compare.set_view(view, cx));
+        if swapped {
+            page.do_(cx, |compare, cx| compare.swap(cx));
+        }
+        let row = page.compare.read_with(cx, |compare, _| compare.selected_file().cloned()).unwrap();
+        assert_eq!((row.path.as_str(), row.status_word.as_str()), ("a.txt", "Type changed"), "{view:?} {swapped}");
+        assert!(row.accessible_name().contains("Type changed"), "{}", row.accessible_name());
+        let comparison = page.compare.read_with(cx, |compare, _| compare.comparison().clone());
+        comparison.read_with(cx, |comparison, _| {
+            let shown = comparison.document().expect("a comparison");
+            let document = &shown.document;
+            let lines = |side: &[u32]| side.iter().map(|&id| document.row(id).text().to_string()).collect::<Vec<_>>();
+            let (file, link) = (strings(&["a"]), strings(&["feature.txt"]));
+            let expected = if swapped { (link, file) } else { (file, link) };
+            assert_eq!((lines(document.old_side()), lines(document.new_side())), expected, "{view:?} {swapped}");
+            assert_eq!(document.state_label().as_deref(), Some("Type changed"));
+            assert!(shown.has_rows() && document.header.is_symlink);
+        });
+    }
+}
+
 /// The files follow the `ignore` setting of a submodule that the branch moved: both lists, all files since the split and
 /// those of one commit, are read again when they are chosen again.
 #[gpui::test]

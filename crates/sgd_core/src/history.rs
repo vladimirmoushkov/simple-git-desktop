@@ -98,14 +98,13 @@ impl Git {
         }
         if self.is_native() {
             return match native::try_resolve_commit(self, location, tip) {
-                Some(Some(id)) => Ok(id),
-                Some(None) => Err(git_error(format!("{tip} is not a commit."), 1)),
-                None => Err(unsupported_error(
-                    "read the history",
-                    format!(
-                        "{tip} could not be resolved (a replaced or grafted commit, or the repository cannot be opened)"
-                    ),
-                )),
+                Ok(Some(id)) => Ok(id),
+                Ok(None) => Err(git_error(format!("{tip} is not a commit."), 1)),
+                Err(why) => {
+                    let why = why
+                        .unwrap_or_else(|| "a replaced or grafted commit, or the repository cannot be opened".into());
+                    Err(unsupported_error("read the history", format!("{tip} could not be resolved ({why})")))
+                }
             };
         }
         let spec = format!("{tip}^{{commit}}");
@@ -177,12 +176,11 @@ impl Git {
         }
         self.used("commit_files", false);
         self.no_command_route("read the files of a commit", || {
-            native::other_objects_in(self, location)
-                .unwrap_or(
-                    "the comparison has renames that could pair either way, more candidates than the rename limit, or a \
-                     setting (diff.orderFile) that is not reproduced yet",
-                )
-                .to_string()
+            native::other_objects_in(self, location).unwrap_or_else(|| {
+                "the comparison has renames that could pair either way, more candidates than the rename limit, or a \
+                 setting (diff.orderFile) that is not reproduced yet"
+                    .to_string()
+            })
         })?;
         Ok((self.commit_files_command(location, &commit, parent.as_deref())?, Submodules::default()))
     }

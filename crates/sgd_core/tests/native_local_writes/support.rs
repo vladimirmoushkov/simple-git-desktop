@@ -196,7 +196,8 @@ impl Drop for Sandbox {
                     if let Ok(meta) = std::fs::symlink_metadata(&p) {
                         if meta.is_dir() {
                             clear(&p);
-                        } else {
+                        } else if !meta.is_symlink() {
+                            // (of a link, the file that it leads to would be changed, wherever that is)
                             let mut permissions = meta.permissions();
                             #[allow(clippy::permissions_set_readonly_false)]
                             permissions.set_readonly(false);

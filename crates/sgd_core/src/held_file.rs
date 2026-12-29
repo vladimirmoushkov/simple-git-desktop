@@ -408,7 +408,40 @@ fn held_files(location: &RepositoryLocation) -> Vec<(PathBuf, String)> {
     }
     files.extend(["packed-refs", "config"].map(|name| (common.join(name), name.to_string())));
     files.extend(["config.worktree", "index"].map(|name| (own.join(name), name.to_string())));
+    files.extend(files_of_tables(common));
+    if own != common {
+        files.extend(files_of_tables(own));
+    }
     files
+}
+
+/// Where the references are in tables: the list of them and those that it names, of the store in this Git folder.
+fn files_of_tables(git_dir: &Path) -> Vec<(PathBuf, String)> {
+    let folder = git_dir.join("reftable");
+    let list = std::fs::read_to_string(folder.join("tables.list")).unwrap_or_default();
+    // (a list that is held has no text here, and is found itself)
+    let names = std::iter::once("tables.list").chain(list.lines());
+    names.map(|name| (folder.join(name), format!("reftable/{name}"))).collect()
+}
+
+/// A read of the store in the Git folder `git_dir`, which can be another worktree's or a submodule's: again when it failed
+/// while another program held one of its files.
+pub(crate) fn read_tables<T>(
+    git_dir: &Path,
+    read: impl Fn() -> std::result::Result<T, git2::Error>,
+) -> std::result::Result<T, git2::Error> {
+    let mut answer = read();
+    for _ in 0..crate::native_patch::BUSY_PAUSES_MS.len() {
+        if answer.is_ok() || !cfg!(any(windows, test)) {
+            break;
+        }
+        let held = files_of_tables(git_dir).into_iter().find(|(file, _)| is_held(file));
+        if !held.is_some_and(|(file, _)| is_free(&file)) {
+            break;
+        }
+        answer = read();
+    }
+    answer
 }
 
 /// The first of them that another program holds at this moment.
@@ -671,7 +704,11 @@ mod tests {
         let refused = || unsupported_error("read it", "the upstream branch cannot be read");
         std::fs::create_dir_all(location.common_directory.join("refs/remotes/origin")).unwrap();
         std::fs::write(location.common_directory.join("refs/remotes/origin/main"), "x").unwrap();
-        for name in NAMES.into_iter().chain(["refs/remotes/origin/main"]) {
+        let tables = location.common_directory.join("reftable");
+        std::fs::create_dir_all(&tables).unwrap();
+        std::fs::write(tables.join("tables.list"), "one.ref\ntwo.ref\n").unwrap();
+        let of_tables = ["reftable/tables.list", "reftable/two.ref"];
+        for name in NAMES.into_iter().chain(["refs/remotes/origin/main"]).chain(of_tables) {
             assert_eq!(asked(Some(name), refused, true), (true, 2), "{name}");
         }
         assert_eq!(asked(Some("HEAD"), refused, false), (false, 1), "held for good");

@@ -32,10 +32,16 @@ const MOST_LOOKED_UP: usize = 1000;
 /// more history) change nothing that is read by the names recorded here. An object that is missing *and* asked for is an
 /// error in libgit2, where Git shows its replacement.
 pub(crate) fn replaces_an_object(repo: &Repository) -> bool {
+    why_replaced(repo, "").is_some()
+}
+
+/// Why [`replaces_an_object`] says yes: the caller's `words` for a replaced object, or what libgit2 said when the references
+/// cannot be read. None: it says no.
+pub(crate) fn why_replaced(repo: &Repository, words: &str) -> Option<String> {
     // The common case. (libgit2 goes to the place of a prefix in a table, and through all the references when they are in
     // files; where this fails, it is asked too.)
     if matches!(has_replaced(repo.commondir()), Ok(false)) {
-        return false;
+        return None;
     }
     let look = || -> std::result::Result<bool, git2::Error> {
         let mut known = None;
@@ -61,7 +67,10 @@ pub(crate) fn replaces_an_object(repo: &Repository) -> bool {
         }
         Ok(false)
     };
-    look().unwrap_or(true)
+    match look() {
+        Ok(is_replaced) => is_replaced.then(|| words.to_string()),
+        Err(error) => Some(crate::config_value::said(&error)),
+    }
 }
 
 /// `Ok(None)` when there is nothing of that name.

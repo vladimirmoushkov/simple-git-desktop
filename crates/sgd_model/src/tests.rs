@@ -324,6 +324,102 @@ fn mode_submodule_binary_and_empty_files_have_their_own_notices() {
     );
 }
 
+/// The two parts of a patch of a path that is another kind of thing now: what was there, with its mode, and what is there.
+fn parts(old: (&str, &[PatchLine]), new: (&str, &[PatchLine])) -> Document {
+    let mut lines = vec![header("diff --git a/l b/l"), header(&format!("deleted file mode {}", old.0))];
+    lines.extend([header("index 814f4a4..0000000"), hunk("@@ -1,2 +0,0 @@")]);
+    lines.extend_from_slice(old.1);
+    lines.extend([header("diff --git a/l b/l"), header(&format!("new file mode {}", new.0))]);
+    lines.extend([header("index 0000000..cce59c2"), hunk("@@ -0,0 +1,2 @@")]);
+    lines.extend_from_slice(new.1);
+    build(&lines)
+}
+
+/// A file that became something of `mode` with the line `text`, and the reverse, each with its lines before and after.
+fn both_ways<'a>(mode: &str, text: &'a str) -> [(Document, Vec<&'a str>, Vec<&'a str>); 2] {
+    let end = if mode == "120000" { vec![no_newline()] } else { Vec::new() };
+    let gone = [vec![removed(text, 1)], end.clone()].concat();
+    let made = [vec![added(text, 1)], end].concat();
+    let from_file = parts(("100644", &[removed("one", 1), removed("two", 2)]), (mode, &made));
+    let to_file = parts((mode, &gone), ("100644", &[added("one", 1), added("two", 2)]));
+    [(from_file, vec!["one", "two"], vec![text]), (to_file, vec![text], vec!["one", "two"])]
+}
+
+/// Git deletes what was there and adds what is there, and both are shown.
+fn shows_both_parts(mode: &str, text: &str) {
+    for (document, old, new) in both_ways(mode, text) {
+        assert_eq!(document.notice(), None);
+        assert_eq!(document.state_label().as_deref(), Some("Type changed"));
+        assert_eq!((document.removals as usize, document.additions as usize), (old.len(), new.len()));
+        assert_eq!(texts(&document, document.old_side()), old);
+        assert_eq!(texts(&document, document.new_side()), new);
+        // nothing stands beside a line of the other part
+        assert_eq!((document.row_count(Layout::Split), document.row_count(Layout::Unified)), (3, 3));
+    }
+}
+
+#[test]
+fn a_file_that_became_a_link_shows_both_parts() {
+    shows_both_parts("120000", "goal");
+    let new =
+        build(&[header("diff --git a/l b/l"), header("new file mode 120000"), hunk("@@ -0,0 +1 @@"), added("goal", 1)]);
+    assert_eq!(new.state_label().as_deref(), Some("Added"), "one part stays what it is");
+}
+
+#[test]
+fn a_file_that_became_a_submodule_shows_both_parts() {
+    shows_both_parts("160000", "Subproject commit 1111111111111111111111111111111111111111");
+}
+
+/// The second part begins at its own line 1: no lines were left out before it.
+#[test]
+fn nothing_unchanged_is_told_between_the_two_parts() {
+    for (document, old, new) in both_ways("120000", "goal") {
+        assert!(document.bands(Layout::Split).is_empty() && document.bands(Layout::Unified).is_empty());
+        assert_eq!(texts(&document, document.pane_rows(Layout::Unified, 0)), [old, new].concat());
+    }
+}
+
+/// The text of a link never ends in a line feed, which is not worth a word. That of a file is.
+#[test]
+fn a_file_in_the_place_of_a_link_keeps_the_note_on_its_end() {
+    let from_link =
+        parts(("120000", &[removed("goal", 1), no_newline()]), ("100644", &[added("one", 1), no_newline()]));
+    let to_link = parts(("100644", &[removed("one", 1), no_newline()]), ("120000", &[added("goal", 1), no_newline()]));
+    let note = |document: &Document, side: &[u32]| document.row(side[0]).invisible_change().map(str::to_string);
+    let file_only = [None, Some(NO_NEWLINE_NOTE.to_string())];
+    assert_eq!([note(&from_link, from_link.old_side()), note(&from_link, from_link.new_side())], file_only);
+    assert_eq!([note(&to_link, to_link.new_side()), note(&to_link, to_link.old_side())], file_only);
+}
+
+/// A binary file has no lines to show beside those of the link: the notice says what became what.
+#[test]
+fn a_binary_file_that_became_another_kind_of_thing_says_so() {
+    for (mode, kind) in [("120000", "symbolic link"), ("160000", "submodule")] {
+        let from_file = build(&[
+            header("diff --git a/l b/l"),
+            header("deleted file mode 100644"),
+            header("Binary files a/l and /dev/null differ"),
+            header("diff --git a/l b/l"),
+            header(&format!("new file mode {mode}")),
+            hunk("@@ -0,0 +1 @@"),
+            added("goal", 1),
+        ]);
+        assert_eq!(from_file.notice(), Some(format!("Type changed from binary file to {kind}")));
+        let to_file = build(&[
+            header("diff --git a/l b/l"),
+            header(&format!("deleted file mode {mode}")),
+            hunk("@@ -1 +0,0 @@"),
+            removed("goal", 1),
+            header("diff --git a/l b/l"),
+            header("new file mode 100644"),
+            header("Binary files /dev/null and b/l differ"),
+        ]);
+        assert_eq!(to_file.notice(), Some(format!("Type changed from {kind} to binary file")));
+        assert_eq!(to_file.state_label().as_deref(), Some("Type changed"));
+    }
+}
+
 #[test]
 fn line_ending_and_tab_changes_get_a_tag_instead_of_an_empty_highlight() {
     let crlf = build(&[hunk("@@ -1 +1 @@"), removed("same\r", 1), added("same", 1)]);

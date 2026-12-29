@@ -114,6 +114,7 @@ const LOSSY: &[Place] = &[
     ("native_ignore.rs", "look_at", 1, SHOWN),
     ("native_lfs.rs", "key", 1, OPENED),
     ("native_open.rs", "ownership_message", 1, SHOWN),
+    ("native_patch.rs", "goal_of", 1, SHOWN),
     ("native_patch.rs", "io_stop", 3, SHOWN),
     ("native_patch.rs", "read_working", 1, SHOWN),
     (

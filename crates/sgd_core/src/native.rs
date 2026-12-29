@@ -1200,10 +1200,12 @@ fn read_status_from(
     }
     // Git applies replace refs and grafts to every commit it reads (the ahead and behind counts, the tree it compares
     // the index with); libgit2 applies neither, so every row could be wrong.
-    if location.common_directory.join("info").join("grafts").exists() || crate::ref_store::replaces_an_object(repo) {
-        return Err(Decline::new(
-            "the repository has replace refs or grafts, which libgit2 does not apply as Git does",
-        ));
+    let replaced = "the repository has replace refs or grafts, which libgit2 does not apply as Git does";
+    if location.common_directory.join("info").join("grafts").exists() {
+        return Err(Decline::new(replaced));
+    }
+    if let Some(why) = crate::ref_store::why_replaced(repo, replaced) {
+        return Err(Decline::new(why));
     }
     status_settings_supported(&config)?;
     let mut exceptions = IndexExceptions::default();
@@ -1509,16 +1511,18 @@ fn branch_state(
     without_packed: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<BranchState, Decline> {
+    let unread =
+        |error: git2::Error| Decline::new(format!("HEAD cannot be read ({})", crate::config_value::said(&error)));
     // HEAD must exist (an unborn branch is Git's, except for the built-in engine), and a detached HEAD has no branch.
     let (tip, branch, head_name) = match repo.head() {
         Ok(head) => {
             let tip = head.peel_to_commit().or_decline("HEAD does not point to a commit")?.id();
-            let detached = repo.head_detached().or_decline("HEAD cannot be read")?;
+            let detached = repo.head_detached().map_err(unread)?;
             let branch = if detached { None } else { head.shorthand().ok().map(str::to_string) };
             (Some(tip), branch, head.name().ok().map(str::to_string))
         }
         Err(error) if unborn_ok && error.code() == git2::ErrorCode::UnbornBranch => {
-            let reference = repo.find_reference("HEAD").or_decline("HEAD cannot be read")?;
+            let reference = repo.find_reference("HEAD").map_err(unread)?;
             let target = reference
                 .symbolic_target()
                 .or_decline("HEAD cannot be read")?
@@ -1527,6 +1531,7 @@ fn branch_state(
             let branch = target.strip_prefix("refs/heads/").map(str::to_string);
             (None, branch, Some(target))
         }
+        Err(error) if error.code() != git2::ErrorCode::UnbornBranch => return Err(unread(error)),
         Err(_) => return Err(Decline::new("HEAD does not point to a commit (an unborn branch)")),
     };
     let mut bad_rule = None;
@@ -3801,13 +3806,13 @@ pub(crate) fn tree_deltas(
 }
 
 /// Why [`can_read_objects`] says no, where the person can do something about it.
-pub(crate) fn other_objects_in(git: &Git, location: &RepositoryLocation) -> Option<&'static str> {
+pub(crate) fn other_objects_in(git: &Git, location: &RepositoryLocation) -> Option<String> {
     if location.common_directory.join("info").join("grafts").exists() {
-        return Some("the repository has grafted commits (info/grafts), which are not reproduced yet");
+        return Some("the repository has grafted commits (info/grafts), which are not reproduced yet".into());
     }
     let lease = git.engine().open(git, &object_directory(location), location)?;
-    crate::ref_store::replaces_an_object(lease.repository())
-        .then_some("the repository has replaced objects (git replace), which are not reproduced yet")
+    let replaced = "the repository has replaced objects (git replace), which are not reproduced yet";
+    crate::ref_store::why_replaced(lease.repository(), replaced)
 }
 
 /// Files changed by a commit, as `git diff --name-status -z -M -l500` (or `diff-tree --root -r` for a root commit)
@@ -3981,20 +3986,34 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
 }
 
 /// A commit name (a branch, a tag, `HEAD`, a short ID) resolved as `git rev-parse --verify --quiet <name>^{commit}`:
-/// `Some(Some(id))`, `Some(None)` when it names no commit, None where this read cannot answer (the repository cannot
-/// be opened, or has replaced or grafted commits).
-pub(crate) fn try_resolve_commit(git: &Git, location: &RepositoryLocation, name: &str) -> Option<Option<String>> {
-    git.standard_attribute_files()?;
+/// `Ok(None)` when it names no commit, an error where this read cannot answer: with the reason when the references cannot
+/// be read, without one when the repository cannot be opened, or has replaced or grafted commits.
+pub(crate) fn try_resolve_commit(
+    git: &Git,
+    location: &RepositoryLocation,
+    name: &str,
+) -> std::result::Result<Option<String>, Option<String>> {
+    git.standard_attribute_files().ok_or(None)?;
     // A handle on the checkout (not the common folder): `HEAD` is the worktree's own.
-    let lease = git.engine().open(git, location.command_directory(), location)?;
+    let lease = git.engine().open(git, location.command_directory(), location).ok_or(None)?;
     let repo = lease.repository();
-    if location.common_directory.join("info").join("grafts").exists() || crate::ref_store::replaces_an_object(repo) {
-        return None;
+    if location.common_directory.join("info").join("grafts").exists() {
+        return Err(None);
+    }
+    if let Some(why) = crate::ref_store::why_replaced(repo, "") {
+        return Err(Some(why).filter(|why| !why.is_empty()));
     }
     match repo.revparse_single(&format!("{name}^{{commit}}")) {
-        Ok(object) => Some(Some(object.peel_to_commit().ok()?.id().to_string())),
-        Err(error) if error.code() == git2::ErrorCode::NotFound => Some(None),
-        Err(_) => Some(None),
+        Ok(object) => Ok(Some(object.peel_to_commit().map_err(|_| None)?.id().to_string())),
+        // (tables that cannot be read say nothing about the name)
+        Err(error)
+            if error.class() == git2::ErrorClass::Reference
+                && matches!(error.code(), git2::ErrorCode::GenericError | git2::ErrorCode::Locked)
+                && crate::ref_store::has_tables(&location.common_directory) =>
+        {
+            Err(Some(crate::config_value::said(&error)))
+        }
+        Err(_) => Ok(None),
     }
 }
 

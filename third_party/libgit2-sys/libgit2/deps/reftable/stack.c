@@ -343,7 +343,7 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
 	char **names = NULL, **names_after = NULL;
 	uint64_t deadline;
 	int64_t delay = 0;
-	int tries = 0, err;
+	int tries = 0, err, failed;
 	int fd = -1;
 
 	deadline = reftable_time_ms() + 3000;
@@ -356,8 +356,15 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
 		 * simplifies debugging in GDB.
 		 */
 		tries++;
-		if (tries > 3 && now >= deadline)
+		if (tries > 3 && now >= deadline) {
+			/*
+			 * Simple Git Desktop: the list was another one at each
+			 * look. This was success, without any table. See
+			 * third_party/libgit2-sys/README.md, patch 133.
+			 */
+			err = REFTABLE_LOCK_ERROR;
 			goto out;
+		}
 
 		fd = open(st->list_file, O_RDONLY);
 		if (fd < 0) {
@@ -403,20 +410,26 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
 		err = reftable_stack_reload_once(st, (const char **) names, reuse_open);
 		if (!err)
 			break;
-		if (err != REFTABLE_NOT_EXIST_ERROR)
+		if (err != REFTABLE_NOT_EXIST_ERROR && err != REFTABLE_IO_ERROR)
 			goto out;
 
 		/*
 		 * REFTABLE_NOT_EXIST_ERROR can be caused by a concurrent
 		 * writer. Check if there was one by checking if the name list
 		 * changed.
+		 *
+		 * Simple Git Desktop: so can REFTABLE_IO_ERROR. Windows refuses
+		 * a file that was deleted for as long as another program has it
+		 * open. A table is deleted when the list no longer names it. See
+		 * third_party/libgit2-sys/README.md, patch 133.
 		 */
+		failed = err;
 		err = read_lines(st->list_file, &names_after);
 		if (err < 0)
 			goto out;
 		if (names_equal((const char **) names_after,
 				(const char **) names)) {
-			err = REFTABLE_NOT_EXIST_ERROR;
+			err = failed;
 			goto out;
 		}
 

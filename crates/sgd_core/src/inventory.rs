@@ -168,7 +168,7 @@ impl Git {
         crate::ref_store::packed_order::check(&location.common_directory)?;
         if self.read_options().inventory != ReadRoute::Command
             && (self.is_native() || !parts.tips)
-            && let Some(read) = self.try_read_branches(location, &stamp, parts, cancel)
+            && let Ok(read) = self.try_read_branches(location, &stamp, parts, cancel)
         {
             return read;
         }
@@ -207,14 +207,16 @@ impl Git {
             return Ok(RepositoryInventory { stamp, ..previous.clone() });
         }
         crate::ref_store::packed_order::check(&location.common_directory)?;
-        if self.read_options().inventory != ReadRoute::Command
-            && let Some(native) = self.try_read_inventory(location, &stamp)
-        {
-            return Ok(native);
+        let mut unread = NOT_EXACT;
+        if self.read_options().inventory != ReadRoute::Command {
+            match self.inventory_in_process(location, &stamp) {
+                Ok(native) => return Ok(native),
+                Err(why) => unread = why,
+            }
         }
 
         self.no_command_route("read the branches, worktrees and remotes", || {
-            crate::ref_store::why_not_all(&location.common_directory).unwrap_or_else(|| {
+            unread.why.or_else(|| crate::ref_store::why_not_all(&location.common_directory)).unwrap_or_else(|| {
                 "the repository's layout or configuration (an included configuration file, a remotes folder, a \
                  symbolic branch or a link in its path) is not one that is read exactly yet"
                     .to_string()
@@ -256,29 +258,37 @@ impl Git {
         location: &RepositoryLocation,
         stamp: &RepositoryStamp,
     ) -> Option<RepositoryInventory> {
-        let read = self.try_read_branches(location, stamp, BranchParts::default(), &Cancel::new())?;
-        read.ok().map(|read| read.inventory)
+        self.inventory_in_process(location, stamp).ok()
     }
 
-    /// None when a guard fails; an error is only the cancellation.
+    fn inventory_in_process(
+        &self,
+        location: &RepositoryLocation,
+        stamp: &RepositoryStamp,
+    ) -> Read<RepositoryInventory> {
+        let read = self.try_read_branches(location, stamp, BranchParts::default(), &Cancel::new())?;
+        read.map(|read| read.inventory).map_err(|_| NOT_EXACT)
+    }
+
+    /// `Unread` when a guard fails; the error inside is only the cancellation.
     fn try_read_branches(
         &self,
         location: &RepositoryLocation,
         stamp: &RepositoryStamp,
         parts: BranchParts,
         cancel: &Cancel,
-    ) -> Option<Result<BranchesRead>> {
-        let lease = self.common_handle(location)?;
+    ) -> Read<Result<BranchesRead>> {
+        let lease = self.common_handle(location).ok_or(NOT_EXACT)?;
         let repo = lease.repository();
-        let config = repo.config().ok()?;
+        let config = repo.config().map_err(|_| NOT_EXACT)?;
         if has_entries(&location.common_directory.join("remotes"))
             || has_entries(&location.common_directory.join("branches"))
         {
-            return None;
+            return Err(NOT_EXACT);
         }
         let worktrees = read_worktrees(repo, location, &config)?;
         let folders = if parts == BranchParts::default() { &BRANCHES[..1] } else { &BRANCHES[..] };
-        let found = branches_to_show(repo, folders)?;
+        let found = branches_to_show(repo, folders).map_err(Unread::of_all)?;
         #[cfg(test)]
         if let Some(change) = tests::MEANWHILE.take() {
             change();
@@ -287,11 +297,11 @@ impl Git {
             // (a linked worktree can have settings of its own)
             let own = match same_path(&location.git_directory, &location.common_directory) {
                 true => None,
-                false => Some(Repository::open(&location.git_directory).ok()?),
+                false => Some(Repository::open(&location.git_directory).map_err(|_| NOT_EXACT)?),
             };
             match details_of(own.as_ref().unwrap_or(repo), &found, cancel) {
                 Ok(details) => Some(details),
-                Err(error) => return Some(Err(error)),
+                Err(error) => return Ok(Err(error)),
             }
         } else {
             None
@@ -303,11 +313,11 @@ impl Git {
         let inventory = RepositoryInventory {
             current,
             branches: Arc::new(branches),
-            remotes: Arc::new(remotes_of(&config)?),
+            remotes: Arc::new(remotes_of(&config).ok_or(NOT_EXACT)?),
             worktrees: Arc::new(worktrees.into_iter().map(|item| item.worktree).collect()),
             stamp: *stamp,
         };
-        Some(Ok(BranchesRead { inventory, details, tips }))
+        Ok(Ok(BranchesRead { inventory, details, tips }))
     }
 
     /// The repository, opened on the common directory (a handle on a linked worktree lacks the repository configuration), or
@@ -324,16 +334,41 @@ impl Git {
     }
 
     /// Local and remote-tracking branches with their tips, as `for-each-ref --sort=refname refs/heads/ refs/remotes/`
-    /// lists them (symbolic references such as `origin/HEAD` left out), or None when a guard of the inventory read
-    /// fails.
-    pub(crate) fn try_branch_tips(&self, location: &RepositoryLocation) -> Option<Vec<BranchTip>> {
-        let lease = self.common_handle(location)?;
+    /// lists them (symbolic references such as `origin/HEAD` left out). An error when a guard of the inventory read
+    /// fails, with the reason where there is one.
+    pub(crate) fn try_branch_tips(
+        &self,
+        location: &RepositoryLocation,
+    ) -> std::result::Result<Vec<BranchTip>, Option<String>> {
+        let lease = self.common_handle(location).ok_or(None)?;
         let repo = lease.repository();
-        let config = repo.config().ok()?;
-        let worktrees = read_worktrees(repo, location, &config)?;
+        let config = repo.config().map_err(|_| None)?;
+        let worktrees = read_worktrees(repo, location, &config).map_err(|unread| unread.why)?;
         let found = branches_to_show(repo, &BRANCHES)?;
         let in_use = InUse::read(repo.commondir(), &found, &worktrees, None);
-        Some(tips_of(&found, &in_use))
+        Ok(tips_of(&found, &in_use))
+    }
+}
+
+type Read<T> = std::result::Result<T, Unread>;
+
+/// The answer is not read here.
+struct Unread {
+    /// The reason, where it is more than that the repository is not one that is read exactly.
+    why: Option<String>,
+    /// The references of all worktrees cannot be read now.
+    is_of_all: bool,
+}
+
+const NOT_EXACT: Unread = Unread { why: None, is_of_all: false };
+
+impl Unread {
+    fn of_all(why: Option<String>) -> Unread {
+        Unread { why, is_of_all: true }
+    }
+
+    fn of_head(self) -> Unread {
+        Unread { why: self.why.map(|why| format!("HEAD cannot be read ({why})")), ..self }
     }
 }
 
@@ -351,14 +386,14 @@ struct NativeWorktree {
 /// sorted by path with core.ignorecase's rule; prunable when the recorded location no longer exists (unless locked).
 /// None for anything unusual of the repository itself; a linked worktree that cannot be read is listed as far as it can
 /// be (see [`linked_worktree`]). C#: `ReadWorktrees`.
-fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Config) -> Option<Vec<NativeWorktree>> {
+fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Config) -> Read<Vec<NativeWorktree>> {
     let common = real_path(Path::new(location.common_directory.to_string_lossy().trim_end_matches(['\\', '/'])));
     let bare = config.get_bool("core.bare").ok() == Some(true);
     if bare != repo.is_bare() {
-        return None;
+        return Err(NOT_EXACT);
     }
     let main_path = if common.file_name().is_some_and(|name| name == ".git") {
-        common.parent()?.to_path_buf()
+        common.parent().ok_or(NOT_EXACT)?.to_path_buf()
     } else {
         common.clone()
     };
@@ -381,10 +416,10 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
                 prune_reason: None,
                 removal_pending: false,
             },
-            head_ref: read_head_ref(&common)?,
+            head_ref: read_head_ref(&common).map_err(Unread::of_head)?,
         });
     } else {
-        let main = head(repo, &common)?;
+        let main = head(repo, &common).map_err(Unread::of_head)?;
         items.push(NativeWorktree {
             worktree: Worktree {
                 path: full_path(&main_path),
@@ -406,7 +441,7 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
     let mut linked: Vec<NativeWorktree> = Vec::new();
     let metadata = common.join("worktrees");
     if metadata.is_dir() {
-        for entry in std::fs::read_dir(&metadata).ok()?.flatten() {
+        for entry in std::fs::read_dir(&metadata).map_err(|_| NOT_EXACT)?.flatten() {
             let entry = entry.path();
             if !entry.is_dir() {
                 continue;
@@ -415,22 +450,23 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
             if !gitdir.is_file() {
                 continue; // Git skips entries without a readable gitdir file.
             }
-            linked.extend(linked_worktree(repo, &entry, &gitdir));
+            linked.extend(linked_worktree(repo, &entry, &gitdir)?);
         }
     }
     let ignore_case = config.get_bool("core.ignorecase").ok() == Some(true);
     linked.sort_by(|left, right| compare_paths(&left.worktree.path, &right.worktree.path, ignore_case));
     items.extend(linked);
-    Some(items)
+    Ok(items)
 }
 
-/// The linked worktree of the registration `entry`; None for one that is left out of the list.
+/// The linked worktree of the registration `entry`; None for one that is left out of the list. An error when the
+/// references of all worktrees cannot be read now: that is no fault of this one.
 ///
 /// One whose folder has a name that is not text, or a file of whose registration cannot be read, is listed with what is
 /// known of it and the reason as its lock: a locked worktree is offered neither for removal nor as missing, and the
 /// engine could not find or prove this one. (Git lists the first as it is, and leaves out one whose `gitdir` it cannot
 /// read.)
-fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Option<NativeWorktree> {
+fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Read<Option<NativeWorktree>> {
     let mut unknown: Option<String> = None;
     let mut path = entry.to_path_buf();
     let mut there = true;
@@ -438,7 +474,7 @@ fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Option<Nat
         Ok(recorded) => {
             // (an empty file: Git leaves that one out)
             if recorded.is_empty() {
-                return None;
+                return Ok(None);
             }
             match crate::worktree_place::recorded(entry, &recorded) {
                 Some(place) => {
@@ -454,10 +490,15 @@ fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Option<Nat
         }
         Err(error) => unknown = Some(format!("its registration cannot be read ({error})")),
     }
-    let state = head(repo, entry);
-    if state.is_none() {
-        unknown.get_or_insert_with(|| "its HEAD cannot be read".into());
-    }
+    let state = match head(repo, entry) {
+        Ok(state) => Some(state),
+        Err(unread) if unread.is_of_all => return Err(unread),
+        Err(unread) => {
+            let why = unread.why.map(|why| format!(" ({why})")).unwrap_or_default();
+            unknown.get_or_insert_with(|| format!("its HEAD cannot be read{why}"));
+            None
+        }
+    };
     // (a locked worktree is not offered as missing, so the reason says it)
     if let Some(why) = unknown.as_mut().filter(|_| !there) {
         why.push_str("; its folder is missing");
@@ -473,7 +514,7 @@ fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Option<Nat
     let lock_reason = lock_reason.filter(|reason| !reason.is_empty() || unknown.is_none()).or(unknown);
     let prunable = lock_reason.is_none() && !there;
     let (id, reference) = state.map_or((None, None), |state| (Some(state.id), state.reference));
-    Some(NativeWorktree {
+    Ok(Some(NativeWorktree {
         worktree: Worktree {
             path,
             branch: reference.as_deref().map(|name| name.strip_prefix("refs/heads/").unwrap_or(name).to_string()),
@@ -492,7 +533,7 @@ fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Option<Nat
             head: id,
         },
         head_ref: reference,
-    })
+    }))
 }
 
 /// `fspathcmp`: strcmp, or strcasecmp (ASCII case folding) with core.ignorecase. C#: `ComparePaths`.
@@ -510,32 +551,41 @@ struct HeadState {
 }
 
 /// C#: `Head`.
-fn head(repo: &Repository, git_dir: &Path) -> Option<HeadState> {
-    let ids = Format::of(repo).ok()?;
-    let text = crate::ref_store::head_text(git_dir).ok()?;
+fn head(repo: &Repository, git_dir: &Path) -> Read<HeadState> {
+    let ids = Format::of(repo).map_err(|_| NOT_EXACT)?;
+    let text = head_text(git_dir)?;
     let text = text.trim_end_matches(['\n', '\r']);
     if let Some(target) = text.strip_prefix("ref: ") {
         if !target.starts_with("refs/heads/") {
-            return None;
+            return Err(NOT_EXACT);
         }
-        return match repo.find_reference(target) {
-            Err(error) if error.code() == git2::ErrorCode::NotFound => {
-                Some(HeadState { id: ids.zero_hex().to_string(), reference: Some(target.to_string()) })
+        let id = match repo.find_reference(target) {
+            Err(error) if error.code() == git2::ErrorCode::NotFound => ids.zero_hex().to_string(),
+            // (a file is that of one branch; tables are read as a whole)
+            Err(error) => {
+                let why = Some(crate::config_value::said(&error));
+                return Err(Unread { why, is_of_all: crate::ref_store::has_tables(repo.commondir()) });
             }
-            Err(_) => None,
             Ok(reference) => {
-                let id = reference.target().filter(|_| reference.kind() == Some(ReferenceType::Direct))?.to_string();
-                Some(HeadState { id, reference: Some(target.to_string()) })
+                let id = reference.target().filter(|_| reference.kind() == Some(ReferenceType::Direct));
+                id.ok_or(NOT_EXACT)?.to_string()
             }
         };
+        return Ok(HeadState { id, reference: Some(target.to_string()) });
     }
-    ids.is_written_id(text).then(|| HeadState { id: text.to_string(), reference: None })
+    ids.is_written_id(text).then(|| HeadState { id: text.to_string(), reference: None }).ok_or(NOT_EXACT)
 }
 
-/// The name HEAD points at, if it does. None when it cannot be read.
-fn read_head_ref(git_dir: &Path) -> Option<Option<String>> {
-    let text = crate::ref_store::head_text(git_dir).ok()?;
-    Some(text.trim_end_matches(['\n', '\r']).strip_prefix("ref: ").map(str::to_string))
+/// What HEAD holds in the Git folder `git_dir`.
+fn head_text(git_dir: &Path) -> Read<String> {
+    let why = |error: std::io::Error| Unread { why: Some(error.to_string()), is_of_all: false };
+    crate::ref_store::head_text(git_dir).map_err(why)
+}
+
+/// The name HEAD points at, if it does.
+fn read_head_ref(git_dir: &Path) -> Read<Option<String>> {
+    let text = head_text(git_dir)?;
+    Ok(text.trim_end_matches(['\n', '\r']).strip_prefix("ref: ").map(str::to_string))
 }
 
 fn has_entries(directory: &Path) -> bool {

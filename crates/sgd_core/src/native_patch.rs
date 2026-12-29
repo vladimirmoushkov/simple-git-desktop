@@ -355,6 +355,10 @@ fn kind_of_mode(mode: u32) -> u32 {
     mode & 0o170000
 }
 
+const LINK: u32 = 0o120000;
+
+const TO_A_SUBMODULE: &str = "the path changed between a file, a link and a submodule";
+
 /// The tree entry at `path` as a side. Ok(None): no entry.
 /// `gitlinks`: a submodule's pointer is a side too (its text is `Subproject commit <id>`).
 fn tree_side(
@@ -410,7 +414,9 @@ fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64, gitl
     Ok(Some(Side { mode: entry.mode, id, bytes, size }))
 }
 
-/// The two sides printed as `git diff` prints them (the request's `full_context` and `ignore_whitespace` honoured).
+/// The two sides printed as `git diff` prints them (the request's `full_context` and `ignore_whitespace` honoured). A path
+/// that was a file and is a link or a submodule now, or the like, is printed in two parts: what was there is deleted, and
+/// what is there is new (`tests/native_link_comparison.rs`).
 /// `Some("")` when Git prints nothing: the sides are the same object and mode, or they differ only in white space
 /// that `ignore_whitespace` skips. Unsupported for a pair this does not reproduce. `rename`: the old path and
 /// similarity percentage of a pair Git detected as a rename.
@@ -427,12 +433,12 @@ fn render_pair(
     if old.is_none() && new.is_none() {
         return unsupported("neither side of the file exists");
     }
-    // A link, a file and a submodule are different kinds (Git prints a deletion and an addition): not this
-    // function's case.
-    if let (Some(old), Some(new)) = (old, new)
-        && kind_of_mode(old.mode) != kind_of_mode(new.mode)
+    if let (Some(from), Some(to)) = (old, new)
+        && kind_of_mode(from.mode) != kind_of_mode(to.mode)
     {
-        return unsupported("the path changed between a file, a link and a submodule");
+        let deleted = render_pair(location, prepared, request, path, None, Some(from), None)?;
+        let created = render_pair(location, prepared, request, path, None, None, Some(to))?;
+        return Ok([deleted, created].concat());
     }
     let is_pointer = |side: Option<&Side>| side.is_some_and(|side| side.mode == 0o160000);
     if request.kind != DiffKind::Worktree && (is_pointer(old) || is_pointer(new)) {
@@ -558,10 +564,14 @@ fn render_rename(
         return unsupported("the old name is not a path inside the checkout");
     }
     let regular = |side: &Side| matches!(side.mode, 0o100644 | 0o100755);
-    if old.id != new.id && (old.is_large() || new.is_large()) {
+    // (a link is never the new name of a file, whatever its text)
+    let same_kind = kind_of_mode(old.mode) == kind_of_mode(new.mode);
+    if same_kind && old.id != new.id && (old.is_large() || new.is_large()) {
         return unsupported("a renamed file whose content is larger than the size limit is not compared");
     }
-    let score = if old.id == new.id {
+    let score = if !same_kind {
+        0
+    } else if old.id == new.id {
         similarity::MAX_SCORE
     } else if regular(old) && regular(new) && !old.bytes.is_empty() && !new.bytes.is_empty() {
         // Each side goes by the attributes of its own name.
@@ -734,6 +744,8 @@ impl Prepared<'_> {
     fn working_side(&self, path: &str, working: Working, mode_of: impl Fn(bool) -> u32) -> Route<Option<Side>> {
         match working {
             Working::Missing => Ok(None),
+            // (no rule for line ends, no filter: those are for files)
+            Working::Link(goal) => Ok(Some(Side::new(LINK, hash_blob(self.ids, &goal)?, goal))),
             Working::File { bytes, executable } => {
                 let convert::Inward { lfs, lines } = self.conversion(path)?;
                 let bytes = if lfs { crate::lfs::pointer::clean(bytes) } else { bytes };
@@ -747,7 +759,7 @@ impl Prepared<'_> {
                     let Some((oid, hashed)) = digest else {
                         return Err(Stop::Failed("the working file could not be read".to_string()));
                     };
-                    let after = std::fs::metadata(&self.file).map_err(|error| io_stop(&self.file, &error))?;
+                    let after = self.file.symlink_metadata().map_err(|error| io_stop(&self.file, &error))?;
                     if hashed != size || after.len() != size || after.modified().ok() != modified {
                         return busy(format!("{} changed while it was read", self.file.display()));
                     }
@@ -766,7 +778,7 @@ impl Prepared<'_> {
                     .ids
                     .hash_file(git2::ObjectType::Blob, &self.file)
                     .map_err(|error| Stop::Failed(format!("the working file could not be hashed ({error})")))?;
-                let after = std::fs::metadata(&self.file).map_err(|error| io_stop(&self.file, &error))?;
+                let after = self.file.symlink_metadata().map_err(|error| io_stop(&self.file, &error))?;
                 if after.len() != size || after.modified().ok() != modified {
                     return busy(format!("{} changed while it was read", self.file.display()));
                 }
@@ -787,7 +799,7 @@ fn objects_problem(repo: &Repository, location: &RepositoryLocation) -> Option<S
     if location.common_directory.join("info").join("grafts").exists() {
         return Some("the repository has a grafts file".into());
     }
-    crate::ref_store::replaces_an_object(repo).then(|| "the repository has replacement refs".to_string())
+    crate::ref_store::why_replaced(repo, "the repository has replacement refs")
 }
 
 /// The folder a request is about: the checkout, and for a request that reads only objects also a repository without one.
@@ -856,9 +868,9 @@ fn prepare<'a>(
         && same_path(repo.path(), &location.git_directory))
     {
         return unsupported("the repository was opened at another folder than the one the request is about");
-    } else if crate::ref_store::replaces_an_object(repo) {
+    } else if let Some(problem) = crate::ref_store::why_replaced(repo, "the repository has replacement refs") {
         // (the staged file, or HEAD's, can be the replaced one)
-        return unsupported("the repository has replacement refs");
+        return unsupported(problem);
     }
     if let Some(problem) = plain_config_problem(&config) {
         return unsupported(problem);
@@ -917,10 +929,12 @@ fn prepare<'a>(
     })
 }
 
-/// The working file of a request: missing (a deletion), a regular file within the limit with its executable bit, or a
-/// regular file above it (its first bytes, its size and modification time: `Prepared::working_side` hashes it).
+/// The working file of a request: missing (a deletion), a symbolic link with the text it has in the repository, a regular
+/// file within the limit with its executable bit, or a regular file above it (its first bytes, its size and modification
+/// time: `Prepared::working_side` hashes it).
 enum Working {
     Missing,
+    Link(Vec<u8>),
     File { bytes: Vec<u8>, executable: bool },
     Large { prefix: Vec<u8>, size: u64, modified: Option<std::time::SystemTime>, executable: bool },
 }
@@ -942,8 +956,18 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
         Err(error) if crate::not_there::is_missing(&error) => return Ok(Working::Missing),
         Err(error) => return Err(io_stop(file, &error)),
     };
+    if crate::native_write::leading_link::is_folder(file, &metadata) {
+        // Git does not look for the file in there: it is deleted, unless the folder is a repository
+        return match file.join(".git").symlink_metadata() {
+            Ok(_) => unsupported(TO_A_SUBMODULE),
+            Err(_) => Ok(Working::Missing),
+        };
+    }
+    if crate::links::is_link(&metadata) {
+        return goal_of(file);
+    }
     if !metadata.is_file() {
-        return unsupported("the working file is a link or a folder");
+        return unsupported("the working file is a pipe, a socket or a device");
     }
     #[cfg(windows)]
     {
@@ -969,7 +993,7 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
         opened.take(want).read_to_end(&mut bytes).map_err(|error| io_stop(file, &error))?;
         bytes
     };
-    let after = std::fs::metadata(file).map_err(|error| io_stop(file, &error))?;
+    let after = file.symlink_metadata().map_err(|error| io_stop(file, &error))?;
     let read_all = !large && bytes.len() as u64 == metadata.len();
     if !(large || read_all)
         || (large && (bytes.len() as u64) < want.min(metadata.len()))
@@ -989,6 +1013,19 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
     Ok(Working::File { bytes, executable })
 }
 
+/// The text of the link `file`: where it leads to. That place is not looked at, neither whether something is there nor what:
+/// it can be a pipe, a file of any size or a folder on a server that does not answer.
+fn goal_of(file: &Path) -> Route<Working> {
+    use std::io::ErrorKind::{InvalidInput, NotFound};
+    match std::fs::read_link(file) {
+        Ok(goal) => Ok(Working::Link(crate::native_write::worktree_guard::link_bytes(&goal))),
+        Err(error) if matches!(error.kind(), InvalidInput | NotFound) => {
+            busy(format!("{} changed while it was read", file.display()))
+        }
+        Err(error) => Err(io_stop(file, &error)),
+    }
+}
+
 /// Git looks at the owner's execute bit only (`a_mode_is_taken_as_git_takes_it`): a file that only its group or others
 /// can execute is 100644.
 #[cfg(any(unix, test))]
@@ -999,8 +1036,12 @@ fn owner_executable(mode: u32) -> bool {
 /// The mode Git gives a working file that has an index entry (`a_mode_is_taken_as_git_takes_it`):
 /// the file system's with
 /// `core.filemode`, else the entry's own. On Windows Git has no execute bit to read, so a regular file is 100644
-/// whatever `core.filemode` says.
+/// whatever `core.filemode` says. With `core.symlinks=false` (usual there) a link is a plain file that holds its goal.
 fn working_mode(config: &git2::Config, entry_mode: Option<u32>, executable: bool) -> u32 {
+    if entry_mode.is_some_and(|mode| kind_of_mode(mode) == LINK) && config_bool(config, "core.symlinks") == Some(false)
+    {
+        return LINK;
+    }
     let trust = config.get_bool("core.filemode").unwrap_or(!cfg!(windows));
     if trust {
         return if executable { 0o100755 } else { 0o100644 };
@@ -1049,9 +1090,6 @@ pub(crate) fn try_small_working_patch(
     if kind_of_mode(entry.mode) == 0o160000 {
         return pointer_patch(git, location, &prepared, request);
     }
-    if !entry.is_regular_file() {
-        return unsupported("the path is a link");
-    }
     let entry_mode = entry.mode;
     let old = index_side(repo, &prepared.index, &request.path, prepared.limit, false)?
         .or_stop("the file is not in the index")?;
@@ -1082,7 +1120,7 @@ fn pointer_patch(
     let there = match folder.symlink_metadata() {
         Ok(_) if is_behind_a_link => false,
         Ok(found) if found.is_dir() => true,
-        Ok(_) => return unsupported("the path changed between a file, a link and a submodule"),
+        Ok(_) => return unsupported(TO_A_SUBMODULE),
         Err(error) if crate::not_there::is_absent(&error) => false,
         Err(error) => return Err(Stop::Failed(format!("the folder of the submodule could not be read ({error})"))),
     };
@@ -1118,8 +1156,9 @@ fn untold(why: impl std::fmt::Display) -> Stop {
 /// The commit checked out in the submodule at `folder`; None: no commit yet.
 fn commit_in(git: &Git, folder: &Path) -> Route<Option<Oid>> {
     let inside = git.open(folder).map_err(|error| untold(format!("{error:#}")))?;
-    let head =
-        crate::native::try_resolve_commit(git, &inside, "HEAD").ok_or_else(|| untold("its HEAD cannot be read"))?;
+    let head = crate::native::try_resolve_commit(git, &inside, "HEAD").map_err(|why| {
+        untold(format!("its HEAD cannot be read{}", why.map(|why| format!(": {why}")).unwrap_or_default()))
+    })?;
     let ids = git.format_for(&inside).map_err(|error| untold(format!("{error:#}")))?;
     head.map(|head| ids.parse(&head)).transpose().map_err(|error| untold(error.message()))
 }
@@ -1239,7 +1278,7 @@ fn head_tree(repo: &Repository) -> Route<Option<git2::Tree<'_>>> {
 /// `git diff --cached -- <path>`: the HEAD tree (an empty tree when HEAD is unborn) against the index, for one file,
 /// in-process. Added, deleted and modified regular files, executable files and mode-only changes, symbolic links,
 /// binary files, empty files, `full_context` and `ignore_whitespace`.
-/// Unsupported for: a type change, a submodule, a conflict, an intent-to-add entry, a path Git quotes, a file over the
+/// Unsupported for: a conflict, an intent-to-add entry, a file over the
 /// byte limit, a configuration or attribute the in-process diff does not reproduce, a split or sparse index.
 pub(crate) fn try_staged_patch(
     git: &Git,
@@ -1304,11 +1343,11 @@ pub(crate) fn try_conflict_patch(
 }
 
 /// `git diff --no-index -- /dev/null <path>`: a file that is in neither the index nor the repository's history, as a
-/// new file, in-process. Regular files only (no links), plain text, an empty file or binary by Git's test; the content
-/// is converted as Git converts it on its way in (`native_convert`: Git does that for `--no-index` too). Unsupported
-/// for a file over the byte limit, a quoted path, a tracked path, or a configuration or attribute the in-process diff
-/// does not reproduce. The mode is the one Git would record for the file (executable where the file system has the bit;
-/// Windows files are 100644).
+/// new file, in-process. Plain text, an empty file or binary by Git's test; the content is converted as Git converts it on
+/// its way in (`native_convert`: Git does that for `--no-index` too). A link is shown as it is staged, wherever it leads
+/// to: `--no-index` looks for a file in the folder a link leads to, and waits for a pipe. Unsupported for a file over the
+/// byte limit, a tracked path, or a configuration or attribute the in-process diff does not reproduce. The mode is the one
+/// Git would record for the file (executable where the file system has the bit; Windows files are 100644).
 pub(crate) fn try_untracked_patch(
     git: &Git,
     location: &RepositoryLocation,

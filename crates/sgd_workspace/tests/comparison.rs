@@ -202,6 +202,46 @@ fn completed_worktree_comparison_is_reused_until_the_file_changes() {
     assert!(service.try_get_cached(&ComparisonService::create_key(&location, &request, None)).is_none());
 }
 
+/// A link is told by itself, not by what it leads to: two goals that lead nowhere, to a folder, or to one and the same file are
+/// two texts. The goals are of one length and the links of one moment, so that nothing but the text tells them apart.
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_somewhere_else_is_not_shown_as_it_was() {
+    let sandbox = Sandbox::new("links_reused");
+    let repo = sandbox.repository("repo", &[("one/file", "text\n"), ("two/file", "text\n"), ("a file", "text\n")]);
+    let link = repo.join("link");
+    std::os::unix::fs::symlink("base", &link).unwrap();
+    sandbox.commit(&repo, "A link");
+    std::fs::hard_link(repo.join("a file"), repo.join("b file")).unwrap();
+    let git = common::git();
+    let location = git.open(&repo).unwrap();
+    let asked = request(&repo, "link", DiffKind::Worktree);
+    for goals in [["not/1", "not/2"], ["one", "two"], ["a file", "b file"], ["base/x", "base/y"]] {
+        let service = ComparisonService::default();
+        // both are made before the first is read, and only their names are changed then
+        let made = goals.map(|goal| repo.join(".git").join(goal.replace('/', "-")));
+        let time = |path: &Path| path.symlink_metadata().unwrap().modified().unwrap();
+        let one_moment = (0..1_000).any(|_| {
+            for (goal, made) in goals.iter().zip(&made) {
+                let _ = std::fs::remove_file(made);
+                std::os::unix::fs::symlink(goal, made).unwrap();
+            }
+            time(&made[0]) == time(&made[1])
+        });
+        assert!(one_moment, "two links of one moment");
+        let mut keys = Vec::new();
+        for (goal, made) in goals.iter().zip(&made) {
+            std::fs::rename(made, &link).unwrap();
+            keys.push(ComparisonService::create_key(&location, &asked, None));
+            let loaded = service.read(&git, &location, &asked, None).unwrap();
+            assert_eq!(texts(&loaded.document, loaded.document.new_side(), RowKind::Added), [*goal], "{goals:?}");
+            assert!(!loaded.from_cache, "{goal}");
+            assert!(service.read(&git, &location, &asked, None).unwrap().from_cache, "{goal}: nothing changed");
+        }
+        assert_ne!(keys[0], keys[1], "{goals:?}");
+    }
+}
+
 fn rows<'a>(document: &'a Document, side: &[u32]) -> Vec<Row<'a>> {
     side.iter().filter(|&&id| id != FILLER).map(|&id| document.row(id)).collect()
 }

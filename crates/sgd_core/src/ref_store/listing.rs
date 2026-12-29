@@ -24,6 +24,8 @@ struct Without {
     shut: Option<Vec<Shut>>,
     /// The references that have a file and no id in it, or a file that cannot be read, and why. Git warns of each.
     broken: Vec<(String, String)>,
+    /// What libgit2 said when it could not list them.
+    why: Option<String>,
 }
 
 /// Where the local and the remote-tracking branches are.
@@ -75,14 +77,14 @@ fn list(repo: &Repository, folders: &[&str], without: &mut Without) -> Option<Ve
     if is_held() {
         return None;
     }
-    let mut found = of_libgit2(repo, folders)?;
+    let mut found = of_libgit2(repo, folders, &mut without.why)?;
     let mut left = left_out(repo, folders, &found)?;
     // (a file that was held while libgit2 read, and is free again; or a branch that was just made)
     for _ in 0..2 {
         if left.good.is_empty() {
             break;
         }
-        found = of_libgit2(repo, folders)?;
+        found = of_libgit2(repo, folders, &mut without.why)?;
         left = left_out(repo, folders, &found)?;
     }
     // (the file of a broken one hides the packed line of its name, as for Git)
@@ -93,12 +95,13 @@ fn list(repo: &Repository, folders: &[&str], without: &mut Without) -> Option<Ve
     (!is_held()).then_some(found)
 }
 
-fn of_libgit2(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
+fn of_libgit2(repo: &Repository, folders: &[&str], why: &mut Option<String>) -> Option<Vec<Found>> {
     #[cfg(test)]
     tests::around(true);
     let mut found = Vec::new();
-    for reference in repo.references().ok()? {
-        let reference = reference.ok()?;
+    let mut unread = |error: git2::Error| *why = Some(crate::config_value::said(&error));
+    for reference in repo.references().map_err(&mut unread).ok()? {
+        let reference = reference.map_err(&mut unread).ok()?;
         let name = reference.name_bytes();
         if folders.iter().any(|folder| name.starts_with(folder.as_bytes())) {
             let target = reference.target().filter(|_| reference.kind() == Some(ReferenceType::Direct));
@@ -163,7 +166,7 @@ fn left_out(repo: &Repository, folders: &[&str], found: &[Found]) -> Option<Left
 pub(crate) fn all_below(repo: &Repository, folders: &[&str]) -> Option<Result<Vec<Found>, String>> {
     let mut without = Without::default();
     let Some(found) = list(repo, folders, &mut without) else {
-        return why_not_all(repo.commondir()).map(Err);
+        return without.why.or_else(|| why_not_all(repo.commondir())).map(Err);
     };
     Some(match without.broken.into_iter().min() {
         Some((name, why)) => Err(format!("bad object {name}: {why}")),
@@ -173,8 +176,8 @@ pub(crate) fn all_below(repo: &Repository, folders: &[&str]) -> Option<Result<Ve
 
 /// [`branches_below`] for a list that is only shown: what is in a folder that cannot be opened is left out, as Git does, and
 /// the log says so, once. So it does of a broken reference. Nothing that is deleted or overwritten may be decided by this
-/// list, and no count of what would be lost.
-pub(crate) fn branches_to_show(repo: &Repository, folders: &[&str]) -> Option<Vec<Found>> {
+/// list, and no count of what would be lost. The error is what libgit2 said, where it was asked.
+pub(crate) fn branches_to_show(repo: &Repository, folders: &[&str]) -> Result<Vec<Found>, Option<String>> {
     static TOLD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
     let is_new = |what: PathBuf| TOLD.lock().unwrap_or_else(PoisonError::into_inner).insert(what);
     let mut without = Without::default();
@@ -184,7 +187,8 @@ pub(crate) fn branches_to_show(repo: &Repository, folders: &[&str]) -> Option<Ve
         // (held by another program for a moment: the branches in it would look deleted)
         let is_held = |shut: &[Shut]| shut.iter().any(|(_, error)| crate::native_patch::held_by_another(error));
         without.shut.as_ref().is_some_and(|shut| !shut.is_empty() && !is_held(shut)).then_some(found)
-    })?;
+    });
+    let Some(found) = found else { return Err(without.why) };
     for (folder, error) in without.shut.into_iter().flatten() {
         if is_new(folder.clone()) {
             log::warn!("the branches in {} are not shown: {error}", folder.display());
@@ -195,7 +199,7 @@ pub(crate) fn branches_to_show(repo: &Repository, folders: &[&str]) -> Option<Ve
             log::warn!("the reference {name} is not shown: {why}");
         }
     }
-    Some(found)
+    Ok(found)
 }
 
 /// The references below `folder` that can be read, each with its id or `None` for a symbolic one. Only for a caller to whom

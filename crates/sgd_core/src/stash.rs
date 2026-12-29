@@ -51,7 +51,7 @@ impl Git {
         }
         if self.is_native() && crate::ref_store::uses_tables(&location.common_directory)? {
             self.used("stash", true);
-            return self.stashes_in_table(location);
+            return crate::held_file::one_answer(self, location, "the stash list", || self.stashes_in_table(location));
         }
         if self.read_options().stash != ReadRoute::Command
             && let Some(native) = self.try_read_stash_list(location)
@@ -91,8 +91,8 @@ impl Git {
         if common.join("info").join("grafts").is_file() {
             return Err(refuse("the repository has grafted commits".into()));
         }
-        if crate::ref_store::replaces_an_object(repo) {
-            return Err(refuse("the repository has replaced commits".into()));
+        if let Some(why) = crate::ref_store::why_replaced(repo, "the repository has replaced commits") {
+            return Err(refuse(why));
         }
         // Git walks the log of an existing refs/stash only
         if git2::reftable_read(common, ids.to_git2(), b"refs/stash").map_err(why)?.is_none() {

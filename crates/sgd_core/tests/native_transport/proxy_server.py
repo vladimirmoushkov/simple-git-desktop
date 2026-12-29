@@ -12,7 +12,8 @@ With --open-list it asks only for the sign-in of a push. With --cert and --key i
 JSON list a line: the number of the connection, then the lines as they came (with the sign-in: test values only). With
 --keep-alive a connection stays open after a forwarded request and after a 407; with --close-silently it is closed, and the
 answer does not say so; with --close-late MS too, that long after the answer. --map-port FROM:TO sends a fictional name's port
-elsewhere, so an address without a port (80, 443) can be served. Forwarded requests get a `Via` line: a server that sees none
+elsewhere, so an address without a port (80, 443) can be served. With --silent-after-an-end it says nothing to a CONNECT any more
+once a server has ended its tunnel before the client did, and logs `STALL`. Forwarded requests get a `Via` line: a server that sees none
 was reached without the proxy.
 Targets are limited to loopback. Names given with --map-host (fictional, e.g. git.example.test) and 127.0.0.2 are
 forwarded to 127.0.0.1, so a client can be pointed at a non-loopback name without any DNS lookup.
@@ -31,6 +32,7 @@ import time
 ARGS = None
 LOCK = threading.Lock()
 COUNT = [0]
+SERVER_ENDED_ONE = threading.Event()
 
 
 def log(line):
@@ -38,7 +40,7 @@ def log(line):
         f.write(line + "\n")
 
 
-def pump(src, dst):
+def pump(src, dst, at_end=lambda: None):
     try:
         while True:
             data = src.recv(65536)
@@ -48,6 +50,7 @@ def pump(src, dst):
     except Exception:
         pass
     finally:
+        at_end()
         try:
             dst.shutdown(socket.SHUT_WR)
         except Exception:
@@ -197,6 +200,9 @@ def handle_one(conn, number, data):
         return None
     method, target, _ = first.split(" ", 2)
     if method == "CONNECT":
+        if ARGS.silent_after_an_end and SERVER_ENDED_ONE.is_set():
+            log("STALL after the CONNECT that follows the closed connection")
+            time.sleep(3600)
         host, _, port = target.rpartition(":")
         up = upstream_host(host)
         if up is None:
@@ -211,8 +217,14 @@ def handle_one(conn, number, data):
         if ARGS.cert:
             relay(conn, upstream)
             return None
-        threading.Thread(target=pump, args=(upstream, conn), daemon=True).start()
-        pump(conn, upstream)
+        client_ended = threading.Event()
+
+        def server_ended():
+            if not client_ended.is_set():
+                SERVER_ENDED_ONE.set()
+
+        threading.Thread(target=pump, args=(upstream, conn, server_ended), daemon=True).start()
+        pump(conn, upstream, client_ended.set)
         return None
     # plain forward: http://host:port/path
     if not target.startswith("http://"):
@@ -279,6 +291,7 @@ def main():
     p.add_argument("--close-silently", action="store_true")
     p.add_argument("--close-late", type=float, default=0)
     p.add_argument("--interim", action="store_true")
+    p.add_argument("--silent-after-an-end", action="store_true")
     ARGS = p.parse_args()
     watch_parent()
     listener = socket.socket()

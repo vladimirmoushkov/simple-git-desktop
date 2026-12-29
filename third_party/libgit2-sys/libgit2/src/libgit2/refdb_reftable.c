@@ -144,6 +144,12 @@ static int refdb_reftable_stack_check(struct reftable_stack *stack,
 	git_str path = GIT_STR_INIT;
 	struct stat st;
 
+	/* README.md, patch 133: in words that a person can act on */
+	if (error == REFTABLE_LOCK_ERROR) {
+		git_error_set(GIT_ERROR_REFERENCE, "failed loading the reference tables: "
+			"another program is changing them; try again in a moment");
+		return GIT_ELOCKED;
+	}
 	if (error < 0) {
 		error = refdb_reftable_error(error, "failed loading the reference tables");
 		return error == GIT_ENOTFOUND ? GIT_ERROR : error;

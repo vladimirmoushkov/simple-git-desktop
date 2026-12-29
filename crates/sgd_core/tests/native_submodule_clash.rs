@@ -113,8 +113,9 @@ fn a_submodule_with_clashing_names_is_checked_out_as_git_does() {
             }
             // finished as Git finishes it, and the files left out are said the one way an update can: as its text
             let said = format!("{:#}", answer.expect_err(what));
-            let named: Vec<&str> =
-                said.lines().filter_map(|l| l.split_once(" differs only in capitals")).map(|l| l.0).collect();
+            let named = said.lines().filter_map(|l| l.split_once(" differs only in capitals")).map(|l| l.0);
+            // ("B/x is in B, which": the folder is what differs)
+            let named: Vec<&str> = named.map(|l| l.split_once(" is in ").map_or(l, |(path, _)| path)).collect();
             assert_eq!(named, ["B/x", "C.TXT"], "{what}: {said}");
             assert!(said.contains("The update is done"), "{what}: {said}");
         }

@@ -1305,15 +1305,21 @@ fn an_untracked_file_whose_name_the_branch_uses_in_another_way_is_refused_before
 
 /// The apply of the newest stash names both and changes nothing.
 fn refused_with_both_names(what: &str, d: &Path, untracked: &str, path: &str, drop: bool) {
+    let error = refused_with_nothing_changed(what, d, drop);
+    let named = error.contains(&format!("the untracked file '{untracked}' of the stash needs"))
+        && error.contains(&format!("'{path}'. Nothing was changed. "));
+    assert!(named && !error.contains("capitals"), "{what}: {error}");
+}
+
+/// What the apply of the newest stash says. It changes nothing.
+fn refused_with_nothing_changed(what: &str, d: &Path, drop: bool) -> String {
     let root = d.parent().unwrap();
     let git = native_dated(T0 + 800);
     let entry = git.stashes(&location(d)).unwrap().remove(0);
     let before = (dump::dump(d, root), seen(d));
     let error = git.apply_stash(&location(d), &entry, drop, &Cancel::new()).expect_err(what).to_string();
-    let named = error.contains(&format!("the untracked file '{untracked}' of the stash needs"))
-        && error.contains(&format!("'{path}'. Nothing was changed. "));
-    assert!(named && !error.contains("capitals"), "{what}: {error}");
     assert_eq!((dump::dump(d, root), seen(d)), before, "{what}: something was changed");
+    error
 }
 
 /// With `core.ignorecase` both ways of writing are one name. (Git writes both files where the disk can hold them.)
@@ -1330,7 +1336,14 @@ fn with_ignorecase_a_name_in_other_capitals_is_the_same_name_for_a_stash() {
     for (what, untracked, later, path) in rows {
         for drop in [false, true] {
             let s = stashed_with(&[untracked], true, later);
-            refused_with_both_names(what, &s.native, untracked, path, drop);
+            // (Git takes only A to Z for the same letters. A disk that has one name for `é` and `É` shows the branch's folder
+            // where the file belongs, and it counts as one that nobody tracks)
+            if untracked == "new/é" && s.native.join(untracked).exists() {
+                let error = refused_with_nothing_changed(what, &s.native, drop);
+                assert!(error.contains("new/é already exists, no checkout"), "{what}: {error}");
+            } else {
+                refused_with_both_names(what, &s.native, untracked, path, drop);
+            }
         }
     }
 }

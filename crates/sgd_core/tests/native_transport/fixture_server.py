@@ -29,8 +29,9 @@ Modes
               --at middle (with --git): answers as `git http-backend` would until the middle of an answer (of the
               pack of a fetch or clone, of the advertisement with --middle-of advertisement, of
               what a push is answered with --middle-of report; in chunks with --chunked), and reads only the
-              start of a push's pack. --place says where that is: `smart_packets.PLACES`. Logs `STALL` when it stops, and at
-              which byte of what.
+              start of a push's pack. --place says where that is: `smart_packets.PLACES`; --at again (with --git): answers
+              the first question of a fetch or clone, closes the connection without a word when the second comes on it, and
+              reads and sends nothing on every later one. Logs `STALL` when it stops, and at which byte of what.
   hang        answers the first request's headers and then stops sending the body (a stalled transfer).
 
 A request that carries the header `X-Sgd-Secret` is logged with ` secret=yes`.
@@ -58,6 +59,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import smart_packets
 
 ARGS = None
+# (--at again: a connection was closed without an answer)
+HAS_CLOSED = threading.Event()
 # NTLMSSP type 2: signature, type, target name, flags, challenge, reserved, target info, version, then the payload
 def _ntlm_challenge(client_flags=0xE2088297):
     name = "SGD".encode("utf-16-le")
@@ -315,6 +318,11 @@ def serve_git(connection, stream):
             stall_here("in the pack that is sent")
         else:
             sent = read_body(stream, headers)
+            if ARGS.at == "again":
+                HAS_CLOSED.set()
+                log("closed without an answer")
+                connection.shutdown(socket.SHUT_RDWR)
+                return
             if headers.get("content-encoding") == "gzip":
                 sent = gzip.decompress(sent)
             log(f"{method} {service}, {len(sent)} bytes: Git starts")
@@ -340,6 +348,8 @@ def stall_one(connection, context):
     try:
         if ARGS.at == "connect":
             stall_here("after connect")
+        if HAS_CLOSED.is_set():
+            stall_here("on the connection after the one that was closed")
         if context:
             connection = context.wrap_socket(connection, server_side=True)
         if ARGS.at == "tls":
@@ -377,7 +387,7 @@ def main():
     p.add_argument("--status", type=int, default=500)
     p.add_argument("--cert", action="append", default=[])
     p.add_argument("--key", action="append", default=[])
-    p.add_argument("--at", choices=["connect", "tls", "request", "middle"])
+    p.add_argument("--at", choices=["connect", "tls", "request", "middle", "again"])
     p.add_argument("--git")
     p.add_argument("--middle-of", dest="middle_of", choices=["pack", "advertisement", "report"], default="pack")
     p.add_argument("--place", choices=smart_packets.PLACES, default="inside", help="with middle: where in the pack, or in the report")

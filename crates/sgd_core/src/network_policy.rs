@@ -175,7 +175,7 @@ pub(crate) fn check_protocol_allowed(git: &Git, config: &Config, url: &str) -> R
     check_protocol_allowed_as(git, config, url, None)
 }
 
-/// `check_protocol_allowed` for a request that is not the person's own: a submodule's clone runs with
+/// `check_protocol_allowed` for a request that is not the person's own: a submodule's clone and the fetch of its update run with
 /// `GIT_PROTOCOL_FROM_USER=0` (`from_user: Some(false)`), so `protocol.file.allow=user` (Git's default for `file`)
 /// refuses a local address there. `None` reads the variable as Git does.
 pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, from_user: Option<bool>) -> Result<()> {
@@ -203,6 +203,7 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
             (specific.clone(), default.to_string())
         }
     };
+    let from_user_is_no = from_user == Some(false);
     // (read only where it counts, as in Git)
     let from_user = || match from_user {
         Some(known) => Ok(known),
@@ -225,13 +226,32 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
     if allowed {
         return Ok(());
     }
-    Err(refused(
-        setting.clone(),
-        format!(
-            "fatal: transport '{name}' not allowed. The setting {setting} does not allow {name} addresses here. Change \
-             it, or use another address."
+    // (not the person's own request, and nothing but that is in the way)
+    let of_a_submodule = from_user_is_no && value == "user";
+    let why = match of_a_submodule {
+        true => format!(
+            "A submodule is fetched from {} only when {setting} is \"always\". Set that in your Git configuration if you trust \
+             the address, or give the submodule another one.",
+            if name == "file" { "a folder".to_string() } else { format!("a {name} address") }
         ),
-    ))
+        false => {
+            format!("The setting {setting} does not allow {name} addresses here. Change it, or use another address.")
+        }
+    };
+    Err(refused(setting, format!("fatal: transport '{name}' not allowed. {why}")))
+}
+
+/// The address to connect to, which `connected` makes of the one in the settings. Whether the transport is allowed is asked
+/// first: the folder of a local address is looked at only when it may be used.
+pub(crate) fn allowed_address(
+    git: &Git,
+    config: &Config,
+    from_user: Option<bool>,
+    url: String,
+    connected: impl FnOnce(String) -> String,
+) -> Result<String> {
+    check_protocol_allowed_as(git, config, &url, from_user)?;
+    Ok(connected(url))
 }
 
 /// `GIT_PROTOCOL_FROM_USER`, a boolean that is true when it is not set. Another word is an error, as in Git.
@@ -918,6 +938,38 @@ mod tests {
         let file = dir.join("config");
         std::fs::write(&file, text).unwrap();
         Config::open(&file).unwrap()
+    }
+
+    #[test]
+    fn the_folder_of_an_address_is_looked_at_when_its_transport_is_allowed() {
+        let git = Git::native(Vec::new());
+        // the setting, `GIT_PROTOCOL_FROM_USER`, whether the folder is looked at
+        for (value, from_user, looked_at) in [
+            (None, None, true),
+            (None, Some(false), false),
+            (Some("always"), Some(false), true),
+            (Some("user"), Some(false), false),
+            (Some("user"), Some(true), true),
+            (Some("never"), None, false),
+        ] {
+            let text = value.map(|value| format!("[protocol \"file\"]\n\tallow = {value}\n")).unwrap_or_default();
+            for url in ["/srv/repo.git", "../repo", "file:///srv/repo", "//host/share/repo", "C:/repo"] {
+                let asked = std::cell::RefCell::new(Vec::new());
+                let answer = allowed_address(&git, &config_of(&text, "looked"), from_user, url.to_string(), |url| {
+                    asked.borrow_mut().push(url.clone());
+                    format!("{url}/found")
+                });
+                let what = format!("{value:?} {from_user:?} {url}");
+                assert_eq!(asked.take(), if looked_at { vec![url.to_string()] } else { vec![] }, "{what}");
+                match answer {
+                    Ok(address) => assert_eq!((looked_at, address), (true, format!("{url}/found")), "{what}"),
+                    Err(error) => {
+                        assert_eq!(crate::network_refused(&error).unwrap().setting, "protocol.file.allow", "{what}");
+                        assert!(!looked_at, "{what}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

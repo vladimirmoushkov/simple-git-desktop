@@ -779,3 +779,38 @@ fn a_file_under_another_spelling_is_deleted_where_the_disk_tells_capitals_apart(
     run(&repo, &["add", "One"]);
     assert_same(&repo, "one of them staged");
 }
+
+/// Links in the checkout (Windows). One that is tracked is a file, and so is a new one that was made for a file, whatever it
+/// leads to. A new one that was made for a folder is named as not read where a folder is there, or where it leads to a full path:
+/// what is behind that is not looked at.
+#[cfg(windows)]
+#[test]
+fn a_link_in_the_checkout_is_listed_as_with_git() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let sandbox = Sandbox::new("g2_links");
+    let path = repo(&sandbox, &[("a.txt", "a\n"), ("d/f.txt", "f\n")]);
+    let outside = sandbox.path(&["outside"]);
+    std::fs::create_dir_all(&outside).unwrap();
+    if let Err(error) = symlink_file("a.txt", path.join("tracked")) {
+        eprintln!("not run: this account may not make links ({error})");
+        return;
+    }
+    symlink_dir("d", path.join("tracked-folder")).unwrap();
+    symlink_dir(outside.join("none"), path.join("tracked-full")).unwrap();
+    run(&path, &["config", "core.symlinks", "true"]);
+    run(&path, &["add", "tracked", "tracked-folder", "tracked-full"]);
+    assert_same(&path, "links that are staged");
+    run(&path, &["commit", "-q", "-m", "links"]);
+    assert_same(&path, "links that are tracked");
+    for (goal, name) in [("a.txt", "file"), ("none", "file-to-nothing"), ("d", "file-to-a-folder")] {
+        symlink_file(goal, path.join(name)).unwrap();
+    }
+    symlink_file(&outside, path.join("file-to-a-full-path")).unwrap();
+    symlink_dir("none", path.join("folder-to-nothing")).unwrap();
+    let got = assert_same(&path, "new links");
+    assert_eq!(got.changes.len(), 5, "{got:?}");
+    symlink_dir("d", path.join("folder")).unwrap();
+    symlink_dir(&outside, path.join("full")).unwrap();
+    symlink_dir(outside.join("none"), path.join("full-to-nothing")).unwrap();
+    assert_same_but(&path, &["folder", "full", "full-to-nothing"], "new links to folders");
+}

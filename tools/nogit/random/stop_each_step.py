@@ -12,20 +12,24 @@ in its place (`error`) and with the process killed there (`kill`). Then:
 
 usage: stop_each_step.py <one_write> <scratch folder> [--only name,name] [--mode error,kill] [--locks]
 `one_write` is the example of sgd_core of that name; git and strace are taken from PATH.
+A step where the fault never came is told as NOT HIT. Beside other work that is more frequent, for the engine then uses its
+helper threads more: such an operation is run again alone.
 --locks: instead of stopping steps, holds each lock file in turn and compares with what Git leaves.
 """
-import argparse, collections, hashlib, os, re, shutil, stat, subprocess, sys
+import argparse, collections, hashlib, os, re, shutil, stat, subprocess, sys, time
+import by_git
 
+# (GIT_CONFIG_GLOBAL is a file of the scratch folder: `Run.prepare`)
 ENV = dict(PATH=os.environ["PATH"], HOME="/nonexistent", GIT_CONFIG_NOSYSTEM="1", LC_ALL="C",
-           GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="protocol.file.allow", GIT_CONFIG_VALUE_0="always",
            GIT_AUTHOR_NAME="A", GIT_AUTHOR_EMAIL="a@example.invalid", GIT_COMMITTER_NAME="C",
            GIT_COMMITTER_EMAIL="c@example.invalid", GIT_OPTIONAL_LOCKS="0")
 DATE = [1700000000]
+WRITE_DATE = 1800000000
 
 
-def git(d, *args, ok=True):
+def git(d, *args, stdin=None, ok=True):
     e = dict(ENV, GIT_AUTHOR_DATE=f"{DATE[0]} +0000", GIT_COMMITTER_DATE=f"{DATE[0]} +0000")
-    p = subprocess.run(["git", "-C", d, *args], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.run(["git", "-C", d, *args], input=stdin, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if ok and p.returncode:
         raise SystemExit(f"git {args} in {d}: {p.stderr.decode()}")
     return p
@@ -363,26 +367,46 @@ class Run:
     def prepare(self, name):
         self.clear(self.top)
         os.makedirs(self.work)
+        # (a submodule may come from a folder: for Git and for the engine)
+        ENV["GIT_CONFIG_GLOBAL"] = self.top + "/settings"
+        write(self.top, "settings", '[protocol "file"]\n\tallow = always\n')
         DATE[0] = 1700000000
         self.operation = SCENARIOS[name](self.work + "/repo")
         for d in checkouts(self.work):
             git(d, "status", "--porcelain")
         subprocess.run(["cp", "-a", self.work, self.keep], check=True)
+        # The run that counts the steps has to make the same calls as those that stop at them. A file written a moment ago
+        # is read once more, so all of them become an hour older (the settings: by their change time, so the second has to
+        # pass); and the engine makes its own settings folder in its first run.
+        for folder, _, names in os.walk(self.top, topdown=False):
+            for path in [os.path.join(folder, name) for name in names] + [folder]:
+                then = os.lstat(path).st_mtime_ns - 3600 * 10**9
+                os.utime(path, ns=(then, then), follow_symlinks=False)
+        self.fresh()
+        self.ours()
+        time.sleep(1.1)
+        self.fresh()
 
     def fresh(self):
         self.clear(self.work)
         subprocess.run(["cp", "-a", self.keep, self.work], check=True)
+        # The copies are other files than those the index knows: `git merge --abort` would stop at them.
+        for d in checkouts(self.work):
+            git(d, "update-index", "-q", "--refresh", ok=False)
 
-    def ours(self, inject=None, trace=False, who="ours"):
-        line = f"{who} {self.operation} {self.work}/repo\n"
+    def gits(self):
+        """The same write by Git."""
+        folder, DATE[0] = self.work + "/repo", WRITE_DATE
+        return by_git.does(lambda *args, stdin=None: git(folder, *args, stdin=stdin, ok=False), self.operation, folder)
+
+    def ours(self, inject=None, trace=False):
+        line = f"{self.operation} {self.work}/repo\n"
         command = [self.ask]
         if trace or inject:
             command = ["strace", "-f", "-y", "-s", "0", "-o", self.log, "-e", "trace=" + CALLS]
             command += ["-e", "inject=" + inject] if inject else []
             command += [self.ask]
-        e = dict(ENV, GIT_AUTHOR_DATE="1800000000 +0000", GIT_COMMITTER_DATE="1800000000 +0000", SGD_GIT=shutil.which("git"))
-        # (settings that come this way are for Git alone: the engine refuses them)
-        e = {name: value for name, value in e.items() if not name.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY", "GIT_CONFIG_VALUE"))}
+        e = dict(ENV, GIT_AUTHOR_DATE=f"{WRITE_DATE} +0000", GIT_COMMITTER_DATE=f"{WRITE_DATE} +0000")
         try:
             p = subprocess.run(command, input=line, env=e, capture_output=True, text=True, errors="replace", timeout=60)
         except subprocess.TimeoutExpired:
@@ -390,33 +414,48 @@ class Run:
         text = p.stdout.strip()
         return text or f"DIED {p.returncode} {p.stderr[-300:]}"
 
-    def steps(self):
-        counts, found = collections.Counter(), []
+    def calls(self):
+        """The calls in strace's list that name something in the folder: call, its number, the paths, the line."""
+        counts = collections.Counter()
         for line in open(self.log, errors="replace"):
             match = re.match(r"(\d+)\s+(\w+)\((.*)", line)
             if not match:
                 continue
             process, call, rest = match.groups()
             counts[process, call] += 1
-            if self.work not in rest or " = -1 " in rest:
-                continue
-            if call in ("openat", "open") and not re.search(r"O_WRONLY|O_RDWR|O_CREAT", rest):
-                continue
-            paths = [p.replace(self.work + "/", "") for p in re.findall(re.escape(self.work) + r"[^\">]*", rest)]
-            found.append((call, counts[process, call], " -> ".join(dict.fromkeys(paths))))
-        return list(dict.fromkeys(found))
+            if self.work in rest:
+                paths = [p.replace(self.work + "/", "") for p in re.findall(re.escape(self.work) + r"[^\">]*", rest)]
+                yield call, counts[process, call], " -> ".join(dict.fromkeys(paths)), rest
+
+    def steps(self):
+        writes = lambda call, rest: call not in ("openat", "open") or re.search(r"O_WRONLY|O_RDWR|O_CREAT", rest)
+        return list(dict.fromkeys(step[:3] for step in self.calls() if " = -1 " not in step[3] and writes(step[0], step[3])))
+
+    def hit(self, call, at, path):
+        """Whether the fault came, and at the step it was meant for."""
+        with open(self.log, errors="replace") as log:
+            came = any("INJECTED" in line or "killed by" in line for line in log)
+        first = plain(path).split(" -> ")[0]
+        return came and any((c, n) == (call, at) and plain(p).split(" -> ")[0] == first for c, n, p, _ in self.calls())
 
 
 def plain(path):
     path = re.sub(r"objects/[0-9a-f]{2}(/[0-9a-f]{38})?", "objects/..", path)
-    return re.sub(r"[0-9]{3,}|tmp_obj\w+|\.sgd\w*|_git2_\w+", "#", path)
+    path = re.sub(r"modules/\.s[0-9a-f]+-", "modules/.s#-", path)
+    return re.sub(r"\b[0-9a-f]{8,}\b|[0-9]{3,}|tmp_obj\w+|\.sgd\w*|_git2_\w+", "#", path)
 
 
 def stop_each(run, name, modes, tell):
     run.prepare(name)
     before, had = state(run.work), held(run.work)
-    text = run.ours(trace=True)
-    steps = run.steps()
+    # (the engine gives work to helper threads now and then: the most frequent of five lists counts)
+    lists = []
+    for _ in range(5):
+        run.fresh()
+        text = run.ours(trace=True)
+        lists.append(run.steps())
+    same = lambda steps: [(call, at, plain(path)) for call, at, path in steps]
+    steps = max(lists, key=lambda steps: sum(same(steps) == same(other) for other in lists))
     whole, whole_quiet, gone = state(run.work), quiet_state(run.work), had - held(run.work)
     if not text.startswith(("DONE", "STOP")) or not steps:
         tell(f"{name}: does not run: {text[:300]}")
@@ -432,12 +471,14 @@ def stop_each(run, name, modes, tell):
           flush=True)
     for call, at, path in steps:
         for mode in modes:
-            run.fresh()
             fault = "signal=KILL" if mode == "kill" else "error=" + ERRORS.get(call, "EACCES")
-            text = run.ours(f"{call}:{fault}:when={at}")
-            hit = [line for line in open(run.log, errors="replace") if "INJECTED" in line or "killed by" in line]
             label = f"{name} | {mode} {call} {plain(path)}"
-            if not hit:
+            for _ in range(20):
+                run.fresh()
+                text = run.ours(f"{call}:{fault}:when={at}")
+                if run.hit(call, at, path):
+                    break
+            else:
                 tell(f"{label} | NOT HIT")
                 continue
             now = state(run.work)
@@ -491,6 +532,12 @@ def hold_locks(run, name, tell):
     before, had = state(run.work), held(run.work)
     run.ours()
     whole, gone = state(run.work), had - held(run.work)
+    run.fresh()
+    run.gits()
+    # (the order of the lines in a new submodule's configuration is no difference)
+    lines = lambda told: {d: dict(parts, config=sorted((parts["config"] or "").split("\n"))) for d, parts in told.items()}
+    if unlike := differing(lines(whole), lines(state(run.work))):
+        tell(f"{name} | without a lock | UNLIKE Git's {unlike}")
     for lock in LOCKS:
         told = {}
         for who in ("git", "ours"):
@@ -498,13 +545,13 @@ def hold_locks(run, name, tell):
             path = f"{run.work}/repo/.git/{lock}"
             os.makedirs(os.path.dirname(path), exist_ok=True)
             open(path, "w").close()
-            text = run.ours(who=who)
+            text = run.gits() if who == "git" else run.ours()
             stayed = os.path.exists(path)
             if stayed:
                 os.remove(path)
             told[who] = (text, state(run.work), stayed)
             left = leftovers(run.work)
-        (theirs, by_git, _), (ours, by_us, stayed) = told["git"], told["ours"]
+        (theirs, git_left, _), (ours, by_us, stayed) = told["git"], told["ours"]
         label = f"{name} | held {lock}"
         changed = differing(before, by_us)
         if not stayed:
@@ -516,9 +563,9 @@ def hold_locks(run, name, tell):
         if left:
             tell(f"{label} | LEFT {left}")
         if changed and not ours.startswith("DONE"):
-            tell(f"{label} | HALF changed {changed}, unlike Git's {differing(by_us, by_git)} | git {theirs[:160]} | {ours[:400]}")
+            tell(f"{label} | HALF changed {changed}, unlike Git's {differing(by_us, git_left)} | git {theirs[:160]} | {ours[:400]}")
         if ours[:4] != theirs[:4]:
-            tell(f"{label} | git {theirs[:160]!r}, ours {ours[:260]!r}, git changed {differing(before, by_git)}")
+            tell(f"{label} | git {theirs[:160]!r}, ours {ours[:260]!r}, git changed {differing(before, git_left)}")
         lost = (had - held(run.work)) - gone
         if lost:
             tell(f"{label} | LOST {sorted(lost)}")

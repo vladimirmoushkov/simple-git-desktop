@@ -740,6 +740,8 @@ fn a_shallow_submodule_keeps_its_list() {
     run_git(&ours, &["config", "submodule.sub.url", &remote.address]);
     let sub = ours.join("sub");
     run_git(&sub, &["remote", "set-url", "origin", &remote.address]);
+    // (an update fetches from a folder only then, as with Git: tests/native_submodule_transport.rs)
+    run_git(&sub, &["config", "protocol.file.allow", "always"]);
     let before = list_of(&sub);
     assert_eq!(before.lines().count(), 1, "{before}");
     run_git(&ours, &["add", "-A"]);

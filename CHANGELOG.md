@@ -153,6 +153,9 @@
 - Cherry-pick with the built-in engine no longer stops for settings that only a merge follows (`merge.log`, `merge.autostash`, `merge.suppressDest`, `merge.branchDesc`), and asks about `rerere.enabled` (or an `rr-cache` folder) only when the pick conflicts. It was refused in every repository with one of them.
 - A clone, fetch or pull with the built-in engine unpacks what it received on several threads: as many as `pack.threads` says, never more than there are processors, each with at most `core.deltaBaseCacheLimit` of earlier versions in memory.
 - Switching, staging, stashing and committing with the built-in engine are faster in a repository with many branches.
+- A link in the checkout is shown in the file manager as the link itself, also one that leads nowhere. On Windows a link to a full path is not opened from the app, and the command says so; on Linux and macOS it opens as before.
+- The folder of a new submodule can't be a link or behind one, as with Git: the dialog says so before anything is downloaded.
+- Checking out a submodule's recorded or latest commit fetches from a folder on this computer only when `protocol.file.allow` is `always` in your Git configuration or in the submodule's, as with Git. If you update submodules from a folder of your own, set it once. A fetch in the opened submodule doesn't need it.
 
 ### Fixed
 
@@ -282,6 +285,7 @@
 - Stashing and applying a stash work in a sparse checkout. A change to a file outside it is brought back as a file, also where Git would leave it out and delete it with the stash, and a notice names it. Where Git would overwrite a file of yours, the app refuses and names it.
 - Switching to a branch without a submodule, and merging, pulling or cherry-picking its removal, works while the submodule is checked out: its folder stays with everything in it, as with Git, and a notice says so. Before, this was refused. Where a file would take the folder's place it is still refused, because the folder would be deleted.
 - Initializing or adding a submodule in a linked worktree makes a repository of its own for it, as Git does. It took over the one of the main worktree, where the submodule then showed no changes although files in it were edited.
+- A fetch or a clone over https or through a proxy ends at the time limit when the server closes a connection it had kept open and then does not answer on the next one. Before, it waited until it was cancelled.
 - Windows: a fetch, a clone or a push over http or https ends at the time limit when the server stops in the middle of a short answer. Before, it waited until it was cancelled.
 - Taking a side of a conflict and aborting a cherry-pick show the download of large files with Cancel.
 - Skip and Abort of a cherry-pick name the files in conflict whose edits they remove.
@@ -446,6 +450,7 @@
 - With the built-in engine, a remote with `remote.<name>.uploadpack` or `remote.<name>.receivepack` that names another program for the server's side is refused by the setting's name. The setting was ignored, and the usual program was asked for.
 - With the built-in engine, the command lines in `gpg.ssh.defaultKeyCommand`, `core.sshCommand` and `GIT_SSH_COMMAND` are taken apart as Git does it where they begin or end with a blank or hold a vertical tab. A plink named after a leading blank was given plink's options, where Git gives it OpenSSH's or none.
 - When adding or first checking out a submodule with the built-in engine fails, or is cancelled, after its files were written, a file that you saved in it meanwhile stays, with the submodule's repository, and is named. It was deleted.
+- When you cancel adding a submodule with the built-in engine, or its first checkout, and someone else put files into its folders meanwhile, those files stay and the message names the folders that the app made and left in place. It said only that the operation was cancelled.
 - A merge, cherry-pick, skip or abort with the built-in engine that meets another program's lock on one of the files that record it stops before anything is changed. It stopped after the files were written, and said that nothing was changed.
 - A write with the built-in engine that is killed or runs out of disk space no longer leaves an empty `ORIG_HEAD`, `AUTO_MERGE`, `commondir` or submodule `.git` file, which Git takes for damage, or a lock of its own.
 - An edit made in the same second as the last checkout or refresh was overwritten when the file kept its size and a program had set its old time again. Switch, pull, merge, cherry-pick, apply and pop of a stash, abort, removing a worktree and updating a submodule now stop before they change anything, and say why.
@@ -687,6 +692,8 @@
 - Concluding a merge whose `MERGE_HEAD` has a line that is not a commit's id is refused with Git's words (`Corrupt MERGE_HEAD file`), and one that has a shortened id by name, before anything changes. Before, such a line was left out, and the merge could be committed without that parent.
 - Staging a folder that holds another repository with SHA-256 object names is refused with Git's words (`cannot add a submodule of a different hash algorithm`). One that keeps its references in a reftable is staged as Git stages it. Before, staging such a folder reported success, and a file inside it was staged as if the folder were an ordinary one. Submodule commands and a push into a local folder also name the format, and say so before anything is written.
 - Switching to a branch, or merging it, with the built-in engine is no longer refused because `branch.<name>.remote` has no usable value when none of its Git LFS files has to be downloaded. When one is missing it is still refused before anything changes, with the setting named.
+- On Windows a new link in the checkout is listed as with Git: one that was made for a file is a file, whatever it leads to.
+- Staging a folder with a conflict on a link that leads nowhere records the link, as with Git. It was staged as deleted.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 

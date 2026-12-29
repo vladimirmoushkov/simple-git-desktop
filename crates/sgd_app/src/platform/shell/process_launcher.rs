@@ -202,10 +202,10 @@ pub fn require_file(path: &str) -> Result<String, ShellLaunchError> {
     Ok(full)
 }
 
-/// A file or a folder (reveal accepts both).
+/// A file or a folder (reveal accepts both), or a link, which is shown as what it is.
 pub fn require_item(path: &str) -> Result<String, ShellLaunchError> {
     let full = full_path(path)?;
-    if !Path::new(&full).exists() {
+    if Path::new(&full).symlink_metadata().is_err() {
         return Err(ShellLaunchError::new(format!("{full} does not exist.")));
     }
     Ok(full)
@@ -279,6 +279,13 @@ mod tests {
         assert_eq!(require_folder(&missing).unwrap_err().message(), format!("The folder {missing} does not exist."));
         assert_eq!(require_file(&missing).unwrap_err().message(), format!("The file {missing} does not exist."));
         assert_eq!(require_item(&missing).unwrap_err().message(), format!("{missing} does not exist."));
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink("missing", &link).unwrap();
+            assert!(require_item(&link.to_string_lossy()).is_ok());
+            assert!(require_file(&link.to_string_lossy()).is_err());
+        }
         assert!(require_folder(&file.to_string_lossy()).is_err());
         assert!(require_file(&root.to_string_lossy()).is_err());
         assert_eq!(require_folder("").unwrap_err().message(), "No path was given.");

@@ -4,7 +4,7 @@
 #[path = "../tests/common/mod.rs"]
 pub(crate) mod common;
 
-use crate::index::{IndexCache, read_index, read_index_header, read_index_unless};
+use crate::index::{BYTES_FOR_A_THREAD, IndexCache, read_index, read_index_header, read_index_unless};
 use crate::object_id::Format;
 use common::{Sandbox, run};
 
@@ -135,7 +135,7 @@ fn a_hand_started_git_reads_only_the_private_configuration() {
 /// Whoever reads a large index can be told to stop at any of its steps, and nothing half read is kept.
 #[test]
 fn a_reading_stops_when_it_is_told_to() {
-    const ENTRIES: usize = 20_000;
+    const ENTRIES: usize = 10_000;
     let sandbox = Sandbox::new("a_reading_stops");
     let repo = sandbox.init("repo");
     let mut lines = String::new();
@@ -144,6 +144,8 @@ fn a_reading_stops_when_it_is_told_to() {
     }
     common::run_input(&repo, &lines, &["update-index", "--index-info"]);
     let path = repo.join(".git").join("index");
+    // (with one thread the questions are as many each time; with two: `side_by_side_tests` in index.rs)
+    assert!(std::fs::metadata(&path).unwrap().len() < BYTES_FOR_A_THREAD as u64, "the fixture");
     let asked = std::cell::Cell::new(0);
     let stops_at = |last: usize| {
         asked.set(0);

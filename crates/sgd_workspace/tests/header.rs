@@ -2700,16 +2700,15 @@ fn a_worktree_that_cannot_be_created_is_summarised_by_gits_fatal_line() {
     let main = init(&sandbox, "bad-worktree");
     let blocker = sibling(&main, "blocker");
     std::fs::write(&blocker, "a file, not a folder").unwrap();
-    // The command route, for Git's own lines; the built-in engine's follow below.
-    let git = common::command_git();
-    let location = git.open(&main).expect("open the repository");
-
-    let failure = git
-        .add_worktree(&location, &blocker.join("wt"), "qa-wt2", Some("HEAD"), None, &Cancel::new())
-        .expect_err("the worktree cannot be created");
-    let error = OperationError::from_error(&failure, None);
-    let first_fatal =
-        format!("{failure:#}").lines().map(str::trim).find_map(|line| line.strip_prefix("fatal: ")).map(String::from);
+    // Git's own lines, as a person sees them; the built-in engine's follow below.
+    let destination = blocker.join("wt");
+    let mut by_git = common::command();
+    by_git.current_dir(&main).args(["worktree", "add", "-b", "qa-wt2", destination.to_str().unwrap(), "HEAD"]);
+    let by_git = by_git.output().expect("start Git");
+    assert!(!by_git.status.success(), "the worktree cannot be created");
+    let said = String::from_utf8_lossy(&by_git.stderr);
+    let error = OperationError::from_text(&said, None);
+    let first_fatal = said.lines().map(str::trim).find_map(|line| line.strip_prefix("fatal: ")).map(String::from);
     assert_eq!(Some(error.summary.clone()), first_fatal);
     assert!(error.details.contains("Preparing worktree"), "{}", error.details);
 

@@ -1,23 +1,15 @@
-//! Progress, phase-aware cancellation and repository consistency after cancelled transfers, and the process runner's
-//! input, per-instance environment and process-tree handling. Port of the transfer tests of `OperationTests.cs` (the rest of that file is `operations.rs`); the
-//! progress-line parsing cases are unit tests in `src/progress.rs`. `Local_writes_run_to_completion...` runs here
+//! Progress, phase-aware cancellation and repository consistency after cancelled transfers. Port of the transfer tests of
+//! `OperationTests.cs` (the rest of that file is `operations.rs`; what its cases say about the program that ran Git is in
+//! `old_route_choice.rs`); the progress-line parsing cases are unit tests in `src/progress.rs`. `Local_writes_run_to_completion...` runs here
 //! through a cherry-pick, because switching branches is not part of this crate section.
 
 mod common;
 
 use common::Sandbox;
-use sgd_core::RunOptions;
-use sgd_core::{Cancel, CherryPickOptions, Git, Progress, is_cancelled};
+use sgd_core::{Cancel, CherryPickOptions, Progress, is_cancelled};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-const THROTTLE: &str = env!("CARGO_BIN_EXE_simplegit-throttle");
-
-/// A command for remote.*.uploadpack / receivepack that relays Git's stream in small, paused chunks.
-fn throttle(name: &str, input: bool) -> String {
-    format!("'{}' {} 16384 40 -- {name}", THROTTLE.replace('\\', "/"), if input { "in" } else { "out" })
-}
 
 /// Deterministic incompressible bytes (a fixed-seed xorshift), so packs stay big.
 fn random_bytes(seed: u64, length: usize) -> Vec<u8> {
@@ -58,11 +50,6 @@ fn collect_locks(directory: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-fn file_url(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
-    if text.starts_with('/') { format!("file://{text}") } else { format!("file:///{text}") }
-}
-
 /// Records the reports and lets the test react to each one (on the thread that called the operation).
 struct Recorder {
     reports: Mutex<Vec<Progress>>,
@@ -88,52 +75,6 @@ impl Recorder {
         seen.truncate(60);
         seen.join(" | ")
     }
-}
-
-fn is_gone(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
-            .expect("tasklist");
-        !String::from_utf8_lossy(&output.stdout).contains(&format!(" {pid} "))
-    }
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| !status.success())
-            .unwrap_or(true)
-    }
-}
-
-/// A remote with a big first commit and a local shallow clone of it, a second big commit waiting on the remote.
-/// Returns (remote, local, new tip).
-fn fetch_fixture(sandbox: &Sandbox) -> (PathBuf, PathBuf, String) {
-    let remote = sandbox.init("remote");
-    write_random(sandbox, &remote, 8, 1_000_000);
-    sandbox.commit(&remote, "big");
-    let local = sandbox.path(&["local"]);
-    common::run(
-        &sandbox.root,
-        &["clone", "--quiet", "--no-checkout", "--depth", "1", &file_url(&remote), local.to_str().unwrap()],
-    );
-    common::run(&local, &["config", "remote.origin.url", remote.to_str().unwrap()]);
-    common::run(&local, &["config", "--unset", "remote.origin.fetch"]);
-    common::run(&local, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
-    for index in 0..12 {
-        let mut data = std::fs::read(remote.join("data").join(format!("random-{}.bin", index % 8))).unwrap();
-        data.reverse();
-        data.truncate(900_000);
-        sandbox.write_bytes(&remote, &format!("data/more-{index}.bin"), &data);
-    }
-    let tip = sandbox.commit(&remote, "more");
-    // Keep the pack: index-pack reports "Receiving objects".
-    common::run(&local, &["config", "fetch.unpackLimit", "1"]);
-    (remote, local, tip)
 }
 
 /// C#: `Remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing`: a stale lease is refused, and a fresh one
@@ -194,42 +135,6 @@ fn remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing() {
     git.rewrite_remote(&location, &lease, Some(&report), &Cancel::new(), None).unwrap();
     assert_eq!(rewritten, common::run(&bare, &["rev-parse", "main"]).trim());
     assert!(progress.all().iter().any(|report| report.phase == "Writing objects"));
-}
-
-/// The whole tree dies on a cancellation: Git, the shell it starts for `uploadpack` and the throttle program. The
-/// throttle writes its process ID where `SIMPLEGIT_THROTTLE_PIDFILE` says, a variable handed to this one instance
-/// through `Git::with_environment` (which also proves the per-instance environment reaches the Git process).
-#[test]
-fn cancelling_a_fetch_ends_the_whole_process_tree() {
-    let sandbox = Sandbox::new("cancelling_a_fetch_ends_the_whole_process_tree");
-    let (_, local, _) = fetch_fixture(&sandbox);
-    common::run(&local, &["config", "remote.origin.uploadpack", &throttle("git-upload-pack", false)]);
-    let pid_file = sandbox.path(&["throttle.pid"]);
-    let git = Git::with_environment(
-        common::git_executable(),
-        vec![("SIMPLEGIT_THROTTLE_PIDFILE".to_string(), pid_file.to_string_lossy().into_owned())],
-    );
-    let location = git.open(&local).unwrap();
-    let cancel = Cancel::new();
-    let sink = |report: Progress| {
-        if report.phase == "Receiving objects" && report.can_cancel && report.percent.is_some_and(|p| p > 0) {
-            cancel.cancel();
-        }
-    };
-    let outcome = git.fetch_with_progress(&location, Some(&sink), &cancel, None);
-    assert!(outcome.as_ref().err().is_some_and(is_cancelled), "{outcome:?}");
-
-    let pid: u32 = std::fs::read_to_string(&pid_file)
-        .expect("the throttle ran with the instance's environment")
-        .trim()
-        .parse()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !is_gone(pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(is_gone(pid), "the throttle process {pid} is still running after the cancellation");
-    assert_consistent(&local.join(".git"));
 }
 
 /// A cancel while the `reference-transaction` hook is asked (`prepared`): nothing is written yet, so the fetch ends as
@@ -454,51 +359,4 @@ fn local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled() {
     assert!(result.completed());
     assert_eq!(common::run(&repo, &["log", "-1", "--format=%s"]).trim(), "two");
     assert!(recorder.all().iter().all(|report| !report.can_cancel));
-}
-
-#[test]
-fn a_cancelled_run_stops_git_and_its_children_and_reports_a_cancellation() {
-    let sandbox = Sandbox::new("a_cancelled_run_stops_git_and_its_children_and_reports_a_cancellation");
-    let repo = sandbox.init("repo");
-    let git = common::git();
-    let cancel = Cancel::new();
-    let args = ["-c", "alias.slow=!sleep 30", "slow"];
-    let started = Instant::now();
-    let error = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(800));
-            cancel.cancel();
-        });
-        git.run_git(&repo, &args, &RunOptions { cancel: Some(cancel.clone()), ..Default::default() }).unwrap_err()
-    });
-    assert!(is_cancelled(&error), "{error:?}");
-    assert!(started.elapsed() < Duration::from_secs(20), "stopping took {:?}", started.elapsed());
-}
-
-#[test]
-fn input_reaches_the_process_and_a_per_instance_environment_applies_to_it() {
-    let sandbox = Sandbox::new("input_reaches_the_process_and_a_per_instance_environment_applies_to_it");
-    let repo = sandbox.init("repo");
-    let git = common::git();
-    let hashed = git
-        .run_git(
-            &repo,
-            &["hash-object", "--stdin"],
-            &RunOptions { input: Some(b"hello\n".to_vec()), ..Default::default() },
-        )
-        .unwrap();
-    assert_eq!(hashed.output.trim(), common::run_input(&repo, "hello\n", &["hash-object", "--stdin"]).trim());
-
-    let named = Git::with_environment(
-        common::git_executable(),
-        vec![
-            ("GIT_AUTHOR_NAME".to_string(), "Ivy Instance".to_string()),
-            ("GIT_AUTHOR_EMAIL".to_string(), "ivy@example.com".to_string()),
-        ],
-    );
-    let ident = named.run_git(&repo, &["var", "GIT_AUTHOR_IDENT"], &RunOptions::default()).unwrap();
-    assert!(ident.output.starts_with("Ivy Instance <ivy@example.com>"), "{}", ident.output);
-    // Another instance in the same process is unaffected.
-    let other = git.run_git(&repo, &["var", "GIT_AUTHOR_IDENT"], &RunOptions::default()).unwrap();
-    assert!(other.output.starts_with("Core Tests <core-tests@example.invalid>"), "{}", other.output);
 }

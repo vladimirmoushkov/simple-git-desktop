@@ -6,11 +6,8 @@
 # Wave 2 (lane B, comparison): regenerated from -PrintInventory. Entries for lookups that lanes A and C removed are gone;
 # comparison.rs and reads.rs keep their command-route argument lists until the command route is deleted (the built-in engine never
 # runs them). Listed for the first time, none of them a launch, for the lead to review: sgd_app selfcheck/package.rs (asserts the
-# built-in engine has NO executable), sgd_core examples/dump.rs (prints the executable), config_context.rs (the user's `git`
-# configuration FOLDER under XDG_CONFIG_HOME, a path).
-^sgd_app/examples/diff_demo\.rs$|^let\ git\ =\ Git::find\(\)\.expect\("git"\);$
+# built-in engine has NO executable), config_context.rs (the user's `git` configuration FOLDER under XDG_CONFIG_HOME, a path).
 ^sgd_app/src/selfcheck/package\.rs$|^assert!\(git\.executable\(\)\.is_none\(\)\);$
-^sgd_core/examples/dump\.rs$|^git\.executable\(\)\.map\(\|p\|\ p\.display\(\)\.to_string\(\)\)\.unwrap_or_default\(\)$
 ^sgd_core/src/comparison\.rs$|^"--no-ext-diff",$
 ^sgd_core/src/config_context\.rs$|^match\ xdg\.as_ref\(\)\.map\(\|x\|\ x\.join\("git"\)\)\ \{$
 ^sgd_core/src/config_context\.rs$|^paths\.xdg\ =\ Some\(xdg\.as_ref\(\)\.map\(\|x\|\ x\.join\("git"\)\)\.unwrap_or_else\(\|\|\ nothing\.clone\(\)\)\);$

@@ -218,8 +218,8 @@ on the fixture:
 
 - the backend: `cargo run --profile dev-opt -p sgd_core --example patch_timing -- <checkout> <kind> <path> --samples 30`
   (kinds `staged`, `unstaged`, `untracked`, `conflict`, `commit`; `--commit` and `--parent` for a commit) reads the same
-  request by the built-in engine and by Git, interleaved, cold and warm, and prints the sample count, median, p95 and
-  minimum; `--limit-kib N` sets the largest side the built-in engine reads (the default is the app's, 4 MiB). Run it with `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM=1` and `HOME` away from a real profile;
+  request cold and warm and prints the sample count, median, p95 and minimum; `--limit-kib N` sets the largest side the
+  engine reads (the default is the app's, 4 MiB). Run it with `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM=1` and `HOME` away from a real profile;
 - the window: `simplegit-bench run --target <candidate> --target-b <BUILD004> --abba --scenario select-file --repo
   <checkout> --runs 10` (the bench's private desktop; see `tools/README.md`), the `changes.selectFile.first` milestone.
 
@@ -266,7 +266,8 @@ BUILD004's driver does not have it, so that series runs the candidate alone.
 ## Random writes and stopped writes (`random/`)
 
 Two test tools for the writes of the engine (Linux; Git and, for the second, strace on `PATH`). Both drive the example
-`one_write` of `sgd_core` and work only in new repositories below the folder they are given:
+`one_write` of `sgd_core`, which does a write by the engine; `by_git.py` has the plain Git commands for the same write. They
+work only in new repositories below the folder they are given:
 
 ```bash
 cargo build -p sgd_core --profile dev-opt --locked --example one_write
@@ -276,6 +277,8 @@ python3 tools/nogit/random/compare_random.py <one_write> <scratch folder> near 5
 python3 tools/nogit/random/stop_each_step.py <one_write> <scratch folder> --only merge,commit
 ```
 
-A finding of the first is a line with `**`; the seeds that found something once always run again. The second prints what it
-finds, to be judged by a person: a message that is not true (`CLAIM`, `QUIET`), something lost (`LOST`), a repository that Git
-does not read (`BROKEN`), a file left behind (`LEFT`).
+A finding of the first is a line with `**`; the seeds that found something once always run again. `random/known.txt` lists the
+scenes that differ from Git, how and why: a scene that is not in the list is a finding, and so is one of the list that
+differs in another way or no longer. The second prints what it finds, to be judged by a person: a message that is not true
+(`CLAIM`, `QUIET`), something lost (`LOST`), a repository that Git does not read (`BROKEN`), a file left behind (`LEFT`), a
+result that is not Git's (`UNLIKE`), a step where the fault never came (`NOT HIT`).

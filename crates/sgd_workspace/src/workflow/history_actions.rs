@@ -25,7 +25,7 @@ use std::sync::Arc;
 use gpui::{
     App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, SharedString, Subscription, Task, WeakEntity,
 };
-use sgd_core::{Cancel, DiffRequest, Identity};
+use sgd_core::{AtPath, Cancel, DiffRequest, Identity, Stands};
 
 use super::undo_commit_dialog::published_note;
 use super::{
@@ -79,14 +79,87 @@ impl ClipboardService for GpuiClipboard {
     }
 }
 
-/// The visible comparison's file on disk: its path, whether it exists, and the nearest existing folder inside the
-/// checkout. Checked on a worker whenever the request changes (no disk access on the UI thread).
+/// What a file command may do with a file of the checkout, and with the folder around it. What the app looks at by itself is
+/// the same on every system: a link that leads to a full path is not followed (`sgd_core::look_inside`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FileOnDisk {
+    found: AtPath,
+    /// The nearest folder around it that is there.
+    folder: Option<PathBuf>,
+}
+
+impl FileOnDisk {
+    fn of(root: &Path, path: &Path) -> Self {
+        let is_there = |folder: &&Path| sgd_core::stands_at(root, folder) == Stands::Folder;
+        let folder = folders_around(root, path).find(is_there);
+        Self { found: sgd_core::look_inside(root, path), folder: folder.map(Path::to_path_buf) }
+    }
+
+    /// Whether a click may open the file. A click is the person's own request, so a link to a full path opens as well; on Windows
+    /// it does not, where a full path is left to the person.
+    fn opens(&self, windows: bool) -> bool {
+        self.found.stands == Stands::File || self.leads_out(windows)
+    }
+
+    /// Whether a click shows the file in its folder; else the folder itself opens. (A link is shown as what it is.)
+    fn is_shown(&self, windows: bool) -> bool {
+        self.found.stands == Stands::File || self.found.is_link || self.leads_out(windows)
+    }
+
+    /// Why it does not open.
+    fn why_closed(&self, windows: bool) -> &'static str {
+        match self.found.stands {
+            Stands::Elsewhere if windows => LEADS_TO_A_FULL_PATH,
+            _ => "The file does not exist in this checkout",
+        }
+    }
+
+    /// A link to a full path that a click follows.
+    fn leads_out(&self, windows: bool) -> bool {
+        self.found.stands == Stands::Elsewhere && !windows
+    }
+}
+
+const LEADS_TO_A_FULL_PATH: &str = "This link leads to a full path, so it is not opened from here.";
+
+/// Asks again at the click, on the worker: the disk may have changed since the command was offered.
+fn refuse_a_full_path(root: &Path, path: &Path, windows: bool) -> Result<(), ShellLaunchError> {
+    match sgd_core::stands_at(root, path) {
+        Stands::Elsewhere if windows => Err(ShellLaunchError::new(LEADS_TO_A_FULL_PATH)),
+        _ => Ok(()),
+    }
+}
+
+/// The folder that a click opens a terminal in. The person asks for it, so where a click may follow a link to a full path, a
+/// folder behind one counts.
+fn folder_of_a_click(root: &Path, path: &Path, windows: bool) -> Option<PathBuf> {
+    let is_there = |folder: &&Path| match sgd_core::stands_at(root, folder) {
+        Stands::Folder => true,
+        Stands::Elsewhere => !windows && folder.is_dir(),
+        _ => false,
+    };
+    folders_around(root, path).find(is_there).map(Path::to_path_buf)
+}
+
+/// The checkout `root` as `path`, a file of it, spells it.
+fn checkout_of(root: &Path, path: &Path) -> PathBuf {
+    folders_around(root, path).last().unwrap_or(root).to_path_buf()
+}
+
+/// The folder of a file, the one around that, and so on up to the checkout.
+fn folders_around<'a>(root: &'a Path, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+    path.ancestors().skip(1).take_while(move |folder| is_inside(root, folder))
+}
+
+/// The visible comparison's file: its path, and what is on the disk there. Checked on a worker whenever the request changes (no
+/// disk access on the UI thread).
 #[derive(Default)]
 struct FileState {
     generation: u64,
+    /// The checkout, spelled as in `path`.
+    root: PathBuf,
     path: Option<PathBuf>,
-    folder: Option<PathBuf>,
-    exists: bool,
+    disk: FileOnDisk,
     /// A bare repository: there are no files, and one in its own folder that is named like a file of a commit (`config`)
     /// is not that file.
     is_bare: bool,
@@ -96,12 +169,17 @@ struct FileState {
 }
 
 impl FileState {
+    /// The checkout and the file, for a click.
+    fn at(&self) -> Option<(PathBuf, PathBuf)> {
+        Some((self.root.clone(), self.path.clone()?))
+    }
+
     fn reason(&self) -> &'static str {
         self.without_a_path().unwrap_or("The file's folder is not in this checkout")
     }
 
     fn missing_reason(&self) -> &'static str {
-        self.without_a_path().unwrap_or("The file does not exist in this checkout")
+        self.without_a_path().unwrap_or_else(|| self.disk.why_closed(cfg!(windows)))
     }
 
     fn without_a_path(&self) -> Option<&'static str> {
@@ -641,50 +719,38 @@ impl HistoryActions {
             (Some(request), Some(root)) if !is_bare => full_path(root, request),
             _ => None,
         };
+        let checkout = match (&path, &root) {
+            (Some(path), Some(root)) => checkout_of(Path::new(root), path),
+            _ => PathBuf::new(),
+        };
         let generation = {
             let mut state = self.shared.file.borrow_mut();
             state.generation += 1;
             state.key = Some(key);
+            state.root = checkout.clone();
             state.path = path.clone();
-            state.folder = None;
-            state.exists = false;
+            state.disk = FileOnDisk::default();
             state.is_bare = is_bare;
             state.generation
         };
         self.refresh_file_commands(cx);
-        let (Some(path), Some(root)) = (path, root) else {
+        let Some(path) = path else {
             self.file_task = None;
             return;
         };
         let shared = self.shared.file.clone();
         self.file_task = Some(cx.spawn(async move |this, cx| {
-            let probed = cx
-                .background_spawn(crate::threading::caught(async move {
-                    let exists = path.is_file();
-                    let mut folder = path.parent().map(Path::to_path_buf);
-                    while let Some(candidate) = &folder
-                        && !candidate.is_dir()
-                    {
-                        folder = candidate.parent().map(Path::to_path_buf);
-                    }
-                    let folder = folder.filter(|folder| is_inside(Path::new(&root), folder));
-                    (exists, folder)
-                }))
-                .await;
+            let probed =
+                cx.background_spawn(crate::threading::caught(async move { FileOnDisk::of(&checkout, &path) })).await;
             this.update(cx, |this, cx| {
-                // A probe that panicked does not say the file exists or is missing: the file commands are off and the
-                // error shows.
-                let (exists, folder) = match &probed {
-                    Ok((exists, folder)) => (*exists, folder.clone()),
-                    Err(_) => (false, None),
-                };
                 {
                     let mut state = shared.borrow_mut();
                     if state.generation != generation {
                         return;
                     }
-                    state.exists = exists;
-                    state.folder = folder;
+                    // A probe that panicked does not say the file exists or is missing: the file commands are off and
+                    // the error shows.
+                    state.disk = probed.as_ref().ok().cloned().unwrap_or_default();
                 }
                 this.refresh_file_commands(cx);
                 if let Err(error) = &probed {
@@ -698,23 +764,35 @@ impl HistoryActions {
     }
 
     /// The editor chosen in Settings, else the OS default editor (C#: `SettingsFeature.OpenInEditorAsync`).
-    fn open_in_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// `checkout`: that of a file in one; a file that the person named has none.
+    fn open_in_editor(&mut self, checkout: Option<PathBuf>, path: PathBuf, cx: &mut Context<Self>) {
         let editor_path = self.settings.read(cx).current().editor_path.clone().filter(|path| !path.trim().is_empty());
         let platform = self.shared.platform.borrow().clone();
         let file = path.display().to_string();
+        let allowed = move || match checkout {
+            Some(checkout) => refuse_a_full_path(&checkout, &path, cfg!(windows)),
+            None => Ok(()),
+        };
         match (platform.editor, platform.shell) {
-            (Some(editor), _) => {
-                self.launch("Open in editor", move || editor.open_in_editor(editor_path.as_deref(), &file), cx)
+            (Some(editor), _) => self.launch(
+                "Open in editor",
+                move || allowed().and_then(|()| editor.open_in_editor(editor_path.as_deref(), &file)),
+                cx,
+            ),
+            (None, Some(shell)) => {
+                self.launch("Open in editor", move || allowed().and_then(|()| shell.open_file(&file)), cx)
             }
-            (None, Some(shell)) => self.launch("Open in editor", move || shell.open_file(&file), cx),
             (None, None) => {}
         }
     }
 
-    fn open_externally(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn open_externally(&mut self, root: PathBuf, path: PathBuf, cx: &mut Context<Self>) {
         let Some(shell) = self.shared.platform.borrow().shell.clone() else { return };
-        let file = path.display().to_string();
-        self.launch("Open externally", move || shell.open_file(&file), cx);
+        let work = move || {
+            refuse_a_full_path(&root, &path, cfg!(windows))?;
+            shell.open_file(&path.display().to_string())
+        };
+        self.launch("Open externally", work, cx);
     }
 
     /// Saves the full patch of the visible comparison (streamed by Git into a temporary file next to the target, then
@@ -774,7 +852,7 @@ impl HistoryActions {
                 .ok();
             let Some(saved) = saved else { return };
             if saved.await.is_some() {
-                this.update(cx, |this, cx| this.open_in_editor(PathBuf::from(&target), cx)).ok();
+                this.update(cx, |this, cx| this.open_in_editor(None, PathBuf::from(&target), cx)).ok();
             }
         })
     }
@@ -839,10 +917,11 @@ impl HistoryActions {
             comparison.update(cx, |comparison, _| {
                 comparison.set_external_action(Some(Rc::new(move |request: &DiffRequest, _: &App| {
                     let path = full_path(&display(&request.directory), request)?;
+                    let root = checkout_of(&request.directory, &path);
                     let actions = actions.clone();
                     let run: crate::Handler = Rc::new(move |_, cx| {
-                        let path = path.clone();
-                        actions.update(cx, |actions, cx| actions.open_externally(path, cx)).ok();
+                        let (root, path) = (root.clone(), path.clone());
+                        actions.update(cx, |actions, cx| actions.open_externally(root, path, cx)).ok();
                     });
                     Some((SharedString::from("Open externally"), run))
                 })));
@@ -991,13 +1070,13 @@ impl HistoryActions {
             handlers.push((
                 ids::REVEAL_FILE,
                 CommandHandler::new(move |_, cx| {
-                    let (exists, path, folder) = {
+                    let (disk, path) = {
                         let state = run_shared.file.borrow();
-                        (state.exists, state.path.clone(), state.folder.clone())
+                        (state.disk.clone(), state.path.clone())
                     };
                     let Some(shell) = run_shared.platform.borrow().shell.clone() else { return };
                     actions
-                        .update(cx, |actions, cx| match (exists, path, folder) {
+                        .update(cx, |actions, cx| match (disk.is_shown(cfg!(windows)), path, disk.folder) {
                             (true, Some(path), _) => {
                                 let file = path.display().to_string();
                                 actions.launch("Reveal in the file manager", move || shell.reveal_file(&file), cx)
@@ -1010,7 +1089,7 @@ impl HistoryActions {
                         })
                         .ok();
                 })
-                .when(move |_| when.file.borrow().folder.is_some() && when.platform.borrow().shell.is_some())
+                .when(move |_| when.file.borrow().disk.folder.is_some() && when.platform.borrow().shell.is_some())
                 .disabled_reason(move |_| file_reason(&reason, FileReason::Folder)),
             ));
         }
@@ -1020,12 +1099,12 @@ impl HistoryActions {
             handlers.push((
                 ids::OPEN_FILE_EXTERNALLY,
                 CommandHandler::new(move |_, cx| {
-                    let path = run_shared.file.borrow().path.clone();
-                    if let Some(path) = path {
-                        actions.update(cx, |actions, cx| actions.open_externally(path, cx)).ok();
+                    let file = run_shared.file.borrow().at();
+                    if let Some((root, path)) = file {
+                        actions.update(cx, |actions, cx| actions.open_externally(root, path, cx)).ok();
                     }
                 })
-                .when(move |_| when.file.borrow().exists && when.platform.borrow().shell.is_some())
+                .when(move |_| when.file.borrow().disk.opens(cfg!(windows)) && when.platform.borrow().shell.is_some())
                 .disabled_reason(move |_| file_reason(&reason, FileReason::Exists)),
             ));
         }
@@ -1035,14 +1114,15 @@ impl HistoryActions {
             handlers.push((
                 ids::OPEN_IN_EDITOR,
                 CommandHandler::new(move |_, cx| {
-                    let path = run_shared.file.borrow().path.clone();
-                    if let Some(path) = path {
-                        actions.update(cx, |actions, cx| actions.open_in_editor(path, cx)).ok();
+                    let file = run_shared.file.borrow().at();
+                    if let Some((root, path)) = file {
+                        actions.update(cx, |actions, cx| actions.open_in_editor(Some(root), path, cx)).ok();
                     }
                 })
                 .when(move |_| {
                     let platform = when.platform.borrow();
-                    when.file.borrow().exists && (platform.editor.is_some() || platform.shell.is_some())
+                    when.file.borrow().disk.opens(cfg!(windows))
+                        && (platform.editor.is_some() || platform.shell.is_some())
                 })
                 .disabled_reason(move |_| file_reason(&reason, FileReason::Exists)),
             ));
@@ -1053,18 +1133,17 @@ impl HistoryActions {
             handlers.push((
                 ids::OPEN_TERMINAL_HERE,
                 CommandHandler::new(move |_, cx| {
-                    let folder = run_shared.file.borrow().folder.clone();
+                    let file = run_shared.file.borrow().at();
                     let Some(shell) = run_shared.platform.borrow().shell.clone() else { return };
-                    if let Some(folder) = folder {
-                        let folder = folder.display().to_string();
-                        actions
-                            .update(cx, |actions, cx| {
-                                actions.launch("Open terminal here", move || shell.open_terminal(&folder), cx)
-                            })
-                            .ok();
+                    if let Some((root, path)) = file {
+                        let work = move || {
+                            let folder = folder_of_a_click(&root, &path, cfg!(windows)).unwrap_or(root);
+                            shell.open_terminal(&folder.display().to_string())
+                        };
+                        actions.update(cx, |actions, cx| actions.launch("Open terminal here", work, cx)).ok();
                     }
                 })
-                .when(move |_| when.file.borrow().folder.is_some() && when.platform.borrow().shell.is_some())
+                .when(move |_| when.file.borrow().disk.folder.is_some() && when.platform.borrow().shell.is_some())
                 .disabled_reason(move |_| file_reason(&reason, FileReason::Folder)),
             ));
         }
@@ -1259,6 +1338,57 @@ fn full_path(checkout: &str, request: &DiffRequest) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a click may do with a link differs between the systems; what the app looks at by itself does not.
+    #[test]
+    fn a_link_to_a_full_path_opens_by_a_click_except_on_windows() {
+        use Stands::*;
+        // stands at the path, a link by itself | opens, shown in its folder: on Windows; elsewhere
+        for (stands, is_link, windows, elsewhere) in [
+            (File, false, (true, true), (true, true)),
+            (File, true, (true, true), (true, true)),
+            (Folder, false, (false, false), (false, false)),
+            (Folder, true, (false, true), (false, true)),
+            (Nothing, false, (false, false), (false, false)),
+            (Nothing, true, (false, true), (false, true)),
+            (Elsewhere, true, (false, true), (true, true)),
+            (Elsewhere, false, (false, false), (true, true)),
+            (Other, false, (false, false), (false, false)),
+        ] {
+            let disk = FileOnDisk { found: AtPath { stands, is_link, ..AtPath::default() }, folder: None };
+            for (system, expected) in [(true, windows), (false, elsewhere)] {
+                let what = format!("{stands:?}, a link {is_link}, Windows {system}");
+                assert_eq!((disk.opens(system), disk.is_shown(system)), expected, "{what}");
+                let full = stands == Elsewhere && system;
+                assert_eq!(disk.why_closed(system) == LEADS_TO_A_FULL_PATH, full, "{what}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_click_asks_the_disk_again() {
+        let top = tempfile::tempdir().unwrap();
+        let (root, outside) = (top.path().join("co"), top.path().join("outside"));
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("d/f"), "f").unwrap();
+        for (goal, name) in [(outside.as_path(), "out"), (Path::new("/none/x"), "gone"), (Path::new("d/f"), "in")] {
+            std::os::unix::fs::symlink(goal, root.join(name)).unwrap();
+        }
+        let asked =
+            |path: &str, windows| refuse_a_full_path(&root, &root.join(path), windows).map_err(|e| e.to_string());
+        for (path, on_windows) in [("in", true), ("d/f", true), ("out", false), ("gone", false), ("out/x", false)] {
+            assert_eq!(asked(path, false), Ok(()), "{path}");
+            assert_eq!(asked(path, true).is_ok(), on_windows, "{path}");
+        }
+        let folder = |path: &str, windows| folder_of_a_click(&root, &root.join(path), windows).unwrap();
+        assert_eq!((folder("d/f", true), folder("d/none/x", false)), (root.join("d"), root.join("d")));
+        assert_eq!((folder("out/x", true), folder("out/x", false)), (root.clone(), root.join("out")));
+        assert_eq!((folder("gone/x", true), folder("gone/x", false)), (root.clone(), root.clone()));
+        let disk = FileOnDisk::of(&root, &root.join("out/x"));
+        assert_eq!((disk.found.stands, disk.folder), (Stands::Elsewhere, Some(root.clone())));
+    }
 
     fn request(directory: &str, path: &str) -> DiffRequest {
         DiffRequest {

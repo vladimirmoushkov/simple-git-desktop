@@ -36,12 +36,12 @@ pub fn is_folder(full: &Path, meta: &std::fs::Metadata) -> bool {
 
 /// Whether a path that `std` calls a link is a symbolic link (on Windows `std` also says so of a junction).
 #[cfg(not(windows))]
-fn is_symbolic_link(_: &Path) -> bool {
+pub(crate) fn is_symbolic_link(_: &Path) -> bool {
     true
 }
 
 #[cfg(windows)]
-fn is_symbolic_link(path: &Path) -> bool {
+pub(crate) fn is_symbolic_link(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]

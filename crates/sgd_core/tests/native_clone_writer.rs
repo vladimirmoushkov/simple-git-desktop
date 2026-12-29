@@ -955,3 +955,28 @@ fn the_lock_of_a_killed_clone_is_removed_by_the_next_switch() {
 fn with_sha256_names() {
     common::again_with_sha256_names(&[]);
 }
+
+/// On Windows a link is made for a file or for a folder, and the engine's writer finds out which inside the checkout. So a tree
+/// that has a link is its in any case; elsewhere, and with `core.symlinks` off, the switch decides as for every tree.
+#[test]
+fn a_tree_with_a_link_is_written_by_the_engines_writer_on_windows() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_links");
+    let entries =
+        [link("deep/up", "../z-folder"), link("dangling", "nowhere"), file("z-folder/file", "in the folder\n")];
+    let remote = remote(&sandbox, "r", &entries);
+    let is_by_the_writer = |name: &str| {
+        set_clone_own_writer_for_tests(Some(false));
+        let files = created_by_the_writer(|| {
+            clone(&remote, &sandbox.path(&[name])).unwrap();
+        });
+        files.iter().any(|file| file == "z-folder/file")
+    };
+    if can_make_links(&sandbox) {
+        turn.global("[core]\n\tsymlinks = true\n");
+        assert_eq!(is_by_the_writer("links"), cfg!(windows));
+        assert!(sandbox.path(&["links", "deep", "up", "file"]).is_file());
+    }
+    turn.global("[core]\n\tsymlinks = false\n");
+    assert!(!is_by_the_writer("no-links"));
+}

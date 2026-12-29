@@ -1,9 +1,8 @@
-//! One write to one repository, by the engine or by Git itself: a test tool for the scripts in `tools/nogit/random`, which
-//! compare the two over random repositories and stop the write at each of its steps. Not product code.
+//! One write to one repository by the engine: a test tool for the scripts in `tools/nogit/random`, which compare it with
+//! Git's over random repositories (`by_git.py` there has Git's commands) and stop it at each of its steps. Not product code.
 //!
-//! Reads lines from standard input, `ours|git <operation> <folder>`, and prints one line for each: `DONE`, `REFUSED` (the
-//! engine declines by name) or `STOP`, with the text. `SGD_GIT` names the Git program for `git`. The branch is `main`, the
-//! other one `side`.
+//! Reads lines from standard input, `<operation> <folder>`, and prints one line for each: `DONE`, `REFUSED` (the engine
+//! declines by name) or `STOP`, with the text. The branch is `main`, the other one `side`.
 
 use sgd_core::native_write::{self, CommitRequest};
 use sgd_core::{Cancel, Change, CherryPickOptions, ConflictSide, Git, Remote, RepositoryLocation, Worktree};
@@ -132,14 +131,12 @@ fn run(git: &Git, operation: &str, folder: &str) -> anyhow::Result<String> {
 fn main() {
     let variables: Vec<(String, String)> =
         std::env::vars().filter(|(name, _)| name.starts_with("GIT_") || name == "HOME" || name == "PATH").collect();
-    let ours = Git::native(variables.clone());
-    let theirs = std::env::var_os("SGD_GIT").map(|program| Git::with_environment(program.into(), variables));
+    let git = Git::native(variables);
     for line in std::io::stdin().lock().lines() {
         let line = line.expect("a line");
-        let words: Vec<&str> = line.splitn(3, ' ').collect();
-        let git = if words[0] == "ours" { &ours } else { theirs.as_ref().expect("SGD_GIT names the Git program") };
+        let (operation, folder) = line.split_once(' ').expect("an operation and a folder");
         let start = std::time::Instant::now();
-        let done = run(git, words[1], words[2]);
+        let done = run(&git, operation, folder);
         let taken = start.elapsed().as_micros();
         let said = match done {
             Ok(text) => format!("DONE {text}"),

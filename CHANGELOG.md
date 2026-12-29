@@ -153,6 +153,9 @@
 - Cherry-pick with the built-in engine no longer stops for settings that only a merge follows (`merge.log`, `merge.autostash`, `merge.suppressDest`, `merge.branchDesc`), and asks about `rerere.enabled` (or an `rr-cache` folder) only when the pick conflicts. It was refused in every repository with one of them.
 - A clone, fetch or pull with the built-in engine unpacks what it received on several threads: as many as `pack.threads` says, never more than there are processors, each with at most `core.deltaBaseCacheLimit` of earlier versions in memory.
 - Switching, staging, stashing and committing with the built-in engine are faster in a repository with many branches.
+- A link in the checkout is shown in the file manager as the link itself, also one that leads nowhere. On Windows a link to a full path is not opened from the app, and the command says so; on Linux and macOS it opens as before.
+- The folder of a new submodule can't be a link or behind one, as with Git: the dialog says so before anything is downloaded.
+- Checking out a submodule's recorded or latest commit fetches from a folder on this computer only when `protocol.file.allow` is `always` in your Git configuration or in the submodule's, as with Git. If you update submodules from a folder of your own, set it once. A fetch in the opened submodule doesn't need it.
 
 ### Fixed
 
@@ -687,6 +690,8 @@
 - Concluding a merge whose `MERGE_HEAD` has a line that is not a commit's id is refused with Git's words (`Corrupt MERGE_HEAD file`), and one that has a shortened id by name, before anything changes. Before, such a line was left out, and the merge could be committed without that parent.
 - Staging a folder that holds another repository with SHA-256 object names is refused with Git's words (`cannot add a submodule of a different hash algorithm`). One that keeps its references in a reftable is staged as Git stages it. Before, staging such a folder reported success, and a file inside it was staged as if the folder were an ordinary one. Submodule commands and a push into a local folder also name the format, and say so before anything is written.
 - Switching to a branch, or merging it, with the built-in engine is no longer refused because `branch.<name>.remote` has no usable value when none of its Git LFS files has to be downloaded. When one is missing it is still refused before anything changes, with the setting named.
+- On Windows a new link in the checkout is listed as with Git: one that was made for a file is a file, whatever it leads to.
+- Staging a folder with a conflict on a link that leads nowhere records the link, as with Git. It was staged as deleted.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 

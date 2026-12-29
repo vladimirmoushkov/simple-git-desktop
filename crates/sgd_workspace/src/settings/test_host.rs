@@ -23,6 +23,9 @@ use crate::platform::{
 };
 use crate::threading::ManualClock;
 
+#[path = "../../../sgd_core/tests/common/test_git.rs"]
+mod test_git;
+
 /// Records what it was asked to open.
 #[derive(Default)]
 pub(super) struct RecordingLauncher {
@@ -223,7 +226,7 @@ impl TestHost {
 
     /// Runs the `git` command line in `directory` with the private configuration `open_checkout` wrote.
     pub fn git_cli(&self, directory: &Path, arguments: &[&str]) -> String {
-        let executable = test_git().expect("Git");
+        let executable = test_git::test_git().expect(test_git::MISSING);
         let output = Command::new(executable)
             .args(arguments)
             .current_dir(directory)
@@ -249,7 +252,7 @@ impl TestHost {
     }
 
     fn open_checkout_over(&self, name: &str, command: bool) -> Option<(Git, RepositoryLocation, PathBuf)> {
-        let executable = test_git()?;
+        let executable = test_git::test_git()?;
         let config = self.root.join("gitconfig");
         std::fs::write(
             &config,
@@ -287,14 +290,5 @@ impl TestHost {
             checkout_path: directory.to_string_lossy().into_owned(),
         });
         Some((git, location, directory))
-    }
-}
-
-/// The Git these tests compare with: by its full path where the run names one (`git` on `PATH` may be a stand-in that
-/// fails, as in CI's tripwire job), else the installed one; `None` without a Git.
-fn test_git() -> Option<PathBuf> {
-    match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|path| !path.is_empty()) {
-        Some(chosen) => Some(PathBuf::from(chosen)),
-        None => Git::find().ok()?.executable().map(Path::to_path_buf),
     }
 }

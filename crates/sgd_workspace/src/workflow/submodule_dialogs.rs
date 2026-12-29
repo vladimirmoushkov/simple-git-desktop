@@ -6,11 +6,10 @@
 //! thread (the folder must be new or empty).
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use anyhow::anyhow;
 use gpui::{App, AppContext as _, Context, EventEmitter};
-use sgd_core::{Cancel, submodule_path};
+use sgd_core::{Cancel, Stands, submodule_path};
 
 use crate::dialogs::{Accepting, DialogEvent, DialogModel, DialogState, FieldId, Form, FormModel, TextField};
 
@@ -92,16 +91,24 @@ impl AddSubmoduleDialog {
         }
     }
 
-    /// A file there, or a folder that is not empty: Git would refuse to clone into it.
+    /// A file there, a link, or a folder that is not empty: Git would refuse to clone into it.
     pub fn folder_problem(worktree: &str, relative: &str) -> Option<String> {
-        let full = match std::path::absolute(Path::new(worktree).join(relative)) {
-            Ok(full) => full,
+        let worktree = match std::path::absolute(worktree) {
+            Ok(worktree) => worktree,
             Err(error) => return Some(error.to_string()),
         };
-        if full.is_file() {
+        let full = worktree.join(relative);
+        let found = sgd_core::look_inside(&worktree, &full);
+        if found.is_link {
+            return Some(format!("{relative} is a link in this checkout. Choose a new folder."));
+        }
+        if found.is_behind_a_link {
+            return Some(format!("{relative} is behind a link in this checkout. Choose another folder."));
+        }
+        if found.stands == Stands::File {
             return Some(format!("{relative} is a file in this checkout. Choose a new folder."));
         }
-        if full.is_dir() {
+        if found.stands == Stands::Folder {
             match std::fs::read_dir(&full) {
                 Ok(mut entries) => {
                     if entries.next().is_some() {
@@ -169,6 +176,33 @@ impl FormModel for AddSubmoduleDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link is refused whatever it leads to, as Git refuses it, and before anything there is looked at.
+    #[test]
+    fn the_folder_of_a_new_submodule_is_no_link_and_no_file() {
+        let top = tempfile::tempdir().unwrap();
+        let root = top.path().join("co");
+        for folder in ["empty", "full/x"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("file"), "f").unwrap();
+        let problem = |relative: &str| AddSubmoduleDialog::folder_problem(&root.to_string_lossy(), relative);
+        assert_eq!((problem("new"), problem("new/deeper"), problem("empty")), (None, None, None));
+        assert_eq!(problem("file").unwrap(), "file is a file in this checkout. Choose a new folder.");
+        assert_eq!(problem("full").unwrap(), "full is not empty. Choose a new or empty folder.");
+        #[cfg(unix)]
+        for (goal, name) in [("empty", "l1"), ("full", "l2"), ("none", "l3"), ("file", "l4"), ("/none/x", "l5")] {
+            std::os::unix::fs::symlink(goal, root.join(name)).unwrap();
+            assert_eq!(problem(name).unwrap(), format!("{name} is a link in this checkout. Choose a new folder."));
+        }
+        #[cfg(unix)]
+        for name in ["l1/x", "l2/x", "l2/new/deeper", "l3/x", "l5/x"] {
+            assert_eq!(
+                problem(name).unwrap(),
+                format!("{name} is behind a link in this checkout. Choose another folder.")
+            );
+        }
+    }
 
     // C#: SubmoduleWorkflowTests.The_add_dialog_suggests_the_folder_from_the_url (the pure part).
     #[test]

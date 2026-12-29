@@ -664,7 +664,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         let location = self.open_submodule(folder)?;
-        self.native_fetch(&location, cancel, progress, None).map(|_| ()).map_err(|error| {
+        self.fetch_asked_by(Some(false), &location, cancel, progress, None).map(|_| ()).map_err(|error| {
             // A hook of the submodule that refuses the fetch: Git then asks for the missing commit by its id (no
             // reference is updated by that, so the hook may let it pass, and the update goes on). This engine cannot
             // fetch a commit by id, so it says so and changes nothing (the fetch wrote nothing).

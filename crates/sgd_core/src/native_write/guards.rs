@@ -700,6 +700,16 @@ impl IndexBlobs for FileView<'_> {
     }
 }
 
+/// The same for `.gitattributes` files that were picked out of an index, by their path: object and mode of stage 0, else of
+/// stage 2.
+pub(crate) struct PickedView<'a>(pub &'a Repository, pub &'a HashMap<Vec<u8>, (Oid, u32)>);
+
+impl IndexBlobs for PickedView<'_> {
+    fn attribute_blob(&self, path: &str) -> Result<IndexBlob, Decline> {
+        attribute_blob_of(self.0, path, self.1.get(path.as_bytes()).copied())
+    }
+}
+
 fn attribute_blob_of(repo: &Repository, path: &str, found: Option<(Oid, u32)>) -> Result<IndexBlob, Decline> {
     let Some((id, mode)) = found else { return Ok(IndexBlob::Absent) };
     if mode & 0o170000 != 0o100000 {

@@ -3,7 +3,8 @@
 //! `SubmoduleStatusTests.cs`.
 //!
 //! The comparison is made on Git's own porcelain output and on the changes' paths and codes; the `Change` flags
-//! (`changed_inside`, `commit_moved`, the object IDs) have a test of their own at the end.
+//! (`changed_inside`, `commit_moved`, the object IDs) have a test of their own at the end. The rules in a global
+//! configuration are in `native_submodule_content_global.rs`.
 
 mod common;
 
@@ -33,16 +34,6 @@ fn superproject(sandbox: &Sandbox) -> PathBuf {
     common::try_delete(&sup.join("libs").join("lib-d"));
     std::fs::create_dir_all(sup.join("libs").join("lib-d")).unwrap();
     sup
-}
-
-fn command_core() -> Git {
-    let git = common::git();
-    let mut options = git.read_options();
-    options.status = sgd_core::ReadRoute::Command;
-    git.set_read_options(options);
-    // The configuration Git reads must be known first (C#: `CoreAsync` calls `ConfirmLocationsAsync`).
-    git.locations().confirmed();
-    git
 }
 
 /// What the comparison of two statuses looks at: path, both codes and whether it is a submodule.
@@ -86,13 +77,18 @@ fn dirt_inside_a_submodule_is_read_separately_and_together_matches_git() {
     sandbox.commit(&sup.join("libs").join("lib-c"), "Move lib-c");
     sandbox.write(&sup, "README.md", "super edited\n");
 
-    let git = command_core();
+    let git = common::native([]);
     let location = open(&git, &sup);
     let cancel = Cancel::new();
-    let recursive_status = git.status_recursive(&location).unwrap();
-    let workspace_status = git.status_command(&location).unwrap();
+    // With a rule that shows everything the status looks inside, as Git's does.
+    run(&sup, &["config", "diff.ignoreSubmodules", "none"]);
+    let recursive_status = git.status(&location).unwrap();
+    run(&sup, &["config", "--unset", "diff.ignoreSubmodules"]);
+    let workspace_status = git.status(&location).unwrap();
     assert!(recursive_status.submodule_content);
     assert!(!workspace_status.submodule_content);
+    assert_eq!(recursive_status.changes, common::oracle::recursive_status(&sup).unwrap().changes);
+    assert_eq!(workspace_status.changes, common::oracle::workspace_status(&sup).unwrap().changes);
     for name in ["libs/lib-a", "libs/lib-b"] {
         assert!(
             recursive_status
@@ -180,11 +176,10 @@ fn a_clean_submodule_has_no_changes_inside_and_its_stamp_follows_commits_not_edi
 fn an_ignore_rule_reads_gits_own_answer(where_: &str) {
     let sandbox = Sandbox::new(&format!("an_ignore_rule_reads_gits_own_answer_{}", where_.trim_start_matches('.')));
     let sup = superproject(&sandbox);
-    let git = command_core();
+    let git = common::native([]);
     let location = open(&git, &sup);
-    // The configuration Git reads must be known first (C#: `ConfirmLocationsAsync`).
-    git.locations().confirmed();
     assert!(git.can_leave_submodule_content(&location));
+    assert!(!git.status(&location).unwrap().submodule_content);
 
     if where_ == ".gitmodules" {
         run(&sup, &["config", "--file", ".gitmodules", "submodule.libs/lib-a.ignore", "all"]);
@@ -194,14 +189,13 @@ fn an_ignore_rule_reads_gits_own_answer(where_: &str) {
     sandbox.write(&sup, "libs/lib-a/src/one.txt", "edited inside\n");
     sandbox.write(&sup, "libs/lib-b/untracked.txt", "new inside\n");
 
-    // With a rule `--ignore-submodules=dirty` would override it: the workspace status reads Git's own answer.
+    // With a rule the content is not left out, for that would override the rule: the status is Git's own answer.
     assert!(!git.can_leave_submodule_content(&location));
-    let workspace = git.status_command(&location).unwrap();
-    let recursive = git.status_recursive(&location).unwrap();
-    assert!(workspace.submodule_content);
-    assert_eq!(workspace.changes, recursive.changes);
-    let arguments = sgd_core::status_arguments(!git.can_leave_submodule_content(&location));
-    assert!(!arguments.contains(&"--ignore-submodules=dirty"));
+    let status = git.status(&location).unwrap();
+    assert!(status.submodule_content);
+    assert_eq!(status.changes, common::oracle::recursive_status(&sup).unwrap().changes);
+    let ours: Vec<&str> = status.changes.iter().map(|change| change.path.as_str()).collect();
+    assert!(!ours.contains(&"libs/lib-a") || where_ == "config", "the rule of lib-a hides it: {ours:?}");
 }
 
 #[test]
@@ -212,89 +206,6 @@ fn an_ignore_rule_in_gitmodules_reads_gits_own_answer() {
 #[test]
 fn an_ignore_rule_in_the_configuration_reads_gits_own_answer() {
     an_ignore_rule_reads_gits_own_answer("config");
-}
-
-#[test]
-fn without_a_rule_the_status_leaves_the_content_out() {
-    let sandbox = Sandbox::new("without_a_rule_the_status_leaves_the_content_out");
-    let sup = superproject(&sandbox);
-    let git = command_core();
-    let location = open(&git, &sup);
-    git.locations().confirmed();
-    assert!(git.can_leave_submodule_content(&location));
-    assert!(sgd_core::status_arguments(true).iter().all(|argument| *argument != "--ignore-submodules=dirty"));
-    assert!(sgd_core::status_arguments(false).contains(&"--ignore-submodules=dirty"));
-    // A bare repository has no submodule content to leave out.
-    let bare = sandbox.path(&["bare.git"]);
-    run(&sandbox.root, &["init", "--quiet", "--bare", bare.to_str().unwrap()]);
-    assert!(git.can_leave_submodule_content(&open(&git, &bare)));
-}
-
-fn a_private_global_configuration_is_the_one_checked_for_ignore_rules(ignore_rule: bool) {
-    let sandbox =
-        Sandbox::new(&format!("a_private_global_configuration_is_the_one_checked_for_ignore_rules_{ignore_rule}"));
-    let sup = superproject(&sandbox);
-    sandbox.write(
-        &sup,
-        "libs/lib-a/src/one.txt",
-        "edited inside
-",
-    );
-    let global = sandbox.write(
-        &sandbox.root,
-        "private.gitconfig",
-        &format!(
-            "[user]
-	name = Core Tests
-	email = core-tests@example.invalid
-{}",
-            if ignore_rule {
-                "[diff]
-	ignoreSubmodules = all
-"
-            } else {
-                ""
-            }
-        ),
-    );
-    // As the self-checks run: a private global file, no system file. Git's own location report then names no system
-    // file, so the variables alone must say which files Git reads.
-    let git = Git::with_environment(
-        common::git_executable(),
-        vec![
-            ("GIT_CONFIG_GLOBAL".to_string(), global.to_string_lossy().into_owned()),
-            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-        ],
-    );
-    let mut options = git.read_options();
-    options.status = sgd_core::ReadRoute::Command;
-    git.set_read_options(options);
-    git.locations().confirmed();
-    let location = open(&git, &sup);
-    assert_eq!(!git.can_leave_submodule_content(&location), ignore_rule);
-    let workspace = git.status_command(&location).unwrap();
-    assert_eq!(workspace.submodule_content, ignore_rule);
-    assert_eq!(
-        git.status_recursive(&location).unwrap().changes.iter().any(|change| change.path == "libs/lib-a"),
-        !ignore_rule
-    );
-    // Git's recursive status agrees: with the rule the submodule's edit is not reported.
-    let recursive = run_with_global(&sup, &global, &["status", "--porcelain=v2", "--untracked-files=all", "-z"]);
-    assert_eq!(recursive.contains("libs/lib-a"), !ignore_rule);
-}
-
-fn run_with_global(directory: &Path, global: &Path, args: &[&str]) -> String {
-    common::run_with(&[("GIT_CONFIG_GLOBAL", global.to_str().unwrap()), ("GIT_CONFIG_NOSYSTEM", "1")], directory, args)
-}
-
-#[test]
-fn a_private_global_configuration_without_a_rule_leaves_the_content_out() {
-    a_private_global_configuration_is_the_one_checked_for_ignore_rules(false);
-}
-
-#[test]
-fn a_private_global_configuration_with_a_rule_reads_gits_own_answer() {
-    a_private_global_configuration_is_the_one_checked_for_ignore_rules(true);
 }
 
 #[test]

@@ -24,7 +24,8 @@ import argparse, collections, concurrent.futures, os, random, re, shutil, stat, 
 import by_git
 
 FIXED = {"near": [1473, 2659], "dirty": [30110, 30151, 30329, 30799, 30914, 30963],
-         "untracked": [20178, 20220, 20238, 20763, 30015], "case": [20069, 20290, 50057], "drivers": [20422, 20534, 20866]}
+         "untracked": [20178, 20220, 20238, 20763, 30015], "case": [20069, 20290, 50057], "drivers": [20422, 20534, 20866],
+         "sparse": [34, 72]}
 FILE, RUN, LINK, MODULE = "100644", "100755", "120000", "160000"
 WRITE_DATE = 1800000000
 ENV = {}

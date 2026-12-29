@@ -194,17 +194,29 @@ impl Created {
                  the submodule's repository with them. Copy what you need to another place before you retry.\n\n{}",
                 changed.join("\n")
             ));
-        } else if crate::cancel::is_cancelled(&error) {
-            return error;
         }
         if !others.is_empty() {
-            text.push(format!("These paths were left in place. Review them before retrying.\n\n{}", others.join("\n")));
+            let others = deepest(&others).join("\n");
+            text.push(format!("These paths were left in place. Review them before retrying.\n\n{others}"));
         }
         if text.is_empty() {
             return error;
         }
-        git_error(format!("{error}\n\n{}", text.join("\n\n")), -1)
+        let said = cancel_that_left(&error).map_or_else(|| error.to_string(), str::to_string);
+        git_error(format!("{said}\n\n{}", text.join("\n\n")), -1)
     }
+}
+
+/// The first line for an `error` after which something is left, when it is a Cancel: the status row shows that line
+/// alone, so it must not read like a Cancel that left nothing. None for every other error, which keeps its own words.
+pub(crate) fn cancel_that_left(error: &anyhow::Error) -> Option<&'static str> {
+    crate::cancel::is_cancelled(error).then_some("Cancelled, but not everything could be taken back. See Details.")
+}
+
+/// `paths` without those that another of them lies below: a folder that is only the way to one is not named beside it.
+fn deepest(paths: &[String]) -> Vec<&str> {
+    let is_the_way = |path: &str| paths.iter().any(|other| other != path && Path::new(other).starts_with(path));
+    paths.iter().map(String::as_str).filter(|path| !is_the_way(path)).collect()
 }
 
 /// What an undo left in place.
@@ -707,6 +719,13 @@ pub(crate) fn missing_commit(path: &str, commit: Oid) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_on_the_way_to_another_left_one_is_not_named_beside_it() {
+        let left = ["a/.git/modules", "a/.git/modules/libs", "a/libs", "a/libs-old", "a/libs/web/notes.txt"];
+        let left = left.map(String::from);
+        assert_eq!(super::deepest(&left), ["a/.git/modules/libs", "a/libs-old", "a/libs/web/notes.txt"]);
+    }
 
     #[test]
     fn relative_paths_walk_up_and_down() {

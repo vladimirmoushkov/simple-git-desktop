@@ -384,6 +384,38 @@ fn comes_to_the_disk<'a>(
     Conflicts::at(stages.iter().map(|entry| &entry.path[..]).chain(untracked).chain(changed))
 }
 
+/// A file that the stash deletes, without the deletion being staged, shows as deleted afterwards: its entry loses the mark of a
+/// file that is left out. With `sparse.expectFilesOutsideOfPatterns` the mark can be there and the file too. Nobody has looked at
+/// it then, and Git deletes the one outside with whatever it holds. `stay_left_out`: the ones that the person did not delete.
+///
+/// Not asked where the deletion ends staged (it was, or the apply stops at a conflict): the entry goes then without a look at the
+/// disk, and the file stays as an untracked one.
+fn refuse_unseen_deletions(
+    txn: &IndexTxn,
+    workdir: &Path,
+    moves: &[Change],
+    staged: &BTreeMap<String, Option<(Oid, u32)>>,
+    stay_left_out: &BTreeSet<String>,
+) -> Result<()> {
+    let is_marked = |path: &str| {
+        let entry = txn.index.get_path(Path::new(path), 0);
+        entry.is_some_and(|entry| entry.flags_extended & 0x4000 != 0)
+    };
+    let mut deleted = moves.iter().filter(|change| change.new.is_none() && staged.get(&change.path) != Some(&None));
+    let unseen = deleted.find(|change| {
+        !stay_left_out.contains(&change.path) && is_marked(&change.path) && sparse_move::is_there(workdir, &change.path)
+    });
+    let Some(Change { path, .. }) = unseen else { return Ok(()) };
+    Err(unsupported_error(
+        OP,
+        format!(
+            "'{path}' is marked as left out (skip-worktree) but is there, and the stash deletes it: what is in it \
+             could be lost; nothing was changed.\n\nMove the file away, or take the mark off with `git update-index \
+             --no-skip-worktree`, and try again."
+        ),
+    ))
+}
+
 /// The working file `path` is as the index has it.
 fn unchanged(txn: &IndexTxn, path: &str) -> Result<bool> {
     let mut options = git2::DiffOptions::new();
@@ -662,6 +694,8 @@ pub(crate) fn apply_commit(
     let mut over: BTreeMap<String, (IndexEntry, (Oid, u32))> = BTreeMap::new();
     let mut in_folders: Vec<String> = Vec::new();
     let mut work_id = work_id;
+    // files that were left out when the stash was made, and whose folder an untracked file of it takes the place of
+    let mut stay_left_out: BTreeSet<String> = BTreeSet::new();
     if let Some(tree) = untracked_tree {
         restored = flatten(&txn.repo, tree)?;
         if restored.values().any(|(_, mode)| *mode == GITLINK) {
@@ -671,6 +705,7 @@ pub(crate) fn apply_commit(
             ));
         }
         let twice = in_both_halves(&txn.repo, &restored, b_tree, i_tree, w_tree)?;
+        stay_left_out.extend(twice.iter().filter(|(_, before)| before.is_none()).map(|(path, _)| path.clone()));
         if !twice.is_empty() {
             let mut update = git2::build::TreeUpdateBuilder::new();
             for (path, before) in &twice {
@@ -918,6 +953,9 @@ pub(crate) fn apply_commit(
     for (path, target) in &restored {
         moves.push(Change { path: path.clone(), old: None, new: Some(*target) });
     }
+    if let Some(staged) = staged_state {
+        refuse_unseen_deletions(&txn, &workdir, &moves, staged, &stay_left_out)?;
+    }
     let mut border =
         Border::plan(&txn, &moves, &comes_to_the_disk(&moves, &stages, &restored, &over, staged_state), OP)?;
     // (a stash with nothing but untracked files is up to date for Git: no other file comes or goes, although the patterns are
@@ -1036,35 +1074,40 @@ pub(crate) fn apply_commit(
         if let Some(border) = &border {
             border.settle(&mut txn).map_err(|e| e.message().to_string())?;
         }
-        for change in &moves {
-            let path = Path::new(&change.path);
-            if conflicting && !restored_paths.contains(&change.path) && !over.contains_key(&change.path) {
-                // Git takes nothing back that the merge staged; the conflicts get their stages below
-                continue;
-            }
-            if with_staged_state && staged_paths.contains_key(&change.path) {
-                // the staged state sets this entry (below), and keeps the one the writer made when it is the same
-                continue;
-            }
-            if restored_paths.contains(&change.path) {
-                // untracked files stay untracked
-                let _ = txn.index.remove_path(path);
-            } else if let Some(original) = originals.get(&change.path) {
-                // a file the stash only changes or deletes keeps the entry it had (id and mode, as Git reads it back
-                // from the tree, without the file's stat): the change is not staged
-                let _ = txn.index.remove_path(path);
-                let mut entry = entry_of(&change.path, original.id, original.mode);
-                // (one whose file was left out, and has to go for an untracked file in the place of its folder, stays left out)
-                if change.new.is_none() && original.flags_extended & 0x4000 != 0 {
-                    (entry.flags, entry.flags_extended) = (entry.flags | 0x4000, 0x4000);
+        // (the entries that are kept are not looked up again: in a partial clone the text of a file outside may not be there)
+        txn.without_repository(|index| {
+            for change in &moves {
+                let path = Path::new(&change.path);
+                if conflicting && !restored_paths.contains(&change.path) && !over.contains_key(&change.path) {
+                    // Git takes nothing back that the merge staged; the conflicts get their stages below
+                    continue;
                 }
-                txn.index.add(&entry).map_err(|e| e.message().to_string())?;
-            } else if with_staged_state {
-                // a file the stash adds is staged only if the stash's index had it (below)
-                let _ = txn.index.remove_path(path);
+                if with_staged_state && staged_paths.contains_key(&change.path) {
+                    // the staged state sets this entry (below), and keeps the one the writer made when it is the same
+                    continue;
+                }
+                if restored_paths.contains(&change.path) {
+                    // untracked files stay untracked
+                    let _ = index.remove_path(path);
+                } else if let Some(original) = originals.get(&change.path) {
+                    // a file the stash only changes or deletes keeps the entry it had (id and mode, as Git reads it back
+                    // from the tree, without the file's stat): the change is not staged
+                    let _ = index.remove_path(path);
+                    let mut entry = entry_of(&change.path, original.id, original.mode);
+                    // (without the mark of a file that is left out: one that the stash deletes shows as deleted, wherever it is)
+                    if stay_left_out.contains(&change.path) && original.flags_extended & 0x4000 != 0 {
+                        (entry.flags, entry.flags_extended) = (entry.flags | 0x4000, 0x4000);
+                    }
+                    index.add(&entry)?;
+                } else if with_staged_state {
+                    // a file the stash adds is staged only if the stash's index had it (below)
+                    let _ = index.remove_path(path);
+                }
+                // otherwise the file is new, and the writer's entry (staged, with the file's stat) stays
             }
-            // otherwise the file is new, and the writer's entry (staged, with the file's stat) stays
-        }
+            Ok(())
+        })
+        .map_err(|e| e.message().to_string())?;
         // (as they were, with the mark of a file that is left out)
         txn.without_repository(|index| set_aside.values().try_for_each(|entry| index.add(entry)))
             .map_err(|e| e.message().to_string())?;

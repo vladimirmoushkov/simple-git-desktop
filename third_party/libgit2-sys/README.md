@@ -30728,6 +30728,111 @@ index b6579e1d3..aa990040e 100644
  	for (i = 0; i < told.count; i++) {
 ```
 
+### 131. streams/socket.h, transports/http.c and transports/smart.c (a connection that is made again has its time limits)
+
+While a server may be at work, the wait for its answer has no limit (patch 32). A fetch or a clone can have to begin again in that
+wait: its request goes on the connection that was kept, and when that turns out to be closed without an answer, it goes once more on a
+new one (patch 14). That happened inside the wait, without a limit. A server that took the new connection and then said nothing, not even
+its part of the TLS handshake, was waited for until the person cancelled, and so was a proxy that did not answer the question for a
+tunnel. Patch 32 had lifted the limit in the wrong place: nobody is at work on a request that he does not have.
+
+Now a fetch's request is sent with the usual limits wherever that happens (`http_stream_write`: the connection, TLS, the proxy, the
+question for a sign-in, the request itself), and what stood before is put back after it. For that `GIT_SERVER_WAIT_TALKS` is answered
+with whether the server was at work until then. It is one place for all of that, and not only the connecting, as a server that does not
+take the request is not at work either; the ways of a push say it for themselves. And `git_smart__recv` ends with the read what was
+said for it, whoever said it: a push over http says itself when its server is at work.
+
+Over http the new connection is made at once, the request goes out, and then there is no limit. That is not this fault: the server has
+the request and may be counting, as after the first sending, and Git waits there, too.
+
+What waits while the server may be at work, and the limit it has:
+
+| wait | limit |
+|---|---|
+| the next packet of an answer, before the pack or the report has begun | none, as with Git |
+| the rest of a packet, and everything after the first byte of the pack | the usual one |
+| a fetch's request that goes once more: connection, TLS, the answer of a proxy, the sending | the usual one; it had none |
+| then its answer | none, as with Git |
+| a push: the small request before it, each beginning, also after a sign-in, and the sending (patches 51, 54 and 122) | the usual one |
+| the answer to a push when all of it is out | none, as with Git |
+| the lookup of a name | the system's own, as everywhere |
+| http and https on Windows: WinHTTP makes no connection while an answer is awaited, it ends with an error (seen in a run) | the usual one for each sending |
+| SSH: one connection for all; what libssh2 has to say for itself (a new key) goes inside a read | none |
+
+Cancel ends each of them. After a 429 (patch 52) and after a push that has to go once more (patch 122) the operation begins again on
+a connection of its own, with all limits.
+
+Tests, on Linux and macOS: `cargo test -p sgd_core --test native_silent_server` (`Again`), with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: a fetch and a clone
+over https, a fetch through a proxy's tunnel, and over http the two that have no limit. With a limit of 3 s the first three had not
+ended after 30 s without the patch. `cargo test -p sgd_core --lib network_wait` for the answer.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/socket.h b/libgit2/src/libgit2/streams/socket.h
+index 5716a4c2..f4a6827a 100644
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -32,7 +32,8 @@ enum {
+ 	/* How long may the server be silent now? `value` (milliseconds) is the
+ 	 * usual limit; the answer is the one that counts, 0 for no limit. */
+ 	GIT_SERVER_WAIT_LIMIT = 1,
+-	/* News: from here silence is what a dead server or connection does. */
++	/* News: from here silence is what a dead server or connection does. The
++	 * answer is 1 when the server was at work until now (patch 131). */
+ 	GIT_SERVER_WAIT_TALKS = 2,
+ 	/* News: what is waited for now can take the server long, in silence: it
+ 	 * counts the objects of a fetch, or checks a pack it was sent. */
+diff --git a/libgit2/src/libgit2/transports/http.c b/libgit2/src/libgit2/transports/http.c
+index efce3d28..1e2787ce 100644
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -597,12 +597,20 @@ static int http_stream_write(
+ 	git_net_url url = GIT_NET_URL_INIT;
+ 	git_http_request request = {0};
+ 	git_http_response response = {0};
++	bool works;
+ 	int error;
+ 
+ 	if (!stream->service->chunked && buffer != stream->body.ptr &&
+ 	    (error = git_str_set(&stream->body, buffer, len)) < 0)
+ 		return error;
+ 
++	/*
++	 * Simple Git Desktop: README.md, patch 131. A server that has no request
++	 * can't be at work on it. This may run while an answer is awaited, when
++	 * the request goes once more; the wait for the answer goes on after it.
++	 */
++	works = git_server_wait__ask(GIT_SERVER_WAIT_TALKS, 0) != 0;
++
+ again:
+ 	while (stream->state == HTTP_STATE_NONE &&
+ 	       stream->replay_count < GIT_HTTP_REPLAY_MAX) {
+@@ -678,6 +686,9 @@ again:
+ 	}
+ 
+ done:
++	if (works)
++		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
++
+ 	git_http_response_dispose(&response);
+ 	git_net_url_dispose(&url);
+ 	return error;
+diff --git a/libgit2/src/libgit2/transports/smart.c b/libgit2/src/libgit2/transports/smart.c
+index 93504a08..a9c320cf 100644
+--- a/libgit2/src/libgit2/transports/smart.c
++++ b/libgit2/src/libgit2/transports/smart.c
+@@ -43,8 +43,8 @@ int git_smart__recv(transport_smart *t)
+ 		git_staticstr_remain(&t->buffer),
+ 		&bytes_read);
+ 
+-	if (may_be_silent)
+-		git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
++	/* (always: a push over http says itself when its server is at work) */
++	git_server_wait__tell(GIT_SERVER_WAIT_TALKS);
+ 
+ 	if (ret < 0)
+ 		return ret;
+```
+
 ## Upgrading libgit2-sys
 
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out

@@ -597,11 +597,19 @@ static int http_stream_write(
 	git_net_url url = GIT_NET_URL_INIT;
 	git_http_request request = {0};
 	git_http_response response = {0};
+	bool works;
 	int error;
 
 	if (!stream->service->chunked && buffer != stream->body.ptr &&
 	    (error = git_str_set(&stream->body, buffer, len)) < 0)
 		return error;
+
+	/*
+	 * Simple Git Desktop: README.md, patch 131. A server that has no request
+	 * can't be at work on it. This may run while an answer is awaited, when
+	 * the request goes once more; the wait for the answer goes on after it.
+	 */
+	works = git_server_wait__ask(GIT_SERVER_WAIT_TALKS, 0) != 0;
 
 again:
 	while (stream->state == HTTP_STATE_NONE &&
@@ -678,6 +686,9 @@ again:
 	}
 
 done:
+	if (works)
+		git_server_wait__tell(GIT_SERVER_WAIT_WORKS);
+
 	git_http_response_dispose(&response);
 	git_net_url_dispose(&url);
 	return error;

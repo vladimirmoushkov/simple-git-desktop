@@ -141,6 +141,10 @@ pub fn align<'a>(patch: &'a [PatchLine], mut emit: impl FnMut(Aligned<'a>) -> bo
             }
             PatchLineKind::Header => {
                 let text = line.text.as_str();
+                if text.starts_with("diff --git ") {
+                    // (a file that became a link has a second part: no lines are left out before it)
+                    (has_code, last_new_line) = (false, 0);
+                }
                 let message = if text == "GIT binary patch" || text.starts_with("Binary files ") {
                     Some("Binary file changed")
                 } else if text.starts_with("rename from ") {

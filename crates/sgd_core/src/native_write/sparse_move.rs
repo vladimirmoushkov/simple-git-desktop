@@ -451,7 +451,7 @@ pub(crate) fn touched<'a>(changes: &'a [Change], border: Option<&'a Border>) -> 
 }
 
 /// Whether something is at `path`, no link followed on the way. What cannot be told counts as there.
-fn is_there(workdir: &Path, path: &str) -> bool {
+pub(crate) fn is_there(workdir: &Path, path: &str) -> bool {
     if super::leading_link::leading_link(workdir, path).is_some() {
         return false;
     }

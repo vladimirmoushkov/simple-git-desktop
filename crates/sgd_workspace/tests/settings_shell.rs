@@ -1665,7 +1665,7 @@ fn closing_repository_settings_ends_its_connection_check(cx: &mut TestAppContext
     let sandbox = Sandbox::new("check-closed");
     let repo = repository(&sandbox, "checked");
     run(&repo, &["remote", "add", "origin", &url]);
-    let rig = Rig::command(cx, |_| {});
+    let rig = Rig::new(cx, |_| {});
     rig.start(cx, None);
     rig.open(cx, &repo);
     assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
@@ -1676,10 +1676,13 @@ fn closing_repository_settings_ends_its_connection_check(cx: &mut TestAppContext
         operations.running().iter().find(|op| op.text().starts_with("Checking")).map(|op| op.cancel_token().clone())
     });
     let token = token.expect("the check is an operation");
-    // (the test's own way out of a check that has begun to wait on the test's thread)
+    // (the test's own way out of a check that has begun to wait on the test's thread: the server hangs up. It does not
+    // cancel, so that only the app can have done that.)
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        token.cancel();
+        listener.set_nonblocking(true).unwrap();
+        while listener.accept().is_ok() {}
+        drop(listener);
     });
     drop(dialog);
     let any = rig.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).expect("the dialog is open");
@@ -1694,4 +1697,5 @@ fn closing_repository_settings_ends_its_connection_check(cx: &mut TestAppContext
         pump(cx, |cx| rig.operations.read_with(cx, |operations, _| operations.running().is_empty())),
         "the check never ends"
     );
+    assert!(token.is_cancelled(), "closing did not cancel the check");
 }

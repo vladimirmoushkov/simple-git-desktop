@@ -254,22 +254,37 @@ fn a_checkout_below_a_linked_folder_is_staged_committed_and_switched_like_git_do
     each_parent_link("below_link_switch", switch_with_new_folders);
 }
 
+/// A link that leads nowhere. (Windows has two kinds: this is the one for a file, which `remove_file` takes away again.)
+fn make_link_to_nothing(link: &Path, goal: &str) -> bool {
+    #[cfg(windows)]
+    let result = std::os::windows::fs::symlink_file(goal, link);
+    #[cfg(not(windows))]
+    let result = std::os::unix::fs::symlink(goal, link);
+    result.is_ok()
+}
+
 /// Links in conflict that lead nowhere, staged with the folder they are in: the link that is there is recorded, and nothing is
 /// taken for deleted.
 #[test]
 fn a_conflict_of_links_is_staged_with_its_folder() {
     let rig = Rig::based("li_conflict");
-    if !make_link(Link::Symbolic, &rig.pair.git.parent().unwrap().join("probe"), Path::new("none")) {
+    if !make_link_to_nothing(&rig.pair.git.parent().unwrap().join("probe"), "none") {
         evidence("links", "this account may not make links; the case was not run".to_string());
         return;
     }
     let link = |goal: &str| {
         rig.both(|d| {
-            let _ = std::fs::remove_file(d.join("d/l"));
-            assert!(make_link(Link::Symbolic, &d.join("d/l"), Path::new(goal)));
+            let link = d.join("d/l");
+            if link.symlink_metadata().is_ok() {
+                std::fs::remove_file(&link).unwrap();
+            }
+            assert!(make_link_to_nothing(&link, goal));
         });
     };
-    rig.both(|d| write(d, "d/f.txt", "f\n"));
+    rig.both(|d| {
+        git_ok(d, &["config", "core.symlinks", "true"]);
+        write(d, "d/f.txt", "f\n");
+    });
     link("base");
     rig.commit_all("base", 1_600_000_000);
     rig.both(|d| {

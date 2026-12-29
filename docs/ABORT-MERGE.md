@@ -41,7 +41,7 @@ Git loses work without a word in five places: files that `git add -A` staged alo
 - **After Git's words a refusal says what to do.**
 - **Files that lose something are named first, and the abort refuses when there are others by the time it runs.** The paths are compared, not their number. The app also refuses when HEAD, the branch, the merge, what is staged or a file in conflict is no longer what was counted (`abort_merge_as_seen`), and asks again.
 
-Refused by name, with nothing changed: a sparse checkout, a `reference-transaction` hook, a name in the index that is not text (among the files in conflict or staged), an autostash that cannot be read, a branch without a commit, SHA-256 and reftable repositories.
+Refused by name, with nothing changed: a sparse checkout where a link stands in the place of a folder outside, a `reference-transaction` hook, a name in the index that is not text (among the files in conflict or staged), an autostash that cannot be read, a branch without a commit, SHA-256 and reftable repositories.
 
 ## What counts as lost
 

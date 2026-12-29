@@ -231,6 +231,42 @@ mod tests {
         assert_eq!(selected_text(&doc, &before, &everything), nl("alpha\nbeta\ndelta"));
     }
 
+    /// A file that became a link has two parts, and each pane has the lines of its own.
+    #[test]
+    fn a_selection_over_both_parts_copies_their_lines_only() {
+        let header = |text: &str| line(text.into(), PatchLineKind::Header, None, None);
+        let hunk = |text: &str| line(text.into(), PatchLineKind::Hunk, None, None);
+        let doc = Document::build(
+            &[
+                header("diff --git a/l b/l"),
+                header("deleted file mode 100644"),
+                hunk("@@ -1,2 +0,0 @@"),
+                removed("one", 1),
+                removed("two", 2),
+                header("diff --git a/l b/l"),
+                header("new file mode 120000"),
+                hunk("@@ -0,0 +1 @@"),
+                added("goal", 1),
+                line("\\ No newline at end of file".into(), PatchLineKind::Plain, None, None),
+            ],
+            sgd_model::MAX_SOURCE_ROWS,
+        );
+        for (layout, pane, expected) in
+            [(Layout::Split, 0, "one\ntwo"), (Layout::Split, 1, "goal"), (Layout::Unified, 0, "one\ntwo\ngoal")]
+        {
+            let rows = doc.pane_rows(layout, pane);
+            let last = rows.len() - 1;
+            let all = Selection {
+                pane,
+                anchor_row: 0,
+                anchor_col: 0,
+                caret_row: last,
+                caret_col: columns_of(&doc, rows[last]),
+            };
+            assert_eq!(selected_text(&doc, rows, &all), nl(expected), "{layout:?} {pane}");
+        }
+    }
+
     #[test]
     fn an_empty_selection_copies_nothing() {
         let doc = document();

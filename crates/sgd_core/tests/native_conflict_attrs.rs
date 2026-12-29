@@ -361,6 +361,105 @@ fn a_conflicted_gitattributes_missing_from_the_working_folder_decides_for_the_ot
     }
 }
 
+/// The `.gitattributes` in conflict is that of a folder above the file, and the one above it says something else. Where the
+/// working folder has neither, Git reads stage 2 of the first and stage 0 of the second; one that is there is read before both.
+/// A folder beside the path has no say.
+#[test]
+fn a_conflicted_gitattributes_of_a_folder_above_the_file_decides_as_in_git() {
+    let (crlf, lf) = (Some("*.txt eol=crlf\n"), Some("*.txt eol=lf\n"));
+    for place in ["sub/.gitattributes", "sub/deep/.gitattributes"] {
+        for (at, (ours_attr, theirs_attr)) in
+            [(crlf, lf), (lf, crlf), (None, crlf), (crlf, None)].into_iter().enumerate()
+        {
+            for (disk, is_new) in [("gone", false), ("gone", true), ("edited", false)] {
+                // (one that both sides bring has no stage 1)
+                if is_new && (ours_attr.is_none() || theirs_attr.is_none()) {
+                    continue;
+                }
+                for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+                    take_pair(
+                        &format!("{} above {at} {disk} new {is_new}", place.replace(['/', '.'], "_")),
+                        &|d: &Path| {
+                            write(d, ".gitattributes", if at % 2 == 0 { "*.txt eol=lf\n" } else { "*.txt eol=crlf\n" });
+                            write(d, "beside/.gitattributes", "*.txt -text\n");
+                            write(d, "sub/deep/c.txt", "base\nline\n");
+                            if !is_new {
+                                write(d, place, "*.txt text\n");
+                            }
+                            git_ok(d, &["add", "-A"]);
+                            git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "attributes"]);
+                            let put = |d: &Path, text: Option<&str>| match text {
+                                Some(text) => write(d, place, text),
+                                None => std::fs::remove_file(d.join(place)).unwrap(),
+                            };
+                            conflicted(
+                                d,
+                                &|d| {
+                                    put(d, ours_attr);
+                                    write(d, "sub/deep/c.txt", "ours\nline\n");
+                                },
+                                &|d| {
+                                    put(d, theirs_attr);
+                                    write(d, "sub/deep/c.txt", "theirs\nline\n");
+                                },
+                            );
+                            let _ = std::fs::remove_file(d.join(".gitattributes"));
+                            match disk {
+                                "gone" => drop(std::fs::remove_file(d.join(place))),
+                                _ => write(d, place, "*.txt -text\n"),
+                            }
+                        },
+                        "sub/deep/c.txt",
+                        side,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// An index can hold a `.gitattributes` as a plain entry and in conflict at once (`update-index --index-info` makes one): Git reads
+/// the plain entry of it, whatever the version of "ours" says.
+#[test]
+fn a_gitattributes_that_is_there_plainly_and_in_conflict_is_read_from_the_plain_entry() {
+    for (place, path) in [(".gitattributes", "a.txt"), ("sub/.gitattributes", "sub/c.txt")] {
+        for (plain, ours) in [("*.txt eol=crlf\n", "*.txt eol=lf\n"), ("*.txt eol=lf\n", "*.txt eol=crlf\n")] {
+            for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+                take_pair(
+                    &format!(
+                        "{} plainly {}",
+                        place.replace(['/', '.'], "_"),
+                        plain.trim().replace([' ', '*', '.', '='], "_")
+                    ),
+                    &|d: &Path| {
+                        conflicted(d, &|d| write(d, path, "ours\nline\n"), &|d| write(d, path, "theirs\nline\n"));
+                        let mut lines = String::new();
+                        for (stage, text) in [(0, plain), (2, ours), (3, "*.txt -text\n")] {
+                            write(d, ".git/text", text);
+                            let id = git_ok(d, &["hash-object", "-w", "--no-filters", "--", ".git/text"]);
+                            lines += &format!("100644 {} {stage}\t{place}\n", id.trim());
+                        }
+                        std::fs::remove_file(d.join(".git/text")).unwrap();
+                        write(d, ".git/lines", &lines);
+                        let input = std::fs::File::open(d.join(".git/lines")).unwrap();
+                        let done = common::command()
+                            .current_dir(d)
+                            .args(["update-index", "--index-info"])
+                            .stdin(input)
+                            .status();
+                        assert!(done.unwrap().success());
+                        std::fs::remove_file(d.join(".git/lines")).unwrap();
+                        let held = git_ok(d, &["ls-files", "--stage", "--", place]);
+                        assert_eq!(held.lines().count(), 3, "{held}");
+                    },
+                    path,
+                    side,
+                );
+            }
+        }
+    }
+}
+
 /// R1: the `.gitattributes` taken is in a folder, and the root's working copy differs from the root's index copy. Only the
 /// taken file's own working copy is gone (Git unlinked it); the root's is read first, as `git add` reads it.
 #[test]

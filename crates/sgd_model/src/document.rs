@@ -81,14 +81,22 @@ impl FileHeader {
         self.renamed_from.is_some()
     }
 
+    /// Something else is there: a file became a link, or the like. Git deletes the one and adds the other.
+    pub fn kind_changed(&self) -> bool {
+        self.is_deleted && self.is_new
+    }
+
     pub fn mode_changed(&self) -> bool {
         matches!((&self.old_mode, &self.new_mode), (Some(a), Some(b)) if a != b)
     }
 
+    /// Whether a line of the header says that the file is a link.
+    pub(crate) fn names_a_link(line: &str) -> bool {
+        line.ends_with(" 120000") && (line.starts_with("index ") || line.contains(" mode "))
+    }
+
     pub(crate) fn apply(&mut self, line: &str) {
-        if line.ends_with(" 120000") && (line.starts_with("index ") || line.contains(" mode ")) {
-            self.is_symlink = true;
-        }
+        self.is_symlink |= Self::names_a_link(line);
         if let Some(rest) = line.strip_prefix("old mode ") {
             self.old_mode = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("new mode ") {
@@ -408,6 +416,17 @@ impl Document {
     pub fn notice(&self) -> Option<String> {
         let header = &self.header;
         let short = |id: &str| -> String { id.chars().take(8).collect() };
+        let is_binary = header.is_binary || self.message.as_deref() == Some("Binary file changed");
+        if header.kind_changed() {
+            // The lines of both parts are the content; those of a binary file can't be shown.
+            let kind = |mode: &Option<String>| match mode.as_deref() {
+                Some("120000") => "symbolic link",
+                Some("160000") => "submodule",
+                _ => "binary file",
+            };
+            return is_binary
+                .then(|| format!("Type changed from {} to {}", kind(&header.old_mode), kind(&header.new_mode)));
+        }
         if header.is_submodule {
             return Some(if header.is_new {
                 match &header.new_object {
@@ -425,7 +444,7 @@ impl Document {
                 "Submodule changed".into()
             });
         }
-        if header.is_binary || self.message.as_deref() == Some("Binary file changed") {
+        if is_binary {
             return Some(
                 if header.is_new {
                     "Binary file added"
@@ -470,6 +489,9 @@ impl Document {
     /// The file's state chip: added, deleted, renamed (with similarity), mode change.
     pub fn state_label(&self) -> Option<String> {
         let header = &self.header;
+        if header.kind_changed() {
+            return Some("Type changed".into());
+        }
         if header.is_submodule {
             return Some("Submodule".into());
         }

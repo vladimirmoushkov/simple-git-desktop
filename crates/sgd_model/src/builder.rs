@@ -7,7 +7,8 @@ use sgd_core::{PatchLine, PatchLineKind};
 
 use crate::align::{Aligned, align};
 use crate::document::{
-    Document, FILLER, FLAG_ASCII, FLAG_CR, MAX_ESTIMATED_BYTES, NO_NEWLINE_NOTE, RowKind, Span, Status, TAB_SIZE,
+    Document, FILLER, FLAG_ASCII, FLAG_CR, FileHeader, MAX_ESTIMATED_BYTES, NO_NEWLINE_NOTE, RowKind, Span, Status,
+    TAB_SIZE,
 };
 use crate::inline::{INLINE_SIMILARITY, InlineScratch};
 
@@ -62,6 +63,8 @@ struct Builder {
     unified_before: Vec<u32>,
     unified_after: Vec<u32>,
     in_run: bool,
+    /// This part of the patch is of a link.
+    in_link: bool,
     too_large: bool,
     scratch: InlineScratch,
     old: Side,
@@ -161,6 +164,8 @@ impl Builder {
     /// Returns false when the document passed its bound.
     fn add(&mut self, row: Aligned<'_>) -> bool {
         if let Some(header) = row.header_line {
+            self.in_link &= !header.starts_with("diff --git ");
+            self.in_link |= FileHeader::names_a_link(header);
             self.doc.header.apply(header);
         }
         if let Some(message) = row.message
@@ -243,7 +248,7 @@ impl Builder {
 
         // A symbolic link's target never ends in a line terminator: saying so on every retarget is noise.
         let (mut before_no_newline, mut after_no_newline) = (row.before_no_newline, row.after_no_newline);
-        if self.doc.header.is_symlink {
+        if self.in_link {
             before_no_newline = false;
             after_no_newline = false;
         }
@@ -403,6 +408,7 @@ impl Document {
             unified_before: Vec::new(),
             unified_after: Vec::new(),
             in_run: false,
+            in_link: false,
             too_large: false,
             scratch: InlineScratch::default(),
             old: Side::default(),

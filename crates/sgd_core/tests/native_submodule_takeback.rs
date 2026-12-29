@@ -299,3 +299,42 @@ fn a_submodule_that_comes_back_keeps_the_mode_of_its_configuration() {
     assert!(answers[0].0 == 0o600 && answers[0].1.contains("worktree = "), "{answers:?}");
     assert_eq!(answers[1], answers[0]);
 }
+
+/// A cancel as the settings are written, while another program holds `.git/config.lock` at the undo: the settings stay, and the first
+/// line does not read like that of a cancel that left nothing.
+#[test]
+fn a_cancelled_add_of_a_submodule_whose_settings_cannot_be_taken_back_says_so() {
+    let sandbox = Sandbox::new("takeback_add_cancelled");
+    let (sup, far) = superproject(&sandbox, true, "");
+    let (git, location) = (native(), location(&sup));
+    let cancel = Cancel::new();
+    let (at_settings, lock) = (cancel.clone(), sup.join(".git/config.lock"));
+    // (after the clone the add writes `.gitmodules`, then its settings: the cancel comes with the second)
+    let mut writes = None;
+    set_failpoint(Some(Box::new(move |at| {
+        match at {
+            "submodule-add:placed" => writes = Some(0),
+            "config:written" => {
+                if let Some(count) = &mut writes {
+                    *count += 1;
+                    if *count == 2 {
+                        at_settings.cancel();
+                    }
+                }
+            }
+            "submodule-add:undo" => std::fs::write(&lock, "").unwrap(),
+            _ => {}
+        }
+        None
+    })));
+    let result = git.add_submodule(&location, &far, "libs", None, None, &cancel);
+    set_failpoint(None);
+    let error = format!("{:#}", result.expect_err("cancelled"));
+    assert_eq!(
+        error.lines().next(),
+        Some("Cancelled, but not everything could be taken back. See Details."),
+        "{error}"
+    );
+    assert!(error.contains("submodule.libs.url is still in the repository's configuration"), "{error}");
+    assert!(!sup.join("libs").exists(), "{error}");
+}

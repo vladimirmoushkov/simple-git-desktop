@@ -49,6 +49,8 @@ enum Act {
     Merge(&'static str),
     AbortMerge,
     Pick(&'static str),
+    /// Without a commit: what it brings is staged.
+    PickOnly(&'static str),
     AbortPick,
     SkipPick,
     ContinuePick,
@@ -80,7 +82,7 @@ impl Act {
     /// Whether Git stopped at a conflict, its work done. Every other failure is a refusal: exit code 1 alone does not tell,
     /// a fast-forward that is refused has it too.
     fn stopped(&self, d: &Path, git: &Out) -> bool {
-        matches!(self, Merge(_) | Pick(_) | SkipPick | ContinuePick | Apply)
+        matches!(self, Merge(_) | Pick(_) | PickOnly(_) | SkipPick | ContinuePick | Apply)
             && git.code == 1
             // (a pick that changes nothing stops too, for the person to skip it)
             && (!git_ok(d, &["ls-files", "--unmerged"]).is_empty()
@@ -488,6 +490,41 @@ fn later(d: &Path, name: &str) {
     }
 }
 
+/// A stash that deletes `out/c.txt`, and holds what `more` changes, from before the checkout was sparse.
+fn deleted_before(d: &Path, more: fn(&Path)) {
+    remove(d, "out/c.txt");
+    more(d);
+    git_dated_ok(d, T0 + 80, &["stash", "push", "-q", "--include-untracked"]);
+    sparse(d);
+}
+
+/// `name` is outside, was there again, and was deleted: its entry has no mark, and there is no file.
+fn deleted_outside(d: &Path, name: &str) {
+    git_ok(d, &["update-index", "--no-skip-worktree", name]);
+    assert!(gone(d, name) && git_ok(d, &["status", "--porcelain"]).contains(&format!(" D {name}")), "the fixture");
+}
+
+/// The deletions outside are staged (`git commit --all` leaves them out) and committed.
+fn commit_deletions(d: &Path) {
+    git_ok(d, &["add", "--sparse", "--update"]);
+    git_dated_ok(d, T0 + 95, &["commit", "-q", "-m", "all"]);
+}
+
+/// A commit that deletes `out/c.txt`.
+fn delete_later(d: &Path) {
+    git_ok(d, &["rm", "-q", "--cached", "--sparse", "out/c.txt"]);
+    git_dated_ok(d, T0 + 90, &["commit", "-q", "-m", "deleted"]);
+}
+
+/// `git merge --autostash` stopped at `in/a.txt`, and has put aside what `more` changes.
+fn stopped_with_autostash(d: &Path, more: fn(&Path)) {
+    sparse(d);
+    later(d, "in/a.txt");
+    more(d);
+    assert_eq!(git_dated_try(d, START, &["merge", "--no-edit", "--autostash", "many"]).code, 1);
+    assert!(git_dir(d).join("MERGE_AUTOSTASH").exists(), "the fixture");
+}
+
 fn no_patterns(d: &Path) {
     std::fs::remove_file(git_dir(d).join("info/sparse-checkout")).unwrap();
 }
@@ -893,6 +930,124 @@ fn stash_cases() -> Vec<Case> {
                 sparse(d);
             },
             vec![vec![Apply], vec![By("untracked there", |d| write(d, "out/new.txt", "other\n")), Apply]],
+        ),
+        // a deletion outside that is not staged: Git shows it afterwards, whatever else is in the stash
+        case(
+            "a deletion outside",
+            |d| deleted_before(d, |_| {}),
+            vec![
+                vec![Apply, By("commit", commit_deletions), Switch("many")],
+                vec![Apply, Stash(false), Apply],
+                vec![By("its folder is there", |d| write(d, "out/own.txt", "own\n")), Apply],
+                vec![By("its folder is there, empty", |d| std::fs::create_dir(d.join("out")).unwrap()), Apply],
+                vec![By("another text is there", |d| write(d, "out/c.txt", "other\n")), Apply],
+                vec![By("the old text is there", |d| write(d, "out/c.txt", "c\n")), Apply],
+                vec![By("HEAD deletes it too", delete_later), Apply],
+                vec![By("HEAD changes it", |d| later(d, "out/c.txt")), Apply],
+                vec![By("HEAD changes one inside", |d| later(d, "in/a.txt")), Apply],
+                vec![By("rules that are no cone", |d| patterns(d, false, "/*\n!/out/\n")), Apply],
+                vec![By("patterns that hold the folder", |d| patterns(d, true, WIDE)), Apply],
+                vec![By("a link to an empty folder", |d| link_out(d, &[])), Apply],
+                vec![By("no pattern file", no_patterns), Apply],
+                vec![By("files expected outside", expect_files), Apply],
+            ],
+        ),
+        case(
+            "a deletion outside and a change inside",
+            |d| deleted_before(d, |d| mine(d, &["in/a.txt"])),
+            vec![
+                vec![Apply],
+                vec![By("another text is there", |d| write(d, "out/c.txt", "other\n")), Apply],
+                vec![By("a conflict inside", |d| later(d, "in/a.txt")), Apply],
+                vec![By("rules that are no cone", |d| patterns(d, false, "/*\n!/out/\n")), Apply],
+            ],
+        ),
+        case(
+            "a deletion outside and a staged change inside",
+            |d| deleted_before(d, |d| stage_text(d, "in/a.txt")),
+            vec![
+                vec![Apply],
+                vec![By("another text is there", |d| write(d, "out/c.txt", "other\n")), Apply],
+                vec![By("HEAD deletes it too", delete_later), Apply],
+                vec![By("HEAD changes it", |d| later(d, "out/c.txt")), Apply],
+            ],
+        ),
+        case(
+            "a deletion outside and a change outside",
+            |d| deleted_before(d, |d| mine(d, &["out/d.txt"])),
+            vec![vec![Apply]],
+        ),
+        case(
+            "a deletion outside and a staged change outside",
+            |d| deleted_before(d, |d| stage_text(d, "out/d.txt")),
+            vec![vec![Apply]],
+        ),
+        case(
+            "a deletion outside and a staged one of another file",
+            |d| deleted_before(d, |d| _ = git_ok(d, &["rm", "-q", "out/d.txt"])),
+            vec![vec![Apply]],
+        ),
+        case(
+            "a deletion outside and one inside, and a new file on both sides",
+            |d| deleted_before(d, |d| (remove(d, "in/a.txt"), mine(d, &["in/own.txt", "out/own.txt"])).1),
+            vec![vec![Apply]],
+        ),
+        case(
+            "staged with another text outside, and then deleted",
+            |d| {
+                stage_text(d, "out/c.txt");
+                deleted_before(d, |_| {});
+            },
+            vec![vec![Apply]],
+        ),
+        case(
+            "a deletion outside that is made in the sparse checkout",
+            |d| (sparse(d), deleted_outside(d, "out/c.txt")).1,
+            there_and_back(),
+        ),
+        case(
+            "a deletion outside, and a switch in between",
+            |d| (sparse(d), deleted_outside(d, "out/deep/e.txt"), mine(d, &["top.txt"])).2,
+            vec![vec![Stash(true), Switch("many"), Apply]],
+        ),
+        case(
+            "a deletion outside of a file that the other branch does not have",
+            |d| (sparse(d), deleted_outside(d, "out/d.txt"), mine(d, &["top.txt"])).2,
+            vec![vec![Stash(true), Switch("many"), Apply]],
+        ),
+        // (a merge that Git began: the engine begins none while there is something to put aside)
+        case(
+            "a deletion outside, put aside by a merge that is given up",
+            |d| stopped_with_autostash(d, |d| deleted_outside(d, "out/deep/e.txt")),
+            vec![vec![AbortMerge]],
+        ),
+        case(
+            "a staged deletion outside, put aside by a merge that is given up",
+            |d| {
+                stopped_with_autostash(d, |d| _ = git_ok(d, &["rm", "-q", "--cached", "--sparse", "out/deep/e.txt"]));
+            },
+            vec![vec![AbortMerge]],
+        ),
+        case(
+            "a deletion outside and a change inside, put aside by a merge that is given up",
+            |d| stopped_with_autostash(d, |d| (deleted_outside(d, "out/deep/e.txt"), mine(d, &["top.txt"])).1),
+            vec![vec![AbortMerge]],
+        ),
+        // (the person deleted nothing here: what is in the folder was left out)
+        case(
+            "an untracked file in the place of the folder outside",
+            |d| (sparse(d), mine(d, &["out"])).1,
+            with_untracked(),
+        ),
+        case(
+            "the folder outside was deleted, and an untracked file took its place",
+            |d| {
+                remove(d, "out");
+                mine(d, &["out"]);
+                git_dated_ok(d, T0 + 80, &["stash", "push", "-q", "--include-untracked"]);
+                sparse(d);
+            },
+            vec![vec![Apply]],
         ),
         case(
             "a link for the folder outside",
@@ -1831,6 +1986,7 @@ fn git_act(d: &Path, act: &Act, time: i64) -> Out {
         Merge(branch) => git(&["merge", "--ff", "--no-edit", branch]),
         AbortMerge => git(&["merge", "--abort"]),
         Pick(branch) => git(&["cherry-pick", branch]),
+        PickOnly(branch) => git(&["cherry-pick", "--no-commit", branch]),
         AbortPick => git(&["cherry-pick", "--abort"]),
         SkipPick => git(&["cherry-pick", "--skip"]),
         ContinuePick => {
@@ -1901,6 +2057,11 @@ fn engine(d: &Path, act: &Act, time: i64, _: Option<&str>) -> Result<Vec<String>
         }
         Pick(branch) => {
             let id = git_ok(d, &["rev-parse", branch]).trim().to_string();
+            git.cherry_pick(&at, &[id], &options, None, &cancel).map(drop)
+        }
+        PickOnly(branch) => {
+            let id = git_ok(d, &["rev-parse", branch]).trim().to_string();
+            let options = CherryPickOptions { no_commit: true, ..options };
             git.cherry_pick(&at, &[id], &options, None, &cancel).map(drop)
         }
         AbortPick => git.abort_cherry_pick(&at, None, &cancel),
@@ -2419,6 +2580,142 @@ fn what_a_stash_changes_outside_is_never_dropped() {
     }
 }
 
+/// A pop deletes the stash, so a deletion outside that did not come back would be gone. It shows as Git shows it, and there is
+/// nothing to be told about it. Where Git keeps the stash, the engine does.
+#[test]
+fn a_deletion_outside_comes_back_from_a_pop() {
+    type Make = fn(&Path);
+    let cases: [(&str, Make, Make, Option<&str>); 8] = [
+        ("alone", |_| {}, |_| {}, Some(" D out/c.txt\n")),
+        ("a change inside", |d| mine(d, &["in/a.txt"]), |_| {}, Some(" M in/a.txt\n D out/c.txt\n")),
+        ("a staged one inside", |d| stage_text(d, "in/a.txt"), |_| {}, Some("M  in/a.txt\n D out/c.txt\n")),
+        ("a change outside", |d| mine(d, &["out/d.txt"]), |_| {}, Some(" D out/c.txt\n M out/d.txt\n")),
+        (
+            "a staged deletion outside",
+            |d| _ = git_ok(d, &["rm", "-q", "out/d.txt"]),
+            |_| {},
+            Some(" D out/c.txt\nD  out/d.txt\n"),
+        ),
+        ("HEAD deletes it too", |_| {}, delete_later, Some("")),
+        ("HEAD changes it", |_| {}, |d| later(d, "out/c.txt"), None),
+        ("another text is there", |_| {}, |d| write(d, "out/c.txt", "other\n"), None),
+    ];
+    for (name, more, between, status) in cases {
+        let sb = Sandbox::new("sparse-stash-deletion");
+        let pair = empty_pair(&sb);
+        pair.both(|d| {
+            plain_base(d);
+            deleted_before(d, more);
+            between(d);
+        });
+        let popped = git_dated_try(&pair.git, START + 1, &["stash", "pop", "-q", "--index"]);
+        assert_eq!(popped.ok(), status.is_some(), "{name}: {}", popped.text());
+        let (git, at, d) = (native_dated(START + 1), location(&pair.native), &pair.native);
+        let (list, before) = (git.stashes(&at).unwrap(), state(d, true));
+        let result = git.apply_stash(&at, &list[0], true, &Cancel::new());
+        let is_refused = result.is_err();
+        if let Some(status) = status {
+            let result = result.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            assert!(result.dropped && result.index_restored, "{name}: {result:?}");
+            let is_named = |notice: &&String| notice.contains("out/c.txt");
+            assert_eq!(result.notices.iter().find(is_named), None, "{name}");
+            assert_eq!(git_ok(d, &["status", "--porcelain"]), status, "{name}");
+        } else {
+            assert!(is_refused || !result.unwrap().dropped, "{name}");
+        }
+        assert_eq!(git_ok(d, &["stash", "list"]), git_ok(&pair.git, &["stash", "list"]), "{name}");
+        // (Git writes the index before it refuses, and the engine nothing)
+        let wanted = if is_refused { before } else { state(&pair.git, true) };
+        assert_eq!(state(d, true), wanted, "{name}");
+    }
+}
+
+/// A file that is marked as left out can be there all the same: with `sparse.expectFilesOutsideOfPatterns`, or marked by hand.
+/// Nobody has looked at it. Git deletes the one outside with the person's text when the stash deletes it. The engine deletes
+/// none: it refuses, and where the deletion ends staged (it was, or the apply stops at a conflict) the file stays untracked.
+#[test]
+fn a_stash_that_would_delete_an_unseen_file_is_refused() {
+    type Scene = (&'static str, &'static str, fn(&Path));
+    let scenes: [Scene; 4] = [
+        ("outside", "out/c.txt", |d| (sparse(d), expect_files(d)).1),
+        ("inside", "in/deep/b.txt", |d| (sparse(d), expect_files(d)).1),
+        ("no pattern file", "out/c.txt", |d| (sparse(d), expect_files(d), no_patterns(d)).2),
+        ("not sparse", "out/c.txt", |_| {}),
+    ];
+    let mut kept = 0;
+    for ((scene, name, narrow), of_the_person) in scenes.iter().flat_map(|scene| [(scene, true), (scene, false)]) {
+        for (is_staged, is_conflict) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("{scene}, of the person {of_the_person}, staged {is_staged}, conflict {is_conflict}");
+            let sb = Sandbox::new("sparse-stash-unseen-deletion");
+            let pair = empty_pair(&sb);
+            pair.both(|d| {
+                plain_base(d);
+                let old = read(d, name);
+                remove(d, name);
+                if is_staged {
+                    git_ok(d, &["add", "--update"]);
+                }
+                mine(d, &["in/a.txt"]);
+                git_dated_ok(d, T0 + 80, &["stash", "push", "-q"]);
+                narrow(d);
+                if is_conflict {
+                    later(d, "in/a.txt");
+                }
+                git_ok(d, &["update-index", "--skip-worktree", name]);
+                write(d, name, if of_the_person { MINE } else { &old });
+            });
+            let popped = git_dated_try(&pair.git, START, &["stash", "pop", "-q", "--index"]);
+            if *scene == "outside" {
+                assert_eq!((popped.ok(), gone(&pair.git, name)), (!is_conflict, true), "{what}: {}", popped.text());
+            }
+            let (git, at, d) = (native_dated(START), location(&pair.native), &pair.native);
+            let (before, text) = (state(d, true), read(d, name));
+            let list = git.stashes(&at).unwrap();
+            match git.apply_stash(&at, &list[0], true, &Cancel::new()) {
+                Err(error) => {
+                    let said = error.to_string();
+                    let is_ours = said.contains(&format!("'{name}' is marked as left out"));
+                    assert_eq!(is_ours, *scene != "not sparse" && !is_staged && !is_conflict, "{what}: {said}");
+                    assert!(said.contains(name), "{what}: {said}");
+                    assert_eq!((state(d, true), git.stashes(&at).unwrap().len()), (before, 1), "{what}");
+                }
+                Ok(done) => {
+                    assert!(is_staged || is_conflict, "{what}");
+                    assert_eq!(
+                        (done.dropped, git.stashes(&at).unwrap().len()),
+                        (!is_conflict, is_conflict.into()),
+                        "{what}"
+                    );
+                    let status = git_ok(d, &["status", "--porcelain", "--untracked-files=all"]);
+                    let both = [format!("D  {name}"), format!("?? {name}")];
+                    assert!(both.iter().all(|row| status.lines().any(|line| line == row)), "{what}: {status}");
+                    kept += 1;
+                }
+            }
+            assert_eq!(read(d, name), text, "{what}");
+        }
+    }
+    assert_eq!(kept, 12, "in how many the file stays, with patterns");
+}
+
+/// In a partial clone the text of a file outside may not be there. Its deletion does not need it.
+#[test]
+fn a_deletion_outside_needs_no_text() {
+    let sb = Sandbox::new("sparse-stash-deletion-text");
+    let pair = empty_pair(&sb);
+    pair.both(|d| {
+        plain_base(d);
+        let id = git_ok(d, &["rev-parse", "HEAD:out/c.txt"]);
+        deleted_before(d, |d| mine(d, &["in/a.txt"]));
+        std::fs::remove_file(git_dir(d).join("objects").join(&id[..2]).join(id[2..].trim())).unwrap();
+    });
+    match compare(&pair, engine, &Apply, START) {
+        Ok(End::AsGit) => {}
+        ended => panic!("{ended:?}"),
+    }
+    assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]), " M in/a.txt\n D out/c.txt\n");
+}
+
 /// With `sparse.expectFilesOutsideOfPatterns` the index can say of a file inside that it is left out while it is there. Git
 /// does not look at it, writes HEAD's text over it, and the stash does not have what was in it.
 #[test]
@@ -2501,6 +2798,67 @@ twins![
     ),
     (interrupted_moves, plain_base, 12, interrupted_moves_can_be_met, a_move_after_an_interrupted_one_ends_as_gits,),
 ];
+
+/// A file outside is deleted and that is not staged. Commit, undo and staging leave it so. A move to another commit, and giving
+/// one up, lay the files out by the patterns: the file counts as left out again, with Git too, which says nothing either.
+#[test]
+fn other_writes_over_a_deletion_outside_end_as_gits() {
+    let stage = || By("stage one inside", |d| stage_text(d, "in/deep/b.txt"));
+    let moves = || {
+        vec![
+            vec![Switch("many")],
+            vec![Merge("many")],
+            vec![Merge("many"), AbortMerge],
+            vec![Pick("many")],
+            vec![Pick("many"), AbortPick],
+            vec![PickOnly("many")],
+            vec![stage(), Commit],
+            vec![Undo],
+        ]
+    };
+    let cases = vec![
+        case(
+            "one that `many` leaves alone, and a conflict inside",
+            |d| {
+                sparse(d);
+                later(d, "in/a.txt");
+                deleted_outside(d, "out/deep/e.txt");
+            },
+            moves(),
+        ),
+        case(
+            "one that `many` deletes, and nothing in conflict",
+            |d| {
+                sparse(d);
+                later(d, "top.txt");
+                deleted_outside(d, "out/d.txt");
+            },
+            moves(),
+        ),
+        case(
+            "one that `many` changes, and a fast-forward",
+            |d| (sparse(d), deleted_outside(d, "out/c.txt")).1,
+            vec![vec![Switch("many")], vec![Merge("many")], vec![Pick("many")], vec![stage(), Commit]],
+        ),
+    ];
+    run(cases, plain_base, engine, 20);
+}
+
+/// `many` deletes `out/d.txt`: picked without a commit, the deletion is staged, and so is every other change outside.
+#[test]
+fn a_pick_without_a_commit_ends_as_gits() {
+    let pick = || vec![vec![PickOnly("many")], vec![PickOnly("many"), Commit]];
+    let cases = vec![
+        case("nothing special", sparse, pick()),
+        case("rules that are no cone", |d| (sparse(d), patterns(d, false, "/*\n!/out/\n")).1, pick()),
+        case("another file outside is there again, edited", |d| (sparse(d), mine(d, &["out/deep/e.txt"])).1, pick()),
+        case("the deleted file is there again, clean", |d| (sparse(d), write(d, "out/d.txt", "d\n")).1, pick()),
+        case("the deleted file is there again, edited", |d| (sparse(d), mine(d, &["out/d.txt"])).1, pick()),
+        case("the deleted file is deleted already", |d| (sparse(d), deleted_outside(d, "out/d.txt")).1, pick()),
+        case("another one is deleted", |d| (sparse(d), deleted_outside(d, "out/deep/e.txt")).1, pick()),
+    ];
+    run(cases, plain_base, engine, 14);
+}
 
 /// This works already: the update itself writes nothing of the outer repository's sparse checkout.
 #[test]

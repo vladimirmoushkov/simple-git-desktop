@@ -30,7 +30,7 @@ use crate::native_patch::attributes::ReadOrder;
 use crate::native_patch::convert::{Converter, Stopped};
 use crate::native_write::checkout_guards::Change;
 use crate::native_write::config_text::with_notices;
-use crate::native_write::guards::{self, FilterCheck, IndexView};
+use crate::native_write::guards::{self, FilterCheck, PickedView};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::lfs_conflict;
 use crate::native_write::lock_file;
@@ -40,7 +40,8 @@ use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
-use git2::{Index, IndexEntry, Oid};
+use git2::{Index, IndexEntry, IndexEntryView, Oid};
+use std::collections::HashMap;
 use std::path::Path;
 
 const OP: &str = "resolve a conflict";
@@ -90,8 +91,9 @@ pub(crate) fn take(
         Ok(conflict) => conflict,
         Err(_) => return Err(git_error(format!("{path} has no conflict to resolve."), -1)),
     };
-    refuse_other_capitals(&txn, path)?;
-    let others = others_than(&txn.index, path);
+    let (others, conflicted) =
+        look_beside(&txn.index, path, txn.settings.ignorecase).map_err(|e| native_write::fatal(&e))?;
+    refuse_other_capitals(&others, path)?;
     // the entry `git add` takes the mode of a file from when the platform cannot say (`core.filemode`,
     // `core.symlinks`): stage 2, else 1, else 3 (a conflicted path has no stage 0)
     let reference_mode =
@@ -120,8 +122,6 @@ pub(crate) fn take(
     // so that the proof sees a path whose file is what the index says and the move is the choice of a side
     let ids = Format::of(&txn.repo).map_err(|e| native_write::fatal(&e))?;
     let mut scratch = ids.open_index(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
-    // the index as it is now, conflicts and all: what Git reads the attributes and the "ours" copy from
-    let conflicted = ids.open_index(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
     let cleaner = Cleaner::new(git, &repo, &conflicted, path)?;
     let paths: Vec<Vec<u8>> = scratch
         .conflicts()
@@ -202,6 +202,8 @@ pub(crate) fn take(
     }
     // the index is edited in memory only: an edit that would not be right stops here, before anything is changed
     let has_entry = current.is_some() || on_disk_is_missing && chosen.is_some();
+    #[cfg(test)]
+    tests::edited("before the file", &mut txn.index);
     is_the_only_edit(&txn.index, &others, path, has_entry).map_err(nothing_changed)?;
     let target = chosen.as_ref().map(|e| (e.id, e.mode));
     let moves =
@@ -285,6 +287,8 @@ pub(crate) fn take(
         // Neither of Git's two commands refreshes the other entries, but their writes of the index compare the racily clean
         // ones as `git add` reads a file (one with converted line ends keeps its size)
         native_write::staging::smudge_racy_entries(&mut txn, git, OP).map_err(|e| e.message().to_string())?;
+        #[cfg(test)]
+        tests::edited("before the index", &mut txn.index);
         let right = is_the_only_edit(&txn.index, &others, path, chosen.is_some())
             .and_then(|()| failpoint("conflict:compare").map_err(|e| e.to_string()));
         is_wrong = right.is_err();
@@ -331,13 +335,9 @@ pub(crate) fn take(
 
 /// Refuses a path beside which the index has another one that differs only in capitals, where `core.ignorecase` says that they
 /// do not count. Git 2.56.1 puts the chosen version into the entry of the other one there, and the conflict stays.
-fn refuse_other_capitals(txn: &IndexTxn, path: &str) -> Result<()> {
-    if !txn.settings.ignorecase {
-        return Ok(());
-    }
-    let is_other = |other: &[u8]| other.eq_ignore_ascii_case(path.as_bytes()) && other != path.as_bytes();
-    let Some(other) = txn.index.iter().map(|entry| entry.path).find(|other| is_other(other)) else { return Ok(()) };
-    let other = String::from_utf8_lossy(&other).into_owned();
+fn refuse_other_capitals(others: &Others, path: &str) -> Result<()> {
+    let Some(other) = &others.respelled else { return Ok(()) };
+    let other = String::from_utf8_lossy(other).into_owned();
     Err(unsupported_error(
         OP,
         format!(
@@ -348,24 +348,91 @@ fn refuse_other_capitals(txn: &IndexTxn, path: &str) -> Result<()> {
     ))
 }
 
-/// An entry as the proof compares it: its path, stage, object and mode.
-type Seen = (Vec<u8>, u16, Oid, u32);
+/// Every entry of the index but those of the path, one behind the other in the order of the index: the length of the name, the
+/// stage and the mode ([`head_of`]), the object, the name. Nothing is sorted: a check goes through the same index in the same
+/// way, so another order is a difference too.
+struct Others {
+    held: Vec<u8>,
+    /// The first of them whose name is the path's in other capitals, where these do not count (`core.ignorecase`).
+    respelled: Option<Vec<u8>>,
+}
 
-/// Every entry of `index` but those of `path`.
-fn others_than(index: &Index, path: &str) -> Vec<Seen> {
-    let others = index.iter().filter(|entry| entry.path != path.as_bytes());
-    let mut others: Vec<Seen> =
-        others.map(|entry| (entry.path, (entry.flags >> 12) & 3, entry.id, entry.mode)).collect();
-    // (the order of an index depends on `core.ignorecase`)
-    others.sort_unstable();
-    others
+/// What the attributes and the line ends of the path are read from besides the files on the disk: the index as it was when the
+/// side was asked for, conflicts and all. Of a file in conflict stage 2 counts, as Git reads it.
+#[derive(Default)]
+struct Conflicted {
+    /// Every `.gitattributes` of the index, by its path: object and mode.
+    attributes: HashMap<Vec<u8>, (Oid, u32)>,
+    /// The path that is taken: the copy of "ours".
+    ours: Option<(Oid, u32)>,
+}
+
+/// Goes through the index once, for the checks of the edit and for the conversions.
+fn look_beside(
+    index: &Index,
+    path: &str,
+    ignores_case: bool,
+) -> std::result::Result<(Others, Conflicted), git2::Error> {
+    let path = path.as_bytes();
+    // (the names of most repositories have room in this; it grows for longer ones)
+    let mut others = Others { held: Vec::with_capacity(index.len() * 80), respelled: None };
+    let mut conflicted = Conflicted::default();
+    for entry in index.views()?.iter() {
+        let (name, seen) = (entry.path(), (entry.id(), entry.mode()));
+        let counts = matches!(stage_of(&entry), 0 | 2);
+        if counts && (name == b".gitattributes" || name.ends_with(b"/.gitattributes")) {
+            // (stage 0 stands before stage 2)
+            conflicted.attributes.entry(name.to_vec()).or_insert(seen);
+        }
+        if name == path {
+            conflicted.ours = conflicted.ours.or(counts.then_some(seen));
+            continue;
+        }
+        others.held.extend_from_slice(&head_of(&entry));
+        others.held.extend_from_slice(seen.0.as_bytes());
+        others.held.extend_from_slice(name);
+        if ignores_case && others.respelled.is_none() && name.eq_ignore_ascii_case(path) {
+            others.respelled = Some(name.to_vec());
+        }
+    }
+    Ok((others, conflicted))
+}
+
+fn stage_of(entry: &IndexEntryView<'_>) -> u16 {
+    (entry.flags() >> 12) & 3
+}
+
+fn head_of(entry: &IndexEntryView<'_>) -> [u8; 10] {
+    let mut head = [0; 10];
+    head[..4].copy_from_slice(&(entry.path().len() as u32).to_le_bytes());
+    head[4..6].copy_from_slice(&stage_of(entry).to_le_bytes());
+    head[6..].copy_from_slice(&entry.mode().to_le_bytes());
+    head
 }
 
 /// Whether nothing was edited in `index` but `path`, which has one plain entry now, or none.
-fn is_the_only_edit(index: &Index, others: &[Seen], path: &str, has_entry: bool) -> std::result::Result<(), String> {
-    let own = index.iter().filter(|entry| entry.path == path.as_bytes());
-    let stages: Vec<u16> = own.map(|entry| (entry.flags >> 12) & 3).collect();
-    if stages != vec![0; usize::from(has_entry)] || others_than(index, path) != others {
+fn is_the_only_edit(index: &Index, others: &Others, path: &str, has_entry: bool) -> std::result::Result<(), String> {
+    let mut stages = Vec::new();
+    let mut held = others.held.as_slice();
+    let mut are_as_held = true;
+    for entry in index.views().map_err(|error| error.message().to_string())?.iter() {
+        if entry.path() == path.as_bytes() {
+            stages.push(stage_of(&entry));
+            continue;
+        }
+        let behind = held
+            .strip_prefix(&head_of(&entry))
+            .and_then(|held| held.strip_prefix(entry.id().as_bytes()))
+            .and_then(|held| held.strip_prefix(entry.path()));
+        match behind {
+            Some(behind) => held = behind,
+            None => {
+                are_as_held = false;
+                break;
+            }
+        }
+    }
+    if !are_as_held || !held.is_empty() || stages != vec![0; usize::from(has_entry)] {
         return Err(format!(
             "the index would not hold what was chosen for {path}, or something else in it would change"
         ));
@@ -387,7 +454,7 @@ fn put_back(path: &Path, bytes: Option<&[u8]>, rights: Option<std::fs::Permissio
 /// side was asked for (stage 0, else stage 2: the copy of "ours"). libgit2's own `add_path` reads stage 0 only.
 struct Cleaner<'a> {
     repo: &'a git2::Repository,
-    conflicted: &'a Index,
+    conflicted: &'a Conflicted,
     converter: Converter,
     check: FilterCheck<'a>,
     /// The same with the working copy of the path taken read as absent, where that path is a `.gitattributes`: the copy
@@ -396,7 +463,7 @@ struct Cleaner<'a> {
 }
 
 impl<'a> Cleaner<'a> {
-    fn new(git: &Git, repo: &'a git2::Repository, conflicted: &'a Index, taken: &str) -> Result<Cleaner<'a>> {
+    fn new(git: &Git, repo: &'a git2::Repository, conflicted: &'a Conflicted, taken: &str) -> Result<Cleaner<'a>> {
         let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| native_write::fatal(&e))?;
         let converter = Converter::from_config(&config).map_err(|why| unsupported_error(OP.to_string(), why))?;
         let check = FilterCheck::new(git, repo, OP, ReadOrder::FileThenIndex)?;
@@ -409,8 +476,8 @@ impl<'a> Cleaner<'a> {
     }
 
     /// The index as the attribute files are read from it.
-    fn view(&self) -> IndexView<'_> {
-        IndexView::new(self.repo, self.conflicted)
+    fn view(&self) -> PickedView<'_> {
+        PickedView(self.repo, &self.conflicted.attributes)
     }
 
     /// The blob of `bytes`, the content of the working file `path` after the checkout.
@@ -435,15 +502,11 @@ impl<'a> Cleaner<'a> {
             }
         };
         let mut index_copy = || -> std::result::Result<Option<Vec<u8>>, String> {
-            let Some(entry) =
-                self.conflicted.get_path(Path::new(path), 0).or_else(|| self.conflicted.get_path(Path::new(path), 2))
-            else {
-                return Ok(None);
-            };
-            if entry.mode & 0o170000 != 0o100000 {
+            let Some((id, mode)) = self.conflicted.ours else { return Ok(None) };
+            if mode & 0o170000 != 0o100000 {
                 return Ok(None);
             }
-            self.repo.find_blob(entry.id).map(|blob| Some(blob.content().to_vec())).map_err(|e| e.message().to_string())
+            self.repo.find_blob(id).map(|blob| Some(blob.content().to_vec())).map_err(|e| e.message().to_string())
         };
         let converted = self.converter.to_git(plan, path, bytes, &mut index_copy).map_err(|stopped| match stopped {
             Stopped::Safecrlf(text) => git_error(format!("fatal: {text}"), 128),
@@ -462,4 +525,229 @@ fn conflict_any(index: &Index, path: &Path) -> Option<IndexEntry> {
 /// The entry of a conflict as the one of a path without a conflict.
 fn plain(entry: &IndexEntry) -> IndexEntry {
     IndexEntry { path: entry.path.clone(), flags: entry.flags & !0x3000, ..*entry }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    type Edit = Box<dyn FnMut(&str, &mut Index)>;
+
+    thread_local! {
+        static EDIT: RefCell<Option<Edit>> = const { RefCell::new(None) };
+    }
+
+    /// The moment before one of the two checks: a test edits the index in memory there.
+    pub(super) fn edited(moment: &str, index: &mut Index) {
+        EDIT.with_borrow_mut(|edit| {
+            if let Some(edit) = edit {
+                edit(moment, index);
+            }
+        });
+    }
+
+    /// The path that is taken, among names that `core.ignorecase` sorts in another way.
+    const PATH: &str = "mid/file.txt";
+    const OTHERS: [&str; 5] = ["Zoo.txt", "a.txt", "b/c.txt", "mid/other.txt", "z.txt"];
+    /// Another path in conflict.
+    const LEFT: &str = "left.txt";
+
+    fn entry(path: &str, id: Oid, stage: u16) -> IndexEntry {
+        let time = git2::IndexTime::new(1, 0);
+        IndexEntry {
+            ctime: time,
+            mtime: time,
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id,
+            flags: stage << 12,
+            flags_extended: 0,
+            path: path.as_bytes().to_vec(),
+        }
+    }
+
+    /// A checkout where [`PATH`] and [`LEFT`] are in conflict.
+    fn repository(name: &str, ignores_case: bool) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("sgd-side-{name}-{ignores_case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let repo = git2::Repository::init(&folder).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_bool("core.ignorecase", ignores_case).unwrap();
+        config.set_bool("core.autocrlf", false).unwrap();
+        let mut index = repo.index().unwrap();
+        for path in OTHERS.into_iter().chain([PATH, LEFT]) {
+            std::fs::create_dir_all(folder.join(path).parent().unwrap()).unwrap();
+            std::fs::write(folder.join(path), path).unwrap();
+        }
+        for path in OTHERS {
+            index.add(&entry(path, repo.blob(path.as_bytes()).unwrap(), 0)).unwrap();
+        }
+        for path in [PATH, LEFT] {
+            for stage in 1..=3 {
+                index.add(&entry(path, repo.blob(format!("{path} {stage}").as_bytes()).unwrap(), stage)).unwrap();
+            }
+        }
+        index.write().unwrap();
+        folder
+    }
+
+    fn take_ours(folder: &Path) -> Result<()> {
+        let git = Git::native(Vec::new());
+        let location = git.open(folder).unwrap();
+        git.take_conflict_side(&location, PATH, ConflictSide::Ours, &Cancel::new())
+    }
+
+    /// Every entry of the index file: stage, object, mode and name.
+    fn entries(folder: &Path) -> Vec<(u16, Oid, u32, String)> {
+        let index = git2::Repository::open(folder).unwrap().index().unwrap();
+        let mut views = index.views().unwrap();
+        let text = |path: &[u8]| String::from_utf8(path.to_vec()).unwrap();
+        views.iter().map(|entry| (stage_of(&entry), entry.id(), entry.mode(), text(entry.path()))).collect()
+    }
+
+    /// One edit of the index beside the path that is taken, or of its own entry in the wrong way.
+    fn edit(kind: &str, index: &mut Index) {
+        let at = |index: &Index, path: &str, stage: i32| index.get_path(Path::new(path), stage).unwrap();
+        let another = at(index, "a.txt", 0).id;
+        match kind {
+            "another object" => {
+                let entry = IndexEntry { id: another, ..at(index, "b/c.txt", 0) };
+                index.add(&entry).unwrap();
+            }
+            "another mode" => {
+                let entry = IndexEntry { mode: 0o100755, ..at(index, "b/c.txt", 0) };
+                index.add(&entry).unwrap();
+            }
+            "another stage" => {
+                let entry = at(index, "b/c.txt", 0);
+                index.remove(Path::new("b/c.txt"), 0).unwrap();
+                index.add(&IndexEntry { flags: 2 << 12, ..entry }).unwrap();
+            }
+            "a conflict ended" => index.conflict_remove(Path::new(LEFT)).unwrap(),
+            "another name" => {
+                let entry = at(index, "b/c.txt", 0);
+                index.remove(Path::new("b/c.txt"), 0).unwrap();
+                index.add(&IndexEntry { path: b"b/d.txt".to_vec(), ..entry }).unwrap();
+            }
+            "the path in conflict again" => index.add(&entry(PATH, another, 3)).unwrap(),
+            "the path gone" => index.remove(Path::new(PATH), 0).unwrap(),
+            _ => {
+                let (what, path) = kind.split_once(' ').unwrap();
+                match what {
+                    "without" => index.remove(Path::new(path), 0).unwrap(),
+                    "with" => index.add(&entry(path, another, 0)).unwrap(),
+                    _ => panic!("{kind}"),
+                }
+            }
+        }
+    }
+
+    const KINDS: [&str; 13] = [
+        "another object",
+        "another mode",
+        "another stage",
+        "a conflict ended",
+        "another name",
+        "the path in conflict again",
+        "the path gone",
+        // (the first and the last one in either order, and one between)
+        "without Zoo.txt",
+        "without a.txt",
+        "without z.txt",
+        "with 0.txt",
+        "with mid/more.txt",
+        "with zz.txt",
+    ];
+
+    /// Whatever else is edited in the index while a side is taken is noticed by the check before the file is written, and by the
+    /// one before the index is: nothing is changed then, on the disk and in the index.
+    #[test]
+    fn any_other_edit_of_the_index_is_noticed_by_both_checks() {
+        let name = "native_conflict_side::tests::any_other_edit_of_the_index_is_noticed_by_both_checks";
+        crate::network_stage::in_own_process(name, every_edit_is_noticed);
+    }
+
+    fn every_edit_is_noticed() {
+        let mut missed = Vec::new();
+        for ignores_case in [false, true] {
+            for moment in ["before the file", "before the index"] {
+                for kind in KINDS {
+                    let folder = repository("edits", ignores_case);
+                    let before = (entries(&folder), std::fs::read(folder.join(PATH)).unwrap());
+                    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+                    let count = std::rc::Rc::clone(&asked);
+                    EDIT.set(Some(Box::new(move |now, index| {
+                        if now == moment {
+                            count.set(count.get() + 1);
+                            edit(kind, index);
+                        }
+                    })));
+                    let outcome = take_ours(&folder);
+                    EDIT.set(None);
+                    assert_eq!(asked.get(), 1, "{moment}, {kind}");
+                    let said = outcome.err().map(|error| format!("{error:#}")).unwrap_or_default();
+                    let after = (entries(&folder), std::fs::read(folder.join(PATH)).unwrap());
+                    let is_noticed =
+                        said.contains("something else in it would change") && said.contains("nothing was changed");
+                    if !is_noticed || after != before {
+                        missed.push(format!(
+                            "core.ignorecase {ignores_case}, {moment}, {kind}: {said:?}, unchanged: {}",
+                            after == before
+                        ));
+                    }
+                    std::fs::remove_dir_all(&folder).unwrap();
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{} missed:\n{}", missed.len(), missed.join("\n"));
+    }
+
+    /// With nothing edited the side is taken, and every other entry stays, in either order of the index.
+    #[test]
+    fn a_side_is_taken_with_every_other_entry_as_it_was() {
+        let name = "native_conflict_side::tests::a_side_is_taken_with_every_other_entry_as_it_was";
+        crate::network_stage::in_own_process(name, every_other_entry_stays);
+    }
+
+    fn every_other_entry_stays() {
+        for ignores_case in [false, true] {
+            let folder = repository("taken", ignores_case);
+            let others = |entries: Vec<(u16, Oid, u32, String)>| -> Vec<_> {
+                entries.into_iter().filter(|(.., path)| path != PATH).collect()
+            };
+            let before = entries(&folder);
+            take_ours(&folder).unwrap();
+            let after = entries(&folder);
+            let own: Vec<u16> = after.iter().filter(|(.., path)| path == PATH).map(|(stage, ..)| *stage).collect();
+            assert_eq!(own, [0]);
+            assert_eq!(others(after), others(before));
+            assert_eq!(std::fs::read(folder.join(PATH)).unwrap(), format!("{PATH} 2").as_bytes());
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    /// The same entries in another order are a difference.
+    #[test]
+    fn another_order_of_the_index_is_a_difference() {
+        let (one, other) = (repository("order", false), repository("order", true));
+        let open = |folder: &Path| git2::Repository::open(folder).unwrap();
+        let (one_repo, other_repo) = (open(&one), open(&other));
+        let (one_index, other_index) = (one_repo.index().unwrap(), other_repo.index().unwrap());
+        let mut names = [entries(&one), entries(&other)];
+        assert_ne!(names[0], names[1], "both are in one order");
+        names.iter_mut().for_each(|names| names.sort());
+        assert_eq!(names[0], names[1]);
+        let others = look_beside(&one_index, "none", false).unwrap().0;
+        assert_eq!(is_the_only_edit(&one_index, &others, "none", false), Ok(()));
+        assert!(is_the_only_edit(&other_index, &others, "none", false).is_err());
+        drop((one_index, other_index, one_repo, other_repo));
+        std::fs::remove_dir_all(&one).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
 }

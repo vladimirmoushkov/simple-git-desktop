@@ -27,10 +27,19 @@ const NAMES: [&str; 3] = [
     "a_write_that_hangs_does_not_hold_the_quit",
 ];
 
+/// The app's real loop without a window. On macOS that of `headless` ends without a word to the app, so there it is the one that the
+/// app itself has, only without an icon in the Dock.
+fn app_without_a_window() -> gpui::Application {
+    #[cfg(target_os = "macos")]
+    return gpui_platform::application().with_windowing(gpui::WindowingRequest::Headless);
+    #[cfg(not(target_os = "macos"))]
+    gpui_platform::headless()
+}
+
 /// A commit in the folder, and the app quits when it has come to `step` (`hook`: when the hook has begun). The write goes on
 /// after `rest`, as on a slow disk.
 fn app_that_quits(step: String, rest: Duration, folder: PathBuf) {
-    gpui_platform::headless().run(move |cx| {
+    app_without_a_window().run(move |cx| {
         let git = common::native([]);
         let location = git.open(&folder).unwrap();
         let (tell, mut told) = futures::channel::mpsc::unbounded::<()>();

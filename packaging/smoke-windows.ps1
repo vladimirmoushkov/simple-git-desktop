@@ -11,7 +11,7 @@
   4. --selfcheck --area all from the unpacked folder (its fixture script, Shots\New-ChangesFixture.ps1, is a
      test-only file copied in after the manifest check and removed afterwards).
   5. A --shots render of the shell area on a disposable fixture repository.
-  6. One bench scenario on a private desktop (src/SimpleGit.Desktop/Bench/Run-PrivateDesktop.ps1;
+  6. One bench scenario on a private desktop (packaging/Run-PrivateDesktop.ps1;
      nothing appears on the interactive desktop), SIMPLE_GIT_DESKTOP_COMPOSITION=redirection; the trace must reach usable and end.
   Writes are only made under the working folder; Git uses a private global configuration there.
 
@@ -33,7 +33,7 @@ param(
     [string] $Sha256Sums,
     [string] $WorkDir,
     [string] $FixtureScript = (Join-Path $PSScriptRoot '../src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1'),
-    [string] $BenchRunner = (Join-Path $PSScriptRoot '../src/SimpleGit.Desktop/Bench/Run-PrivateDesktop.ps1'),
+    [string] $BenchRunner = (Join-Path $PSScriptRoot 'Run-PrivateDesktop.ps1'),
     [string] $Scenario = 'cold-launch',
     [int] $TimeoutMinutes = 30,
     [switch] $Keep,

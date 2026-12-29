@@ -56,9 +56,9 @@ fn binary_files_of_any_size_are_printed_as_binary() {
     untracked(&repo, "a large untracked picture", &repo.request(DiffKind::Untracked, "new.pdf"), Expect::Match);
     std::fs::remove_file(repo.root.join("picture.png")).expect("delete");
     unstaged(&repo, "a large file deleted", &repo.request(DiffKind::Worktree, "picture.png"), Expect::Match);
-    // A large text file is not binary, and is not shown (yet): declined, never "Binary files differ".
+    // A large text file is not binary: without a command line it is shown as Git shows it, never as "Binary files differ".
     repo.write("big.txt", "a line of text in a large file\n".repeat(40_000).as_bytes());
-    untracked(&repo, "a large text file", &repo.request(DiffKind::Untracked, "big.txt"), Expect::NotHandled(true));
+    untracked(&repo, "a large text file", &repo.request(DiffKind::Untracked, "big.txt"), Expect::Match);
 }
 
 // @@section P2
@@ -299,10 +299,9 @@ fn an_lfs_file_needs_no_installed_program_and_another_program_is_declined() {
 }
 
 // @@section P6
-/// The default limit is 4 MiB per side: a lock file of 2 MiB is answered in-process, one over the limit is not (and says
-/// so).
+/// The default display limit is 4 MiB per side; without a command line a larger text file is answered too.
 #[test]
-fn a_text_file_under_four_mib_is_answered_by_default() {
+fn a_text_file_under_and_over_four_mib_is_answered_by_default() {
     let repo = Repo::new("default-limit");
     repo.keep_line_endings();
     let lock = |size: usize, bump: &str| -> String {
@@ -321,12 +320,54 @@ fn a_text_file_under_four_mib_is_answered_by_default() {
     repo.write("lock.json", lock(2 * 1024 * 1024, "9.9.9").as_bytes());
     repo.write("huge.json", lock(4 * 1024 * 1024 + 4096, "9.9.9").as_bytes());
     unstaged(&repo, "2 MiB lock file", &repo.request(DiffKind::Worktree, "lock.json"), Expect::Match);
-    unstaged(&repo, "over 4 MiB", &repo.request(DiffKind::Worktree, "huge.json"), Expect::NotHandled(true));
+    unstaged(&repo, "over 4 MiB", &repo.request(DiffKind::Worktree, "huge.json"), Expect::Match);
+}
+
+/// Without a command line the limit of the built-in engine is `core.bigFileThreshold` (where that is above the display
+/// limit): a side just below it, exactly at it and above it, each beside Git. Above it Git prints the pair as binary and
+/// so does the engine; where the `diff` attribute makes Git show such a file as text, the engine says so and declines.
+#[test]
+fn core_big_file_threshold_is_the_limit_of_the_built_in_engine() {
+    let repo = Repo::new("big-file-threshold");
+    repo.keep_line_endings();
+    repo.config("core.bigFileThreshold", "1000");
+    repo.display_limit(1);
+    let sized = |size: usize, last: &str| -> Vec<u8> {
+        let mut text = "line\n".repeat(size / 5);
+        text.truncate(size - last.len());
+        text.push_str(last);
+        text.into_bytes()
+    };
+    let names = [("below.txt", 999), ("at.txt", 1000), ("above.txt", 1001), ("shown.dat", 1001)];
+    for (name, size) in names {
+        // One byte shorter before: with sides of one size `git diff` judges an unstaged file by its content alone, a known
+        // difference (docs/ARCHITECTURE.md, "above `core.bigFileThreshold`").
+        repo.write(name, &sized(size - 1, "old\n"));
+    }
+    repo.write(".gitattributes", b"*.dat diff\n");
+    repo.commit_all();
+    for (name, size) in names {
+        repo.write(name, &sized(size, "new\n"));
+    }
+    for (name, _) in &names[..3] {
+        unstaged(&repo, name, &repo.request(DiffKind::Worktree, name), Expect::Match);
+    }
+    let shown = |name: &str| {
+        let request = repo.request(DiffKind::Worktree, name);
+        String::from_utf8(run_git(&repo.root, &["diff", "--no-color", "--", &request.path], None)).expect("text")
+    };
+    assert!(shown("at.txt").contains("new\n"), "at the threshold Git shows the lines");
+    assert!(shown("above.txt").contains("Binary files "), "above it Git does not");
+    assert!(shown("shown.dat").contains("new\n"), "the attribute wins in Git");
     let declined = try_small_working_patch(
         &repo.git,
         &repo.location(),
-        &repo.request(DiffKind::Worktree, "huge.json"),
+        &repo.request(DiffKind::Worktree, "shown.dat"),
         &Purpose::display(&repo.git),
     );
     assert!(matches!(&declined, Err(Stop::Unsupported(reason)) if reason.contains("larger than")), "{declined:?}");
+    repo.run(&["add", "-A"]);
+    for (name, _) in &names[..3] {
+        staged(&repo, name, &repo.request(DiffKind::Index, name), Expect::Match);
+    }
 }

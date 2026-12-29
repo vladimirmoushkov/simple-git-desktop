@@ -22,8 +22,8 @@ There are two editions in this repository: the C# edition (Avalonia, `src/`) and
 | TextMateSharp 2.0 and TextMateSharp.Grammars 2.0 | Syntax coloring in diffs | MIT; each bundled grammar keeps its own license, as listed in the TextMateSharp repository | [danipen/TextMateSharp](https://github.com/danipen/TextMateSharp) | C# |
 | Onigwrap 1.0 and Oniguruma | Regular expressions for the grammars | MIT (Onigwrap), BSD-2-Clause (Oniguruma) | [aikawayataro/Onigwrap](https://github.com/aikawayataro/Onigwrap), [kkos/oniguruma](https://github.com/kkos/oniguruma) | C# |
 | Markdig 1.6 | Markdown rendering | BSD-2-Clause | [xoofx/markdig](https://github.com/xoofx/markdig) | C# |
-| Inter (Avalonia.Fonts.Inter) | Interface font | SIL Open Font License 1.1 ([text](src/SimpleGit.Desktop/Assets/Fonts/Inter-OFL.txt)) | [rsms/inter](https://github.com/rsms/inter) | C# and Rust |
-| JetBrains Mono | Diff and code font | SIL Open Font License 1.1 ([text](src/SimpleGit.Desktop/Assets/Fonts/JetBrainsMono-OFL.txt)) | [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono) | C# and Rust |
+| Inter (Avalonia.Fonts.Inter) | Interface font | SIL Open Font License 1.1 ([text](crates/sgd_app/assets/fonts/Inter-OFL.txt)) | [rsms/inter](https://github.com/rsms/inter) | C# and Rust |
+| JetBrains Mono | Diff and code font | SIL Open Font License 1.1 ([text](crates/sgd_app/assets/fonts/JetBrainsMono-OFL.txt)) | [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono) | C# and Rust |
 | Lucide | Icon geometry (generated into the app by `design/generate_icons.py`) | ISC ([text](design/LUCIDE-LICENSE.txt)) | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | C# and Rust |
 
 ## Source-only components

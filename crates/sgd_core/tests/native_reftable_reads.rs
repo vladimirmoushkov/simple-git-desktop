@@ -11,6 +11,7 @@ use sgd_core::native_write::guards::{UsesOf, used_branches};
 use sgd_core::{Cancel, Git, RepositoryLocation, Worktree};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// (Files too: the same questions, so that a wrong comparison is found.)
 const KINDS: [Kind; 3] = [Kind::FilesSha1, Kind::ReftableSha1, Kind::ReftableSha256];
@@ -592,21 +593,47 @@ fn a_stash_list_that_cannot_be_read_is_never_empty() {
 
 // --------------------------------------------------------------------------------------------- while Git writes
 
+/// All that the inventory says, without the ids of the branches (one of them moves).
+fn shown(found: &sgd_core::RepositoryInventory) -> (Option<String>, Vec<String>, Vec<Worktree>, Vec<String>) {
+    let names = found.branches.iter().map(|branch| branch.name.clone()).collect();
+    (found.current.clone(), names, found.worktrees.to_vec(), found.remotes.to_vec())
+}
+
+/// One Git moves `refs/heads/moving` from the one id to the other until `stop`, with a transaction (and mostly a merging of
+/// tables) for each move. `lists`: how many lists of tables it has written, as far as they were seen.
+fn moves_by_git(repo: &Path, folder: &Path, ids: &[String; 2], stop: &AtomicBool, lists: &AtomicUsize) {
+    use std::io::Write;
+    let mut child = common::command()
+        .current_dir(repo)
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut turn = 0;
+    while !stop.load(Ordering::Relaxed) {
+        turn += 1;
+        writeln!(input, "start\nupdate refs/heads/moving {}\nprepare\ncommit", ids[turn % 2]).unwrap();
+        // (a system can refuse the list for a moment: then the next one is counted)
+        seen.extend(std::fs::read(folder.join("tables.list")));
+        lists.store(seen.len(), Ordering::Relaxed);
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
 /// Git merges tables after a write and deletes the old ones, also between our reading of the list and our opening of the
 /// tables it names. Then the list is read again: no read fails, and none misses a branch.
 #[test]
 fn reads_are_right_while_git_replaces_the_tables() {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let fixture = formats::make(Kind::ReftableSha1, "while_writing");
     let at = location(&fixture.repo);
     let id = |name: &str| run(&fixture.repo, &["rev-parse", name]).trim().to_string();
     let (main, ids) = (id("main"), [id("main~1"), id("main~2")]);
     run(&fixture.repo, &["update-ref", "refs/heads/moving", &ids[0]]);
-    let names = |found: &sgd_core::RepositoryInventory| -> Vec<String> {
-        found.branches.iter().map(|branch| branch.name.clone()).collect()
-    };
-    let expected = names(&common::native([]).read_inventory(&at, None).unwrap());
+    let expected = shown(&common::native([]).read_inventory(&at, None).unwrap());
     // The reads go on until Git has written this many lists, however slow the computer is.
     const LISTS: usize = 50;
     let (stop, rounds, lists) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
@@ -623,7 +650,7 @@ fn reads_are_right_while_git_replaces_the_tables() {
             let opened = git.open(&fixture.repo).unwrap_or_else(|error| panic!("open, {round}: {error:#}"));
             assert_eq!(opened, at);
             let found = git.read_inventory(&at, None).unwrap_or_else(|e| panic!("branches, {round}: {e:#}"));
-            assert_eq!(names(&found), expected, "round {round}");
+            assert_eq!(shown(&found), expected, "round {round}");
             let status = git.status(&at).unwrap_or_else(|error| panic!("status, {round}: {error:#}"));
             assert_eq!((status.head.as_deref(), status.branch.as_deref()), (Some(main.as_str()), Some("main")));
             let page = git.history_page(&at, "moving", 0, 2).unwrap_or_else(|e| panic!("history, {round}: {e:#}"));
@@ -632,28 +659,9 @@ fn reads_are_right_while_git_replaces_the_tables() {
             rounds.fetch_add(1, Ordering::Relaxed);
         }
     };
+    let folder = at.git_directory.join("reftable");
     std::thread::scope(|scope| {
-        // one Git, a transaction (and mostly a merging of tables) for each move
-        let writer = scope.spawn(|| {
-            let mut child = common::command()
-                .current_dir(&fixture.repo)
-                .args(["update-ref", "--stdin"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
-            let mut input = child.stdin.take().unwrap();
-            let mut seen = std::collections::BTreeSet::new();
-            let mut turn = 0;
-            while !stop.load(Ordering::Relaxed) {
-                turn += 1;
-                writeln!(input, "start\nupdate refs/heads/moving {}\nprepare\ncommit", ids[turn % 2]).unwrap();
-                seen.insert(std::fs::read(at.git_directory.join("reftable").join("tables.list")).unwrap());
-                lists.store(seen.len(), Ordering::Relaxed);
-            }
-            drop(input);
-            assert!(child.wait().unwrap().success());
-        });
+        let writer = scope.spawn(|| moves_by_git(&fixture.repo, &folder, &ids, &stop, &lists));
         let reader = &reader;
         let readers = [true, false].map(|fresh| scope.spawn(move || reader(fresh)));
         let results = readers.map(|reader| reader.join());
@@ -664,6 +672,473 @@ fn reads_are_right_while_git_replaces_the_tables() {
         }
     });
     println!("{} rounds, at least {} lists of tables", rounds.load(Ordering::Relaxed), lists.load(Ordering::Relaxed));
+}
+
+/// A store with one table, for a test that plays the writer.
+#[cfg(unix)]
+struct OneTable {
+    fixture: Fixture,
+    at: RepositoryLocation,
+    folder: PathBuf,
+    /// The name of the table without its last part, which is another one for each table.
+    name: String,
+    bytes: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl OneTable {
+    fn new(name: &str) -> OneTable {
+        let fixture = formats::make(Kind::ReftableSha1, name);
+        run(&fixture.repo, &["pack-refs", "--all"]);
+        let at = location(&fixture.repo);
+        let folder = at.common_directory.join("reftable");
+        let list = std::fs::read_to_string(folder.join("tables.list")).unwrap();
+        let table = list.strip_suffix('\n').filter(|name| !name.contains('\n')).expect("one table");
+        let (name, bytes) = (table.rsplit_once('-').unwrap().0.to_string(), std::fs::read(folder.join(table)).unwrap());
+        OneTable { fixture, at, folder, name, bytes }
+    }
+
+    /// Puts a new list in the place of the old one.
+    fn list(&self, by: usize, names: &[String]) {
+        let new = self.folder.join(format!("tables.list.{by}"));
+        std::fs::write(&new, names.iter().map(|name| format!("{name}\n")).collect::<String>()).unwrap();
+        std::fs::rename(new, self.folder.join("tables.list")).unwrap();
+    }
+
+    fn name_of(&self, turn: usize) -> String {
+        format!("{}-{turn:08x}.ref", self.name)
+    }
+
+    /// One more table with the same references.
+    fn table(&self, turn: usize) {
+        std::fs::write(self.folder.join(self.name_of(turn)), &self.bytes).unwrap();
+    }
+
+    fn read(&self) -> Result<Option<git2::RefValue>, git2::Error> {
+        git2::reftable_read(&self.at.common_directory, git2::ObjectFormat::Sha1, b"refs/heads/side")
+    }
+}
+
+/// Reads the store and with the engine while `writes` puts one list after the other there, by its turn from 1 on. No read
+/// may fail or say anything else. `is_late` tells whether somebody who reads just now meets what the row is about.
+#[cfg(unix)]
+fn reads_go_on(store: &OneTable, writes: impl Fn(usize) + Sync, is_late: impl Fn() -> bool + Sync) {
+    let stop = AtomicBool::new(false);
+    let git = common::native([]);
+    let expected = shown(&git.read_inventory(&store.at, None).unwrap());
+    let begun = std::time::Instant::now();
+    let late = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for turn in 1.. {
+                writes(turn);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+        let late = scope.spawn(|| {
+            let mut late = 0;
+            while late < 50 && begun.elapsed().as_secs() < 60 {
+                late += usize::from(is_late());
+            }
+            late
+        });
+        let reads = scope.spawn(|| -> Result<(), String> {
+            let kept = git2::Repository::open(&store.at.common_directory).unwrap();
+            for round in 0..2_000 {
+                store.read().map_err(|error| format!("the store, round {round}: {error}"))?;
+                kept.find_reference("refs/heads/side").map_err(|error| format!("kept, round {round}: {error}"))?;
+            }
+            for round in 0..100 {
+                let failed = |what: &str, error: anyhow::Error| format!("{what}, round {round}: {error:#}");
+                let found = git.read_inventory(&store.at, None).map_err(|error| failed("branches", error))?;
+                assert_eq!(shown(&found), expected, "round {round}");
+                git.status(&store.at).map_err(|error| failed("status", error))?;
+                git.history_page(&store.at, "side", 0, 2).map_err(|error| failed("history", error))?;
+                let stashes = git.stashes(&store.at).map_err(|error| failed("stashes", error))?;
+                assert_eq!(stashes.len(), 2, "round {round}");
+            }
+            Ok(())
+        });
+        let (late, reads) = (late.join(), reads.join());
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        reads.unwrap().unwrap();
+        late.unwrap()
+    });
+    assert_eq!(late, 50, "too seldom late to show anything");
+}
+
+/// On Windows a table that Git has deleted can be refused as long as somebody has it open, and is not simply gone. The
+/// list no longer names it then, as Git deletes the old tables after it has replaced the list. So the list counts, not
+/// the refusal.
+#[cfg(unix)]
+#[test]
+fn an_old_table_that_is_refused_is_let_go() {
+    use std::os::unix::fs::PermissionsExt;
+    let store = OneTable::new("refused");
+    let shut = |table: &Path| std::fs::set_permissions(table, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let probe = store.folder.join("shut");
+    std::fs::write(&probe, "").unwrap();
+    shut(&probe);
+    if std::fs::File::open(&probe).is_ok() {
+        return; // (as root, who is refused nothing)
+    }
+    let writes = |turn: usize| {
+        store.table(turn);
+        store.list(0, &[store.name_of(turn)]);
+        if turn > 1 {
+            shut(&store.folder.join(store.name_of(turn - 1)));
+        }
+        if turn > 2 {
+            std::fs::remove_file(store.folder.join(store.name_of(turn - 2))).unwrap();
+        }
+    };
+    let is_late = || {
+        let list = std::fs::read_to_string(store.folder.join("tables.list")).unwrap();
+        let there = std::fs::File::open(store.folder.join(list.trim_end()));
+        there.is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    };
+    reads_go_on(&store, writes, is_late);
+}
+
+/// On Windows the list itself is missing for a moment while Git puts the new one in its place. Tables without a list are
+/// then no lost store, and no damaged one either for somebody who has read them before.
+#[cfg(unix)]
+#[test]
+fn a_list_that_is_away_for_a_moment_is_waited_for() {
+    let store = OneTable::new("away");
+    let list = store.folder.join("tables.list");
+    let writes = |turn: usize| {
+        store.table(turn);
+        std::fs::rename(&list, store.folder.join("tables.list.old")).unwrap();
+        std::thread::sleep(std::time::Duration::from_micros([0, 200, 1_000, 3_000][turn % 4]));
+        store.list(0, &[store.name_of(turn)]);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if turn > 1 {
+            std::fs::remove_file(store.folder.join(store.name_of(turn - 1))).unwrap();
+        }
+    };
+    reads_go_on(&store, writes, || !list.exists());
+}
+
+/// A list that is another one at each look, and always with a table that is gone: after three seconds the read says that
+/// somebody is writing. It never answers without having read a table.
+#[cfg(unix)]
+#[test]
+fn a_list_that_changes_at_every_look_is_said() {
+    let store = OneTable::new("changing");
+    let there = std::fs::read_to_string(store.folder.join("tables.list")).unwrap().trim_end().to_string();
+    let git = common::native([]);
+    assert!(git.read_inventory(&store.at, None).is_ok());
+    // (the tables before the missing one are opened first: a look lasts longer than a list is there)
+    let names = |by: usize, turn: usize| -> Vec<String> {
+        let missing = format!("{}-{by}{turn:07x}.ref", store.name);
+        std::iter::repeat_n(there.clone(), 2_000).chain([missing]).collect()
+    };
+    store.list(0, &names(0, 0)); // (before the first read)
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (store, stop, names) = (&store, &stop, &names);
+        for by in 1..=2 {
+            scope.spawn(move || {
+                for turn in 0.. {
+                    store.list(by, &names(by, turn));
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+        }
+        let is_said = |what: &str, read: &dyn Fn() -> Result<String, String>| {
+            // (one that saw the same list twice says that the table is missing, and is asked again)
+            let mut said = Vec::new();
+            for _ in 0..20 {
+                let begun = std::time::Instant::now();
+                let error = read().map(|found| panic!("{what}: an answer without tables, {found}")).unwrap_err();
+                if error.contains("another program is changing them; try again in a moment") {
+                    assert!(begun.elapsed().as_secs() >= 3, "{what}: after {:?}", begun.elapsed());
+                    return;
+                }
+                said.push(error);
+            }
+            panic!("{what}: {said:#?}");
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            is_said("the store", &|| match store.read() {
+                Ok(found) => Ok(format!("is there: {}", found.is_some())),
+                Err(error) => Err(error.to_string()),
+            });
+            is_said("the engine", &|| match git.read_inventory(&store.at, None) {
+                Ok(found) => Ok(format!("{} branches", found.branches.len())),
+                Err(error) => Err(format!("{error:#}")),
+            });
+        }));
+        stop.store(true, Ordering::Relaxed);
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    });
+    drop(store.fixture);
+}
+
+/// What the reads say of a store that cannot be read, and how long each of them took.
+#[cfg(unix)]
+fn answers_of_every_read(store: &OneTable, commits: &[String; 2]) -> Vec<(&'static str, String, std::time::Duration)> {
+    let (git, at, none) = (common::native([]), &store.at, Cancel::new());
+    let side = RepositoryLocation {
+        git_directory: admin(&store.fixture, &store.fixture.side),
+        worktree_path: Some(store.fixture.side.clone()),
+        ..at.clone()
+    };
+    let all = sgd_core::BranchParts { details: true, tips: true };
+    let [one, two] = commits;
+    type Read<'a> = Box<dyn Fn() -> anyhow::Result<()> + 'a>;
+    let reads: Vec<(&'static str, Read)> = vec![
+        ("branches", Box::new(|| git.read_inventory(at, None).map(drop))),
+        ("worktrees", Box::new(|| git.worktrees(at).map(drop))),
+        ("branches with all parts", Box::new(|| git.read_branches(at, all, &none).map(drop))),
+        ("details", Box::new(|| git.read_branch_details(at, &none).map(drop))),
+        ("tips", Box::new(|| git.list_branch_tips(at).map(drop))),
+        ("HEAD", Box::new(|| git.resolve_tip(at).map(drop))),
+        ("status", Box::new(|| git.status(at).map(drop))),
+        ("status of a linked worktree", Box::new(|| git.status(&side).map(drop))),
+        ("history of a branch", Box::new(|| git.history_page(at, "side", 0, 2).map(drop))),
+        ("history of HEAD", Box::new(|| git.history_page(at, "HEAD", 0, 2).map(drop))),
+        ("history of a commit", Box::new(|| git.history_page(at, one, 0, 2).map(drop))),
+        ("search", Box::new(|| git.history_search_page(at, one, "words", 0, 2).map(drop))),
+        ("files of a commit", Box::new(|| git.commit_files(at, one, None).map(drop))),
+        ("two commits compared", Box::new(|| git.compare_commits(at, one, two, &none).map(drop))),
+        ("stashes", Box::new(|| git.stashes(at).map(drop))),
+    ];
+    let asked = |(what, read): (&'static str, Read)| {
+        let begun = std::time::Instant::now();
+        let said = read().map_or_else(|error| format!("{error:#}"), |()| "an answer".to_string());
+        (what, said, begun.elapsed())
+    };
+    reads.into_iter().map(asked).collect()
+}
+
+/// A table that is named and cannot be opened: every read says so. None shows a worktree as locked, or a stash list as
+/// empty.
+#[cfg(unix)]
+#[test]
+fn a_table_that_cannot_be_opened_is_the_answer_of_every_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let store = OneTable::new("shut");
+    let commits = ["main~1", "main~2"].map(|name| run(&store.fixture.repo, &["rev-parse", name]).trim().to_string());
+    let list = std::fs::read_to_string(store.folder.join("tables.list")).unwrap();
+    let table = store.folder.join(list.trim_end());
+    std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&table).is_ok() {
+        return; // (as root)
+    }
+    let answers = answers_of_every_read(&store, &commits);
+    let wrong: Vec<_> = answers.iter().filter(|(_, said, _)| !said.contains("loading the reference tables")).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A list that stays away is waited for only half a second, and then every read says it. So does a repository that was open
+/// before; that one said that a table is damaged.
+#[cfg(unix)]
+#[test]
+fn a_list_that_is_gone_is_the_answer_of_every_read() {
+    let store = OneTable::new("gone");
+    let commits = ["main~1", "main~2"].map(|name| run(&store.fixture.repo, &["rev-parse", name]).trim().to_string());
+    let kept = git2::Repository::open(&store.at.common_directory).unwrap();
+    assert!(kept.find_reference("refs/heads/side").is_ok());
+    std::fs::remove_file(store.folder.join("tables.list")).unwrap();
+    let mut answers = answers_of_every_read(&store, &commits);
+    let begun = std::time::Instant::now();
+    let said = kept.find_reference("refs/heads/side").err().map_or("an answer".to_string(), |error| error.to_string());
+    answers.push(("a repository that was open", said, begun.elapsed()));
+    for (what, _, took) in &answers {
+        println!("{what}: {} ms", took.as_millis());
+    }
+    let is_said = |said: &str| said.contains("reftable/' has tables, but no list of them");
+    let wrong: Vec<_> = answers.iter().filter(|(_, said, _)| !is_said(said)).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Not a test, a measurement for a system where a file can be refused for a moment (`TABLE_SECONDS`): what is answered
+/// for the list and for the tables that it names while Git replaces them, for how long, and what the reads of the store
+/// say then.
+#[test]
+#[ignore = "a measurement"]
+fn what_is_answered_while_git_replaces_the_tables() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    let seconds = std::env::var("TABLE_SECONDS").ok().and_then(|text| text.parse().ok()).unwrap_or(5);
+    let fixture = formats::make(Kind::ReftableSha1, "answers");
+    let at = location(&fixture.repo);
+    let id = |name: &str| run(&fixture.repo, &["rev-parse", name]).trim().to_string();
+    let ids = [id("main~1"), id("main~2")];
+    run(&fixture.repo, &["update-ref", "refs/heads/moving", &ids[0]]);
+    let folder = at.common_directory.join("reftable");
+    let (stop, lists) = (AtomicBool::new(false), AtomicUsize::new(0));
+    // what was answered: how often, the longest time until something else was, and what that was
+    let answers: Mutex<BTreeMap<String, (usize, Duration, String)>> = Mutex::default();
+    let note = |what: String, long: Duration, then: String| {
+        let mut answers = answers.lock().unwrap();
+        let entry = answers.entry(what).or_default();
+        entry.0 += 1;
+        if long >= entry.1 {
+            (entry.1, entry.2) = (long, then);
+        }
+    };
+    let words = |error: &std::io::Error| format!("{:?} ({:?})", error.raw_os_error(), error.kind());
+    // asks until the answer is another one
+    let until_other = |path: &Path, code: Option<i32>| {
+        let begun = Instant::now();
+        loop {
+            let now = std::fs::File::open(path);
+            let is_same = now.as_ref().is_err_and(|error| error.raw_os_error() == code);
+            let is_gone = now.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if !is_same || is_gone || begun.elapsed() > Duration::from_secs(2) {
+                return (begun.elapsed(), now.map_or_else(|error| words(&error), |_| "opened".to_string()));
+            }
+        }
+    };
+    let going = || !stop.load(Ordering::Relaxed);
+    let count = |rounds: usize, what: &str| println!("EVIDENCE|{rounds} rounds|{what}");
+    let system = || {
+        let (list, mut rounds) = (folder.join("tables.list"), 0);
+        while going() {
+            rounds += 1;
+            let text = match std::fs::read_to_string(&list) {
+                Ok(text) => text,
+                Err(error) => {
+                    let (long, then) = until_other(&list, error.raw_os_error());
+                    note(format!("tables.list: {}", words(&error)), long, then);
+                    continue;
+                }
+            };
+            if text.is_empty() || !text.ends_with('\n') {
+                note(
+                    format!("tables.list: {} bytes, without its last line end", text.len()),
+                    Duration::ZERO,
+                    String::new(),
+                );
+            }
+            for name in text.lines() {
+                let table = folder.join(name);
+                let Err(error) = std::fs::File::open(&table) else { continue };
+                let is_named = std::fs::read_to_string(&list).map(|text| text.lines().any(|line| line == name));
+                let (long, then) = until_other(&table, error.raw_os_error());
+                let named = is_named.map_or_else(|error| words(&error), |named| named.to_string());
+                note(format!("a table: {}, still named: {named}", words(&error)), long, then);
+                break;
+            }
+        }
+        count(rounds, "the system");
+    };
+    // for how long the list is away each time, and whether its lock file is there then
+    let away = || {
+        let (list, lock) = (folder.join("tables.list"), folder.join("tables.list.lock"));
+        let is_away = || std::fs::File::open(&list).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let (mut times, mut locked) = (Vec::new(), 0);
+        while going() {
+            if !is_away() {
+                continue;
+            }
+            let begun = Instant::now();
+            locked += usize::from(lock.exists());
+            while is_away() && begun.elapsed() < Duration::from_secs(30) {}
+            times.push(begun.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(f64::total_cmp);
+        let at = |part: f64| times.get((times.len() as f64 * part) as usize).or(times.last()).copied().unwrap_or(0.0);
+        let [half, most, nearly_all, longest] = [0.5, 0.99, 0.999, 1.0].map(at);
+        println!(
+            "EVIDENCE|the list was away {} times, {locked} of them beside its lock|ms: half of them up to {half:.2}, 99 % \
+             {most:.2}, 99.9 % {nearly_all:.2}, longest {longest:.2}, more than 20 ms {} times",
+            times.len(),
+            times.iter().filter(|time| **time > 20.0).count(),
+        );
+    };
+    // Git's own reads of the same store
+    let by_git = || {
+        let (mut rounds, mut failed) = (0, 0);
+        while going() {
+            rounds += 1;
+            let output = common::command().current_dir(&fixture.repo).args(["for-each-ref"]).output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success() || !text.contains("refs/heads/moving") {
+                failed += 1;
+                if failed <= 5 {
+                    let (status, error) = (output.status, String::from_utf8_lossy(&output.stderr).into_owned());
+                    println!(
+                        "EVIDENCE|git for-each-ref, round {rounds}: {status}, {} lines, {error:?}",
+                        text.lines().count()
+                    );
+                }
+            }
+        }
+        println!("EVIDENCE|{rounds} rounds|git for-each-ref, {failed} of them failed or without the branch");
+    };
+    // what lies in the folder just after a read failed: each file, its bytes, and whether the list names it
+    let told = AtomicUsize::new(0);
+    let tell_the_folder = |what: &str| {
+        if told.fetch_add(1, Ordering::Relaxed) >= 20 {
+            return;
+        }
+        let list = std::fs::read_to_string(folder.join("tables.list")).map_err(|error| words(&error));
+        let files = std::fs::read_dir(&folder).map(|entries| {
+            let shown = |entry: std::io::Result<std::fs::DirEntry>| {
+                let Ok(entry) = entry else { return "?".to_string() };
+                let name = entry.file_name().into_string().unwrap();
+                let bytes = entry.metadata().map_or_else(|error| words(&error), |meta| meta.len().to_string());
+                let is_named = list.as_ref().is_ok_and(|list| list.lines().any(|line| line == name));
+                format!("{name}: {bytes} bytes{}", if is_named { ", named" } else { "" })
+            };
+            entries.map(shown).collect::<Vec<_>>()
+        });
+        println!("EVIDENCE|just after \"{what}\"|the list: {list:?}|the folder: {files:?}");
+    };
+    let store = |kept: bool| {
+        let (mut repo, mut rounds) = (git2::Repository::open(&at.common_directory).unwrap(), 0);
+        while going() {
+            rounds += 1;
+            if !kept {
+                repo = git2::Repository::open(&at.common_directory).unwrap();
+            }
+            let begun = Instant::now();
+            let found = repo.find_reference("refs/heads/moving").map(|found| found.target().unwrap().to_string());
+            let what = match found {
+                Ok(found) if ids.contains(&found) => continue,
+                Ok(found) => format!("another id, {found}"),
+                Err(error) => format!("{:?}, {}", error.code(), error.message()),
+            };
+            let took = begun.elapsed();
+            tell_the_folder(&what);
+            note(format!("a read of the store (kept: {kept}): {what}"), took, String::new());
+        }
+        count(rounds, if kept { "the store, a kept repository" } else { "the store, a new repository each time" });
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| moves_by_git(&fixture.repo, &folder, &ids, &stop, &lists));
+        let (system, store) = (&system, &store);
+        scope.spawn(system);
+        scope.spawn(away);
+        scope.spawn(by_git);
+        scope.spawn(move || store(true));
+        scope.spawn(move || store(false));
+        std::thread::sleep(Duration::from_secs(seconds));
+        stop.store(true, Ordering::Relaxed);
+    });
+    #[cfg(windows)]
+    {
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn WSAPoll(sockets: *mut std::ffi::c_void, count: u32, timeout: i32) -> i32;
+        }
+        let begun = Instant::now();
+        // SAFETY: no socket is passed, and their number is 0
+        let answer = unsafe { WSAPoll(std::ptr::null_mut(), 0, 50) };
+        println!("EVIDENCE|WSAPoll without a socket, 50 ms wanted: {answer} after {:?}", begun.elapsed());
+    }
+    println!("EVIDENCE|{seconds} s, {} lists of tables by Git", lists.load(Ordering::Relaxed));
+    for (what, (times, long, then)) in answers.into_inner().unwrap() {
+        println!("EVIDENCE|{what}|{times} times|at most {:.1} ms, then: {then}", long.as_secs_f64() * 1e3);
+    }
 }
 
 /// An engine that stays open after a read holds nothing that keeps Git from deleting the tables it has merged.

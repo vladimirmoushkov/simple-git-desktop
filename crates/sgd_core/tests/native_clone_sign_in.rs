@@ -26,7 +26,9 @@ macro_rules! gated {
     };
 }
 
-// (after the macro, which it uses)
+// (after the macro, which they use)
+#[path = "native_clone_sign_in/at_the_objects.rs"]
+mod at_the_objects;
 #[path = "native_clone_sign_in/helpers_off.rs"]
 mod helpers_off;
 

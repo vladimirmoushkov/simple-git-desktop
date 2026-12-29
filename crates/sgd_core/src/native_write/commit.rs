@@ -20,7 +20,7 @@
 //!    message is Git's (`commit:`, `commit (initial):`, `commit (merge):`).
 //!    `reference-transaction` runs around that update. The merge in progress must still be the one the commit began
 //!    with; its heads are reduced as Git reduces them.
-//! 6. The merge state files are removed and `post-commit` runs.
+//! 6. The merge state files are removed and `post-commit` runs. Then the changes come back that a merge has put aside.
 //!
 //! Cancelling is honoured up to the ref update; afterwards the commit exists and is reported as made. There is no
 //! amend, no `--only` paths and no `-a` here: the app stages first and commits what is staged.
@@ -609,6 +609,10 @@ fn commit_cleaning(
     let _ = step("commit:end");
     if let Ok(Some(run)) = hooks.run("post-commit", &[], None, &hook_environment, Strength::Reports, cancel) {
         reported.push(run);
+    }
+    // (a cherry-pick that goes on brings them back at its end)
+    if cleanup.is_none() {
+        notices.extend(super::abort::bring_back(git, location, &repo, &mut hooks, cancel));
     }
     Ok(CommitOutcome {
         id: new_id.to_string(),

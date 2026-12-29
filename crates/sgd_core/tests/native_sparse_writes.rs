@@ -525,6 +525,11 @@ fn stopped_with_autostash(d: &Path, more: fn(&Path)) {
     assert!(git_dir(d).join("MERGE_AUTOSTASH").exists(), "the fixture");
 }
 
+fn solved(d: &Path) {
+    write(d, "in/a.txt", "solved\n");
+    git_ok(d, &["add", "in/a.txt"]);
+}
+
 fn no_patterns(d: &Path) {
     std::fs::remove_file(git_dir(d).join("info/sparse-checkout")).unwrap();
 }
@@ -1017,21 +1022,21 @@ fn stash_cases() -> Vec<Case> {
         ),
         // (a merge that Git began: the engine begins none while there is something to put aside)
         case(
-            "a deletion outside, put aside by a merge that is given up",
+            "a deletion outside, put aside by a merge",
             |d| stopped_with_autostash(d, |d| deleted_outside(d, "out/deep/e.txt")),
-            vec![vec![AbortMerge]],
+            vec![vec![AbortMerge], vec![By("solved", solved), Commit]],
         ),
         case(
-            "a staged deletion outside, put aside by a merge that is given up",
+            "a staged deletion outside, put aside by a merge",
             |d| {
                 stopped_with_autostash(d, |d| _ = git_ok(d, &["rm", "-q", "--cached", "--sparse", "out/deep/e.txt"]));
             },
-            vec![vec![AbortMerge]],
+            vec![vec![AbortMerge], vec![By("solved", solved), Commit]],
         ),
         case(
-            "a deletion outside and a change inside, put aside by a merge that is given up",
+            "a deletion outside and a change inside, put aside by a merge",
             |d| stopped_with_autostash(d, |d| (deleted_outside(d, "out/deep/e.txt"), mine(d, &["top.txt"])).1),
-            vec![vec![AbortMerge]],
+            vec![vec![AbortMerge], vec![By("solved", solved), Commit]],
         ),
         // (the person deleted nothing here: what is in the folder was left out)
         case(

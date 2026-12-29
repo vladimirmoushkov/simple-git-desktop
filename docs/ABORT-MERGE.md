@@ -30,7 +30,7 @@ Git loses work without a word in five places: files that `git add -A` staged alo
 3. The files, with a record of what was written, then the index.
 4. `ORIG_HEAD` and HEAD's reflog.
 5. The state files, `MERGE_HEAD` last. A stop before that is finished by another abort.
-6. The autostash is applied, or goes to the stash list. Only then `MERGE_AUTOSTASH` goes. This follows step 5 because a repeated abort would take the new files that the stash brought back for the merge's. After a stop here, the next switch of branches puts the stash in the list.
+6. The autostash is applied, or goes to the stash list. Only then `MERGE_AUTOSTASH` goes. This follows step 5 because a repeated abort would take the new files that the stash brought back for the merge's. After a stop here, the next commit brings the changes back, or the next switch of branches puts the stash in the list.
 
 ## Differences from Git
 

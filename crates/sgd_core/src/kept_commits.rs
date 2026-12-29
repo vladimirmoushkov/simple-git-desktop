@@ -72,8 +72,8 @@ fn count(git_directory: &Path, limit: usize, cancel: &Cancel) -> Result<KeptComm
     if is_there(&common.join("info").join("grafts"))? {
         bail!("it has grafted commits (info/grafts)");
     }
-    if crate::ref_store::replaces_an_object(&repo) {
-        bail!("it has replaced objects (refs/replace)");
+    if let Some(why) = crate::ref_store::why_replaced(&repo, "it has replaced objects (refs/replace)") {
+        bail!(why);
     }
     crate::ref_store::packed_order::check(&common)?;
     let reader = Reader { ids: Format::of(&repo).map_err(|error| anyhow!("{error}"))?, odb: repo.odb()?, repo: &repo };

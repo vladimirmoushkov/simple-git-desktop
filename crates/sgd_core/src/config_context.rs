@@ -390,12 +390,14 @@ impl ConfigContext {
     /// Sets libgit2's process-wide search paths from this context, once. The same paths again are fine; other paths
     /// are refused. Call before the first libgit2 handle reads configuration.
     pub(crate) fn activate(&self) -> Result<(), Decline> {
-        // Whichever unit test came first would decide for all of them.
+        // Whichever unit test came first would decide for all of them: only the one configuration that they all share
+        // ([`unit_test_git`]) may be claimed here.
         #[cfg(test)]
         assert!(
-            std::env::var_os(crate::network_stage::IN_OWN_PROCESS).is_some(),
+            std::env::var_os(crate::network_stage::IN_OWN_PROCESS).is_some()
+                || SHARED_BY_UNIT_TESTS.get().is_some_and(|shared| self.search.as_ref() == Ok(shared)),
             "a unit test must not claim libgit2's search paths, which all tests of this program share: \
-             use `network_stage::in_own_process`, or a program of its own below `tests`"
+             use `config_context::unit_test_git`, `network_stage::in_own_process`, or a program of its own below `tests`"
         );
         if let Some(blocked) = &self.blocked {
             return Err(blocked.clone());
@@ -472,6 +474,21 @@ static ATTRIBUTES: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
 
 pub(crate) fn active_attribute_files() -> Vec<(PathBuf, bool)> {
     ATTRIBUTES.lock().unwrap().clone()
+}
+
+/// The search paths of the one test configuration that unit tests of the library share; see [`unit_test_git`].
+#[cfg(test)]
+static SHARED_BY_UNIT_TESTS: std::sync::OnceLock<SearchPaths> = std::sync::OnceLock::new();
+
+/// The built-in engine for a unit test: the private test environment (its HOME and XDG folders, no system file), the
+/// same for every test of the program, so that it does not matter which of them claims libgit2's search paths first.
+#[cfg(test)]
+pub(crate) fn unit_test_git() -> crate::Git {
+    let git = crate::index_tests::common::native(Vec::new());
+    let paths = git.config_context().search.clone().expect("the test configuration is one the engine reads");
+    assert_eq!(SHARED_BY_UNIT_TESTS.get_or_init(|| paths.clone()), &paths, "one configuration for all unit tests");
+    git.config_context().activate().expect("claimed for the unit tests");
+    git
 }
 
 /// Sets the paths for the process; Ok when they are in place (now or before), refused when they cannot be (see

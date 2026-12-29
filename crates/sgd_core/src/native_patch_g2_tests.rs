@@ -489,7 +489,7 @@ fn a_shallow_clone_when_the_commits_exist() {
     let clone_root = origin.root.parent().expect("a parent").join("shallow");
     let url = format!("file:///{}", origin.root.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
     origin.run(&["clone", "--quiet", "--depth", "2", &url, &clone_root.to_string_lossy()]);
-    let shallow = Repo { root: clone_root, git: common::git(), _sandbox: origin._sandbox };
+    let shallow = Repo { root: clone_root, git: crate::config_context::unit_test_git(), _sandbox: origin._sandbox };
     shallow.config("core.autocrlf", "false");
     assert!(shallow.root.join(".git/shallow").exists(), "the fixture is shallow");
     let log = shallow.run(&["log", "--format=%H"]);

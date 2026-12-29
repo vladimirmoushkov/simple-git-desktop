@@ -114,24 +114,27 @@ impl Scope {
         if self.set.contains("") {
             return true;
         }
-        let path = self.folded(path.trim_end_matches('/'));
-        let mut end = 0;
-        loop {
-            let next = path[end..].find('/').map(|slash| end + slash);
-            let prefix = &path[..next.unwrap_or(path.len())];
-            if self.set.contains(prefix) {
-                return true;
-            }
-            match next {
-                Some(slash) => end = slash + 1,
-                None => return false,
-            }
-        }
+        is_at_or_below(&self.folded(path.trim_end_matches('/')), |name| self.set.contains(name))
+    }
+
+    /// Tells of paths of HEAD and the index whether `covers` has them only by other capitals: libgit2, whose comparison of the two
+    /// matches paths exactly, is not asked about those. None where capitals count.
+    pub(crate) fn covers_by_other_capitals(&self) -> Option<impl Fn(&str) -> bool + '_> {
+        let spelled: HashSet<&str> = self.fold.then(|| self.pathspecs().map(String::as_str).collect())?;
+        Some(move |path: &str| {
+            self.covers(path) && !spelled.contains("") && !is_at_or_below(path, |name| spelled.contains(name))
+        })
     }
 
     fn folded(&self, path: &str) -> String {
         if self.fold { path.to_ascii_lowercase() } else { path.to_string() }
     }
+}
+
+/// Whether `is_root` says so of `path` or of a folder above it.
+fn is_at_or_below(path: &str, is_root: impl Fn(&str) -> bool) -> bool {
+    let above = path.match_indices('/').map(|(end, _)| &path[..end]);
+    above.chain([path]).any(is_root)
 }
 
 /// The root a journal path stands for (see `Scope`); None for the checkout's own Git directory.
@@ -310,6 +313,11 @@ mod tests {
             .with_exact(&["e/added.txt".to_string()], &["c/note.log".to_string(), "f/staged.txt".to_string()]);
         let asked: Vec<&String> = scope.pathspecs().collect();
         assert_eq!(asked, ["d/x", "c/NOTE.LOG", "c/note.log", "e/added.txt"]);
+        let scope = Scope::new([], true).with(&["README".into(), "Sub".into()]);
+        let other = scope.covers_by_other_capitals().unwrap();
+        assert!(["Readme", "sub", "sub/x", "sub/X/y"].iter().all(|path| other(path)));
+        assert!(!["README", "Sub", "Sub/x", "readme.txt", "x/README", "Subs"].iter().any(|path| other(path)));
+        assert!(Scope::new(["a"], false).covers_by_other_capitals().is_none());
     }
 
     #[test]

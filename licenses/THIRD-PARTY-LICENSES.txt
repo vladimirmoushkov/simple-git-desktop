@@ -22,8 +22,8 @@ Part 1: components that are not crates, and source code
   send and check; the reading and writing of settings, the index, trees, objects, packs, references and their
   logs (the reftable library too); pattern matching with a bound; what is flushed to the disk; and errors
   instead of crashes. The changed source is that folder, and its README has the diffs.
-  Changed files of libgit2 (98):
-    deps/reftable: reftable-stack.h, reftable-system.h, stack.c, system.c, writer.c
+  Changed files of libgit2:
+    deps/reftable: blocksource.c, reftable-stack.h, reftable-system.h, stack.c, system.c, writer.c
     include/git2: credential.h, errors.h, merge.h, odb.h, remote.h
     include/git2/sys: refdb_backend.h, stream.h, transport.h
     src/libgit2: attr.c, attr_file.c, attr_file.h, cache.c, checkout.c, config.c, config.h, config_file.c,

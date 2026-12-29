@@ -1554,6 +1554,10 @@ fn step(
     if matches!(outcome, Outcome::Done) {
         run.notices.extend(super::state_files::end_sequence(&git_dir, super::state_files::PICK));
     }
+    // (without a commit there is none that they could come back after)
+    if !run.no_commit {
+        run.notices.extend(super::abort::bring_back(git, location, &run.repo, &mut run.hooks, cancel));
+    }
     let created = created_since(&run.repo, Some(start), run.head);
     let summary = run.summary();
     run.result(outcome, created, summary)
@@ -1687,6 +1691,8 @@ impl Run<'_> {
         let what = if verb == "abort" { super::state_files::ABORT } else { super::state_files::SKIP };
         self.notices.extend(super::state_files::end_pick(&git_dir, what));
         self.notices.extend(end_auto_merge(&git_dir, ids, &mut self.hooks, self.cancel));
+        // (as each `git reset`: changes that a merge has put aside go to the stash list)
+        self.notices.extend(super::branches::leave_branch_state(self.git, &self.repo, &mut self.hooks, self.cancel));
         Ok(())
     }
 }

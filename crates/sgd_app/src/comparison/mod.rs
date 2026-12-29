@@ -61,8 +61,8 @@ pub enum ComparisonEvent {
     Failed { request: DiffRequest, message: String },
 }
 
-const CODE_FONT: &[u8] = include_bytes!("../../../../src/SimpleGit.Desktop/Assets/Fonts/JetBrainsMono-Regular.ttf");
-const CODE_FONT_BOLD: &[u8] = include_bytes!("../../../../src/SimpleGit.Desktop/Assets/Fonts/JetBrainsMono-Bold.ttf");
+const CODE_FONT: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+const CODE_FONT_BOLD: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf");
 
 /// Registers JetBrains Mono, the code font (call once at start, before the first window is drawn).
 pub fn init(cx: &mut App) {

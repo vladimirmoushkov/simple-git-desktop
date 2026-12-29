@@ -628,7 +628,33 @@ fn autostash(repo: &Repository) -> Result<Option<Oid>> {
     }
 }
 
-/// Puts the changes from before the merge back, or, when something is in their way, into the stash list. `MERGE_AUTOSTASH`
+/// The changes that a merge has put aside come back after a commit, whatever commit it is, as with Git: `git merge --squash
+/// --autostash` leaves no merge in progress. Not between the commits of a cherry-pick, where Git brings them back too: the next
+/// commit would find changed files. The sentence for the person.
+pub(super) fn bring_back(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    hooks: &mut HookSet,
+    cancel: &Cancel,
+) -> Option<String> {
+    let stash = match autostash(repo) {
+        Ok(stash) => stash?,
+        Err(_) => {
+            return Some(format!(
+                "{AUTOSTASH}, which keeps changes that were put aside, could not be read: they are not back."
+            ));
+        }
+    };
+    if repo.path().join("sequencer").exists()
+        || !matches!(pseudo_is_set(repo.path(), Pseudo::CherryPickHead), Ok(false))
+    {
+        return Some("Your changes that were put aside come back when the cherry-pick is over.".to_string());
+    }
+    Some(put_back(git, location, repo, stash, hooks, cancel))
+}
+
+/// Puts the changes that were put aside back, or, when something is in their way, into the stash list. `MERGE_AUTOSTASH`
 /// goes only after one of the two. The sentence for the person.
 fn put_back(
     git: &Git,
@@ -659,7 +685,7 @@ fn put_back(
             let removed = failpoint("abort-merge:autostash-file").and_then(|()| std::fs::remove_file(&file));
             let was_staged =
                 repo.find_commit(stash).and_then(|work| Ok(work.parent(0)?.tree_id() != work.parent(1)?.tree_id()));
-            let mut said = "Your changes from before the merge are back.".to_string();
+            let mut said = "Your changes that were put aside are back.".to_string();
             if was_staged.unwrap_or(false) {
                 said.push_str(" Stage again what you had staged.");
             }
@@ -674,12 +700,12 @@ fn put_back(
     super::branches::leave_branch_state(git, repo, hooks, cancel);
     if file.exists() {
         format!(
-            "Your changes from before the merge could not be put back, nor added to the stash list. They are in the \
+            "Your changes that were put aside could not be put back, nor added to the stash list. They are in the \
              stash commit {stash}. {cause}"
         )
     } else {
         format!(
-            "Your changes from before the merge could not be put back. They are safe in the stash list as \
+            "Your changes that were put aside could not be put back. They are safe in the stash list as \
              \"autostash\". {cause}"
         )
     }

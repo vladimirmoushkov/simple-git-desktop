@@ -638,7 +638,7 @@ def bundle_text(entries) -> str:
     out.append("  send and check; the reading and writing of settings, the index, trees, objects, packs, references and their")
     out.append("  logs (the reftable library too); pattern matching with a bound; what is flushed to the disk; and errors")
     out.append("  instead of crashes. The changed source is that folder, and its README has the diffs.")
-    out.append(f"  Changed files of libgit2 ({len(changed)}):")
+    out.append("  Changed files of libgit2:")
     out.extend(by_folder(changed))
     out.append(f"  Files added to it ({len(added)}):")
     out.extend(by_folder(added))

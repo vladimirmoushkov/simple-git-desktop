@@ -197,7 +197,7 @@ impl Git {
 
     /// The refusal of a read here: there is no command route.
     fn declined(&self, location: &RepositoryLocation, operation: &str, reason: &str) -> anyhow::Error {
-        unsupported_error(operation, native::other_objects_in(self, location).unwrap_or(reason).to_string())
+        unsupported_error(operation, native::other_objects_in(self, location).unwrap_or_else(|| reason.to_string()))
     }
 }
 

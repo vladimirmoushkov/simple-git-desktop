@@ -38,12 +38,12 @@ impl Git {
         let wanted = page_size + 1; // one more than the page tells whether there is a next page
         let options = self.read_options();
 
-        let mut commits: Option<Vec<Commit>> = None;
-        if options.history != ReadRoute::Command
-            && is_object_id(&tip)
-            && let Some(page) = native::try_read_history(self, location, &tip, skip, wanted, None)
-        {
-            commits = Some(page);
+        let (mut commits, mut why): (Option<Vec<Commit>>, _) = (None, None);
+        if options.history != ReadRoute::Command && is_object_id(&tip) {
+            match native::try_read_history(self, location, &tip, skip, wanted, None) {
+                Ok(page) => commits = Some(page),
+                Err(reason) => why = reason,
+            }
         }
         self.used("history", commits.is_some());
         if commits.is_none() {
@@ -51,9 +51,11 @@ impl Git {
                 if options.history == ReadRoute::Command {
                     "the read is set to the command-line route, which is turned off".to_string()
                 } else {
-                    "this history cannot be read yet (a replaced or grafted commit, a commit that is missing, a commit \
-                     message in another encoding, or a setting that changes what Git shows)"
-                        .to_string()
+                    why.unwrap_or_else(|| {
+                        "this history cannot be read yet (a replaced or grafted commit, a commit that is missing, a \
+                         commit message in another encoding, or a setting that changes what Git shows)"
+                            .to_string()
+                    })
                 }
             })?;
         }
@@ -98,14 +100,13 @@ impl Git {
         }
         if self.is_native() {
             return match native::try_resolve_commit(self, location, tip) {
-                Some(Some(id)) => Ok(id),
-                Some(None) => Err(git_error(format!("{tip} is not a commit."), 1)),
-                None => Err(unsupported_error(
-                    "read the history",
-                    format!(
-                        "{tip} could not be resolved (a replaced or grafted commit, or the repository cannot be opened)"
-                    ),
-                )),
+                Ok(Some(id)) => Ok(id),
+                Ok(None) => Err(git_error(format!("{tip} is not a commit."), 1)),
+                Err(why) => {
+                    let why = why
+                        .unwrap_or_else(|| "a replaced or grafted commit, or the repository cannot be opened".into());
+                    Err(unsupported_error("read the history", format!("{tip} could not be resolved ({why})")))
+                }
             };
         }
         let spec = format!("{tip}^{{commit}}");
@@ -177,12 +178,11 @@ impl Git {
         }
         self.used("commit_files", false);
         self.no_command_route("read the files of a commit", || {
-            native::other_objects_in(self, location)
-                .unwrap_or(
-                    "the comparison has renames that could pair either way, more candidates than the rename limit, or a \
-                     setting (diff.orderFile) that is not reproduced yet",
-                )
-                .to_string()
+            native::other_objects_in(self, location).unwrap_or_else(|| {
+                "the comparison has renames that could pair either way, more candidates than the rename limit, or a \
+                 setting (diff.orderFile) that is not reproduced yet"
+                    .to_string()
+            })
         })?;
         Ok((self.commit_files_command(location, &commit, parent.as_deref())?, Submodules::default()))
     }

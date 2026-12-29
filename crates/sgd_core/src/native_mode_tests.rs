@@ -171,6 +171,14 @@ fn the_built_in_engines_configuration_context_never_reads_the_owners_home() {
 
 #[test]
 fn a_command_gits_alignment_works_after_the_built_in_engine_took_the_search_paths() {
+    // It claims a configuration of its own, not the one the unit tests share: in a process of its own.
+    crate::network_stage::in_own_process(
+        "native_mode_tests::a_command_gits_alignment_works_after_the_built_in_engine_took_the_search_paths",
+        alignment_after_the_built_in_claim,
+    );
+}
+
+fn alignment_after_the_built_in_claim() {
     // The built-in engine's own global, XDG and program-data folders (the test home's), with the system folder of the
     // test's Git: where that is (Git for Windows' etc under Program Files, a portable Git elsewhere, /etc on Linux) is
     // not the engine's choice to make in a test, and a different one would make every later alignment in this process

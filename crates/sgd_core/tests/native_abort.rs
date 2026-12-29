@@ -1,12 +1,13 @@
 //! Abort: `git cherry-pick --abort` and `git merge --abort` against the engine, on two copies that Git itself brought into
-//! the same state. What is stopped halfway can be asked for again, and nothing is lost on the way.
+//! the same state. What is stopped halfway can be asked for again, and nothing is lost on the way. And the changes that a
+//! merge has put aside (`--autostash`), after an abort and after a commit.
 
 #[path = "common/mod.rs"]
 mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::native_write::set_failpoint;
+use sgd_core::native_write::{CommitRequest, set_failpoint};
 use sgd_core::{Cancel, CherryPickResult};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -1315,9 +1316,8 @@ fn more_than_was_confirmed_stops_the_abort() {
 
 #[test]
 fn an_abort_puts_the_autostash_back_as_git_does() {
-    let back = "Your changes from before the merge are back.";
     let cases: [(&str, Edit, Edit, &str); 3] = [
-        ("not staged", |d| write(d, "keep.txt", "before\n"), |_| {}, back),
+        ("not staged", |d| write(d, "keep.txt", "before\n"), |_| {}, BACK),
         (
             "staged, with a new file",
             |d| {
@@ -1326,13 +1326,13 @@ fn an_abort_puts_the_autostash_back_as_git_does() {
                 git_ok(d, &["add", "-A"]);
             },
             |_| {},
-            "Your changes from before the merge are back. Stage again what you had staged.",
+            "Your changes that were put aside are back. Stage again what you had staged.",
         ),
         (
             "something is in the way",
             |d| write(d, "keep.txt", "before\n"),
             |d| write(d, "keep.txt", "changed since\n"),
-            "Your changes from before the merge could not be put back. They are safe in the stash list as \"autostash\".",
+            LISTED,
         ),
     ];
     for (what, before, after, sentence) in cases {
@@ -1345,6 +1345,331 @@ fn an_abort_puts_the_autostash_back_as_git_does() {
         assert!(said[0].starts_with(sentence), "{what}: {said:?}");
         let stashes = |d: &Path| git_ok(d, &["stash", "list"]);
         assert_eq!(stashes(&pair.git), stashes(&pair.native), "{what}");
+    }
+}
+
+const BACK: &str = "Your changes that were put aside are back.";
+const LISTED: &str =
+    "Your changes that were put aside could not be put back. They are safe in the stash list as \"autostash\".";
+
+fn has_aside(d: &Path) -> bool {
+    git_dir(d).join("MERGE_AUTOSTASH").exists()
+}
+
+fn stashes(d: &Path) -> String {
+    git_ok(d, &["stash", "list"])
+}
+
+/// The conflict in `a.txt` is solved.
+fn solve(d: &Path) {
+    write(d, "a.txt", "solved\n");
+    git_ok(d, &["add", "a.txt"]);
+}
+
+fn commit(d: &Path, cancel: &Cancel) -> anyhow::Result<Vec<String>> {
+    let request = CommitRequest { message: "joined".into(), default_identity: None };
+    sgd_core::native_write::commit(&native_dated(T0 + 40), &location(d), &request, cancel).map(|made| made.notices)
+}
+
+fn commit_by_git(d: &Path) -> Out {
+    git_dated_try(d, T0 + 40, &["commit", "-q", "-m", "joined"])
+}
+
+/// Both commit what is staged. What the engine told the person.
+fn both_commit(what: &str, pair: &Pair) -> Vec<String> {
+    let by_git = commit_by_git(&pair.git);
+    assert_eq!(by_git.code, 0, "{what}: {}", by_git.text());
+    commit(&pair.native, &Cancel::new()).unwrap_or_else(|error| panic!("{what}: {error:#}"))
+}
+
+/// A change of `keep.txt` lies in `MERGE_AUTOSTASH`, and no merge is in progress.
+fn put_aside(d: &Path) {
+    write(d, "keep.txt", "before\n");
+    let id = git_dated_ok(d, T0 + 35, &["stash", "create"]);
+    git_ok(d, &["checkout", "-q", "--", "keep.txt"]);
+    write(&git_dir(d), "MERGE_AUTOSTASH", &id);
+}
+
+#[test]
+fn a_commit_brings_back_what_the_merge_put_aside_as_git_does() {
+    let cases: [(&str, &[&str], Edit, Edit, &str); 6] = [
+        ("not staged", &[], |d| write(d, "keep.txt", "before\n"), |_| {}, BACK),
+        (
+            "staged, with a new file",
+            &[],
+            |d| {
+                write(d, "keep.txt", "before\n");
+                write(d, "mine.txt", "mine\n");
+                git_ok(d, &["add", "-A"]);
+            },
+            |_| {},
+            "Your changes that were put aside are back. Stage again what you had staged.",
+        ),
+        ("deleted", &[], |d| std::fs::remove_file(d.join("keep.txt")).unwrap(), |_| {}, BACK),
+        (
+            "something else staged since",
+            &[],
+            |d| write(d, "keep.txt", "before\n"),
+            |d| {
+                write(d, "more.txt", "more\n");
+                git_ok(d, &["add", "more.txt"]);
+            },
+            BACK,
+        ),
+        ("a squash, with no merge in progress", &["--squash"], |d| write(d, "keep.txt", "before\n"), |_| {}, BACK),
+        (
+            "something is in the way",
+            &[],
+            |d| write(d, "keep.txt", "before\n"),
+            |d| write(d, "keep.txt", "changed since\n"),
+            LISTED,
+        ),
+    ];
+    for (what, options, before, after, sentence) in cases {
+        let sb = Sandbox::new("commit_autostash");
+        let options: Vec<&str> = options.iter().copied().chain(["--autostash"]).collect();
+        let pair = stopped_merge(&sb, &options, before);
+        pair.both(|d| {
+            assert!(has_aside(d), "{what}");
+            solve(d);
+            after(d);
+        });
+        let said = both_commit(what, &pair);
+        assert_whole(what, &pair);
+        assert_eq!(said.len(), 1, "{what}: {said:?}");
+        assert!(said[0].starts_with(sentence), "{what}: {said:?}");
+        assert_eq!((stashes(&pair.git), has_aside(&pair.native)), (stashes(&pair.native), false), "{what}");
+    }
+}
+
+/// A stated difference: Git writes the conflicts into the files, beside the entry of the stash list. Here the files stay as the
+/// commit has them.
+#[test]
+fn what_conflicts_with_the_commit_goes_to_the_stash_list_only() {
+    let sb = Sandbox::new("commit_autostash_conflict");
+    let pair = stopped_merge(&sb, &["--autostash"], |d| {
+        write(d, "b.txt", "mine\n");
+        write(d, "keep.txt", "before\n");
+    });
+    pair.both(solve);
+    let said = both_commit("a conflict", &pair);
+    assert!(said.len() == 1 && said[0].starts_with(LISTED), "{said:?}");
+    assert_eq!(git_ok(&pair.git, &["status", "--porcelain"]), "UU b.txt\nM  keep.txt\n");
+    assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]), "");
+    assert_eq!((stashes(&pair.native), has_aside(&pair.native)), (stashes(&pair.git), false));
+    assert!(stashes(&pair.native).ends_with(": autostash\n"));
+}
+
+#[test]
+fn a_commit_that_a_hook_refuses_leaves_what_was_put_aside() {
+    for hook in ["pre-commit", "commit-msg"] {
+        let sb = Sandbox::new("commit_autostash_hook");
+        let pair = stopped_merge(&sb, &["--autostash"], |d| write(d, "keep.txt", "before\n"));
+        pair.both(|d| {
+            solve(d);
+            std::fs::create_dir_all(git_dir(d).join("hooks")).unwrap();
+            common::write_hook(git_dir(d).join("hooks").join(hook), "#!/bin/sh\nexit 1\n").unwrap();
+        });
+        assert_ne!(commit_by_git(&pair.git).code, 0, "{hook}");
+        commit(&pair.native, &Cancel::new()).expect_err(hook);
+        assert_whole(hook, &pair);
+        assert!(has_aside(&pair.native) && read(&pair.native, "keep.txt") == "k\n", "{hook}");
+        pair.both(|d| std::fs::remove_file(git_dir(d).join("hooks").join(hook)).unwrap());
+        assert_eq!(both_commit(hook, &pair), [BACK], "{hook}");
+        assert_whole(hook, &pair);
+    }
+}
+
+/// The commit stands. With a `reference-transaction` hook, which the changes would have to ask, Cancel holds for them too: they
+/// stay where they are, and that is what the person reads.
+#[test]
+fn a_cancel_in_post_commit_says_where_the_changes_are() {
+    for asks in [false, true] {
+        let sb = Sandbox::new("commit_autostash_cancel");
+        let pair = stopped_merge(&sb, &["--autostash"], |d| write(d, "keep.txt", "before\n"));
+        let d = &pair.native;
+        solve(d);
+        let (hooks, before) = (git_dir(d).join("hooks"), head_id(d));
+        std::fs::create_dir_all(&hooks).unwrap();
+        common::write_hook(hooks.join("post-commit"), "#!/bin/sh\n: > .git/hangs\nexec sleep 60\n").unwrap();
+        if asks {
+            common::write_hook(hooks.join("reference-transaction"), "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        let (cancel, start) = (Cancel::new(), std::time::Instant::now());
+        let said = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !git_dir(d).join("hangs").exists() && start.elapsed().as_secs() < 50 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                cancel.cancel();
+            });
+            commit(d, &cancel).expect("the commit stands")
+        });
+        assert!(start.elapsed().as_secs() < 50, "the hook was waited for");
+        assert_ne!(head_id(d), before);
+        let last = said.last().expect("a sentence");
+        assert_eq!((has_aside(d), stashes(d).as_str()), (asks, ""), "{said:?}");
+        assert_eq!(read(d, "keep.txt"), if asks { "k\n" } else { "before\n" }, "{said:?}");
+        if asks {
+            let id = read(&git_dir(d), "MERGE_AUTOSTASH");
+            assert!(last.contains(&format!("They are in the stash commit {}.", id.trim())), "{said:?}");
+            // the next commit brings them back
+            write(d, "more.txt", "more\n");
+            git_ok(d, &["add", "more.txt"]);
+            std::fs::remove_file(hooks.join("post-commit")).unwrap();
+            assert_eq!(commit(d, &Cancel::new()).unwrap(), [BACK]);
+            assert_eq!(read(d, "keep.txt"), "before\n");
+        } else {
+            assert_eq!(last, BACK);
+        }
+    }
+}
+
+/// Both stopped at the first of three commits, solved, with something put aside. The third changes `third`.
+fn several_picks(sb: &Sandbox, third: &str) -> Pair {
+    let pair = Pair::empty(sb);
+    pair.both(|d| {
+        two_branches(d);
+        git_ok(d, &["switch", "-q", "side"]);
+        for (n, name) in ["second.txt", third].into_iter().enumerate() {
+            write(d, name, "of the pick\n");
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + 25 + n as i64, &["commit", "-q", "-m", name]);
+        }
+        git_ok(d, &["switch", "-q", "main"]);
+        put_aside(d);
+        assert_eq!(git_dated_try(d, T0 + 30, &["cherry-pick", "main..side"]).code, 1);
+        solve(d);
+    });
+    assert_whole("the start", &pair);
+    pair
+}
+
+fn pick_on(pair: &Pair, step: &str) -> (Out, CherryPickResult) {
+    let (git, at, cancel) = (native_dated(T0 + 40), pair.location(), Cancel::new());
+    let ours = match step {
+        "--continue" => git.continue_cherry_pick(&at, None, &cancel),
+        _ => git.skip_cherry_pick(&at, None, &cancel),
+    };
+    (git_dated_try(&pair.git, T0 + 40, &["-c", "core.editor=true", "cherry-pick", step]), ours.expect(step))
+}
+
+/// [`assert_whole`] but for `AUTO_MERGE`, which names what the changes were merged into: after the first commit with Git, at the
+/// end here.
+fn assert_same_end(what: &str, pair: &Pair) {
+    let end = |d: &Path| -> Vec<String> {
+        whole(d).lines().filter(|line| !line.starts_with("[AUTO_MERGE]")).map(String::from).collect()
+    };
+    assert_eq!(end(&pair.git), end(&pair.native), "{what}");
+}
+
+/// Git brings them back after the first commit, and picks the others over them. The end is the same.
+#[test]
+fn a_pick_that_goes_on_brings_back_what_was_put_aside_at_its_end() {
+    let sb = Sandbox::new("pick_autostash");
+    let pair = several_picks(&sb, "third.txt");
+    let (by_git, ours) = pick_on(&pair, "--continue");
+    assert!(by_git.code == 0 && by_git.stderr.contains("Applied autostash."), "{}", by_git.text());
+    assert_eq!((ours.stop, ours.notices), (None, vec![BACK.to_string()]));
+    assert_same_end("continue", &pair);
+    assert_eq!(read(&pair.native, "keep.txt"), "before\n");
+
+    // by hand, and then on
+    let sb = Sandbox::new("pick_autostash_by_hand");
+    let pair = several_picks(&sb, "third.txt");
+    let said = both_commit("by hand", &pair);
+    assert_eq!(said, ["Your changes that were put aside come back when the cherry-pick is over."]);
+    assert_eq!((read(&pair.git, "keep.txt"), read(&pair.native, "keep.txt")), ("before\n".into(), "k\n".into()));
+    let (by_git, ours) = pick_on(&pair, "--continue");
+    assert_eq!((by_git.code, ours.stop, ours.notices), (0, None, vec![BACK.to_string()]));
+    assert_same_end("by hand", &pair);
+}
+
+/// A stated difference: Git stops at the third commit, because the changes it brought back are in its way.
+#[test]
+fn what_was_put_aside_does_not_stop_the_picks_that_are_left() {
+    let sb = Sandbox::new("pick_autostash_in_the_way");
+    let pair = several_picks(&sb, "keep.txt");
+    let (by_git, ours) = pick_on(&pair, "--continue");
+    assert!(by_git.code == 128 && by_git.stderr.contains("would be overwritten by merge"), "{}", by_git.text());
+    assert_eq!((ours.stop, ours.created.len()), (None, 3));
+    assert!(ours.notices.len() == 1 && ours.notices[0].starts_with(LISTED), "{:?}", ours.notices);
+    let d = &pair.native;
+    assert_eq!((read(d, "keep.txt"), stashes(d).as_str()), ("of the pick\n".into(), "stash@{0}: autostash\n"));
+}
+
+#[test]
+fn a_skip_and_an_abort_of_a_pick_list_what_was_put_aside() {
+    let sb = Sandbox::new("pick_autostash_skip");
+    let pair = several_picks(&sb, "third.txt");
+    let (by_git, ours) = pick_on(&pair, "--skip");
+    assert_eq!((by_git.code, ours.stop), (0, None), "{}", by_git.text());
+    assert!(ours.notices.iter().any(|said| said.contains("Your changes are safe in the stash.")), "{:?}", ours.notices);
+    assert_whole("skip", &pair);
+
+    let sb = Sandbox::new("pick_autostash_abort");
+    let pair = several_picks(&sb, "third.txt");
+    assert_eq!(git_dated_try(&pair.git, T0 + 40, &["cherry-pick", "--abort"]).code, 0);
+    let git = native_dated(T0 + 40);
+    let said = git.abort_cherry_pick_noticing(&pair.location(), None, &Cancel::new()).unwrap();
+    assert!(said.iter().any(|said| said.contains("Your changes are safe in the stash.")), "{said:?}");
+    assert_whole("abort", &pair);
+    assert_eq!(stashes(&pair.native), "stash@{0}: autostash\n");
+}
+
+/// An undo, a squash and a merge that the engine makes itself do not touch it (Git's commands bring it back or list it): the
+/// next commit brings it back.
+#[test]
+fn other_writes_leave_what_was_put_aside_for_the_next_commit() {
+    type Write = fn(&sgd_core::Git, &Path) -> anyhow::Result<()>;
+    let writes: [(&str, Write); 3] = [
+        ("undo", |git, d| git.undo_commit(&location(d), "main", &head_id(d)).map(drop)),
+        ("squash", |git, d| {
+            let commits = [git_ok(d, &["rev-parse", "HEAD~1"]).trim().to_string(), head_id(d)];
+            git.squash_commits(&location(d), "main", &head_id(d), &commits, "squashed", None).map(drop)
+        }),
+        ("merge", |git, d| git.merge_branch(&location(d), "main", &head_id(d), "other", None, &Cancel::new())),
+    ];
+    for (what, act) in writes {
+        let sb = Sandbox::new("other_writes_autostash");
+        let pair = Pair::empty(&sb);
+        let d = &pair.native;
+        two_branches(d);
+        git_ok(d, &["branch", "-q", "other"]);
+        for (at, name) in [(22, "one.txt"), (23, "two.txt")] {
+            write(d, name, "one\n");
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + at, &["commit", "-q", "-m", name]);
+        }
+        git_ok(d, &["switch", "-q", "other"]);
+        write(d, "other.txt", "other\n");
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 24, &["commit", "-q", "-m", "other"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        put_aside(d);
+        act(&native_dated(T0 + 40), d).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        assert!(has_aside(d) && read(d, "keep.txt") == "k\n", "{what}");
+        write(d, "last.txt", "last\n");
+        git_ok(d, &["add", "last.txt"]);
+        assert_eq!(commit(d, &Cancel::new()).unwrap(), [BACK], "{what}");
+        assert_eq!((read(d, "keep.txt").as_str(), has_aside(d)), ("before\n", false), "{what}");
+    }
+}
+
+/// Git says nothing of one that is no id, and throws away one that names no stash. The commit is made all the same.
+#[test]
+fn what_was_put_aside_and_cannot_be_read_is_told() {
+    for text in ["nothing\n".to_string(), format!("{}\n", "1".repeat(40))] {
+        let sb = Sandbox::new("commit_autostash_unreadable");
+        let pair = stopped_merge(&sb, &["--autostash"], |d| write(d, "keep.txt", "before\n"));
+        pair.both(|d| {
+            solve(d);
+            write(&git_dir(d), "MERGE_AUTOSTASH", &text);
+        });
+        let said = both_commit(&text, &pair);
+        assert!(said.len() == 1 && said[0].contains("could not be read"), "{said:?}");
+        assert_eq!(read(&git_dir(&pair.native), "MERGE_AUTOSTASH"), text);
+        assert_eq!(head_id(&pair.native), head_id(&pair.git));
     }
 }
 

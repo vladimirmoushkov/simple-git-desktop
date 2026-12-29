@@ -1,7 +1,7 @@
 //! Where the time of a clone goes, by the way it is made (a folder, `file://`, http, https, ssh), of a fetch and of a push,
-//! next to Git, over the fixtures' servers on 127.0.0.1. A measurement, not a check: `#[ignore]`, run through the build slot
-//! with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 SGD_ROUTES_FROM=<bare repository>[:<bare repository>...]`, `--ignored` and
-//! `--nocapture`. `SGD_ROUTES_ROUNDS` (3) rounds in turns; `SGD_ROUTES` names some of the ways.
+//! next to Git, over the fixtures' servers on 127.0.0.1. All but one test are measurements (`#[ignore]`), run through the
+//! build slot with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 SGD_ROUTES_FROM=<bare repository>[:<bare repository>...]`,
+//! `--ignored` and `--nocapture`. `SGD_ROUTES_ROUNDS` (3) rounds in turns; `SGD_ROUTES` names some of the ways.
 //!
 //! The parts, medians in seconds: until the first object arrives (the server counts and packs; the test's web server sends
 //! nothing before its Git is done), receiving, resolving the deltas, what follows until the first file, and the files. Git's come from
@@ -461,7 +461,7 @@ fn push_goes_over(
     };
     let _ = harness::try_git(work, &["remote", "remove", "origin"]);
     run_git(work, &["remote", "add", "origin", &to]);
-    run_git(work, &["config", "http.postBuffer", if way == "http in pieces" { "1" } else { "1048576" }]);
+    run_git(work, &["config", "http.postBuffer", if way.starts_with("http in pieces") { "1" } else { "1048576" }]);
     run_git(work, &["config", "core.sshCommand", &command]);
     if way != "own ssh" {
         run_git(work, &["config", "--unset", "core.sshCommand"]);
@@ -475,7 +475,9 @@ fn push_goes_over(
 
 /// The first report of a push with numbers comes before the first byte of the pack. A small pack is one write, so a cancel at a
 /// report after that write came when the push was already on its way, and could only be told as "may have arrived". Over http
-/// with `http.postBuffer = 1` the request with the list of references is out by then, and the answer stays the careful one.
+/// with `http.postBuffer = 1` the request is out by then with the list of references, and the answer stays the careful one. With
+/// WinHTTP a list of up to 4 KB waits for the first of the pack, and only the head of the request is out: nothing of the push. A
+/// longer list goes out at once there, too, so the last row has one.
 #[test]
 fn a_cancel_at_the_first_number_leaves_the_remote_as_it_was() {
     if !harness::enabled() {
@@ -491,7 +493,13 @@ fn a_cancel_at_the_first_number_leaves_the_remote_as_it_was() {
     let before = run_git(&work, &["rev-parse", "HEAD"]);
     harness::commit_bulk(&work, "new", 5, 400, "new files");
     let after = run_git(&work, &["rev-parse", "HEAD"]);
-    for way in ["ssh", "own ssh", "http", "http in pieces"] {
+    const LONG: &str = "http in pieces, with many tags";
+    for way in ["ssh", "own ssh", "http", "http in pieces", LONG] {
+        let tags = if way == LONG { 200 } else { 0 };
+        if tags > 0 {
+            add_tags(&work, tags);
+            run_git(&work, &["config", "push.followTags", "true"]);
+        }
         let server = if way.ends_with("ssh") { &servers.ssh_ed25519 } else { &servers.http };
         let bare = server.bare("first-number");
         run_git(&bare, &["config", "http.receivepack", "true"]);
@@ -519,12 +527,13 @@ fn a_cancel_at_the_first_number_leaves_the_remote_as_it_was() {
             if !stops {
                 ended.unwrap();
                 assert_eq!(run_git(&bare, &["rev-parse", "main"]), after, "{way}");
+                assert_eq!(run_git(&bare, &["tag"]).lines().count(), tags, "{way}");
                 assert!(numbers.last().is_some_and(|(done, all)| done == all), "{way}: {numbers:?}");
                 continue;
             }
             assert_eq!(numbers.len(), 1, "{way}: {numbers:?}");
             let error = ended.expect_err(way);
-            if way == "http in pieces" {
+            if way == LONG || (way == "http in pieces" && !cfg!(windows)) {
                 let end = sgd_core::push_unsure(&error).map(|unsure| &unsure.end);
                 assert_eq!(end, Some(&sgd_core::PushEnd::Cancelled), "{way}: {error:#}");
             } else {
@@ -533,8 +542,25 @@ fn a_cancel_at_the_first_number_leaves_the_remote_as_it_was() {
             // (nor does it get there later)
             std::thread::sleep(std::time::Duration::from_millis(300));
             assert_eq!(run_git(&bare, &["rev-parse", "main"]), before, "{way}");
+            assert_eq!(run_git(&bare, &["tag"]), "", "{way}");
         }
     }
+}
+
+/// `count` tags at HEAD, each an object, so that `push.followTags` takes them along.
+fn add_tags(work: &Path, count: usize) {
+    use std::io::Write as _;
+    let mut tags = String::new();
+    for number in 0..count {
+        tags.push_str(&format!(
+            "tag with-the-push-{number}\nfrom HEAD\ntagger A <a@example.test> 1700000000 +0000\ndata 0\n\n"
+        ));
+    }
+    let mut import = harness::oracle_command(work);
+    let mut import = import.args(["fast-import", "--quiet"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    import.stdin.take().unwrap().write_all(tags.as_bytes()).unwrap();
+    assert!(import.wait().unwrap().success());
+    assert_eq!(run_git(work, &["tag"]).lines().count(), count);
 }
 
 /// How late a cancel is seen that comes with the first "Writing objects" with numbers: milliseconds until the push has ended, and

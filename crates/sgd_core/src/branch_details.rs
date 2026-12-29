@@ -61,8 +61,8 @@ impl Git {
         };
         crate::ref_store::packed_order::check(repository.commondir())?;
         let listed = match branches_to_show(&repository, &BRANCHES) {
-            Some(listed) => listed,
-            None => match crate::held_file::no_branches(location) {
+            Ok(listed) => listed,
+            Err(_) => match crate::held_file::no_branches(location) {
                 Some(error) => return Err(error),
                 None => of_the_library(&repository)?,
             },

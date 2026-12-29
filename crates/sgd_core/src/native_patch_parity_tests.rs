@@ -65,7 +65,7 @@ impl Repo {
         let root = sandbox.path(&["repo"]);
         std::fs::create_dir_all(&root).expect("create the repository folder");
         run_git(&root, &["init", "--quiet", "--initial-branch=main"], None);
-        let git = common::git();
+        let git = crate::config_context::unit_test_git();
         Repo { root, git, _sandbox: sandbox }
     }
 
@@ -591,7 +591,7 @@ fn staged_binary() {
 }
 
 #[test]
-fn staged_over_the_limit_is_not_handled() {
+fn staged_over_the_display_limit_is_answered_as_git() {
     let repo = Repo::new("staged-large");
     repo.display_limit(512 * 1024);
     let big = lines(40_000, "a line that makes the file long enough");
@@ -601,8 +601,8 @@ fn staged_over_the_limit_is_not_handled() {
     repo.write("big.txt", format!("{big}one more line\n").as_bytes());
     repo.write("big-new.txt", big.as_bytes());
     repo.run(&["add", "-A"]);
-    staged(&repo, "over the limit, modified", &repo.request(DiffKind::Index, "big.txt"), Expect::NotHandled(true));
-    staged(&repo, "over the limit, added", &repo.request(DiffKind::Index, "big-new.txt"), Expect::NotHandled(true));
+    staged(&repo, "over the limit, modified", &repo.request(DiffKind::Index, "big.txt"), Expect::Match);
+    staged(&repo, "over the limit, added", &repo.request(DiffKind::Index, "big-new.txt"), Expect::Match);
 }
 
 #[test]
@@ -665,7 +665,7 @@ fn untracked_binary_unborn_and_limit() {
     repo.write("big.txt", big.as_bytes());
     untracked(&repo, "binary (unborn HEAD)", &repo.request(DiffKind::Untracked, "data.bin"), Expect::Match);
     untracked(&repo, "text (unborn HEAD)", &repo.request(DiffKind::Untracked, "text.txt"), Expect::Match);
-    untracked(&repo, "over the limit", &repo.request(DiffKind::Untracked, "big.txt"), Expect::NotHandled(true));
+    untracked(&repo, "over the limit", &repo.request(DiffKind::Untracked, "big.txt"), Expect::Match);
 }
 
 #[cfg(not(windows))]
@@ -714,7 +714,7 @@ fn existing_unstaged_path() {
     unstaged(&repo, "deleted in the working tree", &repo.request(DiffKind::Worktree, "gone.txt"), Expect::Match);
     unstaged(&repo, "binary", &repo.request(DiffKind::Worktree, "bin.dat"), Expect::Match);
     unstaged(&repo, "empty file gets text", &repo.request(DiffKind::Worktree, "empty.txt"), Expect::Match);
-    unstaged(&repo, "over the limit", &repo.request(DiffKind::Worktree, "big.txt"), Expect::NotHandled(true));
+    unstaged(&repo, "over the limit", &repo.request(DiffKind::Worktree, "big.txt"), Expect::Match);
 }
 
 #[test]

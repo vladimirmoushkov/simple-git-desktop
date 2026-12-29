@@ -218,9 +218,12 @@ impl Git {
             let left =
                 said.lines().filter_map(|line| line.strip_prefix("Ignoring path ")).map(str::to_string).collect();
             let after = self.stash_tip(&directory)?;
+            let with_a_git = Vec::new();
             Ok(match after {
-                Some(id) if Some(&id) != before.as_ref() => StashPushResult { created: true, id: Some(id), left },
-                _ => StashPushResult { created: false, id: None, left },
+                Some(id) if Some(&id) != before.as_ref() => {
+                    StashPushResult { created: true, id: Some(id), left, with_a_git }
+                }
+                _ => StashPushResult { created: false, id: None, left, with_a_git },
             })
         })
     }

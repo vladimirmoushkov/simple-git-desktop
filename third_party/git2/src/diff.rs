@@ -831,6 +831,16 @@ impl DiffOptions {
         self.flag(raw::GIT_DIFF_PATIENCE, patience)
     }
 
+    /// Do not name the buffers of a diff of buffers (their IDs are zero), for a caller that only reads the hunks
+    pub fn skip_buffer_ids(&mut self, skip: bool) -> &mut DiffOptions {
+        self.flag(raw::GIT_DIFF_SKIP_BUFFER_IDS, skip)
+    }
+
+    /// Use the "histogram diff" algorithm (not with `patience` or `minimal`)
+    pub fn histogram(&mut self, histogram: bool) -> &mut DiffOptions {
+        self.flag(raw::GIT_DIFF_HISTOGRAM, histogram)
+    }
+
     /// Take extra time to find the minimal diff
     pub fn minimal(&mut self, minimal: bool) -> &mut DiffOptions {
         self.flag(raw::GIT_DIFF_MINIMAL, minimal)

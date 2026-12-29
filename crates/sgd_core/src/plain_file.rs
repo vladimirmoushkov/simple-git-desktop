@@ -13,6 +13,11 @@ const OTHER_KIND: &str = "it is not a file";
 
 /// Opens the plain file at `path` (the one a link leads to). See [`is_other_kind`] for the rest.
 pub(crate) fn open(path: &Path) -> Result<File> {
+    open_with_length(path).map(|(file, _)| file)
+}
+
+/// [`open`], with the length the file has now.
+pub(crate) fn open_with_length(path: &Path) -> Result<(File, u64)> {
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -34,10 +39,14 @@ pub(crate) fn open(path: &Path) -> Result<File> {
         Ok(file) => file.metadata()?,
         Err(_) => match std::fs::metadata(path) {
             Ok(kind) => kind,
-            Err(_) => return opened,
+            Err(_) => return opened.map(|file| (file, 0)),
         },
     };
-    if kind.is_file() { opened } else { Err(Error::new(ErrorKind::InvalidInput, OTHER_KIND)) }
+    if kind.is_file() {
+        opened.map(|file| (file, kind.len()))
+    } else {
+        Err(Error::new(ErrorKind::InvalidInput, OTHER_KIND))
+    }
 }
 
 /// Whether [`open`] found a folder, a pipe, a socket or a device.

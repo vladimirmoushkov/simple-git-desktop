@@ -18,6 +18,7 @@ use super::refs::HeadState;
 use super::sparse_move::{Border, Conflicts};
 use super::staging::ConversionNames;
 use super::stand::Stand;
+use super::tree_paths::TreePaths;
 use super::worktree_guard::{self, MoveRequest};
 use super::worktree_writer::{self, GITLINK};
 use crate::Git;
@@ -425,7 +426,7 @@ fn only_built_in(git: &Git) -> Result<()> {
 /// The tree of what this merge or pick (`head`: `MERGE_HEAD`, `CHERRY_PICK_HEAD`) left in the working folder (`AUTO_MERGE`,
 /// conflict markers included). `None` when it cannot be read or is not from this one: written at another time, or without a
 /// file that is in conflict.
-fn left_by_merge<'a>(repo: &'a Repository, index: &Index, head: &str) -> Option<git2::Tree<'a>> {
+fn left_by_merge<'a>(repo: &'a Repository, index: &Index, head: &str) -> Option<TreePaths<'a>> {
     let git_dir = repo.path();
     let written = |name: &str| std::fs::metadata(git_dir.join(name)).and_then(|meta| meta.modified()).ok();
     let (merge, tree) = (written(head)?, written("AUTO_MERGE")?);
@@ -435,26 +436,27 @@ fn left_by_merge<'a>(repo: &'a Repository, index: &Index, head: &str) -> Option<
     }
     let bytes = pseudo_bytes(git_dir, Pseudo::AutoMerge).ok()?;
     let id = Format::of(repo).ok()?.parse(std::str::from_utf8(&bytes).ok()?.trim()).ok()?;
-    let tree = repo.find_tree(id).ok()?;
+    let mut tree = TreePaths::of(repo, id).ok()?;
     // (a path that only the base has was moved or removed by both sides: nothing was left for it)
     let missing = index.iter().any(|entry| {
         (entry.flags >> 12) & 3 >= 2
             && entry.mode != GITLINK
-            && crate::paths::from_bytes(&entry.path).is_none_or(|path| tree.get_path(&path).is_err())
+            && (crate::paths::from_bytes(&entry.path).is_none() || !matches!(tree.get(&entry.path), Ok(Some(_))))
     });
     (!missing).then_some(tree)
 }
 
 /// What the merge or the pick in progress wrote into the file `path`, which is in conflict in `index`.
 pub(super) fn left_in_file(repo: &Repository, index: &Index, path: &str) -> Option<Oid> {
-    let tree = ["MERGE_HEAD", "CHERRY_PICK_HEAD"].into_iter().find_map(|head| left_by_merge(repo, index, head))?;
-    version_in(&tree, path).map(|(id, _)| id)
+    let mut heads = ["MERGE_HEAD", "CHERRY_PICK_HEAD"].into_iter();
+    let mut tree = heads.find_map(|head| left_by_merge(repo, index, head))?;
+    version_in(&mut tree, path).map(|(id, _)| id)
 }
 
 type Version = (Oid, u32);
 
-fn version_in(tree: &git2::Tree<'_>, path: &str) -> Option<Version> {
-    tree.get_path(Path::new(path)).ok().map(|entry| (entry.id(), entry.filemode() as u32))
+fn version_in(tree: &mut TreePaths<'_>, path: &str) -> Option<Version> {
+    tree.get(path).ok().flatten()
 }
 
 /// Compares files with versions of them, as `git add` would read them.
@@ -487,16 +489,17 @@ impl Files<'_> {
     fn edited_in_conflict(
         &self,
         unmerged: &[(String, Option<Oid>)],
-        left: Option<&git2::Tree<'_>>,
+        mut left: Option<&mut TreePaths<'_>>,
         head: &git2::Tree<'_>,
-    ) -> Vec<String> {
-        let is_edited = |path: &String| {
+    ) -> Result<Vec<String>> {
+        let mut head = TreePaths::of(self.repo, head.id()).map_err(|e| super::fatal(&e))?;
+        let mut is_edited = |path: &String| {
             // (the folder of a submodule is not touched, and a folder where a file was stops the abort)
             let there = std::fs::symlink_metadata(self.workdir.join(path)).is_ok_and(|meta| !meta.is_dir());
-            let known = [left.and_then(|tree| version_in(tree, path)), version_in(head, path)];
+            let known = [left.as_deref_mut().and_then(|tree| version_in(tree, path)), version_in(&mut head, path)];
             there && !known.into_iter().flatten().any(|version| self.holds(path, version))
         };
-        unmerged.iter().map(|(path, _)| path).filter(|path| is_edited(path)).cloned().collect()
+        Ok(unmerged.iter().map(|(path, _)| path).filter(|path| is_edited(path)).cloned().collect())
     }
 
     fn converted(&self, path: &str, file: &Path, version: Oid) -> Option<Oid> {
@@ -524,8 +527,7 @@ fn lost_with_merge(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<St
         .find_commit(commit_of(&HeadState::read(repo)?)?)
         .and_then(|commit| commit.tree())
         .map_err(|e| super::fatal(&e))?;
-    let left = left_by_merge(repo, index, "MERGE_HEAD");
-    let version_left = |path: &str| left.as_ref().and_then(|tree| version_in(tree, path));
+    let mut left = left_by_merge(repo, index, "MERGE_HEAD");
     let files = Files {
         repo,
         index,
@@ -534,7 +536,8 @@ fn lost_with_merge(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<St
         names: ConversionNames::new(git, repo, MERGE).ok(),
     };
     let unmerged = unmerged_paths(index, MERGE)?;
-    let mut lost = files.edited_in_conflict(&unmerged, left.as_ref(), &head);
+    let mut lost = files.edited_in_conflict(&unmerged, left.as_mut(), &head)?;
+    let mut version_left = |path: &str| left.as_mut().and_then(|tree| version_in(tree, path));
     let staged = repo.diff_tree_to_index(Some(&head), Some(index), None).map_err(|e| super::fatal(&e))?;
     for delta in staged.deltas() {
         let file = delta.new_file();
@@ -568,8 +571,8 @@ pub(super) fn edited_lost_with_pick(git: &Git, repo: &Repository, index: &Index)
         workdir: &workdir,
         names: ConversionNames::new(git, repo, PICK).ok(),
     };
-    let left = left_by_merge(repo, index, "CHERRY_PICK_HEAD");
-    Ok(files.edited_in_conflict(&unmerged_paths(index, PICK)?, left.as_ref(), &head))
+    let mut left = left_by_merge(repo, index, "CHERRY_PICK_HEAD");
+    files.edited_in_conflict(&unmerged_paths(index, PICK)?, left.as_mut(), &head)
 }
 
 /// The staged files that Skip and Abort of the cherry-pick in progress throw away, sorted: those that are not HEAD's, but for
@@ -580,7 +583,7 @@ pub(super) fn staged_lost_with_pick(repo: &Repository, index: &Index) -> Result<
         .find_commit(commit_of(&HeadState::read(repo)?)?)
         .and_then(|commit| commit.tree())
         .map_err(|e| super::fatal(&e))?;
-    let left = left_by_merge(repo, index, "CHERRY_PICK_HEAD");
+    let mut left = left_by_merge(repo, index, "CHERRY_PICK_HEAD");
     let unmerged = unmerged_paths(index, PICK)?;
     let mut lost: Vec<String> = Vec::new();
     let staged = repo.diff_tree_to_index(Some(&head), Some(index), None).map_err(|e| super::fatal(&e))?;
@@ -592,7 +595,7 @@ pub(super) fn staged_lost_with_pick(repo: &Repository, index: &Index) -> Result<
         }
         let path = text_of(bytes, PICK)?;
         let in_conflict = unmerged.iter().any(|(known, _)| *known == path);
-        let left = left.as_ref().and_then(|tree| version_in(tree, &path));
+        let left = left.as_mut().and_then(|tree| version_in(tree, &path));
         if !in_conflict && left != Some((file.id(), mode)) {
             lost.push(path);
         }

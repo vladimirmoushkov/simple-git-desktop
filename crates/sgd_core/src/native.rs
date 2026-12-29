@@ -10,7 +10,7 @@ use crate::config_value;
 use crate::ignored_submodules::{self, Hidden, Ignore, Submodules};
 use crate::model::*;
 use crate::native_diff_drivers::{ContentRule, DiffDrivers};
-use crate::native_renames::{Candidate, Files, pair_renames};
+use crate::native_renames::{Candidate, Files, Origin, find_source, pair_renames};
 use crate::native_rows::{Found, Row, Trees};
 use crate::native_write::remote_rules::Upstreams;
 use crate::object_id::{Format, IdSet};
@@ -779,9 +779,9 @@ struct ConversionRules<'a> {
 }
 
 /// The `.gitattributes` files the index holds, read from the index this scan already parsed (not from disk again).
-struct ParsedIndex<'a> {
-    repo: &'a Repository,
-    index: Option<&'a IndexFile>,
+pub(crate) struct ParsedIndex<'a> {
+    pub(crate) repo: &'a Repository,
+    pub(crate) index: Option<&'a IndexFile>,
 }
 
 impl crate::native_patch::attributes::IndexBlobs for ParsedIndex<'_> {
@@ -820,11 +820,14 @@ fn working_attributes(
     location: &RepositoryLocation,
     config: &git2::Config,
 ) -> Result<crate::native_patch::attributes::Attributes, Decline> {
-    use crate::native_patch::attributes::{Attributes, IndexFallback, Sources};
+    use crate::native_patch::attributes::{Attributes, IndexFallback, ReadOrder, Sources};
     let places = git.standard_attribute_locations()?;
-    let worktree = location.worktree_path.clone().or_decline("the repository has no working folder")?;
     let info = Some(location.common_directory.join("info").join("attributes"));
-    Sources::new(config, places.system, places.xdg, info, worktree, IndexFallback::Use).map(Attributes::new)
+    // (without a working folder no `.gitattributes` counts, the one in the repository's own folder neither)
+    let order = if location.worktree_path.is_some() { ReadOrder::default() } else { ReadOrder::Nowhere };
+    let top = location.worktree_path.clone().unwrap_or_else(|| location.git_directory.clone());
+    let sources = Sources::new(config, places.system, places.xdg, info, top, IndexFallback::Use)?;
+    Ok(Attributes::new(sources.with_order(order)))
 }
 
 impl<'a> ConversionRules<'a> {
@@ -2738,6 +2741,9 @@ struct RepositoryBlobs<'a> {
     /// Small blobs that were read when only their size was asked for, and how many more bytes may be kept.
     kept: RefCell<HashMap<Oid, git2::Blob<'a>>>,
     room: Cell<usize>,
+    /// For a comparison that only shows something: contents are not looked at beside their names, as Git does not
+    /// look when it pairs renames for `git log`.
+    unchecked: bool,
 }
 
 /// A loose object whose file is no larger than this is read whole when its size is asked for: to open the file a second
@@ -2761,6 +2767,7 @@ impl<'a> RepositoryBlobs<'a> {
             objects: repo.commondir().join("objects").join("").into_os_string(),
             kept: RefCell::default(),
             room: Cell::new(KEPT_BLOBS),
+            unchecked: false,
         }
     }
 
@@ -2787,7 +2794,7 @@ impl Files for RepositoryBlobs<'_> {
         if let Some(blob) = self.kept.borrow().get(&id) {
             return Ok(blob.size() as u64);
         }
-        if self.room.get() > 0 && self.is_small_and_loose(id) {
+        if !self.unchecked && self.room.get() > 0 && self.is_small_and_loose(id) {
             checkpoint(self.stop)?;
             let blob = self.repo.find_blob(id).map_err(|error| self.failed(id, error))?;
             let size = blob.size();
@@ -2807,6 +2814,15 @@ impl Files for RepositoryBlobs<'_> {
         checkpoint(self.stop)?;
         if let Some(blob) = self.kept.borrow().get(&id) {
             look(blob.content());
+            return Ok(());
+        }
+        if self.unchecked {
+            let odb = self.repo.odb().map_err(|error| self.failed(id, error))?;
+            let object = odb.read_unchecked(id).map_err(|error| self.failed(id, error))?;
+            if object.kind() != git2::ObjectType::Blob {
+                return Err(self.failed(id, git2::Error::from_str("the object is of another kind")));
+            }
+            look(object.data());
             return Ok(());
         }
         look(self.repo.find_blob(id).map_err(|error| self.failed(id, error))?.content());
@@ -3275,16 +3291,22 @@ pub(crate) enum Charset {
 }
 
 pub(crate) fn charset_of(commit: &git2::Commit) -> Option<Charset> {
-    match commit.message_encoding() {
-        Ok(None) | Ok(Some("")) => Some(Charset::Utf8),
-        Ok(Some(name)) => match name.to_ascii_lowercase().as_str() {
-            "utf-8" | "utf8" => Some(Charset::Utf8),
-            "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "latin1" | "latin-1" | "l1" => Some(Charset::Latin1),
-            "windows-1252" | "cp1252" => Some(Charset::Windows1252),
-            _ => None,
-        },
-        Err(_) => None,
+    charset_named(commit.message_encoding().ok()?.unwrap_or_default())
+}
+
+/// The character set that an `encoding` header names; empty where there is none.
+pub(crate) fn charset_named(name: &str) -> Option<Charset> {
+    match name.to_ascii_lowercase().as_str() {
+        "" | "utf-8" | "utf8" => Some(Charset::Utf8),
+        "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "latin1" | "latin-1" | "l1" => Some(Charset::Latin1),
+        "windows-1252" | "cp1252" => Some(Charset::Windows1252),
+        _ => None,
     }
+}
+
+/// What the subject of a commit in the character set `name` says where that is not converted.
+pub(crate) fn not_converted(name: &str) -> String {
+    format!("[message in {name}, which this version cannot convert: shown with replacement characters]")
 }
 
 /// Windows-1252 for the bytes 0x80 to 0x9F (the rest is Latin-1); 0 where the character set has none.
@@ -3334,8 +3356,7 @@ fn commit_texts_shown(commit: &git2::Commit) -> Option<(String, String)> {
     let lossy = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let message = lossy(commit.message_bytes());
     let subject = git_subject(&message);
-    let note = format!("[message in {name}, which this version cannot convert: shown with replacement characters]");
-    Some((lossy(commit.author().name_bytes()), format!("{subject} {note}")))
+    Some((lossy(commit.author().name_bytes()), format!("{subject} {}", not_converted(&name))))
 }
 
 /// The commit IDs of History in Git's default order (no limiting options): pop the newest commit from a
@@ -3900,12 +3921,25 @@ pub(crate) fn files_between(
     leave_out: &dyn Fn(&mut Vec<TreeDelta>) -> Result<(), String>,
     stop: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<CommitFile>>, String> {
-    let declined = Ok(None);
     // Only the folders that differ are opened (as Git's own tree comparison does): the files of a large tree that did
     // not change are never read.
     let mut deltas = tree_deltas(repo, before, after, stop)?;
     leave_out(&mut deltas)?;
-    // Git's own pairing of the deleted and the created files (`git diff -M -l<limit>`).
+    paired_files(git, location, repo, config, &deltas, limit, stop)
+}
+
+/// The list of `deltas` (sorted by path) with Git's own pairing of the deleted and the created files
+/// (`git diff -M -l<limit>`).
+pub(crate) fn paired_files(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    config: &git2::Config,
+    deltas: &[TreeDelta],
+    limit: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Vec<CommitFile>>, String> {
+    let declined = Ok(None);
     let mut sources: Vec<(usize, Candidate)> = Vec::new();
     let mut targets: Vec<(usize, Candidate)> = Vec::new();
     for (index, delta) in deltas.iter().enumerate() {
@@ -3967,6 +4001,38 @@ pub(crate) fn files_between(
         files.push(CommitFile { path: delta.text(), old_path, code });
     }
     Ok(Some(files))
+}
+
+/// The place in `origins` of the file that `git log --follow` takes for the origin of the added file `target`
+/// ([`find_source`]), with the attributes of the working folder, if there is one, as a diff pairs. A `Decline` says why it cannot be told; an
+/// error is an object that cannot be read. Only for showing a history: contents are not looked at beside their names.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn origin_of(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    config: &git2::Config,
+    origins: &[Origin],
+    target: &Candidate,
+    limit: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<Result<Option<usize>, Decline>, String> {
+    let (drivers, attributes) = (OnceCell::new(), OnceCell::new());
+    let rule = |path: &str| {
+        if attributes.get().is_none() {
+            let _ = attributes.set(working_attributes(git, location, config)?);
+        }
+        let found = attributes.get().or_decline("the attributes were not read")?;
+        let resolved = found.resolve(path, &crate::native_patch::attributes::NoIndex)?;
+        drivers_once(&drivers, config)?.rule(&resolved.get("diff"))
+    };
+    let blobs = RepositoryBlobs { unchecked: true, ..RepositoryBlobs::new(repo, &rule, stop) };
+    let found = find_source(origins, target, limit, &blobs);
+    // (a blob that cannot be read is named)
+    if let Some(message) = blobs.unreadable.into_inner() {
+        return Err(message);
+    }
+    Ok(found)
 }
 
 /// `open` without a process, for the common case of the checkout's own folder with a `.git` directory (C#:

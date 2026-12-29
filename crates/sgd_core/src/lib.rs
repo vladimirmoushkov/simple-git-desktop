@@ -12,6 +12,7 @@
 mod address_above;
 mod ancestry;
 mod attribute_lines;
+mod blame;
 mod branch_compare;
 mod branch_details;
 mod cache_tree;
@@ -26,9 +27,12 @@ mod conflicts;
 mod connectivity;
 mod credentials;
 mod errors;
+mod file_history;
 mod file_mode;
+mod file_text;
 mod filter_commands;
 mod folded_names;
+mod grep;
 mod held_file;
 mod history;
 mod history_search;
@@ -160,6 +164,10 @@ mod route_selector_tests;
 #[cfg(test)]
 extern crate self as sgd_core;
 
+pub use blame::{
+    BLAME_BYTE_LIMIT, Blame, BlameAt, BlameBehindIgnored, BlameCheckoutNotShown, BlameCommit, BlameEvent, BlameGroup,
+    BlameIgnored, BlameIgnoredShown, BlamePrevious, BlameRequest,
+};
 pub use branch_compare::{BranchComparison, CommonCommit};
 pub use branch_details::{BranchDetails, BranchTracking};
 pub use cancel::{Cancel, CancelOnDrop, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
@@ -169,6 +177,12 @@ pub(crate) use comparison::display_arguments;
 pub(crate) use comparison::patch_arguments;
 pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use config_value::shown_address;
+pub use file_history::{FileHistoryEntry, FileHistoryFrom, FileHistoryPage, FileHistoryPlace, FileHistoryRequest};
+pub use file_text::{FILE_VIEW_LIMIT, FileText};
+pub use grep::{
+    BadPattern, GrepContent, GrepFile, GrepLimits, GrepLine, GrepPlace, GrepRequest, GrepSummary, GrepUnread,
+    PATTERN_REFUSED, PatternKind,
+};
 pub use inventory::{BranchParts, BranchesRead};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;

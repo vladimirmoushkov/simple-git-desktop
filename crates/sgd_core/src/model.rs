@@ -151,6 +151,29 @@ impl Default for RepositoryStatus {
     }
 }
 
+/// What `Git::merge_branch` merges into the checked-out branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeSource<'a> {
+    /// A local branch, by its name.
+    Branch(&'a str),
+    /// What a remote's branch was last fetched to (the upstream): the full name of the reference, such as
+    /// `refs/remotes/origin/main`, and the commit that the person saw there. A reference that names another one now is
+    /// refused.
+    RemoteTracking { reference: &'a str, expected: &'a str },
+}
+
+impl<'a> From<&'a str> for MergeSource<'a> {
+    fn from(branch: &'a str) -> Self {
+        MergeSource::Branch(branch)
+    }
+}
+
+impl<'a> From<&'a String> for MergeSource<'a> {
+    fn from(branch: &'a String) -> Self {
+        MergeSource::Branch(branch)
+    }
+}
+
 /// C#: `BranchReference`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchReference {
@@ -294,16 +317,19 @@ pub struct StashPushResult {
     /// The untracked folders that hold a repository of their own: they are not in the stash and stay as they are, as with
     /// Git ("Ignoring path inner/").
     pub left: Vec<String>,
+    /// Untracked folders with a `.git` that is no repository, such as that of a submodule or a worktree that was copied or
+    /// moved: they stay as well, where Git stashes the files in them.
+    pub with_a_git: Vec<String>,
 }
 
 impl StashPushResult {
-    /// What the person is told about the folders in `left`.
+    /// What the person is told about the folders that stay.
     pub fn notices(&self) -> Vec<String> {
         let folder = |path: &String| path.trim_end_matches('/').to_string();
-        self.left
-            .iter()
-            .map(|path| format!("{} is a repository of its own and was not stashed", folder(path)))
-            .collect()
+        let own = |path| format!("{} is a repository of its own and was not stashed", folder(path));
+        let damaged =
+            |path| format!("{0} was not stashed: there is a .git in it that is not a working repository", folder(path));
+        self.left.iter().map(own).chain(self.with_a_git.iter().map(damaged)).collect()
     }
 }
 

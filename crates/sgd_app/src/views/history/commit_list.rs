@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    App, Context, Div, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Stateful, Styled, div,
-    point, prelude::*, px,
+    App, Context, Div, Hsla, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
+    Stateful, Styled, div, point, prelude::*, px,
 };
 use sgd_workspace::commands::{cherry_pick_commands, history_commands};
-use sgd_workspace::workflow::CommitItem;
+use sgd_workspace::workflow::{CommitItem, FileHistoryOf};
 
 use super::HistoryTab;
 use crate::assets::MONO_FONT;
@@ -184,7 +184,23 @@ impl HistoryTab {
                                                 .whitespace_nowrap()
                                                 .child(format!("  ·  {}  ·  ", row.author)),
                                         )
-                                        .child(relative_time(view_index, &row, now)),
+                                        .child(relative_time(view_index, &row, now))
+                                        // (in one file's history: the other name it had in this commit)
+                                        .children(row.was.clone().map(|was| {
+                                            let link = row
+                                                .renamed_to
+                                                .clone()
+                                                .map(|to| new_name_link(view_index, to, was.clone(), &palette, cx));
+                                            let said = link.is_none().then(|| other_name(was, palette.text_muted));
+                                            div()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .flex_row()
+                                                .whitespace_nowrap()
+                                                .child(div().flex_none().child("  ·  "))
+                                                .children(said)
+                                                .children(link)
+                                        })),
                                 ),
                         )
                         .when(can_undo, |d| {
@@ -300,6 +316,9 @@ impl HistoryTab {
         if self.comparing(cx) {
             return self.compare_pane.update(cx, |pane, cx| pane.open_menu(window, cx));
         }
+        if self.finding(cx) {
+            return self.find_pane.update(cx, |pane, cx| pane.open_menu(window, cx));
+        }
         let history = self.history.read(cx);
         let Some(index) =
             history.selected_commit().and_then(|shown| history.commits().iter().position(|c| Arc::ptr_eq(c, shown)))
@@ -321,6 +340,41 @@ impl HistoryTab {
         self.history.update(cx, |history, cx| history.set_selection(vec![item.clone()], Some(item), cx));
         command::execute(history_commands::UNDO_COMMIT, window, cx);
     }
+}
+
+/// "was src/old.rs" or "renamed to src/new.rs". Where the row has no room for it, the path is cut after the words, so
+/// that the file's name stays.
+fn other_name(said: SharedString, color: Hsla) -> impl IntoElement + use<> {
+    let words = ["renamed to ", "copied from ", "was "].into_iter().find(|words| said.starts_with(words));
+    kit::middle_text(said, color).size(11.).keep_head(words.map_or(0, str::len))
+}
+
+/// "renamed to src/new.rs": a press goes on with the history under that name, as Enter on the row does.
+fn new_name_link(
+    index: usize,
+    to: String,
+    said: SharedString,
+    palette: &Palette,
+    cx: &Context<HistoryTab>,
+) -> impl IntoElement + use<> {
+    div()
+        .id(("new-name", index))
+        .relative()
+        .min_w(px(0.))
+        .flex()
+        .cursor_pointer()
+        .child(kit::probe(format!("history:new-name:{index}")))
+        .a11y(A11y::button(format!("Show the history of {to}")))
+        .tooltip(tip(format!("Show the history of {to} (Enter)")))
+        .child(other_name(said, palette.accent))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                // (the press is the link's, not the row's)
+                cx.stop_propagation();
+                this.history.update(cx, |history, cx| history.show_file_history(&to, FileHistoryOf::Shown, cx));
+            }),
+        )
 }
 
 /// The age ("5 days ago") with the absolute date in its tooltip (C#: `RelativeTime`).

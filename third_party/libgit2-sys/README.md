@@ -31584,6 +31584,60 @@ index 3e65d9a5..1ce4323b 100644
  #ifndef GIT_HTTPS_OPENSSL_DYNAMIC
 ```
 
+### 138. include/git2/diff.h, diff_xdiff.c and lib.rs (Git's histogram diff between two files)
+
+Git's blame (and its diff) takes what `diff.algorithm` says; libgit2 offers Myers', minimal and patience for a diff of
+two files, and not the histogram diff, so who last changed a line came out otherwise in a repository set to it. The
+code is in libgit2's xdiff already (patch 16 passes it on for a merge). A new option, `GIT_DIFF_HISTOGRAM` (bit 27 of
+`git_diff_option_t`, which this version left free; bit 15 is the deprecated `GIT_DIFF_UPDATE_INDEX`), does it for a
+diff. Nothing changes without the option. It is not to be set together with the patience or minimal option: xdiff then
+takes Myers'.
+
+git2 gets `DiffOptions::histogram` (`third_party/git2/PATCHED.md`).
+
+Tests: `cargo test -p sgd_core --test native_blame`.
+
+```diff
+--- a/lib.rs
++++ b/lib.rs
+@@ -1590,6 +1590,7 @@ git_enum! {
+         GIT_DIFF_IGNORE_WHITESPACE_EOL = 1 << 24,
+         GIT_DIFF_SHOW_UNTRACKED_CONTENT = 1 << 25,
+         GIT_DIFF_SHOW_UNMODIFIED = 1 << 26,
++        GIT_DIFF_HISTOGRAM = 1 << 27,
+         GIT_DIFF_PATIENCE = 1 << 28,
+         GIT_DIFF_MINIMAL = 1 << 29,
+         GIT_DIFF_SHOW_BINARY = 1 << 30,
+--- a/libgit2/include/git2/diff.h
++++ b/libgit2/include/git2/diff.h
+@@ -156,6 +156,13 @@ typedef enum {
+ 	 */
+ 	GIT_DIFF_SHOW_UNMODIFIED = (1u << 26),
+ 
++	/**
++	 * Use the "histogram diff" algorithm, as Git does for diff.algorithm=histogram.
++	 * Not with the patience or minimal flags.
++	 * Simple Git Desktop: third_party/libgit2-sys/README.md, patch 138.
++	 */
++	GIT_DIFF_HISTOGRAM = (1u << 27),
++
+ 	/** Use the "patience diff" algorithm */
+ 	GIT_DIFF_PATIENCE = (1u << 28),
+ 	/** Take extra time to find minimal diff */
+--- a/libgit2/src/libgit2/diff_xdiff.c
++++ b/libgit2/src/libgit2/diff_xdiff.c
+@@ -251,6 +251,9 @@ void git_xdiff_init(git_xdiff_output *xo, const git_diff_options *opts)
+ 
+ 	if (flags & GIT_DIFF_PATIENCE)
+ 		xo->params.flags |= XDF_PATIENCE_DIFF;
++	/* Simple Git Desktop: patch 138. */
++	if (flags & GIT_DIFF_HISTOGRAM)
++		xo->params.flags |= XDF_HISTOGRAM_DIFF;
+ 	if (flags & GIT_DIFF_MINIMAL)
+ 		xo->params.flags |= XDF_NEED_MINIMAL;
+ 
+```
+
 ### 139. lib.rs (a read that shows something need not look whether an object is that of its name)
 
 libgit2 names the content of every object it reads and compares the name with the one that was asked for. `git log` and `git blame`
@@ -31617,6 +31671,381 @@ diff --git a/lib.rs b/lib.rs
  
      pub fn git_odb_read_header(
          len_out: *mut size_t,
+```
+
+### 141. include/git2/diff.h, diff_file.c, patch_generate.c and lib.rs (a diff of two buffers that names neither)
+
+A diff of two buffers names both as blobs: it hashes their whole content, with SHA-1's collision check. Who last
+changed a line takes such a diff for every version of the file and reads only the hunks; over a long history of a
+large file the names took about half of the diffs' time. A new option, `GIT_DIFF_SKIP_BUFFER_IDS` (bit 15 of
+`git_diff_option_t`), leaves the buffers unnamed: their IDs are zero and not valid. The bit was
+`GIT_DIFF_UPDATE_INDEX` (deprecated.h), which means nothing for buffers and keeps its meaning for all other diffs.
+No other bit is free but the sign bit. So the new meaning counts only where the sides come from the caller:
+
+- `diff_file.c`: the branch that takes a buffer (`git_diff_file_content__init_from_src`, called for the sides a
+  caller hands in). A blob handed in keeps its ID.
+- `patch_generate.c`, `diff_single_generate` (the same callers): libgit2 takes two equal IDs for "unchanged"; a side
+  that was not named is taken for no other. Blobs and empty sides are compared by ID as before.
+- `patch_generate.c`, `patch_generated_diffable`: the same, asked only of a patch that belongs to no diff
+  (`patch->diff` is set by `patch_generated_init` for every patch of a diff, and by nothing else).
+
+A diff of trees, the index or the working folder takes the bit as before: `diff_generate.c` reads it as
+`GIT_DIFF_UPDATE_INDEX` and takes it out of the flags. Nothing changes without the option. (git2's
+`DiffOptions::update_index` sets the field `update_index`, not this bit.)
+
+git2 gets `DiffOptions::skip_buffer_ids` (`third_party/git2/PATCHED.md`).
+
+Tests: `cargo test -p sgd_core --test libgit2_buffer_diffs` (two different buffers, two equal ones, an empty side,
+both empty, and blobs; the index is refreshed as with `GIT_DIFF_UPDATE_INDEX`, and a diff of two trees is the same).
+
+```diff
+--- a/lib.rs
++++ b/lib.rs
+@@ -1579,6 +1579,7 @@ git_enum! {
+         GIT_DIFF_DISABLE_PATHSPEC_MATCH = 1 << 12,
+         GIT_DIFF_SKIP_BINARY_CHECK = 1 << 13,
+         GIT_DIFF_ENABLE_FAST_UNTRACKED_DIRS = 1 << 14,
++        GIT_DIFF_SKIP_BUFFER_IDS = 1 << 15,
+         GIT_DIFF_INCLUDE_UNREADABLE = 1 << 16,
+         GIT_DIFF_INCLUDE_UNREADABLE_AS_UNTRACKED = 1 << 17,
+         GIT_DIFF_INDENT_HEURISTIC = 1 << 18,
+--- a/libgit2/include/git2/diff.h
++++ b/libgit2/include/git2/diff.h
+@@ -111,6 +111,14 @@ typedef enum {
+ 	 */
+ 	GIT_DIFF_ENABLE_FAST_UNTRACKED_DIRS = (1u << 14),
+ 
++	/**
++	 * A diff of buffers does not name them: their IDs are zero and not valid.
++	 * For a caller that only reads the hunks. The bit was GIT_DIFF_UPDATE_INDEX,
++	 * which means nothing for buffers and keeps its meaning for all other diffs.
++	 * Simple Git Desktop: third_party/libgit2-sys/README.md, patch 141.
++	 */
++	GIT_DIFF_SKIP_BUFFER_IDS = (1u << 15),
++
+ 	/** Include unreadable files in the diff */
+ 	GIT_DIFF_INCLUDE_UNREADABLE = (1u << 16),
+ 
+--- a/libgit2/src/libgit2/diff_file.c
++++ b/libgit2/src/libgit2/diff_file.c
+@@ -152,10 +152,10 @@ int git_diff_file_content__init_from_src(
+ 		git_oid_clear(&fc->file->id, opts->oid_type);
+ 	} else {
+ 		fc->flags |= GIT_DIFF_FLAG__LOADED;
+-		fc->file->flags |= GIT_DIFF_FLAG_VALID_ID;
+ 		fc->file->mode = GIT_FILEMODE_BLOB;
+ 
+ 		if (src->blob) {
++			fc->file->flags |= GIT_DIFF_FLAG_VALID_ID;
+ 			git_blob_dup((git_blob **)&fc->blob, (git_blob *) src->blob);
+ 			fc->file->size = git_blob_rawsize(src->blob);
+ 			git_oid_cpy(&fc->file->id, git_blob_id(src->blob));
+@@ -168,11 +168,17 @@ int git_diff_file_content__init_from_src(
+ 		} else {
+ 			int error;
+ 
+-			if ((error = git_object_id_from_buffer(
+-					&fc->file->id,
+-					src->buf, src->buflen,
+-					&id_opts)) < 0)
+-				return error;
++			/* Simple Git Desktop: README.md, patch 141. */
++			if ((opts->flags & GIT_DIFF_SKIP_BUFFER_IDS) != 0) {
++				git_oid_clear(&fc->file->id, opts->oid_type);
++			} else {
++				if ((error = git_object_id_from_buffer(
++						&fc->file->id,
++						src->buf, src->buflen,
++						&id_opts)) < 0)
++					return error;
++				fc->file->flags |= GIT_DIFF_FLAG_VALID_ID;
++			}
+ 			fc->file->size = src->buflen;
+ 			fc->file->id_abbrev = (uint16_t)git_oid_hexsize(opts->oid_type);
+ 
+--- a/libgit2/src/libgit2/patch_generate.c
++++ b/libgit2/src/libgit2/patch_generate.c
+@@ -199,6 +199,14 @@ static bool patch_generated_diffable(git_patch_generated *patch)
+ 	if (!olen && !nlen)
+ 		return false;
+ 
++	/*
++	 * Simple Git Desktop: README.md, patch 141. Sides without IDs are not
++	 * taken for the same: their lines are compared. (A patch of a diff has
++	 * no such sides; there the bit is GIT_DIFF_UPDATE_INDEX.)
++	 */
++	if (!patch->diff && (patch->ofile.opts_flags & GIT_DIFF_SKIP_BUFFER_IDS) != 0)
++		return true;
++
+ 	/* otherwise, check the file sizes and the oid */
+ 	return (olen != nlen ||
+ 		!git_oid_equal(&patch->ofile.file->id, &patch->nfile.file->id));
+@@ -423,6 +431,13 @@ typedef struct {
+ 	char paths[GIT_FLEX_ARRAY];
+ } patch_generated_with_delta;
+ 
++/* Simple Git Desktop: README.md, patch 141. A buffer whose ID was skipped. */
++GIT_INLINE(bool) is_unnamed(const git_diff_file_content *side)
++{
++	return (side->flags & GIT_DIFF_FLAG__LOADED) != 0 &&
++		(side->file->flags & GIT_DIFF_FLAG_VALID_ID) == 0;
++}
++
+ static int diff_single_generate(patch_generated_with_delta *pd, git_xdiff_output *xo)
+ {
+ 	int error = 0;
+@@ -434,7 +449,9 @@ static int diff_single_generate(patch_generated_with_delta *pd, git_xdiff_output
+ 		(has_old ? GIT_DELTA_MODIFIED : GIT_DELTA_ADDED) :
+ 		(has_old ? GIT_DELTA_DELETED : GIT_DELTA_UNTRACKED);
+ 
+-	if (git_oid_equal(&patch->nfile.file->id, &patch->ofile.file->id))
++	/* Simple Git Desktop: README.md, patch 141. An unnamed buffer is the same as nothing. */
++	if (!is_unnamed(&patch->ofile) && !is_unnamed(&patch->nfile) &&
++	    git_oid_equal(&patch->nfile.file->id, &patch->ofile.file->id))
+ 		pd->delta.status = GIT_DELTA_UNMODIFIED;
+ 
+ 	patch->base.delta = &pd->delta;
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -804,14 +804,21 @@ static ssize_t openssl_read(git_stream *stream, void *data, size_t len)
+ static int openssl_close(git_stream *stream)
+ {
+ 	openssl_stream *st = (openssl_stream *) stream;
+-	int ret;
++	int error = 0;
+ 
+-	if (st->connected && (ret = ssl_teardown(st->ssl)) < 0)
+-		return -1;
++	if (st->connected && ssl_teardown(st->ssl) < 0)
++		error = -1;
+ 
+ 	st->connected = false;
+ 
+-	return st->owned ? git_stream_close(st->io) : 0;
++	/*
++	 * Simple Git Desktop: README.md, patch 136. TLS can't end a session that
++	 * was broken off; its connection is closed all the same.
++	 */
++	if (st->owned && git_stream_close(st->io) < 0)
++		error = -1;
++
++	return error;
+ }
+ 
+ #ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+```
+
+### 142. pack.c and pack.h (large files are kept as bases too)
+
+To make an object that a pack has as a delta, its base is needed (patch 65). libgit2 kept no base above 1 MB, so each
+version of a larger file was made from the start of its chain, up to 50 deltas again and again. Who last changed each
+line reads every version of a file, one after the other in the chain, and took 1.9 times as long as `git blame` for a file
+of 2.2 MB with 1,500 versions.
+
+- **Bases above 1 MB are kept,** at most 16 MB of them in a pack. One above that is not kept, as before.
+- **They have a list of their own** and take the place only of each other. One chain of a 10 MB file is up to 500 MB of
+  bases. In one list with the others they could throw out every small one, and the pack kept up to 96 MB: that took 80 to
+  90 MB more memory in the first four rows below, and saved no time there.
+- **They go first** when a small one needs room.
+- The limits of patch 65 are the same: 16 MB for each pack, and 80 MB more for all together. The large ones count in them.
+- When there is no room even after others went, what those had borrowed goes back at once. Before, it went back with the next
+  base that found room.
+
+Milliseconds, medians of 7 runs (the last row: 3) in turns on a busy server, a new process each (50 versions of a file of
+10 MB and 17,704 commits and trees, all in one pack), and in brackets the highest use of memory in MB:
+
+| | before | after | Git |
+|---|---|---|---|
+| the 50 versions, newest first | 5,748 (34) | 331 (34) | 605 (120) |
+| one version, then all commits and trees, six times | 1,002 (46) | 295 (56) | 765 (139) |
+| of these, the commits and trees | 155 | 150 | |
+| a version after every 1,500 commits and trees | 1,424 (43) | 414 (47) | 629 (134) |
+| the commits and trees alone, six times | 156 (22) | 166 (22) | 247 (15) |
+| compare two versions | 631 (66) | 631 (75) | 541 (151) |
+| clone from a folder | 2,772 (84) | 2,813 (84) | 2,936 (399) |
+| switch between two branches of a repository without large files | 60 (23) | 59 (24) | 73 (12) |
+| who last changed each line of 50,000, 1,500 commits | 27,979 (44) | 16,392 (116) | 14,979 (186) |
+
+(A clone finds the bases in another way, patch 26, and where no large object is read nothing comes to the new list: the
+differences there are those between two runs.)
+
+Why 16 MB: 32 to 80 MB made the last row 5 to 8 % faster and the first one 22 to 29 % slower, and took up to 80 MB more.
+24 MB gained nothing.
+
+Tests: `a_small_cache_changes_no_object` in `cargo test -p sgd_core --test native_pack_reuse` counts what is borrowed. It fails
+when no large base is kept, when they have more than 16 MB, and when one takes the place of small ones. With room for few
+bases or none every object is what Git reads.
+
+```diff
+--- a/libgit2/src/libgit2/pack.c
++++ b/libgit2/src/libgit2/pack.c
+@@ -117,8 +117,9 @@ static void cache_free(git_pack_cache *cache)
+ 		free_cache_object(entry);
+ 
+ 	git_atomic_ssize_add(&cache_borrowed, -(ssize_t)cache->memory_borrowed);
+-	cache->memory_used = cache->memory_borrowed = 0;
+-	cache->oldest = cache->newest = NULL;
++	cache->memory_used = cache->memory_borrowed = cache->memory_large = 0;
++	memset(&cache->ordinary, 0, sizeof(cache->ordinary));
++	memset(&cache->large, 0, sizeof(cache->large));
+ 
+ 	git_pack_offsetmap_dispose(&cache->entries);
+ }
+@@ -134,18 +135,27 @@ static int cache_init(git_pack_cache *cache)
+ }
+ 
+ /* Simple Git Desktop: with the lock of the cache held, as the next ones */
++static struct git_pack_cache_order *cache_order(git_pack_cache *cache, const git_rawobj *raw)
++{
++	return raw->len > GIT_PACK_CACHE_LARGE ? &cache->large : &cache->ordinary;
++}
++
+ static void cache_unlink(git_pack_cache *cache, git_pack_cache_entry *entry)
+ {
+-	*(entry->older ? &entry->older->newer : &cache->oldest) = entry->newer;
+-	*(entry->newer ? &entry->newer->older : &cache->newest) = entry->older;
++	struct git_pack_cache_order *order = cache_order(cache, &entry->raw);
++
++	*(entry->older ? &entry->older->newer : &order->oldest) = entry->newer;
++	*(entry->newer ? &entry->newer->older : &order->newest) = entry->older;
+ 	entry->older = entry->newer = NULL;
+ }
+ 
+ static void cache_link(git_pack_cache *cache, git_pack_cache_entry *entry)
+ {
+-	entry->older = cache->newest;
+-	*(cache->newest ? &cache->newest->newer : &cache->oldest) = entry;
+-	cache->newest = entry;
++	struct git_pack_cache_order *order = cache_order(cache, &entry->raw);
++
++	entry->older = order->newest;
++	*(order->newest ? &order->newest->newer : &order->oldest) = entry;
++	order->newest = entry;
+ }
+ 
+ static git_pack_cache_entry *cache_get(git_pack_cache *cache, off64_t offset)
+@@ -185,28 +195,49 @@ static bool cache_borrow(git_pack_cache *cache, size_t memory)
+ 	return true;
+ }
+ 
++/* The entry of `order` that wasn't used for the longest time and isn't in use now goes. False when there is none. */
++static bool cache_drop_oldest(git_pack_cache *cache, struct git_pack_cache_order *order)
++{
++	git_pack_cache_entry *entry = order->oldest;
++	size_t cost;
++
++	while (entry && git_atomic32_get(&entry->refcount) != 0)
++		entry = entry->newer;
++
++	if (!entry)
++		return false;
++
++	cost = cache_cost(&entry->raw);
++	cache->memory_used -= cost;
++	if (order == &cache->large)
++		cache->memory_large -= cost;
++
++	git_pack_offsetmap_remove(&cache->entries, entry->offset);
++	cache_unlink(cache, entry);
++	free_cache_object(entry);
++	return true;
++}
++
+ /*
+- * Room for `cost` more: when it can't be borrowed, the entries go that weren't
+- * used for the longest time, but none that is in use now. False when that is
+- * not enough.
++ * Room for `raw`: when it can't be borrowed, other entries go, the large ones
++ * first, and for a large one only those. False when that is not enough.
+  */
+-static bool cache_make_room(git_pack_cache *cache, size_t cost)
++static bool cache_make_room(git_pack_cache *cache, const git_rawobj *raw)
+ {
+-	git_pack_cache_entry *entry = cache->oldest, *newer;
++	size_t cost = cache_cost(raw);
++	bool large = cache_order(cache, raw) == &cache->large;
+ 
+-	while (!cache_borrow(cache, cache->memory_used + cost)) {
+-		while (entry && git_atomic32_get(&entry->refcount) != 0)
+-			entry = entry->newer;
++	if (large && cost > GIT_PACK_CACHE_LARGE_LIMIT)
++		return false;
+ 
+-		if (!entry)
++	while ((large && cache->memory_large + cost > GIT_PACK_CACHE_LARGE_LIMIT) ||
++	       !cache_borrow(cache, cache->memory_used + cost)) {
++		if (!cache_drop_oldest(cache, &cache->large) &&
++		    (large || !cache_drop_oldest(cache, &cache->ordinary))) {
++			/* (what those had borrowed that are gone now) */
++			cache_borrow(cache, cache->memory_used);
+ 			return false;
+-
+-		newer = entry->newer;
+-		cache->memory_used -= cache_cost(&entry->raw);
+-		git_pack_offsetmap_remove(&cache->entries, entry->offset);
+-		cache_unlink(cache, entry);
+-		free_cache_object(entry);
+-		entry = newer;
++		}
+ 	}
+ 
+ 	return true;
+@@ -221,9 +252,6 @@ static int cache_add(
+ 	git_pack_cache_entry *entry;
+ 	int exists;
+ 
+-	if (base->len > GIT_PACK_CACHE_SIZE_LIMIT)
+-		return -1;
+-
+ 	entry = new_cache_object(base);
+ 	if (entry) {
+ 		if (git_mutex_lock(&cache->lock) < 0) {
+@@ -234,12 +262,14 @@ static int cache_add(
+ 		/* Add it to the cache if nobody else has */
+ 		exists = git_pack_offsetmap_contains(&cache->entries, offset);
+ 		if (!exists) {
+-			if (!cache_make_room(cache, cache_cost(base))) {
++			if (!cache_make_room(cache, base)) {
+ 				exists = 1;
+ 			} else if (git_pack_offsetmap_put(&cache->entries, offset, entry) < 0) {
+ 				exists = 1;
+ 			} else {
+ 				cache->memory_used += cache_cost(base);
++				if (cache_order(cache, base) == &cache->large)
++					cache->memory_large += cache_cost(base);
+ 				entry->offset = offset;
+ 				cache_link(cache, entry);
+ 				*cached_out = entry;
+--- a/libgit2/src/libgit2/pack.h
++++ b/libgit2/src/libgit2/pack.h
+@@ -88,7 +88,13 @@ typedef git_array_t(struct pack_chain_elem) git_dependency_chain;
+ /* Simple Git Desktop: what each pack may have, and what all together may borrow beyond (README.md, patch 65) */
+ #define GIT_PACK_CACHE_MEMORY_LIMIT (16 * 1024 * 1024)
+ #define GIT_PACK_CACHE_SHARED_LIMIT (80 * 1024 * 1024)
+-#define GIT_PACK_CACHE_SIZE_LIMIT 1024 * 1024 /* don't bother caching anything over 1MB */
++/*
++ * Simple Git Desktop: a base above the first is large. Large ones have at most
++ * the second together in a pack, they take the place only of each other, and
++ * go first when a small one needs room (README.md, patch 142).
++ */
++#define GIT_PACK_CACHE_LARGE (1024 * 1024)
++#define GIT_PACK_CACHE_LARGE_LIMIT (16 * 1024 * 1024)
+ 
+ struct git_pack_entry {
+ 	off64_t offset;
+@@ -106,8 +112,11 @@ typedef struct {
+ 	size_t memory_used;
+ 	size_t memory_borrowed;
+ 	git_mutex lock;
++	size_t memory_large;
+ 	git_pack_offsetmap entries;
+-	git_pack_cache_entry *oldest, *newest;
++	struct git_pack_cache_order {
++		git_pack_cache_entry *oldest, *newest;
++	} ordinary, large; /* ("small" is a macro of the Windows headers) */
+ } git_pack_cache;
+ 
+ /* Simple Git Desktop: what all packs have borrowed now; and other limits, for a test */
 ```
 
 ## Upgrading libgit2-sys

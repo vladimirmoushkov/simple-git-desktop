@@ -1297,7 +1297,7 @@ fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_w
     let texts: Vec<_> = tree.all(Role::Label).iter().filter_map(|node| node.value.clone()).collect();
     assert!(texts.contains(&"2 commits on origin/feature/redirect-table".to_string()), "{texts:?}");
     assert!(texts.contains(&"1 commit to push to origin/feature/redirect-table".to_string()), "{texts:?}");
-    assert!(texts.contains(&"Merge or rebase in a terminal, then push.".to_string()), "{texts:?}");
+    assert!(texts.contains(&"Merge joins both. Then push.".to_string()), "{texts:?}");
     let window = window_bounds(&mut view);
     let card = view.bounds("sync:card").unwrap();
     let group = view.bounds("sync:group").unwrap();

@@ -60,15 +60,25 @@ pub(crate) enum Body {
     Nothing,
 }
 
+/// Where the new file of a pair comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Origin<'a> {
+    /// The old path.
+    pub path: &'a str,
+    /// The similarity in percent.
+    pub percent: u64,
+    /// The old file is still there: `copy from` and `copy to`, not `rename from` and `rename to`.
+    pub copied: bool,
+}
+
 /// The extended header of one file pair with any regular-file or symbolic-link modes (git-diff(1), "Generating patch
 /// text with -p"): `new file mode` / `deleted file mode` / `old mode` + `new mode`, an `index` line when the objects
 /// differ (with the mode only when it did not change), then the file lines. `old_mode` or `new_mode` None: that side
 /// does not exist. The abbreviations are those of `abbreviate` (the absent side's is the zero id's).
 pub(crate) struct PairHeader<'a> {
-    /// The new path (the only path unless this is a rename).
+    /// The new path (the only path unless this is a rename or a copy).
     pub path: &'a str,
-    /// The old path and the similarity percentage of a rename (`rename from`, `rename to`).
-    pub rename: Option<(&'a str, u64)>,
+    pub origin: Option<Origin<'a>>,
     pub old_mode: Option<u32>,
     pub new_mode: Option<u32>,
     pub old_abbreviation: &'a str,
@@ -79,7 +89,7 @@ pub(crate) struct PairHeader<'a> {
 
 pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
     let path = pair.path;
-    let from_path = pair.rename.map_or(path, |(from, _)| from);
+    let from_path = pair.origin.map_or(path, |origin| origin.path);
     let tab = if path.contains(' ') { "\t" } else { "" };
     let from_tab = if from_path.contains(' ') { "\t" } else { "" };
     let mut text =
@@ -90,9 +100,10 @@ pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
         (Some(old), Some(new)) if old != new => text.push_str(&format!("old mode {old:06o}\nnew mode {new:06o}\n")),
         _ => {}
     }
-    if let Some((from, percent)) = pair.rename {
+    if let Some(Origin { path: from, percent, copied }) = pair.origin {
+        let how = if copied { "copy" } else { "rename" };
         text.push_str(&format!(
-            "similarity index {percent}%\nrename from {}\nrename to {}\n",
+            "similarity index {percent}%\n{how} from {}\n{how} to {}\n",
             quote_c_style(from),
             quote_c_style(path)
         ));

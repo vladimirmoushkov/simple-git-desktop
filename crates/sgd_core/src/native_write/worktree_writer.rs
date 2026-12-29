@@ -1402,7 +1402,7 @@ fn share_stat(entries: &mut [IndexEntry], lost: &str, taker: &str) {
     }
 }
 
-fn copy_of(entry: &IndexEntry) -> IndexEntry {
+pub(super) fn copy_of(entry: &IndexEntry) -> IndexEntry {
     IndexEntry {
         ctime: entry.ctime,
         mtime: entry.mtime,
@@ -2466,7 +2466,7 @@ pub fn set_workers(count: Option<usize>) {
 
 /// What starting the workers of one step and waiting for the last of them takes for each of them: about 3 ms on a busy
 /// machine with 8 processors, more than all the work of a small switch.
-const A_WORKERS_PRICE: Duration = Duration::from_millis(3);
+pub(super) const A_WORKERS_PRICE: Duration = Duration::from_millis(3);
 
 /// So long the calling thread works alone before it says what the rest will take.
 const ALONE: Duration = Duration::from_millis(1);
@@ -2475,7 +2475,7 @@ const ALONE: Duration = Duration::from_millis(1);
 const A_WORKERS_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A number of workers that is not a matter of the work.
-fn given_workers(items: usize) -> Option<usize> {
+pub(super) fn given_workers(items: usize) -> Option<usize> {
     // a failpoint hook belongs to this thread: the steps it names run here, in order
     if super::failpoint_armed() {
         return Some(1);
@@ -2483,7 +2483,7 @@ fn given_workers(items: usize) -> Option<usize> {
     WORKERS.with(std::cell::Cell::get).map(|count| count.clamp(1, items.max(1)))
 }
 
-fn most_workers(items: usize) -> usize {
+pub(super) fn most_workers(items: usize) -> usize {
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     items.min(cpus).clamp(1, 8)
 }
@@ -2491,12 +2491,12 @@ fn most_workers(items: usize) -> usize {
 #[cfg(test)]
 thread_local! {
     /// For a test: the threads that this thread asks for are not to be had.
-    static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many workers this thread has started.
     static STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn new_worker() -> std::thread::Builder {
+pub(super) fn new_worker() -> std::thread::Builder {
     let builder = std::thread::Builder::new();
     #[cfg(test)]
     if NO_THREADS.get() {
@@ -2506,7 +2506,7 @@ fn new_worker() -> std::thread::Builder {
 }
 
 /// How many workers the items that are left pay for, when `done` of them took `took` and a worker costs `price`.
-fn worth(left: usize, done: usize, took: Duration, price: Duration) -> usize {
+pub(super) fn worth(left: usize, done: usize, took: Duration, price: Duration) -> usize {
     if took < ALONE || done == 0 {
         return 1;
     }

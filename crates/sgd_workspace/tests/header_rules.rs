@@ -73,7 +73,7 @@ fn the_verb_follows_r32() {
         Case(0, 3, Some("origin/main"), Some("main"), SyncVerb::Pull, "Pull", "↓3"),
         Case(0, 0, Some("origin/main"), Some("main"), SyncVerb::Fetch, "Fetch", ""),
         Case(0, 0, None, Some("main"), SyncVerb::Publish, "Publish", ""),
-        Case(2, 1, Some("origin/main"), Some("main"), SyncVerb::Diverged, "Resolve", "↑2 ↓1"),
+        Case(2, 1, Some("origin/main"), Some("main"), SyncVerb::Diverged, "Merge", "↑2 ↓1"),
         Case(0, 0, None, None, SyncVerb::Fetch, "Fetch", ""),
         Case(12, 0, Some("origin/main"), Some("main"), SyncVerb::Push, "Push", "↑12"),
     ];

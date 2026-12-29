@@ -20,13 +20,18 @@ const OTHERS: &str = "a checkout or a submodule's repository, by the name that t
 const LOOKED: &str = "a plain file or a plain folder by a look just before that follows nothing";
 const JUNCTION: &str = "asked only for a junction, which is walked through";
 const MODULES: &str = "`.gitmodules`: no writer makes it as a link";
+const FOLLOWED: &str = "in what the `.git` of a folder leads to, which Git follows too";
 const ADDRESS: &str = "the folder of an address whose transport was allowed";
 const BOUNDARY: &str = "says whether a folder is the one it was, before something in it is removed";
 const COMMAND: &str = "the route with a Git program only, which the built-in engine does not take";
 
 const PLACES: &[Place] = &[
+    ("sgd_core/src/blame/checkout.rs", "index", 1, GIT),
+    ("sgd_core/src/blame/checkout.rs", "read", 1, LOOKED),
+    ("sgd_core/src/blame/settings.rs", "path_of", 1, PERSON),
     ("sgd_core/src/config_context.rs", "*", 0, PERSON),
     ("sgd_core/src/conflicts.rs", "take_conflict_side_with_progress", 2, COMMAND),
+    ("sgd_core/src/file_history.rs", "file_history_once", 1, GIT),
     ("sgd_core/src/index.rs", "read_index_unless", 2, GIT),
     ("sgd_core/src/inside.rs", "walk", 1, TOP),
     ("sgd_core/src/inventory.rs", "read_worktrees", 1, GIT),
@@ -46,8 +51,6 @@ const PLACES: &[Place] = &[
     ("sgd_core/src/native.rs", "count_changes_inside", 1, GIT),
     ("sgd_core/src/native.rs", "unread_status", 1, MODULES),
     ("sgd_core/src/native_attributes.rs", "read_plain", 1, PERSON),
-    ("sgd_core/src/native_ignore.rs", "reached", 1, LOOKED),
-    ("sgd_core/src/native_ignore.rs", "look_at", 1, LOOKED),
     ("sgd_core/src/native_ignore.rs", "end_of_a_folder_link", 1, JUNCTION),
     ("sgd_core/src/native_ignore.rs", "read_file", 1, PERSON),
     ("sgd_core/src/native_ignore.rs", "of", 1, GIT),
@@ -74,9 +77,10 @@ const PLACES: &[Place] = &[
     ("sgd_core/src/network_stage.rs", "*", 0, GIT),
     ("sgd_core/src/operations.rs", "lock_residue", 1, GIT),
     ("sgd_core/src/other_repository.rs", "format_of_source", 1, ADDRESS),
+    ("sgd_core/src/other_repository.rs", "can_be_entered", 1, FOLLOWED),
     ("sgd_core/src/pack_commits.rs", "*", 0, GIT),
     ("sgd_core/src/patchformat.rs", "*", 0, GIT),
-    ("sgd_core/src/plain_file.rs", "open", 1, "says what the file is that was opened by the same name"),
+    ("sgd_core/src/plain_file.rs", "open_with_length", 1, "says what the file is that was opened by the same name"),
     ("sgd_core/src/plain_file.rs", "name_of_open", 1, "the system's own name of an open file"),
     ("sgd_core/src/process.rs", "*", 0, PERSON),
     ("sgd_core/src/program_lookup.rs", "*", 0, PERSON),
@@ -142,7 +146,6 @@ const PLACES: &[Place] = &[
     ("sgd_core/src/native_write/mod.rs", "real_folder", 1, TOP),
     ("sgd_core/src/native_write/path_removal.rs", "*", 0, BOUNDARY),
     ("sgd_core/src/native_write/sharing.rs", "*", 0, GIT),
-    ("sgd_core/src/native_write/staging.rs", "is_embedded_repository", 1, LOOKED),
     ("sgd_core/src/native_write/template.rs", "*", 0, PERSON),
     ("sgd_core/src/ref_store", "*", 0, GIT),
     ("sgd_workspace/src/dialogs/form.rs", "browse_start", 1, PERSON),

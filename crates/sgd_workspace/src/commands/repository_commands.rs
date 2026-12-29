@@ -30,6 +30,7 @@ pub const NEW_BRANCH: &str = "branch.new";
 pub const MERGE_BRANCH: &str = "branch.merge";
 pub const DELETE_BRANCH: &str = "branch.delete";
 pub const COMPARE_BRANCHES: &str = "branch.compare";
+pub const FIND_IN_FILES: &str = "repository.findInFiles";
 
 pub const SYNC_PRIMARY: &str = "sync.primary";
 pub const SHOW_SYNC_MENU: &str = "sync.showMenu";
@@ -163,6 +164,10 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .gesture("Primary+Shift+D"),
     )?;
 
+    registry.register(
+        spec(FIND_IN_FILES, "Find in files…", "Find in files…", "IconSearch", needs).gesture("Primary+Shift+G"),
+    )?;
+
     registry.register(spec(SYNC_PRIMARY, "Fetch", "Fetch", "IconFetch", write))?;
     registry.register(
         spec(
@@ -210,8 +215,12 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .access_key('R')
             .access_scope("sync"),
     )?;
-    registry.register(
-        CommandSpec::new(RESOLVE_DIVERGED, "Resolve a diverged branch in a terminal").icon("IconTerminal").flags(needs),
-    )?;
+    registry.register(spec(
+        RESOLVE_DIVERGED,
+        "Merge upstream branch",
+        "Merge the branch that this one follows into it",
+        "IconMerge",
+        write,
+    ))?;
     Ok(())
 }

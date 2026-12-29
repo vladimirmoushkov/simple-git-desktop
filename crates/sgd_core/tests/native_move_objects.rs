@@ -20,7 +20,10 @@ fn repository(sandbox: &Sandbox, count: usize) -> PathBuf {
         for number in 0..count {
             sandbox.write(&folder, &name(number), &format!("{text} {number}\n"));
         }
-        sandbox.commit(&folder, text);
+        run(&folder, &["add", "-A"]);
+        // (a commit of another time has another name, and once in a while that lies in the folder a test closes)
+        let when = [("GIT_AUTHOR_DATE", "1600000000 +0000"), ("GIT_COMMITTER_DATE", "1600000000 +0000")];
+        common::run_with(&when, &folder, &["commit", "--quiet", "-m", text]);
         if text == "main" {
             run(&folder, &["switch", "--quiet", "-c", "side"]);
         }

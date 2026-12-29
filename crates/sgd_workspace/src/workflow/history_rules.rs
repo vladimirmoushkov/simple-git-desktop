@@ -422,7 +422,7 @@ mod tests {
         use crate::workflow::HistoryPageKey;
 
         let cache: LruCache<HistoryPageKey, String> = LruCache::new(2);
-        let a = HistoryPageKey { repository: "repo".into(), tip: id(1), query: None, number: 0 };
+        let a = HistoryPageKey { repository: "repo".into(), tip: id(1), query: None, only: None, number: 0 };
         let with = |change: &dyn Fn(&mut HistoryPageKey)| {
             let mut key = a.clone();
             change(&mut key);

@@ -904,6 +904,78 @@ fn pull_fast_forwards_and_a_diverged_pull_is_rejected_leaving_head_unchanged(cx:
     assert!(!header.can_execute(cx, ids::PULL));
 }
 
+/// A clone with one commit of its own and one, fetched, that only origin/main has.
+fn diverged(sandbox: &Sandbox, name: &str) -> (PathBuf, PathBuf, String, String) {
+    let (origin, clone) = published(sandbox, name);
+    let other = clone_of(sandbox, &origin, &format!("{name}-other"));
+    let theirs = commit(sandbox, &other, "r.txt", "r", "Remote work");
+    cli(&other, &["push", "--quiet", "origin", "main"]);
+    cli(&clone, &["fetch", "--quiet"]);
+    let ours = commit(sandbox, &clone, "l.txt", "l", "Local work");
+    (clone, other, ours, theirs)
+}
+
+#[gpui::test]
+fn the_merge_of_a_diverged_branch_asks_with_the_counts_and_joins_both(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("diverged_merge");
+    let (clone, _, ours, theirs) = diverged(&sandbox, "joined");
+    let header = Header::opened(cx, &clone);
+    assert_eq!(header.verb(cx), SyncVerb::Diverged);
+
+    assert!(header.execute(cx, ids::RESOLVE_DIVERGED));
+    let question = header.shown_at_once::<ConfirmationDialog>(cx);
+    question.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.dialog().title.as_ref(), "Merge origin/main into main?");
+        assert_eq!(
+            dialog.message.as_ref(),
+            "main has 1 commit that isn't on origin/main, and origin/main has 1 that isn't in main. A merge commit \
+             joins them; after it you can push. If there are conflicts, the merge stops for you to resolve them."
+        );
+    });
+    header.accept(cx, &question);
+    header.settle(cx);
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    assert_eq!(cli(&clone, &["rev-parse", "HEAD^1", "HEAD^2"]), format!("{ours}\n{theirs}"));
+    assert_eq!(cli(&clone, &["log", "-1", "--format=%s"]), "Merge remote-tracking branch 'origin/main'");
+    assert_eq!(header.notice(cx).as_deref(), Some("Merged origin/main into main"));
+    assert_eq!(header.verb(cx), SyncVerb::Push);
+}
+
+#[gpui::test]
+fn an_upstream_that_moves_behind_the_question_is_not_merged(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("diverged_moved");
+    let (clone, other, ours, _) = diverged(&sandbox, "moved");
+    let header = Header::opened(cx, &clone);
+    assert!(header.execute(cx, ids::RESOLVE_DIVERGED));
+    let question = header.shown_at_once::<ConfirmationDialog>(cx);
+    // (the reference is read as the question opens; a fetch by another program moves it behind the question)
+    header.settle(cx);
+    commit(&sandbox, &other, "r2.txt", "r2", "More remote work");
+    cli(&other, &["push", "--quiet", "origin", "main"]);
+    cli(&clone, &["fetch", "--quiet"]);
+    header.accept(cx, &question);
+    header.settle(cx);
+    assert_eq!(cli(&clone, &["rev-parse", "HEAD"]), ours);
+    assert_eq!(cli(&clone, &["status", "--porcelain"]), "");
+    let said = header.notice(cx).unwrap_or_else(|| header.error_details(cx));
+    assert!(said.contains("changed"), "{said}");
+}
+
+#[gpui::test]
+fn an_upstream_that_cannot_be_read_is_said_as_an_error(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("diverged_unreadable");
+    let (clone, _, ours, _) = diverged(&sandbox, "unreadable");
+    let header = Header::opened(cx, &clone);
+    assert!(header.execute(cx, ids::RESOLVE_DIVERGED));
+    let question = header.shown_at_once::<ConfirmationDialog>(cx);
+    // (nothing was pumped yet: the read behind the question finds this)
+    std::fs::write(clone.join(".git/refs/remotes/origin/main"), "no id\n").unwrap();
+    header.accept(cx, &question);
+    header.settle(cx);
+    assert!(header.has_error(cx), "{:?}", header.notice(cx));
+    assert_eq!(cli(&clone, &["rev-parse", "HEAD"]), ours);
+}
+
 #[gpui::test]
 fn rewrite_pins_the_lease_to_the_last_fetch_and_a_stale_lease_is_rejected(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lease");

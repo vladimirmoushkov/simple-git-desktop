@@ -891,6 +891,8 @@ impl IndexTxn {
     /// content equals the entry's. An entry marked assume-unchanged is smudged too when its file holds something else,
     /// as in Git's index (test `a_racy_assume_unchanged_entry_is_smudged_like_git_does`, tests/native_staging).
     pub fn smudge_racy(&mut self, as_it_is: AsItIs<'_>, blob_id: &mut BlobIdOf<'_>) -> Result<(), Error> {
+        // (what the write did itself, so that the next mark holds this look and nothing else)
+        mark("index edited");
         self.smudged = true;
         let (Some(seconds), Some(workdir)) = (self.index_seconds, self.repo.workdir().map(Path::to_path_buf)) else {
             return Ok(());
@@ -1213,9 +1215,11 @@ impl IndexTxn {
                 super::index_tree::forget_if_wrong(&self.repo, &mut self.index)?;
                 self.trees_proved = true;
             }
+            mark("old trees proved");
             let tree = self.repo.find_commit(commit)?.tree_id();
             super::index_tree::remember(&self.repo, &mut self.index, tree)
         })();
+        mark("new trees remembered");
         // (only a shortcut failed: the write proves what is there and reports what it cannot read)
         let _: Result<(), Error> = done;
     }

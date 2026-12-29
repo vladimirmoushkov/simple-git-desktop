@@ -187,13 +187,35 @@ fn flatten(repo: &Repository, tree: Oid) -> Result<BTreeMap<String, (Oid, u32)>>
         TreeWalkResult::Ok
     })
     .map_err(|e| native_write::fatal(&e))?;
-    if let Some(name) = bad {
-        return Err(unsupported_error(
-            OP,
-            format!("a name that is not text ({name}) is in the stash; nothing was changed"),
-        ));
-    }
+    refuse_no_text(bad)?;
     Ok(out)
+}
+
+fn refuse_no_text(name: Option<String>) -> Result<()> {
+    let Some(name) = name else { return Ok(()) };
+    Err(unsupported_error(OP, format!("a name that is not text ({name}) is in the stash; nothing was changed")))
+}
+
+/// Refuses a stash when a folder in one of `trees` cannot be read or a name there is not text, also where the stash changes
+/// nothing of it. A folder that is there more than once is read once.
+fn refuse_unreadable(repo: &Repository, trees: [Oid; 2]) -> Result<()> {
+    let mut read: HashSet<Oid> = HashSet::new();
+    let mut waiting = trees.to_vec();
+    let mut bad: Option<String> = None;
+    while let Some(id) = waiting.pop() {
+        if !read.insert(id) {
+            continue;
+        }
+        for entry in repo.find_tree(id).map_err(|e| native_write::fatal(&e))?.iter() {
+            if entry.kind() == Some(ObjectType::Tree) {
+                waiting.push(entry.id());
+            }
+            if entry.name().is_err() {
+                bad = Some(String::from_utf8_lossy(entry.name_bytes()).into_owned());
+            }
+        }
+    }
+    refuse_no_text(bad)
 }
 
 /// A staged change of a file that the stash does not write, over a file with changes that are not staged: Git writes the files
@@ -915,21 +937,17 @@ pub(crate) fn apply_commit(
     }
 
     // the staged state of the stash, as `git apply --cached` of its diff would leave the index
-    let b_files = flatten(&txn.repo, b_tree)?;
-    let i_files = flatten(&txn.repo, i_tree)?;
+    refuse_unreadable(&txn.repo, [b_tree, i_tree])?;
     let mut staged_paths: BTreeMap<String, Option<(Oid, u32)>> = BTreeMap::new();
     let mut index_restored = true;
     let bring_back = staged && c_tree != i_tree;
     if bring_back {
         let settings = PatchSettings::read(&repo.config().map_err(|e| native_write::fatal(&e))?)?;
-        let paths: BTreeSet<&String> = b_files.keys().chain(i_files.keys()).collect();
+        let tree = |id| txn.repo.find_tree(id).map_err(|e| native_write::fatal(&e));
         let mut uncertain: Option<String> = None;
-        for path in paths {
-            let (before, after) = (b_files.get(path).copied(), i_files.get(path).copied());
-            if before == after {
-                continue;
-            }
-            let now = txn.index.get_path(Path::new(path), 0).map(|entry| (entry.id, entry.mode));
+        for change in checkout_guards::changes_for(&txn.repo, Some(&tree(b_tree)?), &tree(i_tree)?, OP)? {
+            let Change { path, old: before, new: after } = change;
+            let now = txn.index.get_path(Path::new(&path), 0).map(|entry| (entry.id, entry.mode));
             let why = match staged_again(&txn.repo, before, after, now, &settings)? {
                 Staged::As(target) => {
                     staged_paths.insert(path.clone(), target);

@@ -5,8 +5,12 @@ use gpui::{
     App, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Subscription, Task, Window,
     div, prelude::*, px,
 };
+use std::sync::Arc;
+
 use sgd_core::Cancel;
+use sgd_model::{Document, Layout};
 use sgd_workspace::comparison::find::{Matches, find};
+use sgd_workspace::file_view::FileState;
 
 use super::ComparisonPane;
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
@@ -32,14 +36,33 @@ impl Drop for FindBar {
 }
 
 impl ComparisonPane {
+    /// The text the find bar searches, and how it is laid out: the file's while one is shown.
+    fn searched(&self, cx: &App) -> Option<(Arc<Document>, Layout)> {
+        if self.file_mode.is_some() {
+            return match self.file.read(cx).state() {
+                FileState::Shown { document, .. } => Some((document.clone(), Layout::Unified)),
+                _ => None,
+            };
+        }
+        let shown = self.workflow.read(cx).document().filter(|shown| shown.has_rows())?;
+        Some((shown.document.clone(), self.layout))
+    }
+
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.diff.read(cx).has_rows() {
+        if !self.active_diff().read(cx).has_rows() {
             return;
         }
+        // (a whole file has one side)
+        let (name, help) = match self.file_mode.is_some() {
+            true => ("Find in file", "Enter goes forward, Shift+Enter goes back, Esc closes."),
+            false => {
+                ("Find in comparison", "Search both sides. Enter goes forward, Shift+Enter goes back, Esc closes.")
+            }
+        };
         let bar = self.find.get_or_insert_with(|| {
             let input = cx.new(|cx| {
-                let mut field = TextInput::new("Find in comparison", cx).label("Find in comparison").tab_stop(true);
-                field.set_help("Search both sides. Enter goes forward, Shift+Enter goes back, Esc closes.", cx);
+                let mut field = TextInput::new(name, cx).label(name).tab_stop(true);
+                field.set_help(help, cx);
                 field
             });
             let subscription =
@@ -62,10 +85,15 @@ impl ComparisonPane {
     }
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_find(cx);
+        self.focus(window, cx);
+    }
+
+    /// Takes the bar and its hit away, without moving the keyboard.
+    pub(super) fn drop_find(&mut self, cx: &mut Context<Self>) {
         self.find_generation += 1;
         self.find = None;
-        self.diff.update(cx, |diff, cx| diff.show_match(None, cx));
-        self.focus(window, cx);
+        self.active_diff().clone().update(cx, |diff, cx| diff.show_match(None, cx));
         cx.notify();
     }
 
@@ -79,15 +107,14 @@ impl ComparisonPane {
         bar.cancel.cancel();
         bar.pending = None;
         bar.hits = Matches::default();
-        self.diff.update(cx, |diff, cx| diff.show_match(None, cx));
-        cx.notify();
         let query = bar.input.read(cx).text().to_string();
-        let Some(shown) = self.workflow.read(cx).document().filter(|shown| shown.has_rows()) else { return };
+        self.active_diff().clone().update(cx, |diff, cx| diff.show_match(None, cx));
+        cx.notify();
+        let Some((document, layout)) = self.searched(cx) else { return };
+        let Some(bar) = &mut self.find else { return };
         if query.is_empty() {
             return;
         }
-        let document = shown.document.clone();
-        let layout = self.layout;
         let generation = self.find_generation;
         bar.cancel = Cancel::new();
         let cancel = bar.cancel.clone();
@@ -110,7 +137,8 @@ impl ComparisonPane {
                 let Some(bar) = &mut this.find else { return };
                 bar.pending = None;
                 bar.hits = hits;
-                this.diff.update(cx, |diff, cx| diff.show_match(bar.hits.current(), cx));
+                let current = bar.hits.current();
+                this.active_diff().clone().update(cx, |diff, cx| diff.show_match(current, cx));
                 cx.notify();
             })
             .ok();
@@ -123,8 +151,9 @@ impl ComparisonPane {
             return;
         };
         bar.hits.step(previous);
-        self.diff.update(cx, |diff, cx| diff.show_match(bar.hits.current(), cx));
-        window.focus(&bar.input.read(cx).focus_handle(cx), cx);
+        let (current, field) = (bar.hits.current(), bar.input.read(cx).focus_handle(cx));
+        self.active_diff().clone().update(cx, |diff, cx| diff.show_match(current, cx));
+        window.focus(&field, cx);
         cx.notify();
     }
 

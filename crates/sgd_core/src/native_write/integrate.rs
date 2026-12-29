@@ -32,7 +32,7 @@ use super::{rewrite, worktree_writer};
 use crate::ancestry::leads_to;
 use crate::config_value::{self, Choose as _};
 use crate::lfs::bring;
-use crate::model::RepositoryLocation;
+use crate::model::{MergeSource, RepositoryLocation};
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git};
@@ -831,12 +831,12 @@ fn merge_failed(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// `git merge --ff --no-edit -- <name>` (`merge_state::name_of_branch`) into the checked-out `branch` at `expected_head`.
-pub fn merge_branch(
+pub fn merge_branch<'a>(
     git: &Git,
     location: &RepositoryLocation,
     branch: &str,
     expected_head: &str,
-    source: &str,
+    source: impl Into<MergeSource<'a>>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<()> {
@@ -844,16 +844,16 @@ pub fn merge_branch(
 }
 
 /// [`merge_branch_in_round`], where a large file that is missing is refused.
-pub fn merge_branch_with_notices(
+pub fn merge_branch_with_notices<'a>(
     git: &Git,
     location: &RepositoryLocation,
     branch: &str,
     expected_head: &str,
-    source: &str,
+    source: impl Into<MergeSource<'a>>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Vec<String>> {
-    merge_branch_in_round(git, location, branch, expected_head, source, progress, cancel, bring::Round::ONLY)
+    merge_branch_in_round(git, location, branch, expected_head, source.into(), progress, cancel, bring::Round::ONLY)
 }
 
 /// [`merge_branch`], with the notices of the files that could not be handled and were left as they are (Git prints a
@@ -864,7 +864,7 @@ pub(crate) fn merge_branch_in_round(
     location: &RepositoryLocation,
     branch: &str,
     expected_head: &str,
-    source: &str,
+    source: MergeSource<'_>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
     round: bring::Round<'_>,
@@ -897,7 +897,7 @@ fn merge_branch_run(
     location: &RepositoryLocation,
     branch: &str,
     expected_head: &str,
-    source: &str,
+    source: MergeSource<'_>,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
     round: bring::Round<'_>,
@@ -919,14 +919,27 @@ fn merge_branch_run(
     if let Err(refusal) = super::merge_compute::Algorithm::of_merges(&repo.config()?) {
         return Err(unsupported_error(OP.to_string(), refusal.to_string()));
     }
-    let their_ref = format!("refs/heads/{source}");
+    let their_ref = match source {
+        MergeSource::Branch(name) => format!("refs/heads/{name}"),
+        MergeSource::RemoteTracking { reference, .. } => reference.to_string(),
+    };
     // (before anything is written: `ORIG_HEAD` is a name Git would look up)
-    let their_name = merge_state::name_of_branch(&repo, source);
+    let their_name = match source {
+        MergeSource::Branch(name) => merge_state::name_of_branch(&repo, name),
+        MergeSource::RemoteTracking { reference, .. } => merge_state::name_of_tracked(&repo, reference),
+    };
     let theirs = repo
         .refname_to_id(&their_ref)
         .ok()
         .and_then(|id| repo.find_commit(id).ok().map(|c| c.id()))
         .ok_or_else(|| git_error(format!("merge: {their_name} - not something we can merge"), 1))?;
+    if let MergeSource::RemoteTracking { expected, .. } = source
+        && super::format_of(&repo)?.parse(expected).map_err(|e| super::fatal(&e))? != theirs
+    {
+        let text = format!("{their_name} has changed since you looked at it; nothing was changed");
+        return Err(git_error(text, 1));
+    }
+    let kind = merge_state::Merged::of_reference(&their_ref);
     let head_id = expected;
     if leads_to(&repo, head_id, theirs, cancel)? {
         // "Already up to date.": Git still leaves ORIG_HEAD at HEAD
@@ -946,8 +959,27 @@ fn merge_branch_run(
     let head_commit = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?;
     let head_tree = head_commit.tree_id();
 
-    let remote = bring::Remote::OfBranch(&config, source);
-    let from = bring::From { commit: theirs, reference: Some(&their_ref), remote, stays: bring::NOTHING };
+    // Large files come from the remote of what is merged, which is asked about the branch as it has it.
+    let (remote_name, on_server) = match source {
+        MergeSource::Branch(_) => (None, their_ref.clone()),
+        MergeSource::RemoteTracking { reference, .. } => {
+            let owner = repo.branch_remote_name(reference).ok().and_then(|name| name.as_str().ok().map(String::from));
+            // (the name it has there is the branch's own setting: a fetch rule may keep it under another one here)
+            let there = crate::native_picks::first_merge(&config, branch)
+                .or_else(|| {
+                    let rest = reference.strip_prefix(&format!("refs/remotes/{}/", owner.as_deref()?))?;
+                    Some(format!("refs/heads/{rest}"))
+                })
+                .unwrap_or_else(|| their_ref.clone());
+            (owner, there)
+        }
+    };
+    let remote = match (source, remote_name.as_deref()) {
+        (MergeSource::Branch(name), _) => bring::Remote::OfBranch(&config, name),
+        (_, Some(owner)) => bring::Remote::Named(owner),
+        (_, None) => bring::Remote::OfBranch(&config, branch),
+    };
+    let from = bring::From { commit: theirs, reference: Some(&on_server), remote, stays: bring::NOTHING };
     let asks = Some((&from, round));
     if leads_to(&repo, theirs, head_id, cancel)? {
         *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
@@ -1036,8 +1068,8 @@ fn merge_branch_run(
         )?;
     }
     let comment = merge_state::comment_character(&repo);
-    let message = merge_state::merge_message(&their_name, Some(branch))
-        + &merge_state::merged_commits(&repo, OP, &their_name, [head_id, theirs], listed)?;
+    let message = merge_state::merge_title(kind, &their_name, Some(branch))
+        + &merge_state::merged_commits(&repo, OP, (kind, &their_name), [head_id, theirs], listed)?;
     let message = if computed.is_clean() {
         message
     } else {
@@ -1050,7 +1082,10 @@ fn merge_branch_run(
     let mut note = Pending::new(
         &repo,
         Plan {
-            source: source.to_string(),
+            source: match source {
+                MergeSource::Branch(name) => name.to_string(),
+                MergeSource::RemoteTracking { .. } => their_name.clone(),
+            },
             head: head_id,
             theirs,
             tree: worked.tree,

@@ -94,7 +94,7 @@ impl Git {
     }
 
     /// A full object ID as is, anything else through `rev-parse --verify --quiet <name>^{commit}`.
-    fn resolve_commit(&self, location: &RepositoryLocation, tip: &str) -> Result<String> {
+    pub(crate) fn resolve_commit(&self, location: &RepositoryLocation, tip: &str) -> Result<String> {
         if is_object_id(tip) {
             return Ok(tip.to_ascii_lowercase());
         }

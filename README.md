@@ -139,7 +139,7 @@ return to its parent.
 ### Sync and accounts
 
 The primary button offers the next action, including Fetch, Pull, Push or Publish. Hover to see incoming and
-outgoing commits with authors, IDs and ages. Pull fast-forwards. Diverged branches need a merge or rebase.
+outgoing commits with authors, IDs and ages. Pull fast-forwards. A diverged branch is merged from the same button.
 The sync menu groups the individual operations and a separately confirmed remote rewrite with a lease check.
 
 <p align="center">

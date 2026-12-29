@@ -11,7 +11,7 @@
 //! marked, each with its command's tooltip as help text, its gesture as shortcut and unavailable while disabled.
 
 use gpui::{App, FocusHandle, IntoElement, ParentElement, RenderOnce, Styled, Window, actions, div, prelude::*, px};
-use sgd_workspace::commands::workspace_commands;
+use sgd_workspace::commands::{repository_commands, workspace_commands};
 
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::focus_stop;
@@ -55,6 +55,8 @@ pub struct SidebarTabs {
     pub focus: FocusHandle,
     /// The Refresh button's (a tab stop).
     pub refresh: FocusHandle,
+    /// The "Find in files" button's (a tab stop).
+    pub find: FocusHandle,
 }
 
 impl RenderOnce for SidebarTabs {
@@ -159,6 +161,30 @@ impl RenderOnce for SidebarTabs {
                     .child(tab(Tab::History, "tab-history", "History", None)),
             )
             .child(div().flex_1())
+            .child(
+                div().h_full().flex().items_center().mr(px(2.)).child(focus_stop(
+                    icon_button(
+                        "find-in-files",
+                        ic::SEARCH,
+                        15.,
+                        28.,
+                        palette.text_muted,
+                        palette.row_hover,
+                        palette.text,
+                        6.,
+                    )
+                    .bind_command(repository_commands::FIND_IN_FILES, cx)
+                    .a11y(command::command(repository_commands::FIND_IN_FILES, cx).a11y())
+                    .child(probe("find-in-files")),
+                    &self.find,
+                    command::command(repository_commands::FIND_IN_FILES, cx).enabled,
+                    |window, cx| {
+                        command::execute(repository_commands::FIND_IN_FILES, window, cx);
+                    },
+                    window,
+                    cx,
+                )),
+            )
             .child(
                 div().h_full().flex().items_center().mr(px(6.)).child(focus_stop(
                     icon_button(

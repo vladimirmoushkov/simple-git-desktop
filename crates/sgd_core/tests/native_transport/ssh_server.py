@@ -194,8 +194,9 @@ def run_command(channel, command):
     for chunk in iter(lambda: proc.stdout.read1(65536), b""):
         channel.sendall(chunk)
     code = proc.wait()
-    # (a test keeps the session open until it has done what it needs it for)
-    while os.path.exists(os.path.join(path, "hold")):
+    # (a test keeps the session open until it has done what it needs it for, but not for ever)
+    until = time.monotonic() + 60
+    while os.path.exists(os.path.join(path, "hold")) and time.monotonic() < until:
         time.sleep(0.02)
     log(f"exit {code}")
     channel.send_exit_status(code)

@@ -452,15 +452,15 @@ impl Git {
     }
 
     /// `git merge --ff --no-edit -- <source>` (by its long name where `name_of_branch` says so) into the checked-out
-    /// `branch`. C#: `MergeBranchAsync`, both
+    /// `branch`; `source` is a local branch or an upstream ([`MergeSource`]). C#: `MergeBranchAsync`, both
     /// variants. `cancel` applies only while waiting for another write to the repository. With `progress` Git runs
     /// with `--progress` and reports "Updating files" (a local write: the reports say that it cannot be cancelled).
-    pub fn merge_branch(
+    pub fn merge_branch<'a>(
         &self,
         location: &RepositoryLocation,
         branch: &str,
         expected_head: &str,
-        source: &str,
+        source: impl Into<MergeSource<'a>>,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
@@ -469,15 +469,16 @@ impl Git {
 
     /// As `merge_branch`; also returns the notices of files the built-in engine could not handle and left as they are (Git
     /// prints them as warnings and goes on). Empty with Git.
-    pub fn merge_branch_noticing(
+    pub fn merge_branch_noticing<'a>(
         &self,
         location: &RepositoryLocation,
         branch: &str,
         expected_head: &str,
-        source: &str,
+        source: impl Into<MergeSource<'a>>,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
+        let source = source.into();
         if self.is_native() {
             let words = crate::native_write::declined::MERGE;
             return self
@@ -503,11 +504,34 @@ impl Git {
                 args.push("--progress".into());
             }
             let repo = git2::Repository::open(&directory)?;
-            let name = crate::native_write::merge_state::name_of_branch(&repo, source);
+            let name = match source {
+                MergeSource::Branch(name) => crate::native_write::merge_state::name_of_branch(&repo, name),
+                MergeSource::RemoteTracking { reference, expected } => {
+                    if repo.refname_to_id(reference).ok().map(|id| id.to_string()).as_deref() != Some(expected) {
+                        return Err(git_error(format!("{reference} has changed; nothing was changed"), 1));
+                    }
+                    crate::native_write::merge_state::name_of_tracked(&repo, reference)
+                }
+            };
             args.extend(strings(&["--ff", "--no-edit", "--", &name]));
             self.run_local_write(location, &directory, &args, progress, &[])
         })
         .map(|()| Vec::new())
+    }
+
+    /// What `merge_branch` is given to merge the upstream of `branch`: the full name of the reference and the commit it
+    /// names now. `None` without an upstream, or when what it names is not there.
+    pub fn upstream_tip(&self, location: &RepositoryLocation, branch: &str) -> Result<Option<(String, String)>> {
+        let directory = require_worktree(location)?;
+        let Some(upstream) = self.find_upstream(&directory, branch)? else { return Ok(None) };
+        let repo = git2::Repository::open(&directory)
+            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        let id = match repo.refname_to_id(&upstream.tracking_ref) {
+            Ok(id) => Some(id),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+            Err(error) => return Err(git_error(format!("fatal: {}", error.message()), 128)),
+        };
+        Ok(id.map(|id| (upstream.tracking_ref, id.to_string())))
     }
 
     /// Checks that a rewrite of `branch` to `local_commit` is possible (the branch tracks a remote branch, which was

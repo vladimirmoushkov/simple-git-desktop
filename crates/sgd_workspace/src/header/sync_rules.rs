@@ -207,9 +207,9 @@ impl SyncRules {
                 operation_line(operation.unwrap_or_default(), status.may_have_conflicts()),
             ),
             SyncVerb::Diverged => (
-                "Resolve".to_string(),
-                "IconTerminal",
-                format!("This branch and {upstream} have diverged. Resolve it in a terminal"),
+                "Merge".to_string(),
+                "IconMerge",
+                format!("This branch and {upstream} have diverged. Merge {upstream} into it"),
             ),
             SyncVerb::Commit => ("Commit".to_string(), "IconCheck", operation_line(MERGE_IN_PROGRESS, false)),
             SyncVerb::Configure => {

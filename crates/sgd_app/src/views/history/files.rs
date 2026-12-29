@@ -24,6 +24,9 @@ use crate::views::rows::{Step, current_row_marks, selection_bar, status_letter};
 
 /// The file list's context menu (C#: the `ContextFlyout` of `CommitFiles`).
 pub(super) const FILE_MENU: &[MenuEntry] = &[
+    MenuEntry::Command(history_commands::FILE_HISTORY),
+    MenuEntry::Command(history_commands::BLAME),
+    MenuEntry::Separator,
     MenuEntry::Command(history_commands::REVEAL_FILE),
     MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
     MenuEntry::Command(history_commands::COPY_PATH),
@@ -162,6 +165,10 @@ impl HistoryTab {
     pub fn files_focused(&self, window: &Window, cx: &gpui::App) -> bool {
         if self.comparing(cx) {
             return self.compare_pane.read(cx).files_focused(window, cx);
+        }
+        // (the search page has one list)
+        if self.finding(cx) {
+            return false;
         }
         self.files_focus.is_focused(window)
     }

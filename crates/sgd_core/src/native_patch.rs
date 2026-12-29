@@ -390,6 +390,17 @@ fn tree_side(
     Ok(Some(Side { mode, id: entry.id(), bytes, size }))
 }
 
+/// Whether a file, a link or a submodule stands at `path`. A folder does not count: `a` can become `a/b`, and the other way
+/// round.
+fn has_file(tree: Option<&git2::Tree>, path: &str) -> Route<bool> {
+    let Some(tree) = tree else { return Ok(false) };
+    match tree.get_path(Path::new(path)) {
+        Ok(entry) => Ok(entry.kind() != Some(git2::ObjectType::Tree)),
+        Err(error) if is_absent_path(&error) => Ok(false),
+        Err(error) => Err(Stop::Failed(format!("the tree entry of {path} could not be read ({error})"))),
+    }
+}
+
 /// The index entry as a side (the stage-0 entry only). Ok(None): no entry.
 fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64, gitlinks: bool) -> Route<Option<Side>> {
     if has_unmerged_entry(index, path) {
@@ -425,7 +436,7 @@ fn render_pair(
     prepared: &Prepared<'_>,
     request: &DiffRequest,
     path: &str,
-    rename: Option<(&str, u64)>,
+    origin: Option<format::Origin>,
     old: Option<&Side>,
     new: Option<&Side>,
 ) -> Route<Vec<u8>> {
@@ -446,7 +457,7 @@ fn render_pair(
         // working folder and of a stash is)
         prepared.submodule_rule(location, path)?;
     }
-    if rename.is_none()
+    if origin.is_none()
         && let (Some(old), Some(new)) = (old, new)
         && old.id == new.id
         && old.mode == new.mode
@@ -466,7 +477,7 @@ fn render_pair(
     let attribute = if attributes_apply { prepared.diff_attribute(path)? } else { attributes::Setting::Unspecified };
     let drivers = prepared.drivers()?;
     let (rule, function_driver) = (drivers.rule(&attribute)?, drivers.function_driver(&attribute));
-    if let Some((from, _)) = rename
+    if let Some(format::Origin { path: from, .. }) = origin
         && attributes_apply
     {
         // Git decides per side by its own path: two names with different settings are not reproduced.
@@ -506,7 +517,7 @@ fn render_pair(
         pair_abbreviations(location, &prepared.abbreviation, old.map(|s| s.id), new.map(|s| s.id))?;
     let pair = |body| format::PairHeader {
         path,
-        rename,
+        origin,
         old_mode: old.map(|side| side.mode),
         new_mode: new.map(|side| side.mode),
         old_abbreviation: &old_name,
@@ -528,7 +539,7 @@ fn render_pair(
         // Different objects without a hunk: a change in white space that `ignore_whitespace` skips. Git prints nothing
         // for it when the modes are the same; with a mode change it prints that, which is not reproduced.
         return match (old, new) {
-            (Some(old), Some(new)) if request.ignore_whitespace && old.mode == new.mode && rename.is_none() => {
+            (Some(old), Some(new)) if request.ignore_whitespace && old.mode == new.mode && origin.is_none() => {
                 Ok(Vec::new())
             }
             _ => unsupported(
@@ -545,7 +556,8 @@ fn render_pair(
 /// A request that names another old path: Git's rename detection (`-M`) pairs the deleted old path with the created new
 /// one when they are alike enough (50 %, `native_similarity`), and otherwise prints the two as a deletion and an
 /// addition, in path order. `old`/`new` are the sides at the old and new path; `others_absent`: the other side holds
-/// nothing at the other path (a copy or an overwrite is not a rename).
+/// nothing at the other path (an overwrite is not a rename). `copied`: the old file is still there, and the new one is
+/// shown as its copy, or as an added file when the two are not alike enough.
 fn render_rename(
     location: &RepositoryLocation,
     prepared: &Prepared<'_>,
@@ -553,6 +565,7 @@ fn render_rename(
     old_path: &str,
     sides: (&Side, &Side),
     others_absent: bool,
+    copied: bool,
 ) -> Route<Vec<u8>> {
     let (old, new) = sides;
     if !others_absent {
@@ -603,13 +616,16 @@ fn render_rename(
             prepared,
             request,
             &request.path,
-            Some((old_path, percent)),
+            Some(format::Origin { path: old_path, percent, copied }),
             Some(old),
             Some(new),
         );
     }
-    let deleted = render_pair(location, prepared, request, old_path, None, Some(old), None)?;
     let created = render_pair(location, prepared, request, &request.path, None, None, Some(new))?;
+    if copied {
+        return Ok(created);
+    }
+    let deleted = render_pair(location, prepared, request, old_path, None, Some(old), None)?;
     let (first, second) =
         if old_path.as_bytes() < request.path.as_bytes() { (deleted, created) } else { (created, deleted) };
     Ok([first, second].concat())
@@ -958,9 +974,9 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
     };
     if crate::native_write::leading_link::is_folder(file, &metadata) {
         // Git does not look for the file in there: it is deleted, unless the folder is a repository
-        return match file.join(".git").symlink_metadata() {
-            Ok(_) => unsupported(TO_A_SUBMODULE),
-            Err(_) => Ok(Working::Missing),
+        return match crate::other_repository::is_at(file) {
+            true => unsupported(TO_A_SUBMODULE),
+            false => Ok(Working::Missing),
         };
     }
     if crate::links::is_link(&metadata) {
@@ -1246,12 +1262,12 @@ pub(crate) fn try_small_commit_patch(
     if let Some(old_path) = request.old_path.as_deref().filter(|old| *old != request.path) {
         let old = tree_side(repo, before.as_ref(), old_path, prepared.limit, true)?;
         let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true)?;
-        let new_before = tree_side(repo, before.as_ref(), &request.path, prepared.limit, true)?;
-        let old_after = tree_side(repo, Some(&after), old_path, prepared.limit, true)?;
+        // (the history of a file names what it was copied from: then the old file is still there)
+        let copied = has_file(Some(&after), old_path)?;
         let old = old.or_stop("the old name is not in the parent commit")?;
         let new = new.or_stop("the new name is not in the commit")?;
-        let others_absent = new_before.is_none() && old_after.is_none();
-        return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent);
+        let others_absent = !has_file(before.as_ref(), &request.path)?;
+        return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent, copied);
     }
     let old = tree_side(repo, before.as_ref(), &request.path, prepared.limit, true)?;
     let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true)?;
@@ -1302,7 +1318,7 @@ pub(crate) fn try_staged_patch(
         let old = old.or_stop("the old name is not in HEAD")?;
         let new = new.or_stop("the new name is not in the index")?;
         let others_absent = new_in_head.is_none() && old_in_index.is_none();
-        return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent);
+        return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent, false);
     }
     let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit, true)?;
     let new = index_side(repo, &prepared.index, &request.path, prepared.limit, true)?;

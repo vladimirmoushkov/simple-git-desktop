@@ -111,6 +111,14 @@ typedef enum {
 	 */
 	GIT_DIFF_ENABLE_FAST_UNTRACKED_DIRS = (1u << 14),
 
+	/**
+	 * A diff of buffers does not name them: their IDs are zero and not valid.
+	 * For a caller that only reads the hunks. The bit was GIT_DIFF_UPDATE_INDEX,
+	 * which means nothing for buffers and keeps its meaning for all other diffs.
+	 * Simple Git Desktop: third_party/libgit2-sys/README.md, patch 141.
+	 */
+	GIT_DIFF_SKIP_BUFFER_IDS = (1u << 15),
+
 	/** Include unreadable files in the diff */
 	GIT_DIFF_INCLUDE_UNREADABLE = (1u << 16),
 
@@ -155,6 +163,13 @@ typedef enum {
 	 *  Even with this, these will not be included in patch format.
 	 */
 	GIT_DIFF_SHOW_UNMODIFIED = (1u << 26),
+
+	/**
+	 * Use the "histogram diff" algorithm, as Git does for diff.algorithm=histogram.
+	 * Not with the patience or minimal flags.
+	 * Simple Git Desktop: third_party/libgit2-sys/README.md, patch 138.
+	 */
+	GIT_DIFF_HISTOGRAM = (1u << 27),
 
 	/** Use the "patience diff" algorithm */
 	GIT_DIFF_PATIENCE = (1u << 28),

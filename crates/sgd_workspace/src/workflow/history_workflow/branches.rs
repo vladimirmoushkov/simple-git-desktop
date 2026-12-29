@@ -195,11 +195,24 @@ impl HistoryWorkflow {
         self.show_branch(&session, next, cx);
     }
 
-    fn show_branch(&mut self, session: &Rc<WorkspaceSession>, next: Option<HistoryBranch>, cx: &mut Context<Self>) {
-        self.branches.shown = next;
+    /// Makes `branch` the shown one (None: the checkout's own), without reading it: the caller reads.
+    pub(super) fn set_shown_branch(&mut self, branch: Option<&HistoryBranch>, cx: &mut Context<Self>) {
+        let next = branch.filter(|branch| !branch.is_current).cloned();
+        if next != self.branches.shown {
+            self.forget_marks(cx);
+            self.branches.shown = next;
+        }
+    }
+
+    fn forget_marks(&mut self, cx: &mut Context<Self>) {
         self.branches.missing = None;
         self.branches.missing_requested = None;
         self.cancel_missing(cx);
+    }
+
+    fn show_branch(&mut self, session: &Rc<WorkspaceSession>, next: Option<HistoryBranch>, cx: &mut Context<Self>) {
+        self.branches.shown = next;
+        self.forget_marks(cx);
         // A search, the page and the paging belong to the branch that was shown.
         self.search_text.clear();
         self.active_query = None;
@@ -422,10 +435,22 @@ impl HistoryWorkflow {
             return false;
         }
         self.branches.pending_selection = Some(ids.iter().map(|id| id.to_lowercase()).collect());
+        // (the commits may not be among one file's)
+        let narrowed = self.only.take().is_some();
         if self.is_other_branch() {
             self.show_branch(&session, None, cx);
-        } else if self.active_query.is_some() || !self.search_text.is_empty() {
-            self.clear_search(cx);
+        } else {
+            let searched = self.active_query.is_some() || self.search_cancelled || self.is_searching;
+            if self.active_query.is_some() || !self.search_text.is_empty() {
+                self.clear_search(cx);
+            }
+            if narrowed
+                && !searched
+                && let Some(tip) = self.tip_of(&session)
+            {
+                self.page_number = 0;
+                self.read(session, tip, None, 0, false, cx);
+            }
         }
         true
     }

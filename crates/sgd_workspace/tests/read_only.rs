@@ -68,6 +68,7 @@ const WRITES: &[&str] = &[
     repository::SWITCH_BRANCH,
     repository::NEW_BRANCH,
     repository::MERGE_BRANCH,
+    repository::RESOLVE_DIVERGED,
     repository::DELETE_BRANCH,
     repository::SYNC_PRIMARY,
     repository::FETCH,
@@ -123,6 +124,7 @@ const PROVEN: &[&str] = &[
     pick::USE_OURS,
     pick::USE_THEIRS,
     repository::MERGE_BRANCH,
+    repository::RESOLVE_DIVERGED,
     pick::START,
     pick::CONTINUE,
     pick::SKIP,
@@ -573,6 +575,7 @@ fn every_other_write_is_disabled_with_the_reason(cx: &mut TestAppContext, other:
             pick::USE_THEIRS,
             pick::MARK_RESOLVED,
             // a branch behind its upstream, and one that differs from it
+            repository::RESOLVE_DIVERGED,
             repository::PULL,
             repository::REWRITE_REMOTE,
             // only on the row of a half-made worktree: the rows' menus below

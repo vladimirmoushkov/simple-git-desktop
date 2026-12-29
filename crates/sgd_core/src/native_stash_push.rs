@@ -58,7 +58,8 @@ use crate::ref_store::log_identity;
 pub(crate) use crate::ref_store::record_reset_to_head;
 use anyhow::Result;
 use git2::{IndexEntry, IndexTime, Oid, Repository};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 const OP: &str = "create a stash";
@@ -86,10 +87,92 @@ fn nothing_changed(cause: impl std::fmt::Display) -> anyhow::Error {
     git_error(format!("fatal: {cause}; nothing was changed"), 128)
 }
 
-/// Whether one of the paths is a file where the other needs a folder.
-fn file_and_folder(one: &[u8], other: &[u8]) -> bool {
-    let below = |path: &[u8], folder: &[u8]| path.strip_prefix(folder).is_some_and(|rest| rest.first() == Some(&b'/'));
-    below(one, other) || below(other, one)
+/// The first of `absent` that is a file where one of `staged` needs a folder, or the other way round, by its place, with that
+/// staged one when only capitals make the difference. One pass over `staged`: an index has the paths of a folder near each
+/// other, and one question for each folder spares nearly all of them.
+fn first_opposite(absent: &[&str], staged: &[Vec<u8>], fold: bool) -> Option<(usize, Option<Vec<u8>>)> {
+    let exact = Opposites::of(absent, false).first_in(staged);
+    // (one that is the same letter by letter is in the answer without capitals, too)
+    let folded = if fold { Opposites::of(absent, true).first_in(staged) } else { None };
+    match (exact, folded) {
+        (Some((at, _)), Some((folded, _))) if at <= folded => Some((at, None)),
+        (_, Some((at, other))) => Some((at, Some(other.to_vec()))),
+        (exact, None) => exact.map(|(at, _)| (at, None)),
+    }
+}
+
+/// Paths by the names that a staged path must not have, each with the place of the first path that says so.
+struct Opposites {
+    /// The paths themselves: none of them can be a folder.
+    files: HashMap<Vec<u8>, usize>,
+    /// The folders above them: none of them can be a file.
+    folders: HashMap<Vec<u8>, usize>,
+    /// The folders that have one of `folders` in them; the top one is empty.
+    parents: HashSet<Vec<u8>>,
+    fold: bool,
+}
+
+impl Opposites {
+    fn of(absent: &[&str], fold: bool) -> Opposites {
+        let (files, folders, parents) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let mut found = Opposites { files, folders, parents, fold };
+        for (at, path) in absent.iter().enumerate() {
+            let path = found.spelled(path.as_bytes()).into_owned();
+            for folder in folders_above(&path) {
+                found.folders.entry(folder.to_vec()).or_insert(at);
+                found.parents.insert(folder_of(folder).to_vec());
+            }
+            found.files.entry(path).or_insert(at);
+        }
+        found
+    }
+
+    fn spelled<'n>(&self, name: &'n [u8]) -> Cow<'n, [u8]> {
+        if self.fold { name.to_ascii_lowercase().into() } else { name.into() }
+    }
+
+    /// Whether one of the paths is a file where `path` needs a folder, or the other way round.
+    fn has(&self, path: &[u8]) -> bool {
+        let path = self.spelled(path);
+        self.folders.contains_key(&*path) || folders_above(&path).any(|folder| self.files.contains_key(folder))
+    }
+
+    /// The place of the first path that has one of `staged` against it, with the first of those.
+    fn first_in<'s>(&self, staged: &'s [Vec<u8>]) -> Option<(usize, &'s [u8])> {
+        let mut first: Option<(usize, &[u8])> = None;
+        // the folder of the last path, with the answer for the folders above and whether a name in it can be one of `folders`
+        let mut last: Option<(&[u8], Option<usize>, bool)> = None;
+        for path in staged {
+            let folder = folder_of(path);
+            let (above, may_be) = match last {
+                Some((known, above, may_be)) if known == folder => (above, may_be),
+                _ => {
+                    let spelled = self.spelled(folder);
+                    let above =
+                        folders_above(&spelled).chain([&*spelled]).filter_map(|name| self.files.get(name)).min();
+                    (above.copied(), self.parents.contains(&*spelled))
+                }
+            };
+            last = Some((folder, above, may_be));
+            let below = if may_be { self.folders.get(&*self.spelled(path)).copied() } else { None };
+            if let Some(at) = above.into_iter().chain(below).min()
+                && first.is_none_or(|(known, _)| at < known)
+            {
+                first = Some((at, path));
+            }
+        }
+        first
+    }
+}
+
+/// The folder in which the path is; the top one is empty.
+fn folder_of(path: &[u8]) -> &[u8] {
+    path.iter().rposition(|byte| *byte == b'/').map_or(b"", |end| &path[..end])
+}
+
+/// Every folder above the path, the highest first.
+fn folders_above(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.iter().enumerate().filter(|(_, byte)| **byte == b'/').map(|(end, _)| &path[..end])
 }
 
 /// Git saves the working files into a copy of the index with `update-index --add`, which never replaces a file by a
@@ -105,32 +188,27 @@ fn refuse_file_and_folder(txn: &IndexTxn, changed: &[&str]) -> Result<()> {
     let config = txn.repo.config().map_err(|e| native_write::fatal(&e))?;
     let fold = config_value::flag(&config, "core.ignorecase").unsupported(OP)?.unwrap_or(false);
     let staged: Vec<Vec<u8>> = txn.index.iter().map(|entry| entry.path).collect();
-    for path in absent {
-        if staged.iter().any(|other| file_and_folder(path.as_bytes(), other)) {
-            return Err(git_error(
-                format!(
-                    "error: '{path}' appears as both a file and as a directory\n\
-                     error: {path}: cannot add to the index - missing --add option?\n\
-                     fatal: Unable to process path {path}\n\
-                     Cannot save the current worktree state"
-                ),
-                1,
-            ));
-        }
-        let folded = path.to_ascii_lowercase();
-        let opposite = |other: &&Vec<u8>| file_and_folder(folded.as_bytes(), &other.to_ascii_lowercase());
-        if fold && let Some(other) = staged.iter().find(opposite) {
-            let other = String::from_utf8(other.clone()).unwrap_or_else(|_| other.escape_ascii().to_string());
-            return Err(unsupported_error(
-                OP,
-                format!(
-                    "{path} is on the disk and {other} is staged, and one is a file where the other needs a folder \
-                     (capitals do not count in this repository); nothing was changed"
-                ),
-            ));
-        }
-    }
-    Ok(())
+    let Some((at, other)) = first_opposite(&absent, &staged, fold) else { return Ok(()) };
+    let path = absent[at];
+    let Some(other) = other else {
+        return Err(git_error(
+            format!(
+                "error: '{path}' appears as both a file and as a directory\n\
+                 error: {path}: cannot add to the index - missing --add option?\n\
+                 fatal: Unable to process path {path}\n\
+                 Cannot save the current worktree state"
+            ),
+            1,
+        ));
+    };
+    let other = String::from_utf8(other).unwrap_or_else(|other| other.as_bytes().escape_ascii().to_string());
+    Err(unsupported_error(
+        OP,
+        format!(
+            "{path} is on the disk and {other} is staged, and one is a file where the other needs a folder \
+             (capitals do not count in this repository); nothing was changed"
+        ),
+    ))
 }
 
 /// A named step: an injected failure (or death) before anything changed is a failure that changed nothing.
@@ -255,16 +333,21 @@ pub(crate) fn push(
     let tracked: Vec<&crate::model::Change> =
         status.changes.iter().filter(|c| !c.is_untracked && !c.is_submodule).collect();
     // (a folder that holds another repository is one path that ends in a slash: it stays, and the rest is stashed)
-    let (left, untracked): (Vec<&str>, Vec<&str>) = if include_untracked {
+    let (left, mut untracked): (Vec<&str>, Vec<&str>) = if include_untracked {
         status.changes.iter().filter(|c| c.is_untracked).map(|c| c.path.as_str()).partition(|path| path.ends_with('/'))
     } else {
         Default::default()
     };
     let left: Vec<String> = left.into_iter().map(str::to_string).collect();
-    // (Git makes a stash without files when such a folder is all there is)
+    // (the same with one whose `.git` is no repository, though Git stashes the files in it: what the person has there may
+    // be the last copy of a submodule or a worktree that was moved)
+    let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
+    let with_a_git = folders_with_a_git(&repo, &workdir, &untracked)?;
+    untracked.retain(|path| !with_a_git.iter().any(|folder| path.starts_with(folder)));
+    // (Git makes a stash without files when a repository is all there is)
     let is_nothing_listed = tracked.is_empty() && untracked.is_empty() && left.is_empty();
     if is_nothing_listed && outside.is_empty() {
-        return Ok(StashPushResult { created: false, id: None, left });
+        return Ok(StashPushResult { created: false, id: None, left, with_a_git });
     }
 
     // the names of the commits
@@ -313,7 +396,6 @@ pub(crate) fn push(
     cancel.check()?;
 
     // the index lock, and in it the working files as the stash will hold them
-    let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
     drop(head_commit);
     let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
     if txn.index.has_conflicts() {
@@ -365,7 +447,7 @@ pub(crate) fn push(
     let index_tree = txn.write_tree().map_err(|e| native_write::fatal(&e))?;
     let outside = changed_among(&txn, &outside)?;
     if is_nothing_listed && outside.is_empty() && index_tree == head_tree {
-        return Ok(StashPushResult { created: false, id: None, left });
+        return Ok(StashPushResult { created: false, id: None, left, with_a_git });
     }
     // what Git's `diff-index HEAD` names: the paths where HEAD and the working folder differ. A path taken out of the
     // index (`git rm --cached`) and still on the disk is one of them, and its bytes go into the stash. A path that is
@@ -422,10 +504,8 @@ pub(crate) fn push(
     // A staged file that is gone from the disk, where an untracked file now needs its name for a folder (or the other
     // way round): Git puts both into the stash, and then neither Git nor anybody else can put that stash back. The
     // staged file is in the commit of the index, so the commit of the working files leaves it out, as the disk does.
-    for path in kept_missing
-        .iter()
-        .filter(|path| untracked.iter().any(|other| file_and_folder(path.as_bytes(), other.as_bytes())))
-    {
+    let of_untracked = Opposites::of(if kept_missing.is_empty() { &[] } else { &untracked }, false);
+    for path in kept_missing.iter().filter(|path| of_untracked.has(path.as_bytes())) {
         txn.stage_delete(path).map_err(|e| native_write::fatal(&e))?;
     }
     let work_tree = txn.write_tree().map_err(|e| native_write::fatal(&e))?;
@@ -624,7 +704,7 @@ pub(crate) fn push(
     // takes them away; test `what_a_stop_left_goes_with_the_stash_and_stays_without_one`)
     let _ = failpoint("stash:left-files");
     native_write::branches::clear_branch_state(&location.git_directory);
-    Ok(StashPushResult { created: true, id: Some(work_commit.to_string()), left })
+    Ok(StashPushResult { created: true, id: Some(work_commit.to_string()), left, with_a_git })
 }
 
 /// Those of the tracked files `paths` that are not as the index has them.
@@ -767,6 +847,10 @@ fn folders_not_ignored(
         let folder = workdir.join(&relative);
         let Ok(entries) = std::fs::read_dir(&folder) else { continue };
         for entry in entries.flatten() {
+            // (the listing says of nearly every file what it is; where it doesn't know, this asks the disk)
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if relative.is_empty() && name == ".git" {
@@ -778,8 +862,7 @@ fn folders_not_ignored(
             };
             let child = below(&relative, name);
             let counted = below(&counts, &crate::same_names::listed(&folder, name, composes));
-            let path = workdir.join(&child);
-            if !is_plain_folder(&path) || submodules.holds(&counted) || path.join(".git").exists() {
+            if submodules.holds(&counted) || workdir.join(&child).join(".git").exists() {
                 continue;
             }
             if !rules.excludes(&counted, true)? {
@@ -793,6 +876,40 @@ fn folders_not_ignored(
 
 fn is_plain_folder(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Those of the folders above `untracked` that have a `.git` and no tracked file, each with a slash behind it; the status
+/// has said already that none of them is a repository.
+fn folders_with_a_git(repo: &Repository, workdir: &Path, untracked: &[&str]) -> Result<Vec<String>> {
+    let mut known: HashMap<&str, bool> = HashMap::new();
+    let mut found = Vec::new();
+    let mut index = None;
+    for path in untracked {
+        for (at, _) in path.match_indices('/') {
+            let (folder, below) = (&path[..at], &path[..=at]);
+            let is_one = match known.get(folder) {
+                Some(is_one) => *is_one,
+                None => {
+                    let is_one = workdir.join(folder).join(".git").symlink_metadata().is_ok() && {
+                        let index = match &mut index {
+                            Some(index) => index,
+                            none => none.insert(repo.index().map_err(|e| native_write::fatal(&e))?),
+                        };
+                        index.find_prefix(below).is_err()
+                    };
+                    if is_one {
+                        found.push(below.to_string());
+                    }
+                    known.insert(folder, is_one);
+                    is_one
+                }
+            };
+            if is_one {
+                break;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Removes those of `folders` that hold nothing (the ones an untracked file left empty, and the ones that were empty), the
@@ -816,7 +933,57 @@ fn git_dir_of(repo: &Repository) -> &Path {
 
 #[cfg(test)]
 mod tests {
-    use super::SubmoduleFolders;
+    use super::{Opposites, SubmoduleFolders, first_opposite};
+
+    /// The answer for each pair of paths, one after the other.
+    fn by_pairs(absent: &[&str], staged: &[Vec<u8>], fold: bool) -> Option<(usize, Option<Vec<u8>>)> {
+        let below =
+            |path: &[u8], folder: &[u8]| path.strip_prefix(folder).is_some_and(|rest| rest.first() == Some(&b'/'));
+        let opposite = |one: &[u8], other: &[u8]| below(one, other) || below(other, one);
+        absent.iter().enumerate().find_map(|(at, path)| {
+            if staged.iter().any(|other| opposite(path.as_bytes(), other)) {
+                return Some((at, None));
+            }
+            let folded =
+                |other: &&Vec<u8>| opposite(&path.as_bytes().to_ascii_lowercase(), &other.to_ascii_lowercase());
+            staged.iter().find(folded).filter(|_| fold).map(|other| (at, Some(other.clone())))
+        })
+    }
+
+    /// Every index of up to three of these paths beside every one or two others that are on the disk.
+    #[test]
+    fn a_file_in_the_place_of_a_folder_is_found_as_by_each_pair() {
+        let names = ["a", "A", "a-", "a/b", "A/b", "a/B", "a/b/c", "a/B/c", "a-/b", "b", "b/a", "B/a/c"];
+        let sets = |most: usize| {
+            let mut sets: Vec<Vec<&str>> = vec![Vec::new()];
+            for _ in 0..most {
+                let longer = |set: &Vec<&'static str>| names.map(|name| [set.as_slice(), &[name]].concat());
+                sets.extend(sets.iter().flat_map(longer).collect::<Vec<_>>());
+            }
+            sets.sort();
+            sets.dedup();
+            sets
+        };
+        let (mut exact, mut folded, mut none) = (0, 0, 0);
+        for absent in sets(2) {
+            for staged in sets(3) {
+                let staged: Vec<Vec<u8>> = staged.iter().map(|name| name.as_bytes().to_vec()).collect();
+                for fold in [false, true] {
+                    let found = first_opposite(&absent, &staged, fold);
+                    let opposites = Opposites::of(&absent, fold);
+                    let has = staged.iter().any(|path| opposites.has(path));
+                    assert_eq!(has, found.is_some(), "{absent:?} {staged:?} {fold}");
+                    assert_eq!(found, by_pairs(&absent, &staged, fold), "{absent:?} {staged:?} {fold}");
+                    match found {
+                        None => none += 1,
+                        Some((_, None)) => exact += 1,
+                        Some(_) => folded += 1,
+                    }
+                }
+            }
+        }
+        assert!(exact > 1000 && folded > 1000 && none > 1000, "{exact} {folded} {none}");
+    }
 
     /// An ignored folder stays, empty or not, also where the disk lists its name with the accents in pieces and the rule has them
     /// in one.

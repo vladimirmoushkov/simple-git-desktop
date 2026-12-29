@@ -296,7 +296,7 @@ fn refusals_and_nothing_to_save_are_what_git_says() {
     for untracked in [false, true] {
         let expected = oracle(T0 + 600).stash(&location(&s.command), None, untracked, &Cancel::new()).unwrap();
         let actual = native_dated(T0 + 600).stash(&location(&s.native), None, untracked, &Cancel::new()).unwrap();
-        assert_eq!(actual, StashPushResult { created: false, id: None, left: Vec::new() });
+        assert_eq!(actual, StashPushResult { created: false, id: None, left: Vec::new(), with_a_git: Vec::new() });
         assert_eq!(actual, expected);
     }
     same_state(&s, "after nothing to save");

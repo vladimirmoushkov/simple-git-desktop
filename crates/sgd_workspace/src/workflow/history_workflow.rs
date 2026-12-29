@@ -14,6 +14,7 @@
 
 mod branches;
 mod revisions;
+mod shown_commit;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -21,7 +22,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
-use sgd_core::{Cancel, CancelOnDrop, Commit, DiffKind, DiffRequest, WriteKind};
+use sgd_core::{
+    Cancel, CancelOnDrop, Commit, CommitFile, DiffKind, DiffRequest, FileHistoryFrom, FileHistoryPlace,
+    FileHistoryRequest, WriteKind,
+};
 
 use super::change_selection::group;
 use super::history_rules::offered;
@@ -41,9 +45,42 @@ pub const PAGE_SIZE: usize = 200;
 pub struct HistoryPage {
     pub tip: String,
     pub query: Option<String>,
+    /// The file whose commits alone are listed.
+    pub only: Option<String>,
     pub number: usize,
     pub commits: Arc<Vec<Arc<CommitItem>>>,
     pub has_next: bool,
+    /// Where the next page of a file's history begins.
+    pub next: Option<FileHistoryPlace>,
+    /// The commit the list starts from has the file.
+    pub has_file: bool,
+}
+
+/// Whose history "History of this file" lists.
+#[derive(Debug, Clone, Copy)]
+pub enum FileHistoryOf<'a> {
+    /// The branch that History shows.
+    Shown,
+    /// The checkout's own, for a file of its changes.
+    Checkout,
+    /// A side of "Compare branches".
+    Branch(&'a HistoryBranch),
+}
+
+/// What the whole history showed before one file's took its place.
+struct Whole {
+    tip: String,
+    query: Option<String>,
+    number: usize,
+    selected: HashSet<String>,
+    shown: Option<ShownFile>,
+}
+
+/// A commit with the parent and the file that were chosen in it.
+struct ShownFile {
+    commit: String,
+    parent: Option<String>,
+    file: Option<String>,
 }
 
 /// C#: `HistoryPageKey`.
@@ -52,6 +89,7 @@ pub struct HistoryPageKey {
     pub repository: PathBuf,
     pub tip: String,
     pub query: Option<String>,
+    pub only: Option<String>,
     pub number: usize,
 }
 
@@ -81,6 +119,9 @@ pub enum HistoryEvent {
     MissingApplied,
     /// The branch list was read (C#: `BranchesApplied`).
     BranchesApplied,
+    /// Commits were asked for from elsewhere in the window (one of them, or those of one file): the list takes the
+    /// keyboard.
+    CommitsAsked,
     /// A reading found the repository busy and kept what it showed.
     ReadBusy,
 }
@@ -128,6 +169,14 @@ pub struct HistoryWorkflow {
     resume_on_enter: bool,
     search_text: String,
     active_query: Option<String>,
+    /// "Only src/a.rs": the list holds the commits of this file alone.
+    only: Option<String>,
+    /// Where "Show all commits" goes back to.
+    whole: Option<Whole>,
+    /// The commits (IDs) to select in the page that comes next: the first of these sets that it has a commit of.
+    preferred: Vec<HashSet<String>>,
+    /// The file to select when the files of its commit are read next.
+    back_to: Option<ShownFile>,
     summary: SharedString,
     summary_tooltip: SharedString,
     files_summary: SharedString,
@@ -139,6 +188,9 @@ pub struct HistoryWorkflow {
     squash_plan: Option<SquashPlan>,
     /// History of another branch (`HistoryWorkflow.Branches.cs`).
     branches: branches::BranchState,
+    /// The commit that "Show in History" is after, until its row is there; then its file, until the files are.
+    wanted: Option<shown_commit::Wanted>,
+    wanted_file: Option<(String, String)>,
     /// A revision read (commit messages) is running; it blocks undo and squash like R32's `_revisionRead`.
     is_reading_revisions: bool,
     revision: Option<RevisionRead>,
@@ -211,6 +263,10 @@ impl HistoryWorkflow {
             resume_on_enter: false,
             search_text: String::new(),
             active_query: None,
+            only: None,
+            whole: None,
+            preferred: Vec::new(),
+            back_to: None,
             summary: "Commits at the selected checkout".into(),
             summary_tooltip: "Commits at the selected checkout".into(),
             files_summary: SharedString::default(),
@@ -221,6 +277,8 @@ impl HistoryWorkflow {
             squash: Eligibility::no("Select two or more consecutive commits to squash them"),
             squash_plan: None,
             branches: branches::BranchState::new(),
+            wanted: None,
+            wanted_file: None,
             is_reading_revisions: false,
             revision: None,
             revision_generation: 0,
@@ -473,6 +531,139 @@ impl HistoryWorkflow {
         }
     }
 
+    // ------------------------------------------------------------------ one file
+
+    /// The file whose history is shown alone ("Only src/a.rs").
+    pub fn only_file(&self) -> Option<&str> {
+        self.only.as_deref()
+    }
+
+    /// "History of this file": History lists the commits of `path` alone, also under the names the file had before. The
+    /// commit that is selected stays so where its list has it. The caller then shows the History view.
+    pub fn show_file_history(&mut self, path: &str, of: FileHistoryOf, cx: &mut Context<Self>) {
+        self.show_file_history_at(path, of, None, cx);
+    }
+
+    /// The same, with `commit` selected where the list has it (the commit of a line, in blame).
+    pub fn show_file_history_at(
+        &mut self,
+        path: &str,
+        of: FileHistoryOf,
+        commit: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else { return };
+        let selected: HashSet<String> = self.selected_commit.iter().map(|item| item.commit.id.clone()).collect();
+        if self.only.is_none() {
+            self.whole = self.tip_of(&session).map(|tip| Whole {
+                tip,
+                query: self.active_query.clone().filter(|_| !self.search_cancelled),
+                number: self.page_number,
+                selected: self.selected_commits.iter().map(|item| item.commit.id.clone()).collect(),
+                shown: self.selected_commit.as_ref().map(|item| ShownFile {
+                    commit: item.commit.id.clone(),
+                    parent: self.selected_parent.as_ref().map(|parent| parent.id.clone()),
+                    file: self.selected_file.as_ref().map(|file| file.path.clone()),
+                }),
+            });
+        }
+        match of {
+            FileHistoryOf::Shown => {}
+            FileHistoryOf::Checkout => self.set_shown_branch(None, cx),
+            FileHistoryOf::Branch(branch) => self.set_shown_branch(Some(branch), cx),
+        }
+        let Some(tip) = self.tip_of(&session) else { return };
+        self.only = Some(path.to_string());
+        self.wanted = None;
+        self.wanted_file = None;
+        self.search_text.clear();
+        self.active_query = None;
+        self.search_cancelled = false;
+        self.page_number = 0;
+        self.selected_commits.clear();
+        self.select_commit(None, cx);
+        self.preferred = commit.map(|id| HashSet::from([id.to_string()])).into_iter().chain([selected]).collect();
+        cx.emit(HistoryEvent::CommitsAsked);
+        cx.notify();
+        self.read(session, tip, None, 0, true, cx);
+        self.refresh_eligibility(cx);
+    }
+
+    /// The cross of "Only …" and Esc: the whole history again, at the page and with the search it had before, unless
+    /// something is searched for now. The commit selected now stays so where that page has it, else the one that was
+    /// selected there is again.
+    pub fn show_all_commits(&mut self, cx: &mut Context<Self>) {
+        if self.only.take().is_none() {
+            return;
+        }
+        let whole = self.whole.take();
+        self.search_cancelled = false;
+        self.page_number = 0;
+        cx.notify();
+        if let Some(session) = self.session.clone()
+            && let Some(tip) = self.tip_of(&session)
+        {
+            self.preferred = vec![self.selected_commits.iter().map(|item| item.commit.id.clone()).collect()];
+            if let Some(whole) = whole.filter(|whole| whole.tip == tip)
+                && self.active_query.is_none()
+            {
+                self.page_number = whole.number;
+                self.search_text = whole.query.clone().unwrap_or_default();
+                self.active_query = whole.query;
+                self.preferred.push(whole.selected);
+                self.back_to = whole.shown;
+            }
+            self.selected_commits.clear();
+            let select_first = self.active_query.is_none();
+            self.read(session, tip, self.active_query.clone(), self.page_number, select_first, cx);
+        }
+    }
+
+    /// The comparison of the one file as its history says it (its earlier name too).
+    fn entry_request(&self, commit: &CommitItem, file: &CommitFile) -> Option<DiffRequest> {
+        let session = self.session.as_ref()?;
+        // (a file that the commit moved on is compared with what it became, as the commit's own list shows it)
+        let (path, old_path) = match &commit.renamed_to {
+            Some(to) if file.code == 'D' => (to.clone(), Some(file.path.clone())),
+            _ => (file.path.clone(), file.old_path.clone()),
+        };
+        Some(DiffRequest {
+            directory: session.location.command_directory().clone(),
+            path,
+            old_path,
+            kind: DiffKind::Commit,
+            commit: Some(commit.commit.id.clone()),
+            parent: commit.first_parent().map(str::to_string),
+            ignore_whitespace: false,
+            full_context: false,
+        })
+    }
+
+    fn show_request(&mut self, request: DiffRequest, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return };
+        self.comparison.update(cx, |comparison, cx| {
+            comparison.show(
+                session.git.clone(),
+                session.location.clone(),
+                request,
+                session.status.head.clone(),
+                None,
+                cx,
+            )
+        });
+    }
+
+    /// What was chosen in `commit` before one file's history took the place of the whole one.
+    fn back_to_in(&self, commit: Option<&Arc<CommitItem>>) -> Option<&ShownFile> {
+        self.back_to.as_ref().filter(|shown| commit.is_some_and(|commit| commit.commit.id == shown.commit))
+    }
+
+    /// What the one file's history says of the shown commit.
+    fn shown_entry(&self) -> Option<&CommitFile> {
+        self.only.as_ref()?;
+        self.selected_commit.as_ref()?.file.as_ref()
+    }
+
     // ------------------------------------------------------------------ selection and eligibility
 
     /// Applies the list's selection (multi-selection with Ctrl/Shift). `primary` drives the files.
@@ -539,7 +730,9 @@ impl HistoryWorkflow {
                 .collect(),
             _ => Vec::new(),
         };
-        self.selected_parent = self.parents.first().cloned();
+        let chosen = self.back_to_in(commit.as_ref()).and_then(|shown| shown.parent.as_ref());
+        let chosen = self.parents.iter().find(|parent| Some(&parent.id) == chosen);
+        self.selected_parent = chosen.or(self.parents.first()).cloned();
         cx.notify();
         let Some(commit) = commit else {
             self.files_task = None;
@@ -628,6 +821,7 @@ impl HistoryWorkflow {
             repository: session.location.common_directory.clone(),
             tip: tip.clone(),
             query: None,
+            only: None,
             number,
         }) {
             loaded.extend(page.commits.iter().map(|item| item.commit.clone()));
@@ -855,10 +1049,12 @@ impl HistoryWorkflow {
     pub fn request_for(&self, file: &FileItem) -> Option<DiffRequest> {
         let session = self.session.as_ref()?;
         let commit = self.selected_commit.as_ref()?;
+        // (the one file of a file's history keeps the earlier name that the history found for it)
+        let entry = self.shown_entry().filter(|entry| entry.path == file.path);
         Some(DiffRequest {
             directory: session.location.command_directory().clone(),
             path: file.path.clone(),
-            old_path: file.old_path.clone(),
+            old_path: entry.map_or_else(|| file.old_path.clone(), |entry| entry.old_path.clone()),
             kind: DiffKind::Commit,
             commit: Some(commit.commit.id.clone()),
             parent: self.parent_id(),
@@ -868,17 +1064,9 @@ impl HistoryWorkflow {
     }
 
     fn show_file(&mut self, file: &FileItem, cx: &mut Context<Self>) {
-        let (Some(session), Some(request)) = (self.session.clone(), self.request_for(file)) else { return };
-        self.comparison.update(cx, |comparison, cx| {
-            comparison.show(
-                session.git.clone(),
-                session.location.clone(),
-                request,
-                session.status.head.clone(),
-                None,
-                cx,
-            )
-        });
+        if let Some(request) = self.request_for(file) {
+            self.show_request(request, cx);
+        }
     }
 
     // ------------------------------------------------------------------ entering and leaving
@@ -886,6 +1074,8 @@ impl HistoryWorkflow {
     /// A different checkout was opened: nothing of the previous one stays.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.reset_branch(cx);
+        self.wanted = None;
+        self.wanted_file = None;
         self.cancel_revision_read(cx);
         self.unpushed_task = None;
         self.unpushed = None;
@@ -911,6 +1101,10 @@ impl HistoryWorkflow {
         self.selected_parent = None;
         self.search_text.clear();
         self.active_query = None;
+        self.only = None;
+        self.whole = None;
+        self.preferred.clear();
+        self.back_to = None;
         self.search_cancelled = false;
         self.resume_on_enter = false;
         self.is_loading_commits = false;
@@ -950,6 +1144,7 @@ impl HistoryWorkflow {
         if let Some(shown) = self.page.clone()
             && shown.tip == tip
             && shown.query == self.active_query
+            && shown.only == self.only
             && shown.number == self.page_number
             && !self.is_loading_commits
             && !self.resume_on_enter
@@ -957,7 +1152,7 @@ impl HistoryWorkflow {
             // Unchanged History: keep rows, selection, scroll positions and the completed comparison.
             self.update_marks(&session, cx);
             self.refresh_eligibility(cx);
-            if shown.query.is_none() && shown.has_next {
+            if shown.query.is_none() && shown.only.is_none() && shown.has_next {
                 self.read_count(&session, &tip, cx); // a count dropped by leaving resumes (no-op when known)
             }
             if let Some(file) = self.selected_file.clone() {
@@ -976,8 +1171,13 @@ impl HistoryWorkflow {
             self.page_number = 0;
             self.selected_commits.clear();
         }
-        let key =
-            HistoryPageKey { repository, tip: tip.clone(), query: self.active_query.clone(), number: self.page_number };
+        let key = HistoryPageKey {
+            repository,
+            tip: tip.clone(),
+            query: self.active_query.clone(),
+            only: self.only.clone(),
+            number: self.page_number,
+        };
         if self.is_loading_commits && self.reading.as_ref() == Some(&key) {
             return;
         }
@@ -1072,10 +1272,12 @@ impl HistoryWorkflow {
         select_first: bool,
         cx: &mut Context<Self>,
     ) {
+        let only = self.only.clone();
         let key = HistoryPageKey {
             repository: session.location.common_directory.clone(),
             tip: tip.clone(),
             query: query.clone(),
+            only: only.clone(),
             number,
         };
         if let Some(cached) = self.pages.try_get(&key) {
@@ -1127,18 +1329,52 @@ impl HistoryWorkflow {
         let read_query = query.clone();
         let read_tip = tip.clone();
         let seam = self.busy_readings.clone();
+        // A file's history goes on where the page before it ended.
+        let before = only.as_ref().and_then(|_| number.checked_sub(1)).and_then(|before| {
+            let key = HistoryPageKey { number: before, ..key.clone() };
+            self.pages.try_get(&key).and_then(|page| page.next.clone())
+        });
+        // Its walk ends when the operation is cancelled, and when the task is given up.
+        let walk = Cancel::new();
+        let given_up = CancelOnDrop(walk.clone());
+        let linked = cancel.as_ref().map(|cancel| {
+            let walk = walk.clone();
+            cancel.on_cancel(move || walk.cancel())
+        });
+        let listed = only.clone();
         self.commits_task = Some(cx.spawn(async move |this, cx| {
             let read = cx.background_spawn(crate::threading::guarded_read(async move {
                 seam.check("page")?;
-                let page = match &read_query {
-                    None => git.history_page(&location, &read_tip, number, PAGE_SIZE),
-                    Some(query) => git.history_search_page(&location, &read_tip, query, number, PAGE_SIZE),
-                }?;
-                let items: Vec<Arc<CommitItem>> =
-                    page.items.into_iter().map(|commit| Arc::new(CommitItem::new(commit))).collect();
-                anyhow::Ok((items, page.has_next))
+                let Some(path) = listed else {
+                    let page = match &read_query {
+                        None => git.history_page(&location, &read_tip, number, PAGE_SIZE),
+                        Some(query) => git.history_search_page(&location, &read_tip, query, number, PAGE_SIZE),
+                    }?;
+                    let items: Vec<Arc<CommitItem>> =
+                        page.items.into_iter().map(|commit| Arc::new(CommitItem::new(commit))).collect();
+                    return anyhow::Ok((items, page.has_next, None, true));
+                };
+                let request = FileHistoryRequest {
+                    tip: read_tip,
+                    path: path.clone().into_bytes(),
+                    follow: true,
+                    search: read_query.unwrap_or_default(),
+                    from: before.map_or(FileHistoryFrom::Page(number), FileHistoryFrom::Place),
+                    page_size: PAGE_SIZE,
+                };
+                let page = git.file_history(&location, &request, &walk)?;
+                let items: Vec<Arc<CommitItem>> = page
+                    .entries
+                    .into_iter()
+                    .map(|entry| {
+                        let file = entry.files.into_iter().next();
+                        Arc::new(CommitItem::of_file(entry.commit, file, &path, entry.renamed_to))
+                    })
+                    .collect();
+                anyhow::Ok((items, page.next.is_some(), page.next, page.tip_has_it))
             }));
             let outcome = unless_cancelled(read, cancel).await;
+            drop((given_up, linked));
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 if generation != this.commits_generation {
@@ -1147,19 +1383,23 @@ impl HistoryWorkflow {
                 match outcome {
                     None => this.commits_cancelled(query, cx),
                     Some(Err(error)) => this.commits_failed(query, &error, cx),
-                    Some(Ok((items, has_next))) => {
+                    Some(Ok((items, has_next, next, has_file))) => {
                         if has_next && !items.is_empty() {
                             this.page_size = Some(items.len());
                         }
                         let page = Arc::new(HistoryPage {
                             tip,
                             query: query.clone(),
+                            only,
                             number,
                             commits: Arc::new(items),
                             has_next,
+                            next,
+                            has_file,
                         });
                         this.pages.set(key, page.clone());
                         this.reading = None;
+                        this.select_preferred(&page.commits, cx);
                         this.restore_selection(previous_primary.as_deref(), &previous_selection, &page.commits, cx);
                         // C#: `ApplyPartial` selects the newest commit when nothing was restored, before the page
                         // completes and `ApplyPage` could reselect the commit shown before (after a moved tip, the
@@ -1271,6 +1511,32 @@ impl HistoryWorkflow {
         self.set_selection(restored, focused, cx);
     }
 
+    /// Selects what the question for this page wants selected, where the page has it.
+    fn select_preferred(&mut self, rows: &[Arc<CommitItem>], cx: &mut Context<Self>) {
+        let of = |ids: HashSet<String>| -> Vec<Arc<CommitItem>> {
+            rows.iter().filter(|row| ids.contains(&row.commit.id)).cloned().collect()
+        };
+        if let Some(found) = std::mem::take(&mut self.preferred).into_iter().map(of).find(|found| !found.is_empty()) {
+            let first = found.first().cloned();
+            self.set_selection(found, first, cx);
+        }
+    }
+
+    /// A page from the cache has rows of its own: where none of the selected rows is among them (another list was
+    /// shown in between, as one file's history), the same commits are selected among them.
+    fn reselect_by_id(&mut self, rows: &[Arc<CommitItem>], cx: &mut Context<Self>) {
+        let among = |kept: &Arc<CommitItem>| rows.iter().any(|row| Arc::ptr_eq(row, kept));
+        if self.selected_commits.is_empty() || self.selected_commits.iter().any(among) {
+            return;
+        }
+        let ids: HashSet<String> = self.selected_commits.iter().map(|item| item.commit.id.clone()).collect();
+        let primary = self.selected_commit.as_ref().map(|item| item.commit.id.clone());
+        let found: Vec<Arc<CommitItem>> = rows.iter().filter(|row| ids.contains(&row.commit.id)).cloned().collect();
+        let Some(first) = found.first().cloned() else { return };
+        let shown = found.iter().find(|row| Some(&row.commit.id) == primary.as_ref()).cloned().unwrap_or(first);
+        self.set_selection(found, Some(shown), cx);
+    }
+
     fn apply_page(
         &mut self,
         session: &Rc<WorkspaceSession>,
@@ -1290,14 +1556,36 @@ impl HistoryWorkflow {
         }
         cx.notify();
         if page.commits.is_empty() {
-            match &page.query {
-                None => self.commits_state.update(cx, |state, cx| state.show_empty("No commits", None, None, cx)),
-                Some(query) => {
-                    let this = cx.entity().downgrade();
+            let this = cx.entity().downgrade();
+            match (&page.query, &page.only) {
+                (None, None) => {
+                    self.commits_state.update(cx, |state, cx| state.show_empty("No commits", None, None, cx))
+                }
+                (None, Some(path)) => {
+                    let all: crate::Handler = Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| this.show_all_commits(cx)).ok();
+                    });
+                    let branch = self.shown_branch_name(session).unwrap_or_else(|| "This checkout".into());
+                    let message = if page.has_file {
+                        format!(
+                            "{branch} has {path}, but no commit to list for it: it came in with a merge, or a Git \
+                             setting hides the commit"
+                        )
+                    } else {
+                        format!("{branch} has no {path}")
+                    };
+                    self.commits_state.update(cx, |state, cx| {
+                        state.show_empty(message, Some("Show all commits".into()), Some(all), cx)
+                    });
+                }
+                (Some(query), only) => {
                     let clear: crate::Handler = Rc::new(move |_, cx| {
                         this.update(cx, |this, cx| this.clear_search(cx)).ok();
                     });
-                    let message = format!("No commit matches “{query}”");
+                    let message = match only {
+                        None => format!("No commit matches “{query}”"),
+                        Some(path) => format!("No commit of {path} matches “{query}”"),
+                    };
                     self.commits_state.update(cx, |state, cx| {
                         state.show_empty(message, Some("Clear search".into()), Some(clear), cx)
                     });
@@ -1310,6 +1598,8 @@ impl HistoryWorkflow {
         if let Some(first) = pending.first().cloned() {
             self.set_selection(pending, Some(first), cx);
         }
+        self.select_preferred(&page.commits, cx);
+        self.reselect_by_id(&page.commits, cx);
         if self.selected_commits.is_empty() {
             let reselect = self
                 .selected_commit
@@ -1329,9 +1619,10 @@ impl HistoryWorkflow {
         self.update_marks(session, cx);
         self.refresh_eligibility(cx);
         self.raise_paging(cx);
-        if page.query.is_none() && page.number == 0 && page.has_next {
+        if page.query.is_none() && page.only.is_none() && page.number == 0 && page.has_next {
             self.read_count(session, &page.tip, cx);
         }
+        self.find_wanted(cx);
     }
 
     fn update_summary(&mut self, session: &WorkspaceSession, page: &HistoryPage) {
@@ -1345,18 +1636,26 @@ impl HistoryWorkflow {
                     self.set_summary("No commits", None);
                     return;
                 }
+                // (the commits of one file are not counted ahead: that is a walk through the whole history)
                 let total = if !page.has_next {
                     Some(last as u64)
+                } else if page.only.is_some() {
+                    None
                 } else {
                     self.counts.try_get(&(session.location.common_directory.clone(), page.tip.clone()))
                 };
                 let range = format!("{}–{}", group(first), group(last));
                 let branch =
                     self.shown_branch_name(session).unwrap_or_else(|| format!("detached HEAD at {}", short(&page.tip)));
+                let changed = page.only.as_ref().map(|path| format!(" that changed {path}")).unwrap_or_default();
                 match total {
                     Some(all) => self.set_summary(
                         format!("{range} of {}", group(all as usize)),
-                        Some(format!("Commits {range} of {} on {branch}", group(all as usize))),
+                        Some(format!("Commits {range} of {}{changed} on {branch}", group(all as usize))),
+                    ),
+                    None if page.only.is_some() => self.set_summary(
+                        range.clone(),
+                        Some(format!("Commits {range}{changed} on {branch}, more on the next page")),
                     ),
                     None => self
                         .set_summary(range.clone(), Some(format!("Commits {range} on {branch} (counting the rest…)"))),
@@ -1386,7 +1685,8 @@ impl HistoryWorkflow {
     /// next refresh. Nothing is said in the status row.
     fn commits_busy(&mut self, query: Option<String>, error: &anyhow::Error, cx: &mut Context<Self>) {
         self.end_commits_operation(false, cx);
-        match (self.page.clone().filter(|page| page.query == query), self.session.clone()) {
+        let same_list = |page: &Arc<HistoryPage>| page.query == query && page.only == self.only;
+        match (self.page.clone().filter(same_list), self.session.clone()) {
             (Some(page), Some(session)) => {
                 self.commits = page.commits.clone();
                 let shown = self.selected_commit.as_ref().map(|item| item.commit.id.clone());
@@ -1490,7 +1790,11 @@ impl HistoryWorkflow {
         self.set_files_summary("Reading changed files…", cx);
         cx.notify();
         self.files_state.update(cx, |state, cx| state.show_loading("Reading changed files…", cx));
-        self.comparison.update(cx, |comparison, cx| comparison.clear("", cx));
+        // In a file's history the file's comparison shows at once; the commit's files follow.
+        match self.shown_entry().and_then(|entry| self.entry_request(&commit, entry)) {
+            Some(request) => self.show_request(request, cx),
+            None => self.comparison.update(cx, |comparison, cx| comparison.clear("", cx)),
+        }
         self.end_files_operation(false, cx);
         let operation = self
             .operations
@@ -1599,11 +1903,28 @@ impl HistoryWorkflow {
             self.apply_file_filter(cx);
         }
         cx.emit(HistoryEvent::FilesApplied);
-        if select_first && let Some(first) = self.visible_files.first().cloned() {
-            self.select_file(Some(first), cx);
+        let wanted = self.take_wanted_file();
+        let own = self
+            .selected_commit
+            .as_ref()
+            .and_then(|commit| self.shown_entry().and_then(|entry| self.entry_request(commit, entry)));
+        if select_first && wanted.is_some() {
+            self.select_file(wanted, cx);
+        } else if select_first && let Some(request) = own {
+            // The file of a file's history is selected among the commit's files, where the list has it.
+            match self.visible_files.iter().find(|file| file.path == request.path).cloned() {
+                Some(found) => self.select_file(Some(found), cx),
+                None => self.show_request(request, cx),
+            }
+        } else if select_first && let Some(first) = self.visible_files.first() {
+            let chosen = self.back_to_in(self.selected_commit.as_ref()).and_then(|shown| shown.file.as_deref());
+            let file =
+                self.visible_files.iter().find(|file| Some(file.path.as_str()) == chosen).unwrap_or(first).clone();
+            self.select_file(Some(file), cx);
         } else if empty {
             self.comparison.update(cx, |comparison, cx| comparison.clear(NOTHING_IN_COMMIT, cx));
         }
+        self.back_to = None;
     }
 }
 
@@ -1640,11 +1961,12 @@ fn short(id: &str) -> &str {
 }
 
 fn estimate_page(page: &Arc<HistoryPage>) -> i64 {
-    256 + page
-        .commits
-        .iter()
-        .map(|item| 320 + 2 * (item.commit.subject.len() + item.commit.author.len()) as i64)
-        .sum::<i64>()
+    256 + page.next.as_ref().map_or(0, |place| place.bytes() as i64)
+        + page
+            .commits
+            .iter()
+            .map(|item| 320 + 2 * (item.commit.subject.len() + item.commit.author.len()) as i64)
+            .sum::<i64>()
 }
 
 fn estimate_files(files: &Arc<Vec<Arc<FileItem>>>) -> i64 {

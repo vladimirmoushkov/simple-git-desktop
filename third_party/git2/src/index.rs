@@ -107,6 +107,13 @@ impl<'index> IndexEntryView<'index> {
     pub fn to_entry(&self) -> IndexEntry {
         unsafe { Binding::from_raw(*self.raw) }
     }
+
+    /// A copy of the entry with an empty path, which allocates nothing.
+    pub fn to_entry_without_path(&self) -> IndexEntry {
+        let mut raw = *self.raw;
+        raw.path = c"".as_ptr();
+        unsafe { Binding::from_raw(raw) }
+    }
 }
 
 /// An iterator over the conflicting entries in an index

@@ -210,9 +210,55 @@ fn reads() -> Vec<Row> {
         row("side_text", |git, on| {
             done(git.side_text(&on.repo, &request(&on.repo, DiffKind::Worktree, "src/code.txt"), true))
         }),
+        row("blame", |git, on| {
+            for at in [BlameAt::Checkout, BlameAt::Commit(on.id("main"))] {
+                let request = BlameRequest {
+                    path: "src/code.txt".to_string(),
+                    at,
+                    ignore_whitespace: false,
+                    lines: None,
+                    ignored: BlameIgnored::AsGit,
+                };
+                git.blame(&on.repo, &request, &mut |_| (), &Cancel::new())?;
+            }
+            Ok(())
+        }),
+        row("file_text", |git, on| {
+            git.file_text(&on.repo, "src/code.txt", None, &Cancel::new())?;
+            done(git.file_text(&on.repo, "src/code.txt", Some(&on.id("main")), &Cancel::new()))
+        }),
+        row("grep", |git, on| {
+            for place in [GrepPlace::Checkout { new_files: true }, GrepPlace::Staged, GrepPlace::Commit(on.id("main"))]
+            {
+                let request = GrepRequest {
+                    pattern: "[a-z]".into(),
+                    kind: PatternKind::Extended,
+                    ignore_case: true,
+                    whole_words: false,
+                    place: place.clone(),
+                    paths: Vec::new(),
+                    limits: GrepLimits::default(),
+                };
+                let mut found = Vec::new();
+                git.grep(&on.repo, &request, &Cancel::new(), &mut |file| found.push(file))?;
+                anyhow::ensure!(found.iter().any(|file| file.path == "src/code.txt"), "{place:?}: found {found:?}");
+            }
+            Ok(())
+        }),
         row("history_page", |git, on| done(git.history_page(&on.repo, &on.id("main"), 0, 50))),
         row("history_command", |git, on| done(git.history_command(&on.repo, &on.id("main"), 0, 50))),
         row("history_search_page", |git, on| done(git.history_search_page(&on.repo, &on.id("main"), "merge", 0, 50))),
+        row("file_history", |git, on| {
+            let request = sgd_core::FileHistoryRequest {
+                tip: on.id("main"),
+                path: b"src/code.txt".to_vec(),
+                follow: true,
+                search: String::new(),
+                from: sgd_core::FileHistoryFrom::Page(0),
+                page_size: 50,
+            };
+            done(git.file_history(&on.repo, &request, &Cancel::new()))
+        }),
         row("commit_files", |git, on| done(git.commit_files(&on.repo, &on.id("main"), None))),
         row("commit_files_to_keep", |git, on| done(git.commit_files_to_keep(&on.repo, &on.id("main"), None))),
         row("compare_commits", |git, on| {
@@ -278,6 +324,7 @@ fn reads() -> Vec<Row> {
             done(git.count_commits_cancellable(&on.repo, &on.id("main"), &Cancel::new()))
         }),
         row("read_messages", |git, on| done(git.read_messages(&on.repo, &[on.id("main")], &Cancel::new()))),
+        row("upstream_tip", |git, on| done(git.upstream_tip(&on.repo, "main"))),
         row("prepare_remote_rewrite", |git, on| {
             done(git.prepare_remote_rewrite(&on.repo, "main", &on.id("main"), &Cancel::new()))
         }),

@@ -192,13 +192,62 @@ pub fn name_of_branch(repo: &Repository, source: &str) -> String {
     }
 }
 
+/// What the reference `reference` (a remote-tracking branch, or what a fetch rule stores elsewhere) is called in the
+/// merge's message, reflog and conflict markers: the short name that Git takes for it, else the full one.
+pub fn name_of_tracked(repo: &Repository, reference: &str) -> String {
+    let Some(short) = reference.strip_prefix("refs/remotes/") else {
+        // (Git looks `refs/<short>` up before anything else under `refs/`)
+        return reference.strip_prefix("refs/").unwrap_or(reference).to_string();
+    };
+    let others = [format!("refs/{short}"), format!("refs/tags/{short}"), format!("refs/heads/{short}")];
+    match others.iter().any(|name| repo.find_reference(name).is_ok()) {
+        true => reference.to_string(),
+        false => short.to_string(),
+    }
+}
+
+/// What the message calls the thing that was merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Merged {
+    Branch,
+    RemoteTracking,
+    /// A reference that is neither: `Merge commit '<name>'`.
+    Commit,
+}
+
+impl Merged {
+    pub fn of_reference(reference: &str) -> Self {
+        if reference.starts_with("refs/heads/") {
+            Merged::Branch
+        } else if reference.starts_with("refs/remotes/") {
+            Merged::RemoteTracking
+        } else {
+            Merged::Commit
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Merged::Branch => "branch",
+            Merged::RemoteTracking => "remote-tracking branch",
+            Merged::Commit => "commit",
+        }
+    }
+}
+
 /// `git merge --ff --no-edit -- <name>`'s message: `Merge branch '<name>'` ([`name_of_branch`]), with ` into <branch>`
 /// unless the branch is `main` or `master` (the default of `merge.suppressDest`); a detached HEAD is `HEAD`.
 pub fn merge_message(source: &str, current_branch: Option<&str>) -> String {
+    merge_title(Merged::Branch, source, current_branch)
+}
+
+/// [`merge_message`] of any kind of source.
+pub fn merge_title(kind: Merged, source: &str, current_branch: Option<&str>) -> String {
+    let kind = kind.words();
     match current_branch {
-        Some("main") | Some("master") => format!("Merge branch '{source}'\n"),
-        Some(branch) => format!("Merge branch '{source}' into {branch}\n"),
-        None => format!("Merge branch '{source}' into HEAD\n"),
+        Some("main") | Some("master") => format!("Merge {kind} '{source}'\n"),
+        Some(branch) => format!("Merge {kind} '{source}' into {branch}\n"),
+        None => format!("Merge {kind} '{source}' into HEAD\n"),
     }
 }
 
@@ -229,7 +278,7 @@ pub fn merged_commits_listed(repo: &Repository, operation: &str) -> Result<usize
 pub fn merged_commits(
     repo: &Repository,
     operation: &str,
-    source: &str,
+    (kind, source): (Merged, &str),
     [head, theirs]: [Oid; 2],
     limit: usize,
 ) -> Result<String> {
@@ -256,7 +305,11 @@ pub fn merged_commits(
     }
     let more = count > limit;
     let number = if more { format!(" ({count} commits)") } else { String::new() };
-    Ok(format!("\n* {source}:{number}\n{lines}{}", if more { "  ...\n" } else { "" }))
+    let title = match kind {
+        Merged::Commit => format!("commit '{source}'"),
+        _ => source.to_string(),
+    };
+    Ok(format!("\n* {title}:{number}\n{lines}{}", if more { "  ...\n" } else { "" }))
 }
 
 /// The hint below the message of a stopped merge or pick: an empty line, `Conflicts:` and each path, all commented out. With

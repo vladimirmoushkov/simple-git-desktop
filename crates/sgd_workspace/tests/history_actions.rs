@@ -603,6 +603,104 @@ fn two_branches(sandbox: &Sandbox) -> PathBuf {
     repo
 }
 
+/// "History of this file" from "Compare branches" is that of the side whose files are listed, also from the differences
+/// for a file that only the second side has, and the page closes.
+#[gpui::test]
+fn the_history_of_a_compared_file_is_that_of_its_side(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("compared_history");
+    let repo = two_branches(&sandbox);
+    run(&repo, &["switch", "--quiet", "base"]);
+    sandbox.write(&repo, "only-base.txt", "base\n");
+    sandbox.commit(&repo, "On base");
+    run(&repo, &["switch", "--quiet", "feature"]);
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    let compare = h.controller.read_with(cx, |controller, _| controller.compare().clone());
+    let take = |cx: &mut TestAppContext, view: CompareView, path: &str| {
+        let base = CompareSide::Branch("refs/heads/base".into());
+        h.controller.update(cx, |controller, cx| controller.open_compare(Some(base), cx));
+        assert!(pump(cx, |cx| compare.read_with(cx, |compare, _| compare.is_idle() && !compare.files().is_empty())));
+        compare.update(cx, |compare, cx| compare.set_view(view, cx));
+        let find = |cx: &mut TestAppContext| {
+            compare.read_with(cx, |compare, _| compare.files().iter().find(|file| file.path == path).cloned())
+        };
+        assert!(pump(cx, |cx| find(cx).is_some() && compare.read_with(cx, |compare, _| compare.is_idle())));
+        let file = find(cx);
+        compare.update(cx, |compare, cx| compare.select_file(file, cx));
+        shows(&h, cx, path, "the page");
+        assert!(
+            execute(&h, cx, history_commands::FILE_HISTORY),
+            "{:?}",
+            blocked(&h, cx, history_commands::FILE_HISTORY)
+        );
+        h.wait_commits(cx);
+        assert!(!compare.read_with(cx, |compare, _| compare.is_open()));
+        h.history.read_with(cx, |history, _| {
+            assert_eq!(history.only_file(), Some(path));
+            history.commits().iter().map(|row| row.commit.id.clone()).collect::<Vec<_>>()
+        })
+    };
+    let of = |branch: &str, path: &str| lines(&repo, &["log", "--follow", "--format=%H", branch, "--", path]);
+    assert_eq!(take(cx, CompareView::Ahead, "a.txt"), of("feature", "a.txt"));
+    assert_eq!(take(cx, CompareView::Differences, "only-base.txt"), of("base", "only-base.txt"));
+    assert_eq!(take(cx, CompareView::Differences, "b.txt"), of("feature", "b.txt"));
+}
+
+/// From Changes the history is the checkout's, whichever branch History shows, of the name that HEAD has the file by. Only a
+/// file that HEAD does not have is new.
+#[gpui::test]
+fn the_history_of_a_changed_file_is_the_checkouts(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changed_history");
+    let repo = two_branches(&sandbox);
+    // both sides add `both.txt`, this one `ours.txt`, the other one `theirs.txt`
+    sandbox.write(&repo, "both.txt", "feature\n");
+    sandbox.commit(&repo, "Both, on feature");
+    run(&repo, &["switch", "--quiet", "base"]);
+    sandbox.write(&repo, "both.txt", "base\n");
+    sandbox.commit(&repo, "Both, on base");
+    run(&repo, &["switch", "--quiet", "feature"]);
+    run(&repo, &["rm", "--quiet", "--cached", "b.txt"]);
+    sandbox.write(&repo, "new.txt", "new\n");
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    let branch = |name: &str, cx: &mut TestAppContext| {
+        h.history.read_with(cx, |history, _| history.branches().iter().find(|branch| branch.name == name).cloned())
+    };
+    assert!(pump(cx, |cx| branch("base", cx).is_some()));
+    let base = branch("base", cx).unwrap();
+    let take = |cx: &mut TestAppContext, path: &str, staged: bool| -> Result<Vec<String>, String> {
+        h.history.update(cx, |history, cx| history.select_branch(&base, cx));
+        h.wait_commits(cx);
+        h.controller.update(cx, |controller, cx| controller.set_view(WorkspaceView::Changes, cx));
+        let listed = if staged { h.staged_paths(cx) } else { h.unstaged_paths(cx) };
+        assert!(listed.iter().any(|one| one == path), "{path} is not among {listed:?}");
+        let row = if staged { h.staged(cx, path) } else { h.unstaged(cx, path) };
+        h.changes.update(cx, |changes, cx| changes.select(Some(&row), cx));
+        shows(&h, cx, path, "Changes");
+        if !execute(&h, cx, history_commands::FILE_HISTORY) {
+            return Err(blocked(&h, cx, history_commands::FILE_HISTORY).unwrap_or_default());
+        }
+        h.wait_commits(cx);
+        assert!(h.controller.read_with(cx, |controller, _| controller.view() == WorkspaceView::History));
+        Ok(h.history.read_with(cx, |history, _| {
+            assert!(!history.is_other_branch());
+            history.commits().iter().map(|row| row.commit.id.clone()).collect()
+        }))
+    };
+    let of = |path: &str| lines(&repo, &["log", "--follow", "--format=%H", "feature", "--", path]);
+    // (removed from the index and still there: a staged deletion and a file that is not tracked)
+    assert_eq!(take(cx, "b.txt", true), Ok(of("b.txt")));
+    assert_eq!(take(cx, "b.txt", false), Ok(of("b.txt")));
+    assert_eq!(take(cx, "new.txt", false), Err("A new file has no history yet".to_string()));
+
+    // a file that both sides added is in HEAD, too
+    run(&repo, &["reset", "--quiet"]);
+    let merge = common::command().current_dir(&repo).args(["merge", "--quiet", "base"]).output().unwrap();
+    assert!(!merge.status.success());
+    h.refresh(cx);
+    assert_eq!(take(cx, "both.txt", false), Ok(of("both.txt")));
+}
+
 /// Waits until the visible comparison shows `path`.
 fn shows(h: &Harness, cx: &mut TestAppContext, path: &str, place: &str) {
     let mut last = None;

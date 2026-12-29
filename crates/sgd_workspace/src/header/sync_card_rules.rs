@@ -231,8 +231,8 @@ impl SyncCardRules {
     pub const NOT_FETCHED: &'static str = "Not fetched yet";
 
     /// The diverged footer. Not "Pull first": Pull fast-forwards only, so it is disabled for a diverged branch and the
-    /// verb is Diverged (open a terminal).
-    pub const DIVERGED_ADVICE: &'static str = "Merge or rebase in a terminal, then push.";
+    /// verb is Merge.
+    pub const DIVERGED_ADVICE: &'static str = "Merge joins both. Then push.";
 
     pub fn kind_of(verb: SyncVerb, status: Option<&RepositoryStatus>) -> SyncCardKind {
         let Some(status) = status else { return SyncCardKind::Hidden };

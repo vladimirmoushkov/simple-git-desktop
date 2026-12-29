@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpui::TestAppContext;
 use sgd_model::Status;
-use sgd_workspace::workflow::{CommitItem, HistoryEvent, HistoryWorkflow, WorkspaceView};
+use sgd_workspace::workflow::{CommitItem, FileHistoryOf, HistoryEvent, HistoryWorkflow, WorkspaceView};
 
 use common::{Harness, Sandbox, drain, pump, run};
 
@@ -787,4 +787,400 @@ fn the_comparison_asks_for_nothing_that_is_not_listed(cx: &mut TestAppContext) {
     });
     assert!(pump(cx, |cx| history.read_with(cx, |h, _| !h.is_loading_commits() && h.commits().is_empty())));
     assert_eq!(said(cx), "", "a search without a match");
+}
+
+/// "Show in History" from a blame: the commit's row where the list has it, else the search for its ID; and its file.
+#[gpui::test]
+fn a_commit_named_elsewhere_is_selected_with_its_file(cx: &mut TestAppContext) {
+    let git = Sandbox::new("show_commit");
+    let repo = git.repository("repo", &[("a.txt", "1\n"), ("z.txt", "1\n")]);
+    let first = common::head(&repo);
+    run(&repo, &["checkout", "-q", "-b", "side"]);
+    git.write(&repo, "a.txt", "side\n");
+    git.write(&repo, "z.txt", "side\n");
+    let side = git.commit(&repo, "On the side");
+    run(&repo, &["checkout", "-q", "main"]);
+    git.write(&repo, "a.txt", "2\n");
+    let last = git.commit(&repo, "On main");
+    let harness = Harness::open(cx, &repo);
+    let history = harness.history.clone();
+    let shown = |cx: &mut TestAppContext, id: &str, path: &str| {
+        let (id, path) = (id.to_string(), path.to_string());
+        history.update(cx, |h, cx| h.show_commit(&id, &path, cx));
+        let history = history.clone();
+        assert!(
+            pump(cx, |cx| history.read_with(cx, |h, _| {
+                h.selected_commit().is_some_and(|commit| commit.commit.id == id)
+                    && h.selection_count() == 1
+                    && h.selected_file().is_some_and(|file| file.path == path)
+            })),
+            "{id} with {path} was not selected"
+        );
+    };
+    // the first page is on its way
+    harness.controller.update(cx, |c, cx| c.set_view(WorkspaceView::History, cx));
+    shown(cx, &first, "z.txt");
+    history.read_with(cx, |h, _| assert_eq!((h.active_query(), h.commits().len()), (None, 2)));
+    // the same commit again, for its other file, under a filter that hides it
+    history.update(cx, |h, cx| h.set_file_filter("z", cx));
+    shown(cx, &first, "a.txt");
+    // a commit that this branch does not have is found by its ID, whatever was searched for
+    history.update(cx, |h, cx| {
+        h.set_search_text("main", cx);
+        h.search(cx);
+    });
+    harness.wait_commits(cx);
+    shown(cx, &side, "z.txt");
+    history.read_with(cx, |h, _| assert_eq!(h.active_query(), Some(side.as_str())));
+    // a row of the results is taken where it is
+    shown(cx, &side, "a.txt");
+    // and the whole history again keeps no wish of before
+    history.update(cx, |h, cx| h.clear_search(cx));
+    harness.wait_commits(cx);
+    drain(cx, 50);
+    history
+        .read_with(cx, |h, _| assert_eq!((h.active_query(), commit_ids(h)), (None, vec![last.clone(), first.clone()])));
+    // The history of one file is left for it: a commit that did not change that file is in the list of all, and one of
+    // another branch is searched for among all.
+    for id in [&last, &side] {
+        history.update(cx, |h, cx| h.show_file_history("z.txt", FileHistoryOf::Shown, cx));
+        harness.wait_commits(cx);
+        history.read_with(cx, |h, _| assert_eq!((h.only_file(), commit_ids(h)), (Some("z.txt"), vec![first.clone()])));
+        shown(cx, id, "a.txt");
+        history.read_with(cx, |h, _| {
+            assert_eq!(h.only_file(), None);
+            assert_eq!(h.active_query(), (*id == side).then_some(side.as_str()));
+        });
+        history.update(cx, |h, cx| h.clear_search(cx));
+        harness.wait_commits(cx);
+    }
+    // And a file's history that is asked for has the commit it was asked for with.
+    history.update(cx, |h, cx| h.show_file_history_at("a.txt", FileHistoryOf::Shown, Some(&first), cx));
+    harness.wait_commits(cx);
+    history.read_with(cx, |h, _| {
+        assert_eq!(commit_ids(h), [last.clone(), first.clone()]);
+        assert_eq!(h.selected_commit().map(|commit| commit.commit.id.as_str()), Some(first.as_str()));
+    });
+}
+
+/// The commits `git log --follow` lists for `path` from `tip`.
+fn followed(repo: &std::path::Path, tip: &str, path: &str) -> Vec<String> {
+    let listed = run(repo, &["log", "--follow", "--format=%H", tip, "--", path]);
+    listed.lines().map(str::to_string).collect()
+}
+
+fn file_lines(count: usize) -> String {
+    (1..=count).map(|n| format!("line {n}\n")).collect()
+}
+
+#[gpui::test]
+fn the_history_of_one_file_follows_its_earlier_name_and_gives_the_whole_history_back(cx: &mut TestAppContext) {
+    let git = Sandbox::new("file_history");
+    let repo = git.init("repo");
+    git.write(&repo, "old.txt", &file_lines(20));
+    git.write(&repo, "other.txt", "1\n");
+    git.commit(&repo, "Add both");
+    git.write(&repo, "old.txt", &file_lines(21));
+    git.commit(&repo, "Grow the file");
+    run(&repo, &["mv", "old.txt", "new.txt"]);
+    let renamed = git.commit(&repo, "Rename it");
+    git.write(&repo, "other.txt", "2\n");
+    git.commit(&repo, "Elsewhere");
+    git.write(&repo, "new.txt", &file_lines(22));
+    let newest = git.commit(&repo, "Grow it again");
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let history = harness.history.clone();
+    let comparison = history.read_with(cx, |h, _| h.comparison().clone());
+    let asked = |cx: &mut TestAppContext| {
+        comparison.read_with(cx, |c, _| c.request().map(|r| (r.commit.clone(), r.old_path.clone(), r.path.clone())))
+    };
+    let all = history.read_with(cx, |h, _| commit_ids(h));
+    assert_eq!(all.len(), 5);
+
+    history.update(cx, |h, cx| h.show_file_history("new.txt", FileHistoryOf::Shown, cx));
+    harness.wait_commits(cx);
+    history.read_with(cx, |h, _| {
+        assert_eq!(h.only_file(), Some("new.txt"));
+        assert_eq!(commit_ids(h), followed(&repo, "HEAD", "new.txt"));
+        let was: Vec<Option<String>> = h.commits().iter().map(|c| c.was.as_ref().map(|w| w.to_string())).collect();
+        let before = Some("was old.txt".to_string());
+        assert_eq!(was, [None, before.clone(), before.clone(), before]);
+        assert!(h.commits()[1].accessible_name(chrono::Utc::now()).contains("was old.txt"));
+        assert_eq!(h.selected_commit().unwrap().commit.id, newest);
+        assert_eq!(h.selected_file().unwrap().path, "new.txt");
+        assert_eq!(h.summary().as_ref(), "1–4 of 4");
+    });
+    assert_eq!(asked(cx), Some((Some(newest.clone()), None, "new.txt".to_string())));
+    // The commit that renamed it compares with the old name, before and after the commit's files are read.
+    let row = history.read_with(cx, |h, _| find_commit(h, &renamed));
+    history.update(cx, |h, cx| h.select_commit(Some(row), cx));
+    assert_eq!(asked(cx), Some((Some(renamed.clone()), Some("old.txt".into()), "new.txt".into())));
+    assert!(pump(cx, |cx| history.read_with(cx, |h, _| h.selected_file().is_some())));
+    assert_eq!(asked(cx), Some((Some(renamed.clone()), Some("old.txt".into()), "new.txt".into())));
+
+    // The search looks among the file's commits.
+    history.update(cx, |h, cx| {
+        h.set_search_text("grow", cx);
+        h.search(cx);
+    });
+    harness.wait_commits(cx);
+    history.read_with(cx, |h, _| {
+        let subjects: Vec<String> = h.commits().iter().map(|c| c.subject.to_string()).collect();
+        assert_eq!(subjects, ["Grow it again", "Grow the file"]);
+    });
+    history.update(cx, |h, cx| {
+        h.set_search_text("elsewhere", cx);
+        h.search(cx);
+    });
+    harness.wait_commits(cx);
+    history.read_with(cx, |h, cx| {
+        assert!(h.commits().is_empty());
+        assert_eq!(h.commits_state().read(cx).message().as_ref(), "No commit of new.txt matches “elsewhere”");
+    });
+    history.update(cx, |h, cx| h.clear_search(cx));
+    harness.wait_commits(cx);
+    assert_eq!(history.read_with(cx, |h, _| h.commits().len()), 4);
+
+    // Leaving and coming back keeps it; "Show all commits" gives the history back.
+    harness.controller.update(cx, |c, cx| c.set_view(WorkspaceView::Changes, cx));
+    harness.controller.update(cx, |c, cx| c.set_view(WorkspaceView::History, cx));
+    harness.wait_commits(cx);
+    assert_eq!(history.read_with(cx, |h, _| h.commits().len()), 4);
+    history.update(cx, |h, cx| h.show_all_commits(cx));
+    harness.wait_commits(cx);
+    history.read_with(cx, |h, _| {
+        assert!(h.only_file().is_none());
+        assert_eq!(commit_ids(h), all);
+        assert!(h.commits().iter().all(|c| c.was.is_none()));
+    });
+
+    // The earlier name's history ends where the file was renamed, and says to what; from there it goes on.
+    history.update(cx, |h, cx| h.show_file_history("old.txt", FileHistoryOf::Shown, cx));
+    harness.wait_commits(cx);
+    let to = history.read_with(cx, |h, _| {
+        assert_eq!(commit_ids(h), followed(&repo, "HEAD", "old.txt"));
+        assert_eq!(h.commits()[0].commit.id, renamed);
+        assert_eq!(h.commits()[0].was.as_deref(), Some("renamed to new.txt"));
+        assert!(h.commits()[1..].iter().all(|c| c.renamed_to.is_none() && c.was.is_none()));
+        h.commits()[0].renamed_to.clone().expect("the name it went on with")
+    });
+    // (compared with what it became, the file selected among the commit's files)
+    assert!(pump(cx, |cx| history.read_with(cx, |h, _| h.selected_file().is_some_and(|file| file.path == "new.txt"))));
+    assert_eq!(asked(cx), Some((Some(renamed.clone()), Some("old.txt".into()), "new.txt".into())));
+    history.update(cx, |h, cx| h.show_file_history(&to, FileHistoryOf::Shown, cx));
+    harness.wait_commits(cx);
+    assert_eq!(history.read_with(cx, |h, _| commit_ids(h)), followed(&repo, "HEAD", "new.txt"));
+
+    // A path that the branch never had says so instead of an empty list.
+    history.update(cx, |h, cx| h.show_file_history("nothing.txt", FileHistoryOf::Shown, cx));
+    harness.wait_commits(cx);
+    history.read_with(cx, |h, cx| {
+        assert!(h.commits().is_empty());
+        assert_eq!(h.commits_state().read(cx).message().as_ref(), "main has no nothing.txt");
+        assert_eq!(
+            h.commits_state().read(cx).action_label().map(|l| l.to_string()).as_deref(),
+            Some("Show all commits")
+        );
+        assert!(h.selected_commit().is_none() && h.files().is_empty());
+    });
+}
+
+#[gpui::test]
+fn the_history_of_one_file_has_pages_of_its_own(cx: &mut TestAppContext) {
+    let git = Sandbox::new("file_history_pages");
+    let repo = git.init("repo");
+    git.import(&repo, 450, "Commit");
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let history = harness.history.clone();
+    let expected = followed(&repo, "HEAD", "counter.txt");
+    history.update(cx, |h, cx| h.show_file_history("counter.txt", FileHistoryOf::Shown, cx));
+    harness.wait_commits(cx);
+    history.read_with(cx, |h, _| {
+        assert_eq!(commit_ids(h), expected[..200]);
+        assert_eq!(h.summary().as_ref(), "1–200");
+    });
+    history.update(cx, |h, cx| h.older_page(cx));
+    harness.wait_commits(cx);
+    assert_eq!(history.read_with(cx, |h, _| commit_ids(h)), expected[200..400]);
+    history.update(cx, |h, cx| h.older_page(cx));
+    harness.wait_commits(cx);
+    history.read_with(cx, |h, _| {
+        assert_eq!(commit_ids(h), expected[400..]);
+        assert_eq!(h.summary().as_ref(), "401–450 of 450");
+        assert!(!h.can_go_older());
+    });
+    history.update(cx, |h, cx| h.newer_page(cx));
+    history.read_with(cx, |h, _| assert_eq!(commit_ids(h), expected[200..400]));
+}
+
+/// A file's history from a commit on a later page, found by a search: "Show all commits" gives back the search, the page
+/// and the commit, and the commit stays selected on the way in where the file's list has it.
+#[gpui::test]
+fn the_whole_history_comes_back_as_it_was_left(cx: &mut TestAppContext) {
+    let git = Sandbox::new("file_history_back");
+    let repo = git.init("repo");
+    git.import(&repo, 450, "Commit");
+    git.write(&repo, "late.txt", "1\n");
+    git.commit(&repo, "Late one");
+    git.write(&repo, "late.txt", "2\n");
+    git.commit(&repo, "Late two");
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let history = harness.history.clone();
+    let selected = |cx: &mut TestAppContext| {
+        history.read_with(cx, |h, _| {
+            let marked = |row: &&Arc<CommitItem>| h.selected_commits().iter().any(|kept| Arc::ptr_eq(kept, row));
+            let marked: Vec<String> = h.commits().iter().filter(marked).map(|row| row.subject.to_string()).collect();
+            assert_eq!(h.selected_commit().map(|row| row.subject.to_string()).as_ref(), marked.first());
+            marked
+        })
+    };
+    let pick = |cx: &mut TestAppContext, row: usize| {
+        history.update(cx, |h, cx| {
+            let row = h.commits()[row].clone();
+            h.select_commit(Some(row), cx);
+        });
+    };
+    let only = |cx: &mut TestAppContext, path: &str| {
+        history.update(cx, |h, cx| h.show_file_history(path, FileHistoryOf::Shown, cx));
+        harness.wait_commits(cx);
+    };
+    let all = |cx: &mut TestAppContext| {
+        history.update(cx, |h, cx| h.show_all_commits(cx));
+        harness.wait_commits(cx);
+    };
+    // the third page, a commit that the file's first page does not have
+    for _ in 0..2 {
+        history.update(cx, |h, cx| h.older_page(cx));
+        harness.wait_commits(cx);
+    }
+    pick(cx, 5);
+    let (summary, was) = (history.read_with(cx, |h, _| h.summary().to_string()), selected(cx));
+    only(cx, "counter.txt");
+    assert_eq!(selected(cx), ["Commit 450"]);
+    all(cx);
+    assert_eq!((history.read_with(cx, |h, _| h.summary().to_string()), selected(cx)), (summary, was));
+    // the newest page: the commit is the file's too, and stays selected
+    for _ in 0..2 {
+        history.update(cx, |h, cx| h.newer_page(cx));
+        harness.wait_commits(cx);
+    }
+    pick(cx, 1);
+    only(cx, "late.txt");
+    assert_eq!(selected(cx), ["Late one"]);
+    // another one chosen in the file's list is kept instead
+    pick(cx, 0);
+    all(cx);
+    assert_eq!(selected(cx), ["Late two"]);
+    // a search
+    history.update(cx, |h, cx| {
+        h.set_search_text("late", cx);
+        h.search(cx);
+    });
+    harness.wait_commits(cx);
+    pick(cx, 1);
+    only(cx, "late.txt");
+    assert!(history.read_with(cx, |h, _| h.search_text().is_empty() && !h.is_search_active()));
+    all(cx);
+    assert_eq!(selected(cx), ["Late one"]);
+    history.read_with(cx, |h, _| {
+        assert_eq!((h.search_text(), h.commits().len()), ("late", 2));
+        assert_eq!(h.summary().as_ref(), "2 matches");
+    });
+    // the search is cleared: its commit is marked among all of them
+    history.update(cx, |h, cx| h.clear_search(cx));
+    harness.wait_commits(cx);
+    assert_eq!(selected(cx), ["Late one"]);
+}
+
+#[gpui::test]
+fn a_copied_file_is_compared_with_what_it_was_copied_from(cx: &mut TestAppContext) {
+    let git = Sandbox::new("file_history_copy");
+    let repo = git.init("repo");
+    git.write(&repo, "source.txt", &file_lines(20));
+    git.commit(&repo, "Add the source");
+    git.write(&repo, "copy.txt", &(file_lines(20) + "more\n"));
+    git.commit(&repo, "Copy it");
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let history = harness.history.clone();
+    let comparison = history.read_with(cx, |h, _| h.comparison().clone());
+    history.update(cx, |h, cx| h.show_file_history("copy.txt", FileHistoryOf::Shown, cx));
+    harness.wait_commits(cx);
+    history.read_with(cx, |h, _| {
+        assert_eq!(commit_ids(h), followed(&repo, "HEAD", "copy.txt"));
+        assert_eq!(h.commits()[0].was.as_deref(), Some("copied from source.txt"));
+    });
+    let state = |cx: &mut TestAppContext| {
+        assert!(pump(cx, |cx| history.read_with(cx, |h, _| h.selected_file().is_some())));
+        assert!(pump(cx, |cx| comparison.read_with(cx, |c, _| c.is_idle())));
+        comparison.read_with(cx, |c, cx| {
+            let label = c.document().and_then(|shown| shown.document.state_label());
+            (label, c.state().read(cx).message().to_string())
+        })
+    };
+    let (label, said) = state(cx);
+    assert!(label.as_deref().is_some_and(|label| label.starts_with("Copied · ")), "{label:?}, {said}");
+}
+
+#[gpui::test]
+fn a_file_that_only_a_merge_brought_in_is_not_called_missing(cx: &mut TestAppContext) {
+    let git = Sandbox::new("file_history_merge");
+    let repo = git.init("repo");
+    git.write(&repo, "a.txt", "1\n");
+    git.commit(&repo, "One");
+    run(&repo, &["switch", "--quiet", "-c", "side"]);
+    git.write(&repo, "b.txt", "1\n");
+    git.commit(&repo, "On the side");
+    run(&repo, &["switch", "--quiet", "main"]);
+    git.write(&repo, "a.txt", "2\n");
+    git.commit(&repo, "Two");
+    run(&repo, &["merge", "--quiet", "--no-ff", "--no-commit", "side"]);
+    git.write(&repo, "new.txt", &file_lines(9));
+    git.commit(&repo, "The merge adds a file");
+    assert!(followed(&repo, "HEAD", "new.txt").is_empty());
+    let harness = Harness::open(cx, &repo);
+    harness.enter_history(cx);
+    let history = harness.history.clone();
+    for (path, said) in [
+        ("none.txt", "main has no none.txt"),
+        (
+            "new.txt",
+            "main has new.txt, but no commit to list for it: it came in with a merge, or a Git setting hides the commit",
+        ),
+    ] {
+        history.update(cx, |h, cx| h.show_file_history(path, FileHistoryOf::Shown, cx));
+        harness.wait_commits(cx);
+        assert_eq!(history.read_with(cx, |h, cx| h.commits_state().read(cx).message().to_string()), said);
+    }
+    // the whole history comes back with the parent and the file that were chosen in the merge
+    let all = |cx: &mut TestAppContext| {
+        history.update(cx, |h, cx| h.show_all_commits(cx));
+        harness.wait_commits(cx);
+        assert!(pump(cx, |cx| history.read_with(cx, |h, _| h.selected_file().is_some())));
+    };
+    all(cx);
+    let shown = |cx: &mut TestAppContext| {
+        history.read_with(cx, |h, _| {
+            let parent = h.selected_parent().map(|parent| parent.number);
+            (h.selected_commit().unwrap().subject.to_string(), parent, h.selected_file().map(|file| file.path.clone()))
+        })
+    };
+    history.update(cx, |h, cx| {
+        let second = h.parent_choices()[1].clone();
+        h.set_selected_parent(Some(second), cx);
+    });
+    assert!(pump(cx, |cx| history.read_with(cx, |h, _| h.files().len() == 2 && h.selected_file().is_some())));
+    history.update(cx, |h, cx| {
+        let file = h.files().iter().find(|file| file.path == "new.txt").cloned();
+        h.select_file(file, cx);
+    });
+    let was = shown(cx);
+    assert_eq!(was, ("The merge adds a file".to_string(), Some(2), Some("new.txt".to_string())));
+    history.update(cx, |h, cx| h.show_file_history("new.txt", FileHistoryOf::Shown, cx));
+    harness.wait_commits(cx);
+    all(cx);
+    assert_eq!(shown(cx), was);
 }

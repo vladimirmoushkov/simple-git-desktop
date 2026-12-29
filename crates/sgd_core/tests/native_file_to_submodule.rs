@@ -26,11 +26,14 @@ fn stands(path: &Path) -> String {
     }
 }
 
-/// Moves to `side`: `switch`, `fast-forward`, `merge` or `pick`.
+/// Moves to `side`: `switch`, `fast-forward`, `merge` or `pick`. Or `apply` of the stash, `abort a merge`, `abort a pick`.
 fn by_git(d: &Path, action: &str, time: i64) -> Out {
     let args: &[&str] = match action {
         "switch" => &["switch", "-q", "side"],
         "pick" => &["cherry-pick", "side"],
+        "apply" => &["stash", "apply", "--index"],
+        "abort a merge" => &["merge", "--abort"],
+        "abort a pick" => &["cherry-pick", "--abort"],
         _ => &["merge", "--no-edit", "side"],
     };
     git_dated_try(d, time, args)
@@ -47,6 +50,9 @@ fn by_the_engine(d: &Path, action: &str, time: i64) -> anyhow::Result<()> {
             let options = sgd_core::CherryPickOptions { record_origin: false, ..Default::default() };
             git.cherry_pick(&at, &[side], &options, None, &cancel).map(drop)
         }
+        "apply" => git.apply_stash(&at, &git.stashes(&at)?.remove(0), false, &cancel).map(drop),
+        "abort a merge" => git.abort_merge(&at, &git.count_lost_with_merge(&at)?, None, &cancel).map(drop),
+        "abort a pick" => git.abort_cherry_pick_noticing(&at, None, &cancel).map(drop),
         _ => sgd_core::native_write::merge_branch(&git, &at, "main", &head_id(d), "side", None, &cancel).map(drop),
     }
 }
@@ -363,6 +369,132 @@ fn a_file_in_the_place_of_a_tracked_folder_stops_the_move() {
             }
         }
     }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The folder of a submodule has changed for Git, too, where a file stands in the place of a folder above it, whatever the
+/// move does with the submodule: nothing is written. (The entry must not stay in the index either: the next commit would bring
+/// the submodule back. As it stops, Git 2.56.1's `merge` deletes the file; the engine leaves it.)
+#[test]
+fn a_file_above_the_folder_of_a_submodule_stops_the_move() {
+    const OTHER: &str = "2222222222222222222222222222222222222222";
+    let mut rows: Vec<(&str, &str, &str, &str)> = Vec::new();
+    for action in ["switch", "fast-forward", "merge", "pick", "apply", "abort a merge", "abort a pick"] {
+        for there in ["nothing", "an empty folder", "a file", "an ignored file", "a file, ignoring case"] {
+            rows.push(("g/a", "nothing", there, action));
+        }
+        rows.push(("g/b/a", "nothing", "a file", action));
+        if !action.starts_with("abort") {
+            rows.push(("g/a", "another commit", "a file", action));
+            rows.push(("g/a", "a file", "a file", action));
+        }
+    }
+    let mut wrong = Vec::new();
+    for (path, becomes, there, action) in &rows {
+        let sb = Sandbox::new("file_above_submodule");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            let point = |id: &str| git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("160000,{id},{path}")]);
+            let change = || match *becomes {
+                "another commit" => drop(point(OTHER)),
+                "nothing" => drop(git_ok(d, &["update-index", "--force-remove", path])),
+                _ => {
+                    let text = git_ok(d, &["hash-object", "-w", "other.txt"]);
+                    let entry = format!("100644,{},{path}", text.trim());
+                    git_ok(d, &["update-index", "--add", "--cacheinfo", &entry]);
+                }
+            };
+            write(d, "other.txt", "other\n");
+            git_ok(d, &["add", "-A"]);
+            // (what an abort takes away is what the other side brought)
+            let brought = action.starts_with("abort");
+            if !brought {
+                point(COMMIT);
+            }
+            commit(d, T0, "base");
+            git_ok(d, &["branch", "side"]);
+            match *action {
+                "apply" => {
+                    std::fs::create_dir_all(d.join(path)).unwrap();
+                    change();
+                    if *becomes == "a file" {
+                        std::fs::remove_dir(d.join(path)).unwrap();
+                        write(d, path, "other\n");
+                    }
+                    // (Git makes no stash of a submodule alone)
+                    write(d, "other.txt", "changed\n");
+                    git_dated_ok(d, T0 + 60, &["stash", "push", "-q"]);
+                }
+                "switch" | "fast-forward" => {
+                    git_ok(d, &["symbolic-ref", "HEAD", "refs/heads/side"]);
+                    change();
+                    commit(d, T0 + 60, "side");
+                }
+                _ => {
+                    let text = if brought { "main\n" } else { "other\n" };
+                    write(d, "other.txt", text);
+                    write(d, "main.txt", "main\n");
+                    git_ok(d, &["add", "other.txt", "main.txt"]);
+                    commit(d, T0 + 60, "main");
+                    git_ok(d, &["symbolic-ref", "HEAD", "refs/heads/side"]);
+                    git_ok(d, &["read-tree", "side"]);
+                    if brought {
+                        write(d, "other.txt", "side\n");
+                        git_ok(d, &["add", "other.txt"]);
+                        point(COMMIT);
+                    } else {
+                        change();
+                    }
+                    commit(d, T0 + 120, "side");
+                }
+            }
+            git_ok(d, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+            git_ok(d, &["reset", "-q", "--hard"]);
+            if brought {
+                let way: &[&str] =
+                    if action.ends_with("merge") { &["merge", "-q", "side"] } else { &["cherry-pick", "side"] };
+                assert!(!git_dated_try(d, T0 + 180, way).ok(), "fixture: no conflict");
+            }
+            let _ = std::fs::remove_dir_all(d.join("g"));
+            match *there {
+                "nothing" => {}
+                "an empty folder" => std::fs::create_dir_all(d.join(path)).unwrap(),
+                _ => write(d, "g", "mine\n"),
+            }
+            if *there == "an ignored file" {
+                write(&git_dir(d), "info/exclude", "/g\n");
+            }
+            if there.ends_with("ignoring case") {
+                git_ok(d, &["config", "core.ignorecase", "true"]);
+            }
+        });
+        let before = snapshot(&pair.native);
+        let gits = by_git(&pair.git, action, T0 + 600);
+        let ours = by_the_engine(&pair.native, action, T0 + 600);
+        let after = snapshot(&pair.native);
+        let right = match (&ours, there.contains("file")) {
+            (Ok(()), false) => gits.ok() && snapshot(&pair.git) == after,
+            (Err(error), true) => {
+                assert!(gits.text().contains(path), "fixture: {}", gits.text());
+                let named = error.to_string().contains(path);
+                // (what is staged in a stash makes Git's `reset` first, which leaves a line in the log of HEAD, also here; a
+                // stash that makes a file of a submodule is refused before that)
+                let refused_first = *becomes == "a file" && sgd_core::unsupported(error).is_some();
+                let reset_first = *action == "apply" && !refused_first;
+                let unchanged = if reset_first { snapshot(&pair.git) } else { before.clone() };
+                !gits.ok() && unchanged == after && named && pair.native.join("g").is_file()
+            }
+            _ => false,
+        };
+        if !right {
+            let git = gits.text();
+            wrong.push(format!(
+                "{path}, {becomes}, {there}, {action}: Git {} {git:?}, the engine {ours:?}\n--- before:\n{before}\n--- after:\n{after}",
+                gits.code
+            ));
+        }
+    }
+    assert_eq!(rows.len(), 7 * 6 + 5 * 2);
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
 

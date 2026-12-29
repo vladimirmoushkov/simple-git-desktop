@@ -31,6 +31,10 @@ sha1 = "0.11"
 sha2 = "0.11"
 # Reads the commits of a pack many at a time (pack_commits.rs). It is in Cargo.lock already through gpui, at this version.
 flate2 = "1.1"
+# Find in files (grep/): all three are in Cargo.lock already through gpui.
+memchr = "2.8"
+regex = "1.12"
+regex-syntax = "0.8"
 # The SHA-256 of large files (lfs/digest.rs): the version that rustls has in the app already.
 ring = "0.17"
 # The download of large files (lfs/net.rs). The app has all three already, at these versions; ring is the only provider.

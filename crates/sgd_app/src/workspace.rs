@@ -19,16 +19,18 @@ use gpui::{
     Window, actions, div, prelude::*, px,
 };
 use sgd_core::Commit;
+use sgd_workspace::blame_state::{self, BlameSource, BlameTarget};
 use sgd_workspace::commands::{
     CommandHandler, CommandRegistry, changes_commands, history_commands, repository_commands, workspace_commands,
 };
+use sgd_workspace::file_view::FileRequest;
 use sgd_workspace::shell::{ShellViewModel, TitleBarViewModel};
 use sgd_workspace::workflow::{
-    ChangeSection, ChangesWorkflow, HistoryEvent, HistoryWorkflow, StashPage, WorkspaceController, WorkspaceEvent,
-    WorkspaceView,
+    ChangeSection, ChangesWorkflow, FindEvent, FoundView, HistoryEvent, HistoryWorkflow, StashPage,
+    WorkspaceController, WorkspaceEvent, WorkspaceView, file_history_refusal, show_file_history,
 };
 
-use crate::comparison::ComparisonPane;
+use crate::comparison::{BlameLinks, BlameOpening, ComparisonPane, FileHead};
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::access_keys::AccessKeys;
 use crate::controls::button::tab_moved_focus;
@@ -68,6 +70,9 @@ struct JumpToRow {
     step: Step,
     extend: bool,
 }
+
+/// The button that closes what "Find in files" shows beside its list.
+const BACK_TO_RESULTS: &str = "Back to the search results";
 
 /// Up and down move the selection of the shown list (the lists' own keys in C#); Tab and Shift+Tab move through the
 /// window's tab stops (a dialog's own bindings, in its deeper context, win while one is open). Every other shortcut is
@@ -182,6 +187,8 @@ pub struct Workspace {
     /// The tab strip's focus (one tab stop; Left and Right switch the tab).
     tabs_focus: FocusHandle,
     refresh_focus: FocusHandle,
+    /// The "Find in files" button beside it.
+    find_focus: FocusHandle,
     /// The sidebar's width and its splitter (`views::splitter`); the width is kept in the settings once it stops moving.
     sidebar: Entity<SidebarWidth>,
     splitter: Entity<Splitter>,
@@ -271,8 +278,12 @@ impl Workspace {
                 cx,
             )
         });
-        let history_tab =
-            cx.new(|cx| HistoryTab::new(history.clone(), compare, selection_shown.clone(), focus.clone(), cx));
+        let find = controller.read(cx).find().clone();
+        let history_tab = cx.new(|cx| {
+            HistoryTab::new(history.clone(), compare, find.clone(), selection_shown.clone(), focus.clone(), cx)
+        });
+        let history_actions = shell.read(cx).history_actions().clone();
+        history_tab.update(cx, |tab, cx| tab.connect_find(history_actions, window, cx));
         let cherry_pick_banner = {
             let banner = shell.read(cx).cherry_pick().clone();
             cx.new(|cx| CherryPickBannerView::new(banner, cx))
@@ -295,6 +306,7 @@ impl Workspace {
         };
         ages::count_by(controller.read(cx).clock().clone(), cx);
         let mut subscriptions = vec![
+            cx.subscribe_in(&find, window, |this, _, event: &FindEvent, window, cx| this.on_find(*event, window, cx)),
             cx.subscribe(&controller, |this, _, event: &WorkspaceEvent, cx| this.on_workspace_event(event, cx)),
             // The window is named after the open repository: the list of windows and the taskbar tell them apart.
             cx.observe_in(&controller, window, |this, _, window, cx| this.name_window(window, cx)),
@@ -302,7 +314,7 @@ impl Workspace {
             cx.subscribe(&sidebar, |this, _, _: &WidthChanged, cx| this.save_sidebar_width_soon(cx)),
             // The welcome view takes over when nothing is open; its first action is where focus starts.
             cx.observe(&shell, |_, _, cx| cx.notify()),
-            cx.subscribe(&history, |this, _, event: &HistoryEvent, cx| match event {
+            cx.subscribe_in(&history, window, |this, _, event: &HistoryEvent, window, cx| match event {
                 HistoryEvent::CommitsApplied | HistoryEvent::SearchResultsApplied => {
                     this.milestones.history_rows = true;
                     cx.notify();
@@ -310,6 +322,14 @@ impl Workspace {
                 HistoryEvent::FilesApplied => {
                     this.milestones.history_files = true;
                     cx.notify();
+                }
+                // (from wherever it was asked for: a menu gives the keyboard back to its own place first)
+                HistoryEvent::CommitsAsked => {
+                    // A whole file in History's pane would cover the comparison of what is selected now.
+                    for pane in [&this.history_comparison, &this.compare_comparison] {
+                        pane.update(cx, |pane, cx| pane.close_file(window, cx));
+                    }
+                    window.focus(&this.focus, cx);
                 }
                 HistoryEvent::UnpushedApplied
                 | HistoryEvent::PagingChanged
@@ -344,6 +364,12 @@ impl Workspace {
         // Nothing focused (the focused element left the tree: a closed flyout's row, a button that went away): focus
         // returns to where the keyboard is at home, so the window's shortcuts keep working.
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
+        // "Blame" is offered by what the shown comparison is of.
+        for comparison in controller.read(cx).all_comparisons().clone() {
+            subscriptions.push(cx.observe(&comparison, |this, _, cx| {
+                this.commands.update(cx, |commands, cx| commands.refresh(history_commands::BLAME, cx));
+            }));
+        }
         window.focus(&focus, cx);
         let dialog_host = {
             let service = shell.read(cx).dialogs().clone();
@@ -375,6 +401,7 @@ impl Workspace {
             comparison_scope: cx.focus_handle(),
             tabs_focus: cx.focus_handle().tab_stop(true),
             refresh_focus: cx.focus_handle().tab_stop(true),
+            find_focus: cx.focus_handle().tab_stop(true),
             sidebar,
             splitter,
             save_width: Task::ready(()),
@@ -479,6 +506,13 @@ impl Workspace {
                 history_commands::PREVIOUS_CHANGE,
                 view(|this, _, cx| this.active_pane(cx).update(cx, |pane, cx| pane.previous_change(cx))),
             ),
+            (history_commands::BLAME, {
+                // (the controller and not the window is read: the registry asks while the window is updated too)
+                let (when, why) = (self.controller.clone(), self.controller.clone());
+                view(|this, window, cx| this.blame_file(window, cx))
+                    .when(move |cx| blame_refusal(&when, cx).is_none())
+                    .disabled_reason(move |cx| blame_refusal(&why, cx).map(str::to_string))
+            }),
             (history_commands::FIND, view(|this, window, cx| this.find_match(false, window, cx))),
             (history_commands::FIND_PREVIOUS, view(|this, window, cx| this.find_match(true, window, cx))),
             (history_commands::SEARCH, view(|this, window, cx| this.focus_search(window, cx))),
@@ -518,6 +552,128 @@ impl Workspace {
         [&self.changes_comparison, &self.stash_comparison, &self.history_comparison, &self.compare_comparison]
     }
 
+    /// "Find in files" is the page of the History tab.
+    fn shows_find(&self, cx: &App) -> bool {
+        self.view(cx) == WorkspaceView::History && self.history_tab.read(cx).finding(cx)
+    }
+
+    /// ... and no file of it is shown beside the list: there is no comparison to act on.
+    fn shows_find_placeholder(&self, cx: &App) -> bool {
+        self.shows_find(cx) && !self.history_comparison.read(cx).shows_file()
+    }
+
+    /// The column beside "Find in files" follows the page: a chosen line is shown in its file, which goes away with
+    /// the page and with the answer it was chosen from.
+    fn on_find(&mut self, event: FindEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            FindEvent::Shown if self.controller.read(cx).find().read(cx).shown_in() == FoundView::Blame => {
+                self.blame_found(window, cx);
+                window.focus(&self.focus, cx);
+            }
+            FindEvent::Shown => self.show_found(window, cx),
+            FindEvent::Blamed => self.blame_found(window, cx),
+            FindEvent::PageChanged => self.close_found(window, cx),
+            FindEvent::RowsChanged if self.controller.read(cx).find().read(cx).shown().is_none() => {
+                if self.controller.read(cx).find().read(cx).is_open() {
+                    self.close_found(window, cx);
+                }
+            }
+            FindEvent::RowsChanged | FindEvent::FoundAgain | FindEvent::Asked => {}
+        }
+        cx.notify();
+    }
+
+    fn close_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_comparison.update(cx, |pane, cx| pane.close_file(window, cx));
+    }
+
+    /// Shows the file of the chosen line at that line, every match of it marked. The keyboard stays in the list.
+    fn show_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let find = self.controller.read(cx).find().read(cx);
+        let (Some((file, line)), Some((git, location))) = (find.shown(), find.source()) else { return };
+        if !file.path_is_text {
+            // (the view names a file by its text)
+            self.close_found(window, cx);
+            return;
+        }
+        let commit = find.commit();
+        let as_of = commit.map_or_else(|| "In the working folder".to_string(), |commit| commit.caption());
+        let request = FileRequest {
+            path: file.path.clone(),
+            commit: commit.map(|commit| commit.id.clone()),
+            line: u32::try_from(line.number).ok(),
+        };
+        // Of a line that was cut only the column of its first match says how far in the kept part begins.
+        let marks: Vec<(u32, std::ops::Range<usize>)> = file
+            .lines
+            .iter()
+            .filter_map(|line| {
+                let first = line.marks.first()?.start;
+                let before = if line.starts_later { (line.column as usize).saturating_sub(1 + first) } else { 0 };
+                Some((u32::try_from(line.number).ok()?, line, before))
+            })
+            .flat_map(|(number, line, before)| {
+                line.marks.iter().map(move |mark| (number, before + mark.start..before + mark.end))
+            })
+            .collect();
+        let head = FileHead { back: BACK_TO_RESULTS, as_of: as_of.into() };
+        self.history_comparison.update(cx, |pane, cx| {
+            pane.show_file(git, location, request, head, window, cx);
+            pane.mark_in_file(marks, cx);
+        });
+        window.focus(&self.focus, cx);
+    }
+
+    /// "Blame" of a row of "Find in files": who last changed each line of its file, at the row's line.
+    fn blame_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let find = self.controller.read(cx).find().read(cx);
+        let (Some((file, line)), Some((git, location))) = (find.shown(), find.source()) else { return };
+        let (path, on_disk) = (file.path.clone(), find.commit().is_none());
+        let target = BlameTarget {
+            path: path.clone(),
+            commit: find.commit().map(|commit| commit.id.clone()),
+            line: u32::try_from(line.number).ok(),
+        };
+        let head = self.controller.read(cx).session().and_then(|session| session.status.head.clone());
+        let source = BlameSource { git, location, head, operations: self.shell.read(cx).operations().clone() };
+        let (of_commit, of_file) = (self.controller.clone(), self.shell.read(cx).history_actions().clone());
+        let (refused, refused_path) = (of_file.clone(), path.clone());
+        let links = BlameLinks {
+            show_commit: Rc::new(move |id, path, _, cx| show_in_history(&of_commit, &id, &path, cx)),
+            show_file_history: Rc::new(move |id, _, cx| {
+                of_file.update(cx, |actions, cx| actions.show_found_history(&path, on_disk, id.as_deref(), cx));
+            }),
+            no_file_history: Rc::new(move |cx| refused.read(cx).found_history_blocked(&refused_path, on_disk, cx)),
+        };
+        self.history_comparison.update(cx, |pane, cx| {
+            pane.show_blame_of(source, target, BACK_TO_RESULTS, links, window, cx);
+        });
+    }
+
+    /// The column beside "Find in files" while no file is shown there.
+    fn find_column(&self, palette: &Palette, cx: &App) -> gpui::AnyElement {
+        let find = self.controller.read(cx).find().read(cx);
+        let message = match find.shown() {
+            Some((file, _)) if !file.path_is_text => {
+                Some("This name is not valid text, so the file can't be shown here")
+            }
+            // (without a line in the list there is none to choose)
+            _ => {
+                find.files().iter().any(|file| !file.lines.is_empty()).then_some("Choose a line to see it in its file")
+            }
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(16.))
+            .text_size(px(12.))
+            .text_color(palette.text_muted)
+            .children(message.map(|message| crate::controls::a11y::text("find-shown", message)))
+            .into_any_element()
+    }
+
     fn active_pane(&self, cx: &App) -> Entity<ComparisonPane> {
         let [changes, stash, history, compare] = self.comparison_panes();
         let pane = match self.view(cx) {
@@ -542,6 +698,8 @@ impl Workspace {
             // ActiveComparison.Diff`); the column's scope holds whichever is shown.
             let comparison = if self.shows_submodule_detail(cx) {
                 self.submodule_detail.read(cx).focus_target(cx)
+            } else if self.shows_find_placeholder(cx) {
+                None
             } else {
                 Some(self.active_pane(cx).read(cx).focus_handle(cx))
             };
@@ -580,10 +738,13 @@ impl Workspace {
     }
 
     /// Nothing has focus any more (see `on_focus_lost`): the closest ancestor that can take it, else where the keyboard
-    /// is at home, the welcome view's first action or the sidebar's lists.
+    /// is at home: the welcome view's first action, the file that is open over the comparison (a key in the lists would
+    /// close it), or the sidebar's lists.
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home = if self.shell.read(cx).show_welcome(cx) {
             self.welcome.read(cx).focus_target()
+        } else if !self.shows_submodule_detail(cx) && self.active_pane(cx).read(cx).shows_file() {
+            self.active_pane(cx).read(cx).focus_handle(cx)
         } else {
             self.focus.clone()
         };
@@ -625,9 +786,31 @@ impl Workspace {
     }
 
     fn find_match(&self, previous: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.shows_submodule_detail(cx) {
+        if !self.shows_submodule_detail(cx) && !self.shows_find_placeholder(cx) {
             self.active_pane(cx).update(cx, |pane, cx| pane.move_match(previous, window, cx));
         }
+    }
+
+    /// "Blame": who last changed each line of the file whose comparison is shown, in that comparison's place.
+    fn blame_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // ("Find in files" covers that comparison, and has its own)
+        if self.shows_submodule_detail(cx) || self.shows_find(cx) {
+            return;
+        }
+        let back = match self.view(cx) {
+            WorkspaceView::Changes => "Back to changes",
+            WorkspaceView::History if self.controller.read(cx).compare().read(cx).is_open() => "Back to the comparison",
+            WorkspaceView::History => "Back to History",
+        };
+        let operations = self.shell.read(cx).operations().clone();
+        let (of_commit, of_file, refused) = (self.controller.clone(), self.controller.clone(), self.controller.clone());
+        let links = BlameLinks {
+            show_commit: Rc::new(move |id, path, _, cx| show_in_history(&of_commit, &id, &path, cx)),
+            show_file_history: Rc::new(move |id, _, cx| show_file_history(&of_file, id.as_deref(), cx)),
+            no_file_history: Rc::new(move |cx| file_history_refusal(&refused, cx)),
+        };
+        let opening = BlameOpening { back, operations, links };
+        self.active_pane(cx).update(cx, |pane, cx| pane.show_blame(opening, window, cx));
     }
 
     /// Primary+F is local to the comparison while it has focus. Everywhere else it searches History.
@@ -638,6 +821,8 @@ impl Workspace {
         }
         let compare = self.controller.read(cx).compare().clone();
         compare.update(cx, |compare, cx| compare.close(cx));
+        let find = self.controller.read(cx).find().clone();
+        find.update(cx, |find, cx| find.close(cx));
         self.controller.update(cx, |controller, cx| controller.set_view(WorkspaceView::History, cx));
         self.history_tab.update(cx, |history, cx| history.focus_search(window, cx));
     }
@@ -711,6 +896,12 @@ impl Workspace {
             return false;
         }
         let history = self.history_tab.read(cx);
+        if history.find_field_focused(window, cx) {
+            if down {
+                self.history_tab.update(cx, |history, cx| history.enter_find_list(window, cx));
+            }
+            return true;
+        }
         if !history.search_focused(window, cx) {
             return false;
         }
@@ -1079,6 +1270,7 @@ impl Workspace {
             && !self.refresh_pending
             && self.history.read(cx).is_idle()
             && self.controller.read(cx).compare().read(cx).is_idle()
+            && self.controller.read(cx).find().read(cx).is_idle()
             && !self.title.read(cx).is_reading()
     }
 
@@ -1099,6 +1291,7 @@ impl Workspace {
                     false => "Changed files",
                 }
             }
+            Tab::History if self.history_tab.read(cx).finding(cx) => "Matching lines",
             Tab::History => "Commits",
             Tab::Changes => match self.controller.read(cx).stashes().read(cx).page() {
                 StashPage::List => "Stashes",
@@ -1127,6 +1320,7 @@ impl Workspace {
         // C#: `MainWindow.ShowComparison`: a submodule's detail, or the comparison the user sees.
         let pane = has_session.then(|| match self.shows_submodule_detail(cx) {
             true => self.submodule_detail.clone().into_any_element(),
+            false if self.shows_find_placeholder(cx) => self.find_column(palette, cx),
             false => self.active_pane(cx).into_any_element(),
         });
         let shown = match tab {
@@ -1167,6 +1361,7 @@ impl Workspace {
                         changes_count,
                         focus: self.tabs_focus.clone(),
                         refresh: self.refresh_focus.clone(),
+                        find: self.find_focus.clone(),
                     })
                     .child(shown),
             )
@@ -1336,3 +1531,25 @@ pub(crate) enum FocusPlace {
 #[cfg(any(test, feature = "selfcheck"))]
 #[path = "workspace_tests.rs"]
 mod tests;
+
+/// Why the file of the shown comparison has no blame; None when it has one.
+fn blame_refusal(controller: &Entity<WorkspaceController>, cx: &App) -> Option<&'static str> {
+    let workflow = controller.read(cx).active_comparison(cx);
+    let workflow = workflow.read(cx);
+    blame_state::refusal(workflow.request(), workflow.current_document().map(|document| document.as_ref()))
+}
+
+/// Selects commit `id` in History, and the file `path` in it.
+fn show_in_history(controller: &Entity<WorkspaceController>, id: &str, path: &str, cx: &mut App) {
+    let (compare, find, history) = {
+        let controller = controller.read(cx);
+        (controller.compare().clone(), controller.find().clone(), controller.history().clone())
+    };
+    // (the pages "Compare branches" and "Find in files" would cover the rows)
+    compare.update(cx, |compare, cx| compare.close(cx));
+    find.update(cx, |find, cx| find.close(cx));
+    if controller.read(cx).view() != WorkspaceView::History {
+        controller.update(cx, |controller, cx| controller.set_view(WorkspaceView::History, cx));
+    }
+    history.update(cx, |history, cx| history.show_commit(id, path, cx));
+}

@@ -1161,13 +1161,14 @@ fn an_ssh_that_other_sessions_go_through_is_left_to_them() {
     let (bare, source, address) = served(&scratch, "program-shared");
     let git = engine(&[("GIT_SSH", client.program.to_str().unwrap())]);
     let ours = scratch.path("ours");
+    // While this file is there the server keeps every session open: the operation's own one, and its ssh with it, is not over
+    // before the test has done what it needs them for.
+    let hold = bare.join("hold");
     // runs `operation` with another session opened through its ssh at the first progress it reports with that one running; gives its result,
     // that session and the number of the ssh
     let shared = |operation: Operation<'_>| {
         let other = std::cell::RefCell::new(None);
         let before = client.started().len();
-        // the server keeps every session open meanwhile: this one is not over before the other one is there
-        let hold = bare.join("hold");
         std::fs::write(&hold, "").unwrap();
         let report = |_: sgd_core::Progress| {
             // (some reports come before the ssh runs: waiting for it there would hold it up)
@@ -1270,7 +1271,9 @@ fn an_ssh_that_other_sessions_go_through_is_left_to_them() {
             cancel.cancel();
         }
     };
+    std::fs::write(&hold, "").unwrap();
     let error = git.clone_repository_with_progress(&address, &stopped, Some(&stop), &cancel, None).unwrap_err();
+    std::fs::remove_file(&hold).unwrap();
     assert!(is_cancelled(&error), "{error:#}");
     assert!(all_end(&client.started()[before..]), "a master without other sessions stays");
 }
@@ -1284,10 +1287,13 @@ fn an_ssh_that_was_left_to_other_sessions_outlives_the_app() {
     let socket = scratch.path("m");
     let client =
         Client::new(&scratch.dir, &format!("Host *\n  ControlMaster yes\n  ControlPath \"{}\"\n", socket.display()));
-    let (_, _, address) = served(&scratch, "program-outlives");
+    let (bare, _, address) = served(&scratch, "program-outlives");
     let work = scratch.work("work");
     run_git(&work, &["remote", "add", "origin", &address]);
     let go = scratch.path("go");
+    // (the fetch is so small that its session, and its ssh with it, can be over before the other session is there)
+    let hold = bare.join("hold");
+    std::fs::write(&hold, "").unwrap();
     let mut app = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "shared_app_child", "--nocapture"])
         .env(SHARED_APP, &work)
@@ -1298,6 +1304,7 @@ fn an_ssh_that_was_left_to_other_sessions_outlives_the_app() {
         .unwrap();
     let other = Session::open(&client.program, &socket, "program-outlives");
     let process = client.started()[0];
+    std::fs::remove_file(&hold).unwrap();
     std::fs::write(&go, "").unwrap();
     assert_eq!(app.wait().unwrap().code(), Some(7));
     std::thread::sleep(Duration::from_millis(500));
@@ -1312,8 +1319,9 @@ fn shared_app_child() {
     let Some(work) = std::env::var_os(SHARED_APP).map(PathBuf::from) else { return };
     let go = PathBuf::from(std::env::var_os("GO").unwrap());
     let git = Git::native([("GIT_SSH".to_string(), std::env::var("GIT_SSH").unwrap())]);
+    // (one time for all reports: a test that failed waits for this process to end)
+    let until = Instant::now() + Duration::from_secs(60);
     let wait = |progress: sgd_core::Progress| {
-        let until = Instant::now() + Duration::from_secs(30);
         while progress.phase != sgd_core::Progress::CONNECTING && !go.exists() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }

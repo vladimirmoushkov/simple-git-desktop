@@ -52,6 +52,7 @@ use super::index_txn::{IndexTxn, stat_entry};
 use super::leading_link::leading_link;
 use super::resolved_folder;
 use super::sparse::Rules as SparseRules;
+use super::tree_paths::TreePaths;
 use crate::IgnoreAnswer;
 use crate::inside::{Stands, stands_at};
 use crate::lfs::entering::{Entered, Entering};
@@ -70,6 +71,7 @@ use crate::submodule_folder::SubmoduleFolder;
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, ObjectType, Repository, Status, StatusOptions, TreeWalkMode, TreeWalkResult};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -218,12 +220,17 @@ fn clean_path(raw: &str) -> Result<String> {
 
 /// The paths of a request as they count for this repository: see `same_names::named`. `head`: a file that only HEAD has is
 /// known too.
-fn as_they_count(txn: &IndexTxn, workdir: &Path, head: Option<&git2::Tree<'_>>, paths: Vec<String>) -> Vec<String> {
+fn as_they_count(
+    txn: &IndexTxn,
+    workdir: &Path,
+    head: Option<&RefCell<TreePaths<'_>>>,
+    paths: Vec<String>,
+) -> Vec<String> {
     let composes = txn.repo.config().is_ok_and(|config| crate::same_names::composes(&config));
     let is_known = |path: &str| {
         !entries_named(&txn.index, path).is_empty()
             || !paths_under(&txn.index, path).is_empty()
-            || head.is_some_and(|tree| tree.get_path(Path::new(path)).is_ok())
+            || head.is_some_and(|tree| matches!(tree.borrow_mut().get(path), Ok(Some(_))))
     };
     paths.into_iter().map(|path| crate::same_names::named(workdir, path, composes, is_known)).collect()
 }
@@ -705,9 +712,7 @@ fn folders_still_there(workdir: &Path, path: &str) -> impl Iterator<Item = Strin
 
 fn is_embedded_repository(workdir: &Path, path: &str) -> bool {
     let inner = workdir.join(path);
-    stands_at(workdir, &inner) == Stands::Folder
-        && inner.join(".git").exists()
-        && other_repository::is_repository(&inner)
+    stands_at(workdir, &inner) == Stands::Folder && other_repository::is_at(&inner)
 }
 
 /// Whether Git's rules ignore each of `paths`, by lane A's reader (never libgit2's, which mishandles `!` rules): one
@@ -1152,7 +1157,7 @@ fn what_is_left(workdir: &Path, path: &str, both_spellings: bool) -> Left {
 }
 
 /// The files below the junction `folder`, in order, as paths from the top of `workdir`: what Git for Windows lists when it
-/// walks a junction like any folder. A folder with a `.git` in it is a repository of its own (`plan.embedded`). A walk
+/// walks a junction like any folder. One with a repository of its own is a pointer (`plan.embedded`). A walk
 /// stops 32 folders down, so a junction that leads back to a folder above it cannot run forever.
 fn junction_files(workdir: &Path, folder: &str, depth: usize, found: &mut Vec<String>, plan: &mut StagePlan) {
     if depth > 32 {
@@ -1161,10 +1166,11 @@ fn junction_files(workdir: &Path, folder: &str, depth: usize, found: &mut Vec<St
     let Ok(listing) = std::fs::read_dir(workdir.join(folder)) else { return };
     let mut names: Vec<String> = listing.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
     names.sort();
-    if names.iter().any(|name| name == ".git") {
+    if other_repository::is_at(&workdir.join(folder)) {
         plan.embedded.push(folder.to_string());
         return;
     }
+    names.retain(|name| name != ".git");
     for name in names {
         let path = format!("{folder}/{name}");
         let full = workdir.join(&path);
@@ -2027,16 +2033,12 @@ fn equals_head(index: &Index, name: &str, mode: u32, id: git2::Oid) -> bool {
 }
 
 /// The blobs and pointers of HEAD's tree at `path` (a file, or everything below a folder): `(path, mode, id)`.
-fn tree_entries_at(repo: &Repository, tree: &git2::Tree<'_>, path: &str) -> Result<Vec<(String, u32, git2::Oid)>> {
-    let found = match tree.get_path(Path::new(path)) {
-        Ok(found) => found,
-        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(super::fatal(&e)),
-    };
-    if found.kind() != Some(ObjectType::Tree) {
-        return Ok(vec![(path.to_string(), found.filemode() as u32, found.id())]);
+fn tree_entries_at(repo: &Repository, tree: &mut TreePaths<'_>, path: &str) -> Result<Vec<(String, u32, git2::Oid)>> {
+    let Some((id, mode)) = tree.get(path).map_err(|e| super::fatal(&e))? else { return Ok(Vec::new()) };
+    if mode != 0o040_000 {
+        return Ok(vec![(path.to_string(), mode, id)]);
     }
-    let subtree = repo.find_tree(found.id()).map_err(|e| super::fatal(&e))?;
+    let subtree = repo.find_tree(id).map_err(|e| super::fatal(&e))?;
     let mut entries = Vec::new();
     subtree
         .walk(TreeWalkMode::PreOrder, |root, entry| {
@@ -2074,7 +2076,8 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
     // First what each path means, then the changes: a path that matches nothing stops the call with nothing done.
     let mut restore: Vec<(String, u32, git2::Oid)> = Vec::new();
     let mut remove: BTreeSet<String> = BTreeSet::new();
-    let tree = head_tree(&txn.repo)?;
+    let tree = head_tree(&txn.repo)?.map(|tree| TreePaths::of(&txn.repo, tree.id())).transpose();
+    let tree = tree.map_err(|e| super::fatal(&e))?.map(RefCell::new);
     let paths = as_they_count(&txn, &workdir, tree.as_ref(), paths);
     let first_commit = tree.is_none();
     let mut planned: Vec<(String, Vec<String>, bool)> = Vec::new();
@@ -2106,7 +2109,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
             }
             Some(tree) => {
                 let asked = std::time::Instant::now();
-                let from_head = tree_entries_at(&txn.repo, tree, path)?;
+                let from_head = tree_entries_at(&txn.repo, &mut tree.borrow_mut(), path)?;
                 in_trees += asked.elapsed();
                 // Git does not match a skip-worktree entry that HEAD lacks (it has no file to compare): "did not match".
                 let names: Vec<String> = names.into_iter().filter(|name| !is_skip_worktree(&txn.index, name)).collect();

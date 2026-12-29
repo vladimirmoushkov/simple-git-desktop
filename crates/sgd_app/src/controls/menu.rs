@@ -647,6 +647,7 @@ fn menu_icon(key: &str) -> Option<MenuIcon> {
         "IconTerminal" => MenuIcon::File("icons/square-terminal.svg"),
         "IconFolderOpen" => MenuIcon::File("icons/folder-open.svg"),
         "IconUndo" => MenuIcon::File("icons/undo-2.svg"),
+        "IconHistory" => MenuIcon::File("icons/history.svg"),
         "IconPlus" => MenuIcon::File("icons/plus.svg"),
         "IconMinus" => MenuIcon::File("icons/minus.svg"),
         "IconUser" => MenuIcon::File("icons/user.svg"),

@@ -25,12 +25,13 @@ use std::sync::Arc;
 use gpui::{
     App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, SharedString, Subscription, Task, WeakEntity,
 };
-use sgd_core::{AtPath, Cancel, DiffRequest, Identity, Stands};
+use sgd_core::{AtPath, Cancel, Change, DiffKind, DiffRequest, Identity, Stands};
 
 use super::undo_commit_dialog::published_note;
 use super::{
-    ChangesActions, CommitItem, ComparisonWorkflow, HistoryRules, HistoryWorkflow, SquashDialog, SquashPlan,
-    StashWorkflow, UndoCommitDialog, WorkspaceController, WorkspaceEvent, WorkspaceSession, display, group,
+    ChangesActions, CommitItem, CompareView, ComparisonWorkflow, FileHistoryOf, HistoryBranch, HistoryRules,
+    HistoryWorkflow, SquashDialog, SquashPlan, StashWorkflow, UndoCommitDialog, WorkspaceController, WorkspaceEvent,
+    WorkspaceSession, WorkspaceView, display, group,
 };
 use crate::commands::{CommandHandler, CommandRegistry, history_commands as ids};
 use crate::dialogs::{DialogModel, DialogService};
@@ -216,7 +217,7 @@ pub struct HistoryActions {
 }
 
 /// The commands that follow the selection (C#: `selectionCommands`).
-const SELECTION_COMMANDS: [&str; 9] = [
+const SELECTION_COMMANDS: [&str; 10] = [
     ids::COPY_COMMIT_ID,
     ids::COPY_SHOWN_COMMIT_ID,
     ids::COPY_COMMIT_MESSAGE,
@@ -226,9 +227,11 @@ const SELECTION_COMMANDS: [&str; 9] = [
     ids::NEWER_COMMITS,
     ids::OLDER_COMMITS,
     ids::CLEAR_SEARCH,
+    ids::SHOW_ALL_COMMITS,
 ];
 
-const FILE_COMMANDS: [&str; 7] = [
+const FILE_COMMANDS: [&str; 8] = [
+    ids::FILE_HISTORY,
     ids::REVEAL_FILE,
     ids::OPEN_FILE_EXTERNALLY,
     ids::OPEN_IN_EDITOR,
@@ -763,6 +766,41 @@ impl HistoryActions {
         }));
     }
 
+    /// "Open in editor" of a row of "Find in files": a file of the checkout, by its path from the top.
+    pub fn open_found(&mut self, path: &str, cx: &mut Context<Self>) {
+        let session = self.workspace.read(cx).session().cloned();
+        let Some(root) = session.and_then(|session| session.location.worktree_path.clone()) else { return };
+        let Some(full) = path_in(&root, &root.join(path)) else { return };
+        self.open_in_editor(Some(root), full, cx);
+    }
+
+    /// Why "History of this file" of such a row can't be shown, or None. `on_disk`: it was found in the working folder.
+    pub fn found_history_blocked(&self, path: &str, on_disk: bool, cx: &App) -> Option<&'static str> {
+        found_history_path(&self.workspace, path, on_disk, cx).err()
+    }
+
+    /// "History of this file" of such a row: the checkout's history, or, in a bare repository, that of the branch that
+    /// History shows. `commit` is selected where the list has it. The page closes; its question and what it found stay for
+    /// the next time.
+    pub fn show_found_history(&mut self, path: &str, on_disk: bool, commit: Option<&str>, cx: &mut Context<Self>) {
+        let Ok(path) = found_history_path(&self.workspace, path, on_disk, cx) else { return };
+        let of = if on_disk { FileHistoryOf::Checkout } else { FileHistoryOf::Shown };
+        self.history.update(cx, |history, cx| history.show_file_history_at(&path, of, commit, cx));
+        let find = self.workspace.read(cx).find().clone();
+        find.update(cx, |find, cx| find.close(cx));
+    }
+
+    /// "Copy path" and "Copy line" of such a row. `label` names the action where it fails.
+    pub fn copy_found(&mut self, label: &str, text: &str, cx: &mut Context<Self>) {
+        if self.set_clipboard(text, label, cx) {
+            let said = match label {
+                "Copy line" => "Copied the line".to_string(),
+                _ => format!("Copied {text}"),
+            };
+            self.show_notice(said, cx);
+        }
+    }
+
     /// The editor chosen in Settings, else the OS default editor (C#: `SettingsFeature.OpenInEditorAsync`).
     /// `checkout`: that of a file in one; a file that the person named has none.
     fn open_in_editor(&mut self, checkout: Option<PathBuf>, path: PathBuf, cx: &mut Context<Self>) {
@@ -1063,7 +1101,26 @@ impl HistoryActions {
             ));
         }
 
+        {
+            let (when, run_on) = (history.clone(), history.clone());
+            handlers.push((
+                ids::SHOW_ALL_COMMITS,
+                CommandHandler::new(move |_, cx| run_on.update(cx, |history, cx| history.show_all_commits(cx)))
+                    .when(move |cx| when.read(cx).only_file().is_some())
+                    .disabled_reason(|_| Some("All commits are shown".into())),
+            ));
+        }
+
         // ---- comparison file actions
+        {
+            let (run_on, when, reason) = (self.workspace.clone(), self.workspace.clone(), self.workspace.clone());
+            handlers.push((
+                ids::FILE_HISTORY,
+                CommandHandler::new(move |_, cx| show_file_history(&run_on, None, cx))
+                    .when(move |cx| file_history_refusal(&when, cx).is_none())
+                    .disabled_reason(move |cx| file_history_refusal(&reason, cx).map(str::to_string)),
+            ));
+        }
         {
             let (when, reason, run_shared) = (shared.clone(), shared.clone(), shared.clone());
             let actions = actions.clone();
@@ -1210,6 +1267,116 @@ impl HistoryActions {
     }
 }
 
+/// While "Compare branches" is shown: the side whose files it lists, or None in it when that branch is not in the list (any
+/// more).
+fn compared_side<'a>(workspace: &WorkspaceController, cx: &'a App) -> Option<Option<&'a HistoryBranch>> {
+    let compare = workspace.compare().read(cx);
+    if workspace.view() != WorkspaceView::History || !compare.is_open() {
+        return None;
+    }
+    let gone = compare.selected_file().is_some_and(|file| file.letter.as_ref() == "D");
+    let first = match compare.view() {
+        CompareView::Ahead => true,
+        CompareView::Behind => false,
+        // (the differences read from the second side to the first: a file that is gone is the second's)
+        CompareView::Differences => !gone,
+    };
+    Some(compare.side_branch(first))
+}
+
+/// "History of this file" of the file the comparison shows, with `commit` selected where the list has it. From "Compare
+/// branches" the history is that of the side whose files are listed, and the page closes.
+pub fn show_file_history(workspace: &Entity<WorkspaceController>, commit: Option<&str>, cx: &mut App) {
+    let Ok(path) = history_path(workspace, cx) else { return };
+    let (history, compare, side, view) = {
+        let shown = workspace.read(cx);
+        let side = compared_side(shown, cx).map(|side| side.cloned());
+        (shown.history().clone(), shown.compare().clone(), side, shown.view())
+    };
+    let of = match &side {
+        Some(None) => return, // (`history_path` has said why)
+        Some(Some(branch)) => FileHistoryOf::Branch(branch),
+        // (History may show another branch than the one whose changes these are)
+        None if view == WorkspaceView::Changes => FileHistoryOf::Checkout,
+        None => FileHistoryOf::Shown,
+    };
+    history.update(cx, |history, cx| history.show_file_history_at(&path, of, commit, cx));
+    if side.is_some() {
+        compare.update(cx, |compare, cx| compare.close(cx));
+    }
+    workspace.update(cx, |workspace, cx| workspace.set_view(WorkspaceView::History, cx));
+}
+
+/// Why the file of the shown comparison has no history to list; None when it has one.
+pub fn file_history_refusal(workspace: &Entity<WorkspaceController>, cx: &App) -> Option<&'static str> {
+    history_path(workspace, cx).err()
+}
+
+/// The path whose history "History of this file" lists for the shown comparison: the name the file has in the commit, or,
+/// for a change in the working folder, the name HEAD knows it by. Else why there is none.
+fn history_path(workspace: &Entity<WorkspaceController>, cx: &App) -> Result<String, &'static str> {
+    let workspace = workspace.read(cx);
+    let session = workspace.session().ok_or("Open a repository first")?;
+    let request = workspace.active_comparison(cx).read(cx).request().ok_or("Select a file")?;
+    if let Some(None) = compared_side(workspace, cx) {
+        return Err("The branch of this file is not in the list any more");
+    }
+    let path = match request.kind {
+        DiffKind::Commit => request.path.clone(),
+        kind => name_in_head(session, &request.path, request.old_path.as_deref(), kind == DiffKind::Untracked)?,
+    };
+    named_by_text(path)
+}
+
+/// The path whose history "History of this file" lists for a file that "Find in files" found, else why there is none.
+/// `on_disk`: it was found in the working folder, not in a commit.
+fn found_history_path(
+    workspace: &Entity<WorkspaceController>,
+    path: &str,
+    on_disk: bool,
+    cx: &App,
+) -> Result<String, &'static str> {
+    let session = workspace.read(cx).session().ok_or("Open a repository first")?;
+    named_by_text(if on_disk { name_in_head(session, path, None, false)? } else { path.to_string() })
+}
+
+/// The name HEAD knows the file `path` of the working folder by. `old_path` and `untracked`: what its row says, for a row
+/// of the changes.
+fn name_in_head(
+    session: &WorkspaceSession,
+    path: &str,
+    old_path: Option<&str>,
+    untracked: bool,
+) -> Result<String, &'static str> {
+    if session.status.head.is_none() {
+        return Err("This checkout has no commits");
+    }
+    // (a file whose renaming is staged has its old name in HEAD, in its unstaged row too)
+    let changes = || session.status.changes.iter().filter(|change| change.path == path);
+    let old = old_path.or_else(|| changes().find_map(|change| change.old_path.as_deref()));
+    // A file that was removed from the index only has a second, untracked row; HEAD still has it. So it has one that a
+    // merge added on this side, or on both. (`git add --intent-to-add` is an A in the second place.)
+    let in_head = |change: &Change| match (change.is_unmerged, change.index_code, change.worktree_code) {
+        _ if change.is_untracked => false,
+        (true, ours, theirs) => (ours, theirs) != ('U', 'A'),
+        (false, staged, unstaged) => staged != 'A' && unstaged != 'A',
+    };
+    let listed = untracked || changes().next().is_some();
+    match old {
+        Some(old) => Ok(old.to_string()),
+        None if listed && !changes().any(in_head) => Err("A new file has no history yet"),
+        None => Ok(path.to_string()),
+    }
+}
+
+/// `path`, unless the name is not text: such a one is shown with a replacement mark, which no commit has.
+fn named_by_text(path: String) -> Result<String, &'static str> {
+    if path.contains(char::REPLACEMENT_CHARACTER) {
+        return Err("This file's name is not text, so its history can't be shown");
+    }
+    Ok(path)
+}
+
 #[derive(Clone, Copy)]
 enum FileReason {
     Folder,
@@ -1330,9 +1497,22 @@ fn same_component(a: Component, b: Component) -> bool {
 
 /// The checkout path of a request's file, if it stays inside the checkout (R32's rule).
 fn full_path(checkout: &str, request: &DiffRequest) -> Option<PathBuf> {
+    path_in(Path::new(checkout), &request.directory.join(&request.path))
+}
+
+/// The full path `path` with the separators of the system, if it stays inside the checkout.
+pub(super) fn path_in(checkout: &Path, path: &Path) -> Option<PathBuf> {
     let root = lexical(&std::path::absolute(checkout).ok()?);
-    let full = lexical(&std::path::absolute(request.directory.join(&request.path)).ok()?);
+    let full = lexical(&std::path::absolute(path).ok()?);
     is_inside(&root, &full).then(|| PathBuf::from(display(&full)))
+}
+
+/// The full path `path` from the top of the checkout, with `/`; None where it is outside.
+pub(super) fn path_from_top(checkout: &Path, path: &Path) -> Option<String> {
+    let full = path_in(checkout, path)?;
+    let root = PathBuf::from(display(&lexical(&std::path::absolute(checkout).ok()?)));
+    let below = full.components().skip(root.components().count());
+    Some(below.map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
 }
 
 #[cfg(test)]

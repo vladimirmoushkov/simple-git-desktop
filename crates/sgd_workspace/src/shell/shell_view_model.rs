@@ -29,7 +29,7 @@ use gpui::{AppContext as _, Context, Entity, Task, WeakEntity};
 use sgd_core::Identity;
 
 use super::{ComposerEvent, ComposerViewModel, StatusViewModel, TitleBarEvent, TitleBarViewModel};
-use crate::commands::{self, CommandFailed, CommandHandler, CommandRegistry, repository_commands, workspace_commands};
+use crate::commands::{self, CommandFailed, CommandHandler, CommandRegistry, workspace_commands};
 use crate::comparison::ComparisonService;
 use crate::dialogs::DialogService;
 use crate::header::{HeaderActions, HeaderHooks};
@@ -671,11 +671,6 @@ impl ShellViewModel {
                 }),
             ));
         }
-        // The app can't join a branch with its upstream yet.
-        handlers.push((
-            repository_commands::RESOLVE_DIVERGED,
-            CommandHandler::delegating(|_| Some(workspace_commands::OPEN_TERMINAL.into())),
-        ));
         {
             let (run, when) = (operations.clone(), operations.clone());
             handlers.push((

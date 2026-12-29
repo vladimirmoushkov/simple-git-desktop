@@ -45,6 +45,7 @@ use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident};
 use super::index_txn::{IndexTxn, SeenIndex};
 use super::lock_owner::SwitchOwner;
+use super::marks::mark;
 use super::new_branch::{self, Follows};
 use super::refs::{self, HeadState, Respelling};
 use super::remote_rules::{self, Mapped, Upstreams};
@@ -1231,16 +1232,19 @@ fn follow_the_patterns(
             ),
         )
     };
+    mark("plan checked");
     super::refresh::refresh_index(&mut txn, git, OP, touched(&[], Some(&border))).map_err(|error| {
         let cause = error.message();
         git_error(format!("fatal: the index could not be compared with the files ({cause}); nothing was changed"), 128)
     })?;
+    mark("index refreshed");
     let files_done = files_done(progress, token.can_cancel());
     let shown = progress.map(|_| &files_done as &dyn Fn(usize, usize));
     let applied = txn.move_files(token, shown).map_err(|stopped| match stopped.changed {
         true => halfway(&stopped.cause),
         false => stopped.unchanged(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)),
     })?;
+    mark("files moved");
     txn.mark_fresh(applied.written.iter().cloned());
     border.settle(&mut txn).map_err(|error| halfway(error.message()))?;
     let rewritten = txn.commit_if_changed().map_err(|error| halfway(error.message()))?;
@@ -1585,6 +1589,7 @@ pub(crate) fn switch_branch_in_round(
         )
     };
     let files_done = files_done(progress, token.can_cancel());
+    mark("plan checked");
     // Git refreshes the index before a switch, while the files and the attributes are still those of the branch being left:
     // what is found clean there stays clean, also when the new branch's attributes no longer explain the file's line ends.
     let replaced = touched(&changes, border.as_ref());
@@ -1594,6 +1599,7 @@ pub(crate) fn switch_branch_in_round(
             format!("fatal: the index could not be compared with the files ({}); nothing was changed", error.message());
         return Err(config_text::with_left(stop(&mut hooks, git_error(cause, 128)), &left));
     }
+    mark("index refreshed");
     let outside = border.as_ref().map(Border::outside).unwrap_or_default();
     let applied = match txn
         .move_files(token.of_switch(name).with_outside(outside), progress.map(|_| &files_done as &dyn Fn(usize, usize)))
@@ -1609,6 +1615,7 @@ pub(crate) fn switch_branch_in_round(
             return Err(config_text::with_left(stop(&mut hooks, error), &left));
         }
     };
+    mark("files moved");
     // The refresh left the paths of the move out; the write has just filled the entries of the files it made.
     txn.mark_fresh(applied.written.iter().cloned());
     if let Some(border) = &border

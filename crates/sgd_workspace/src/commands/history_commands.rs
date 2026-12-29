@@ -12,6 +12,7 @@ pub const NEWER_COMMITS: &str = "history.newer";
 pub const OLDER_COMMITS: &str = "history.older";
 pub const SEARCH: &str = "history.search";
 pub const CLEAR_SEARCH: &str = "history.clearSearch";
+pub const SHOW_ALL_COMMITS: &str = "history.showAllCommits";
 pub const UNDO_COMMIT: &str = "history.undoCommit";
 pub const SQUASH_COMMITS: &str = "history.squash";
 
@@ -24,9 +25,11 @@ pub const REVEAL_FILE: &str = "comparison.revealFile";
 pub const OPEN_FILE_EXTERNALLY: &str = "comparison.openExternally";
 pub const OPEN_IN_EDITOR: &str = "comparison.openInEditor";
 pub const OPEN_TERMINAL_HERE: &str = "comparison.openTerminalHere";
+pub const FILE_HISTORY: &str = "comparison.fileHistory";
 pub const COPY_PATH: &str = "comparison.copyPath";
 pub const COPY_RELATIVE_PATH: &str = "comparison.copyRelativePath";
 pub const EXPORT_PATCH: &str = "comparison.exportPatch";
+pub const BLAME: &str = "comparison.blame";
 
 /// The commit list's context menu (access keys are unique within it).
 pub const MENU_SCOPE: &str = "history-menu";
@@ -89,6 +92,12 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .flags(needs),
     )?;
     registry.register(
+        CommandSpec::new(SHOW_ALL_COMMITS, "Show all commits")
+            .description("Show the whole history again (Esc)")
+            .icon("IconClose")
+            .flags(needs),
+    )?;
+    registry.register(
         CommandSpec::new(UNDO_COMMIT, "Undo commit…")
             .description("Undo the latest commit and keep its changes in this checkout")
             .icon("IconUndo")
@@ -132,6 +141,12 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .icon("IconArrowDown")
             .flags(needs),
     )?;
+    registry.register(
+        CommandSpec::new(BLAME, "Blame")
+            .description("Show who last changed each line of the file")
+            .icon("IconUser")
+            .flags(needs),
+    )?;
     registry
         .register(CommandSpec::new(REVEAL_FILE, "Reveal in the file manager").icon("IconFolderOpen").flags(needs))?;
     registry.register(
@@ -147,6 +162,12 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
         CommandSpec::new(OPEN_TERMINAL_HERE, "Open terminal here")
             .description("Open a terminal in the file's folder")
             .icon("IconTerminal")
+            .flags(needs),
+    )?;
+    registry.register(
+        CommandSpec::new(FILE_HISTORY, "History of this file")
+            .description("List the commits that changed this file, also under its earlier names")
+            .icon("IconHistory")
             .flags(needs),
     )?;
     registry.register(

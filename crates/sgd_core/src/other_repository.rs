@@ -14,7 +14,7 @@
 
 use crate::Cancel;
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
+use crate::process::{full_path, git_error, unsupported_error};
 use crate::state::Formats;
 use git2::Repository;
 use std::path::{Path, PathBuf};
@@ -90,12 +90,85 @@ pub(crate) fn open_for_pointer(folder: &Path, ids: Format) -> Result<Option<Repo
     Ok(same.then_some(repository))
 }
 
-/// Whether there is a repository at `folder`, of whatever kind.
-pub(crate) fn is_repository(folder: &Path) -> bool {
-    match Repository::open(folder) {
-        Ok(_) => true,
-        Err(error) => refused_format(&error).is_some(),
+/// Whether the folder has a repository of its own for `git status` and `git add`, when no file below it is tracked: it is
+/// one row then, and one pointer. Any other `.git` is passed over, and the files beside it are listed and staged like those
+/// of every folder: a file that leads nowhere (a submodule or a worktree that was copied or moved), an empty folder, a
+/// damaged one. What decides was found by running Git 2.56.1 on one kind of `.git` after the other
+/// (`tests/native_junk_git.rs`): `HEAD`, and the folders `objects` and `refs`. Not the configuration, the format, the owner,
+/// or whether there is a commit, so this says yes to repositories that libgit2 does not open.
+pub(crate) fn is_at(folder: &Path) -> bool {
+    let dot_git = folder.join(".git");
+    let git_directory = match dot_git.metadata() {
+        Ok(found) if found.is_dir() => dot_git,
+        Ok(found) if found.is_file() && found.len() <= LONGEST_POINTER => match named_in(&dot_git, folder) {
+            Ok(Some(named)) => named,
+            Ok(None) => return false,
+            Err(error) => return is_unknown(&error),
+        },
+        // (nothing there, or a link that leads to nothing)
+        _ => return false,
+    };
+    let common = match crate::held_file::read(git_directory.join("commondir")) {
+        // (Git stops at an empty one, whatever it was asked: the folder stays closed)
+        Ok(text) => match without_line_end(&text) {
+            b"" => return true,
+            named => match crate::paths::from_bytes(named) {
+                Some(named) => full_path(git_directory.join(named)),
+                None => return false,
+            },
+        },
+        Err(error) if is_unknown(&error) => return true,
+        Err(_) => git_directory.clone(),
+    };
+    let head = git_directory.join("HEAD");
+    let is_head = match head.symlink_metadata() {
+        // (the oldest way to name the branch)
+        Ok(found) if crate::links::is_link(&found) => {
+            std::fs::read_link(&head).is_ok_and(|to| to.as_os_str().as_encoded_bytes().starts_with(b"refs/"))
+        }
+        Ok(found) if found.is_file() => match crate::held_file::read(&head) {
+            Ok(text) => names_a_commit_or_a_branch(&text),
+            Err(error) => is_unknown(&error),
+        },
+        _ => false,
+    };
+    is_head && ["objects", "refs"].iter().all(|name| can_be_entered(&common.join(name)))
+}
+
+/// A `.git` file is a line; Git reads none that is longer.
+const LONGEST_POINTER: u64 = 1 << 20;
+
+/// The folder that a `.git` file names, from the folder it is in.
+fn named_in(dot_git: &Path, folder: &Path) -> std::io::Result<Option<PathBuf>> {
+    let text = crate::held_file::read(dot_git)?;
+    let named = without_line_end(&text).strip_prefix(b"gitdir: ").filter(|named| !named.is_empty());
+    Ok(named.and_then(crate::paths::from_bytes).map(|named| full_path(folder.join(named))))
+}
+
+fn without_line_end(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|byte| !matches!(byte, b'\n' | b'\r')).map_or(0, |last| last + 1);
+    &text[..end]
+}
+
+/// An id, whatever stands behind it, or `ref: ` with a name in `refs/`.
+fn names_a_commit_or_a_branch(head: &[u8]) -> bool {
+    match head.strip_prefix(b"ref:") {
+        Some(name) => name.trim_ascii_start().starts_with(b"refs/"),
+        None => crate::object_id::begins_with_an_id(head),
     }
+}
+
+/// Whether the folder is there and the names in it can be asked for.
+fn can_be_entered(folder: &Path) -> bool {
+    // (Windows has no such right, and takes the dot for a part of the name in a `\\?\` path)
+    let inside = if cfg!(windows) { folder.to_path_buf() } else { folder.join(".") };
+    inside.metadata().is_ok_and(|found| found.is_dir())
+}
+
+/// A file that is there and gives no answer: not one that is closed to us, which is no repository to Git either. The folder
+/// then stays one row, so that "Stage all" does not take the files of another repository.
+fn is_unknown(error: &std::io::Error) -> bool {
+    !crate::not_there::is_absent(error) && error.kind() != std::io::ErrorKind::PermissionDenied
 }
 
 /// How an open repository is kept; one that is not known is an error. All of them are read; which writes run in them is for

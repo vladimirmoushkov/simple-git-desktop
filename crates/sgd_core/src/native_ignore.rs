@@ -31,6 +31,7 @@ use crate::inside::Stands;
 use crate::model::RepositoryLocation;
 use crate::native_patch::attributes::named_file;
 use crate::native_stale::{Stale, StatRules};
+use crate::other_repository;
 use crate::path_rule::Asked;
 use crate::process::Decline;
 use std::collections::{HashMap, HashSet};
@@ -354,7 +355,7 @@ impl Ignore {
                 only_tracked = true;
                 continue;
             }
-            if full.join(".git").exists() && !tracked.holds_files_below(path) {
+            if other_repository::is_at(&full) && !tracked.holds_files_below(path) {
                 return Ok(Reach::Not);
             }
         }
@@ -566,7 +567,7 @@ impl Ignore {
                     }
                     continue;
                 }
-                if entry.path().join(".git").exists() && !tracked.holds_files_below(&path) {
+                if other_repository::is_at(&entry.path()) && !tracked.holds_files_below(&path) {
                     found.nested.push(format!("{path}/"));
                     continue;
                 }

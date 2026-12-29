@@ -21,15 +21,19 @@
 use super::guards::IndexView;
 use super::index_txn::{IndexTxn, LookAgain, file_is_executable, stat_entry};
 use super::leading_link::leading_link;
+use super::many_looks::look_at_many;
+use super::marks::mark;
 use super::staging::ConversionNames;
 use super::worktree_guard::content_id;
-use super::worktree_writer::{Stat, parallel_chunked, parallel_lent, stat_of};
+use super::worktree_writer::{Stat, copy_of, parallel_lent, stat_of};
 use crate::Git;
 use crate::native_patch::convert::Plan;
 use crate::object_id::Format;
 use git2::{Error, IndexEntry, ObjectType, Oid};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 const LINK: u32 = 0o120000;
@@ -37,6 +41,9 @@ const GITLINK: u32 = 0o160000;
 const ASSUME_VALID: u16 = 0x8000;
 const SKIP_WORKTREE: u16 = 0x4000;
 const INTENT_TO_ADD: u16 = 0x2000;
+
+/// From so many files on, a look at them has a helper from the start ([`look_at_many`]).
+const MANY_LOOKS: usize = 200;
 
 /// What a refresh did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,6 +58,7 @@ pub struct Refreshed {
 
 /// What deciding by stat data needs: the settings that say which of them count, and the time of the index that was
 /// read.
+#[derive(Clone, Copy)]
 struct Rules {
     trust_ctime: bool,
     check_stat: bool,
@@ -71,7 +79,7 @@ enum Look {
 impl Rules {
     /// Whether the file is the entry's or not, as far as that can be said without reading it, or that it has to be
     /// read.
-    fn look(&self, entry: &IndexEntry, meta: &std::fs::Metadata) -> Look {
+    fn look(&self, entry: &Known, meta: &std::fs::Metadata) -> Look {
         let kind = if entry.mode & 0o170000 == LINK {
             meta.file_type().is_symlink() || (!self.symlinks && meta.is_file())
         } else {
@@ -80,26 +88,56 @@ impl Rules {
         if !kind {
             return Look::Changed;
         }
-        let now = stat_entry(meta, entry.id);
+        // (of the file only what the system says of it is compared: it has no id, and this one is never looked at)
+        let now = stat_entry(meta, Format::Sha1.zero());
         let read = |racy| Look::Read { stat: stat_of(meta), racy };
-        if entry.file_size == 0 && (now.file_size != 0 || !is_empty_blob(entry.id)) {
+        if entry.size == 0 && (now.file_size != 0 || !entry.is_empty) {
             // never filled, or smudged: the size says nothing
             return read(false);
         }
-        if now.file_size != entry.file_size {
+        if now.file_size != entry.size {
             return Look::Changed;
         }
-        let owner = |e: &IndexEntry| (e.uid, e.gid, e.ino);
-        if now.mtime.seconds() != entry.mtime.seconds()
-            || (self.check_stat && self.trust_ctime && now.ctime.seconds() != entry.ctime.seconds())
-            || (self.check_stat && owner(&now) != owner(entry))
+        if now.mtime.seconds() != entry.modified
+            || (self.check_stat && self.trust_ctime && now.ctime.seconds() != entry.changed)
+            || (self.check_stat && (now.uid, now.gid, now.ino) != (entry.uid, entry.gid, entry.ino))
         {
             return read(false);
         }
-        if self.index_seconds != 0 && self.index_seconds <= i64::from(entry.mtime.seconds()) {
+        if self.index_seconds != 0 && self.index_seconds <= i64::from(entry.modified) {
             return read(true);
         }
         Look::Clean
+    }
+}
+
+/// What an entry says of its file, as far as a look compares it.
+#[derive(Clone, Copy)]
+struct Known {
+    mode: u32,
+    size: u32,
+    /// In seconds, as is `changed`.
+    modified: i32,
+    changed: i32,
+    uid: u32,
+    gid: u32,
+    ino: u32,
+    /// Of size 0 because its content is empty, not because the size says nothing.
+    is_empty: bool,
+}
+
+impl Known {
+    fn of(entry: &IndexEntry) -> Known {
+        Known {
+            mode: entry.mode,
+            size: entry.file_size,
+            modified: entry.mtime.seconds(),
+            changed: entry.ctime.seconds(),
+            uid: entry.uid,
+            gid: entry.gid,
+            ino: entry.ino,
+            is_empty: entry.file_size == 0 && is_empty_blob(entry.id),
+        }
     }
 }
 
@@ -120,7 +158,7 @@ fn rules_of(txn: &IndexTxn) -> Rules {
 /// Whether the stat data alone show that the file is the entry's. A racily clean one counts as not, so that staging
 /// reads it again instead of passing over an edit.
 pub(super) fn is_settled(txn: &IndexTxn, entry: &IndexEntry, meta: &std::fs::Metadata) -> bool {
-    matches!(rules_of(txn).look(entry, meta), Look::Clean)
+    matches!(rules_of(txn).look(&Known::of(entry), meta), Look::Clean)
 }
 
 /// Compares every entry of the transaction's index with its file, as Git does before it moves files. To be called under
@@ -137,14 +175,40 @@ pub fn refresh_index<'p>(
 ) -> Result<Refreshed, Error> {
     let replaced: HashSet<&[u8]> = replaced.into_iter().map(str::as_bytes).collect();
     let chosen = look_through(txn, true, &replaced)?.chosen;
+    mark("entries gone through");
     refresh_chosen(txn, git, operation, chosen)
 }
 
 /// The entries that a refresh compares with their files, and the names of those that it leaves to the write of the index.
 #[derive(Default)]
 pub(super) struct Chosen {
-    entries: Vec<IndexEntry>,
+    entries: ToCompare,
     unsure: HashSet<Vec<u8>>,
+}
+
+/// The entries to compare with their files. Nearly all are clean, and nobody needs a copy of those. So here is only what
+/// the look asks for, one behind the other in memory that several threads can own together.
+#[derive(Default)]
+struct ToCompare {
+    entries: Vec<Place>,
+    paths: String,
+    /// The entries in the same order, where the caller had copies already. Else they are where the index has them.
+    copies: Vec<IndexEntry>,
+}
+
+struct Place {
+    known: Known,
+    path: Range<usize>,
+    /// Its number in the index.
+    number: usize,
+}
+
+impl ToCompare {
+    fn add(&mut self, known: Known, path: &str, number: usize) {
+        let begin = self.paths.len();
+        self.paths.push_str(path);
+        self.entries.push(Place { known, path: begin..self.paths.len(), number });
+    }
 }
 
 /// What one pass over the entries of an index says.
@@ -159,17 +223,23 @@ pub(super) struct LookedThrough {
 /// Goes over the entries once, for all that a write asks of them before it begins. `choose`: what to compare as well.
 pub(super) fn look_through(txn: &IndexTxn, choose: bool, replaced: &HashSet<&[u8]>) -> Result<LookedThrough, Error> {
     let mut found = LookedThrough::default();
-    for entry in txn.index.views()?.iter() {
+    if choose {
+        found.chosen.entries.entries.reserve(txn.index.len());
+    }
+    for (number, entry) in txn.index.views()?.iter().enumerate() {
         let (flags, extended) = (entry.flags(), entry.flags_extended());
         found.has_conflicts |= (flags >> 12) & 3 != 0;
         found.has_intent_to_add |= extended & INTENT_TO_ADD != 0;
         if !choose || !is_compared(flags, extended, entry.mode()) {
             continue;
         }
-        if replaced.contains(entry.path()) || std::str::from_utf8(entry.path()).is_err() {
-            found.chosen.unsure.insert(entry.path().to_vec());
-        } else {
-            found.chosen.entries.push(entry.to_entry());
+        match std::str::from_utf8(entry.path()) {
+            Ok(path) if !replaced.contains(entry.path()) => {
+                found.chosen.entries.add(Known::of(&entry.to_entry_without_path()), path, number);
+            }
+            _ => {
+                found.chosen.unsure.insert(entry.path().to_vec());
+            }
         }
     }
     Ok(found)
@@ -210,7 +280,12 @@ pub(super) fn refresh_named(
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     let mut settled: HashSet<Vec<u8>> = entries.iter().map(|entry| entry.path.clone()).collect();
-    let (done, unsure) = compare(txn, git, operation, entries)?;
+    let mut to_compare = ToCompare::default();
+    for (number, entry) in entries.iter().enumerate() {
+        to_compare.add(Known::of(entry), name_of(entry), number);
+    }
+    to_compare.copies = entries;
+    let (done, unsure) = compare(txn, git, operation, to_compare)?;
     settled.retain(|path| !unsure.contains(path));
     txn.refreshed(LookAgain::AllBut(settled));
     Ok(done)
@@ -230,7 +305,7 @@ fn compare(
     txn: &mut IndexTxn,
     git: &Git,
     operation: &str,
-    entries: Vec<IndexEntry>,
+    to_compare: ToCompare,
 ) -> Result<(Refreshed, HashSet<Vec<u8>>), Error> {
     let mut done = Refreshed::default();
     let mut unsure: HashSet<Vec<u8>> = HashSet::new();
@@ -240,17 +315,21 @@ fn compare(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(0));
 
-    let never = AtomicBool::new(false);
-    let looks = parallel_chunked(
+    let ToCompare { entries, paths, copies } = to_compare;
+    let (entries, paths) = (Arc::new(entries), Arc::new(paths));
+    let (folder_of_all, all_paths) = (workdir.clone(), Arc::clone(&paths));
+    let looks = look_at_many(
+        MANY_LOOKS,
         &entries,
-        &never,
+        64,
         HashMap::<String, bool>::new,
-        |beyond_link, entry| {
-            let path = name_of(entry);
+        move |beyond_link: &mut HashMap<String, bool>, place: &Place| {
+            let workdir = &folder_of_all;
+            let path = &all_paths[place.path.clone()];
             if let Some((folder, _)) = path.rsplit_once('/') {
                 let known = beyond_link.get(folder).copied();
                 let beyond = known.unwrap_or_else(|| {
-                    let found = leading_link(&workdir, path).is_some();
+                    let found = leading_link(workdir, path).is_some();
                     beyond_link.insert(folder.to_string(), found);
                     found
                 });
@@ -259,30 +338,40 @@ fn compare(
                 }
             }
             match std::fs::symlink_metadata(workdir.join(path)) {
-                Ok(meta) => rules.look(entry, &meta),
+                Ok(meta) => rules.look(&place.known, &meta),
                 Err(_) => Look::Changed,
             }
         },
-        &|| {},
-        64,
     );
     done.looked_at = entries.len();
+    mark("files asked");
 
     // the content of the ones the stat data say nothing about, through the conversion of `git add`
     let names = std::cell::OnceCell::new();
     let mut to_read: Vec<(IndexEntry, Stat, bool, Plan)> = Vec::new();
     let mut renewed: Vec<IndexEntry> = Vec::new();
-    for (entry, look) in entries.into_iter().zip(looks) {
+    for (at, look) in looks.enumerate() {
+        let path = &paths[entries[at].path.clone()];
         match look {
-            Some(Look::Clean) => {}
-            Some(Look::Read { stat, racy }) => {
+            Look::Clean => {}
+            Look::Read { stat, racy } => {
+                let entry = match copies.get(at) {
+                    Some(copy) => copy_of(copy),
+                    // (the index has not been edited since its entries were gone through)
+                    None => match txn.index.get(entries[at].number).filter(|entry| entry.path == path.as_bytes()) {
+                        Some(entry) => entry,
+                        None => {
+                            return Err(Error::from_str(&format!("the index changed while '{path}' was looked at")));
+                        }
+                    },
+                };
                 let plan = if entry.mode & 0o170000 == LINK {
                     Some(Plan::UNTOUCHED)
                 } else {
                     let names = names.get_or_init(|| ConversionNames::new(git, &txn.repo, operation).ok());
-                    names.as_ref().and_then(|names| {
-                        names.plan(operation, name_of(&entry), &IndexView::new(&txn.repo, &txn.index)).ok()
-                    })
+                    names
+                        .as_ref()
+                        .and_then(|names| names.plan(operation, path, &IndexView::new(&txn.repo, &txn.index)).ok())
                 };
                 match plan {
                     Some(plan) => to_read.push((entry, stat, racy, plan)),
@@ -292,8 +381,8 @@ fn compare(
                     }
                 }
             }
-            Some(Look::Changed) | None => {
-                unsure.insert(entry.path);
+            Look::Changed => {
+                unsure.insert(path.into());
             }
         }
     }
@@ -310,7 +399,7 @@ fn compare(
         let answers = parallel_lent(
             to_read.iter().map(|(_, stat, ..)| u64::from(stat.size)).sum(),
             &to_read,
-            &never,
+            &AtomicBool::new(false),
             Some(txn.repo.odb().ok()),
             || objects.open().ok(),
             |odb, (entry, before, _, plan)| {

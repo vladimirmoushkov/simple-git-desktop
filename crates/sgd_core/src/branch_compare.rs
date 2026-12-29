@@ -180,7 +180,7 @@ impl Git {
             Ok(commit.tree_id())
         };
         let (before, after) = (tree_of(from)?, tree_of(to)?);
-        let limit = rename_limit(&config)?;
+        let limit = rename_limit(&config, "compare the files")?;
         let has_submodule = std::cell::Cell::new(false);
         let leave_out = |deltas: &mut Vec<TreeDelta>| {
             crate::ignored_submodules::leave_out(self, location, &config, deltas)
@@ -202,8 +202,8 @@ impl Git {
 }
 
 /// `diff.renameLimit`: 1,000 when it is not set, 0 (no limit) for 0 and below. `diff.renames` is not asked: `-M` wins.
-fn rename_limit(config: &git2::Config) -> Result<usize> {
-    let unreadable = || unsupported_error("compare the files", "diff.renameLimit is not a number".to_string());
+pub(crate) fn rename_limit(config: &git2::Config, operation: &str) -> Result<usize> {
+    let unreadable = || unsupported_error(operation, "diff.renameLimit is not a number".to_string());
     match config_value::setting(config, "diff.renameLimit").map_err(|_| unreadable())? {
         None => Ok(1_000),
         Some(setting) => Ok(usize::try_from(setting.number().map_err(|_| unreadable())?).unwrap_or(0)),

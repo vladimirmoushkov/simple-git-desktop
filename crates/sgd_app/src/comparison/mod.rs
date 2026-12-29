@@ -7,6 +7,12 @@
 
 #![allow(clippy::too_many_arguments)]
 
+mod blame;
+#[cfg(any(test, feature = "selfcheck"))]
+mod blame_tests;
+mod file_mode;
+#[cfg(any(test, feature = "selfcheck"))]
+mod file_tests;
 mod find;
 pub(crate) mod icons;
 mod line_bar;
@@ -29,10 +35,14 @@ use gpui::{
 };
 use sgd_core::DiffRequest;
 use sgd_model::Status;
+use sgd_workspace::blame_state::BlameState;
 use sgd_workspace::commands::history_commands;
+use sgd_workspace::file_view::FileView;
 use sgd_workspace::settings::{SettingsChanged, SettingsStore};
 use sgd_workspace::workflow::{ComparisonEvent as WorkflowEvent, ComparisonWorkflow, LineStaging};
 
+pub use self::blame::{BlameLinks, BlameOpening};
+pub use self::file_mode::FileHead;
 pub use self::view::ViewProbe;
 use self::view::{DiffEvent, DiffView};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
@@ -144,6 +154,9 @@ pub fn share_layout(settings: Entity<SettingsStore>, cx: &mut App) {
 }
 
 const MORE_MENU: &[MenuEntry] = &[
+    MenuEntry::Command(history_commands::FILE_HISTORY),
+    MenuEntry::Command(history_commands::BLAME),
+    MenuEntry::Separator,
     MenuEntry::Command(history_commands::REVEAL_FILE),
     MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
     MenuEntry::Command(history_commands::COPY_PATH),
@@ -180,6 +193,12 @@ pub struct ComparisonPane {
     lines: Option<Entity<LineStaging>>,
     find: Option<find::FindBar>,
     find_generation: u64,
+    /// A whole file shown in place of the comparison (see `file_mode`), with its reader and its drawn text.
+    file: Entity<FileView>,
+    file_diff: Entity<DiffView>,
+    file_mode: Option<file_mode::FileMode>,
+    /// Who changed each line of that file, when the file view is a blame.
+    blame: Entity<BlameState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -200,7 +219,7 @@ pub struct PaneProbe {
 
 impl Focusable for ComparisonPane {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.diff.read(cx).focus_handle(cx)
+        self.active_diff().read(cx).focus_handle(cx)
     }
 }
 
@@ -225,13 +244,19 @@ impl ComparisonPane {
                     }
                 }
                 DiffEvent::ViewportChanged => cx.emit(ComparisonEvent::ViewportChanged),
+                DiffEvent::Marked => {}
             }),
             cx.subscribe(&workflow, |this, _workflow, event: &WorkflowEvent, cx| this.on_workflow(event, cx)),
-            cx.observe(&workflow, |_, _, cx| cx.notify()),
+            cx.observe(&workflow, |this, _, cx| {
+                this.follow_selection(cx);
+                cx.notify();
+            }),
         ];
         if let Some(shared) = &shared {
             subscriptions.push(cx.subscribe(shared, |this, _, event: &LayoutChanged, cx| this.set_layout(event.0, cx)));
         }
+        let (file, file_diff) = Self::new_file_parts(cx);
+        let blame = Self::new_blame_state(cx);
         let mut this = ComparisonPane {
             workflow,
             diff,
@@ -245,6 +270,10 @@ impl ComparisonPane {
             lines: None,
             find: None,
             find_generation: 0,
+            file,
+            file_diff,
+            file_mode: None,
+            blame,
             _subscriptions: subscriptions,
         };
         let pane = cx.weak_entity();
@@ -259,7 +288,7 @@ impl ComparisonPane {
 
     /// The diff moves its keyboard line with Up and Down (line staging), so the window leaves the keys to it.
     pub fn keeps_arrows(&self, cx: &App) -> bool {
-        self.diff.read(cx).keeps_arrows()
+        self.active_diff().read(cx).keeps_arrows()
     }
 
     /// Lines of this pane's comparison can be picked for staging (the Changes pane; see `line_bar` and `view.rs`).
@@ -281,7 +310,7 @@ impl ComparisonPane {
         cx: &mut Context<Self>,
     ) {
         let primary = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
-        let diff = self.diff.clone();
+        let diff = self.active_diff().clone();
         let copy = {
             let diff = diff.clone();
             MenuChoice::Item(MenuItemSpec {
@@ -309,16 +338,20 @@ impl ComparisonPane {
             checked: None,
             run: Rc::new(move |_, cx| diff.update(cx, |diff, cx| diff.select_all(side, cx))),
         });
-        let mut entries = vec![copy, select_all];
-        entries.extend(line_bar::menu_entries(self.lines.as_ref(), cx));
+        let mut entries = self.blame_entries(cx);
+        entries.extend([copy, select_all]);
+        if self.file_mode.is_none() {
+            entries.extend(line_bar::menu_entries(self.lines.as_ref(), cx));
+        }
         self.context_menu.update(cx, |menu, cx| menu.open_custom(position, Anchor::TopLeft, &entries, window, cx));
     }
 
     /// The menu key and Shift+F10 with the diff focused (C#: Avalonia opens the focused control's `ContextFlyout`): the
     /// menu opens near the top-left of the diff. False when the diff is not drawn yet.
     pub fn open_context_menu_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.diff.update(cx, |diff, cx| diff.target_keyboard_line(cx));
-        let diff = self.diff.read(cx);
+        let diff = self.active_diff().clone();
+        diff.update(cx, |diff, cx| diff.target_keyboard_line(cx));
+        let diff = diff.read(cx);
         let Some(bounds) = diff.probe().bounds else { return false };
         let has_selection = diff.has_selection();
         let at = Point { x: bounds.left() + px(48.), y: bounds.top() + px(48.) };
@@ -336,7 +369,10 @@ impl ComparisonPane {
 
     fn on_workflow(&mut self, event: &WorkflowEvent, cx: &mut Context<Self>) {
         match event {
-            WorkflowEvent::DocumentChanged { same_file } => self.sync_document(*same_file, cx),
+            WorkflowEvent::DocumentChanged { same_file } => {
+                self.sync_document(*same_file, cx);
+                self.follow_comparison(cx);
+            }
             WorkflowEvent::TokensChanged => {
                 let workflow = self.workflow.read(cx);
                 let tokens = workflow.tokens().cloned();
@@ -352,7 +388,7 @@ impl ComparisonPane {
                 self.pending_shown = Some((request.clone(), rows));
                 cx.notify();
             }
-            WorkflowEvent::Presented => {}
+            WorkflowEvent::Presented => self.follow_comparison(cx),
             WorkflowEvent::Failed { request, message } => {
                 cx.emit(ComparisonEvent::Failed { request: request.clone(), message: message.clone() });
             }
@@ -477,7 +513,7 @@ impl ComparisonPane {
 
     /// Moves keyboard focus to the diff (F6 pane focus).
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.diff.read(cx).focus_handle(cx), cx);
+        window.focus(&self.active_diff().read(cx).focus_handle(cx), cx);
     }
 
     fn toggle_whitespace(&mut self, cx: &mut Context<Self>) {
@@ -489,10 +525,16 @@ impl ComparisonPane {
     }
 
     pub fn next_change(&mut self, cx: &mut Context<Self>) {
+        if self.file_mode.is_some() {
+            return;
+        }
         self.diff.update(cx, |diff, cx| diff.next_change(cx));
     }
 
     pub fn previous_change(&mut self, cx: &mut Context<Self>) {
+        if self.file_mode.is_some() {
+            return;
+        }
         self.diff.update(cx, |diff, cx| diff.previous_change(cx));
     }
 
@@ -532,6 +574,9 @@ fn split_path(path: &str) -> (&str, &str) {
 
 impl Render for ComparisonPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.file_mode.is_some() {
+            return self.render_file(window, cx);
+        }
         let palette = *Palette::get(cx);
         let body = self.body(cx);
         // `Shown` for notices (and for a reused comparison whose rows are already on screen) is signalled from a
@@ -620,6 +665,7 @@ impl Render for ComparisonPane {
             .child(content)
             .child(self.menu.clone())
             .child(self.context_menu.clone())
+            .into_any_element()
     }
 }
 

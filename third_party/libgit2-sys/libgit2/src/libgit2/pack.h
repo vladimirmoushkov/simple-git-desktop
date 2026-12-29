@@ -88,7 +88,13 @@ typedef git_array_t(struct pack_chain_elem) git_dependency_chain;
 /* Simple Git Desktop: what each pack may have, and what all together may borrow beyond (README.md, patch 65) */
 #define GIT_PACK_CACHE_MEMORY_LIMIT (16 * 1024 * 1024)
 #define GIT_PACK_CACHE_SHARED_LIMIT (80 * 1024 * 1024)
-#define GIT_PACK_CACHE_SIZE_LIMIT 1024 * 1024 /* don't bother caching anything over 1MB */
+/*
+ * Simple Git Desktop: a base above the first is large. Large ones have at most
+ * the second together in a pack, they take the place only of each other, and
+ * go first when a small one needs room (README.md, patch 142).
+ */
+#define GIT_PACK_CACHE_LARGE (1024 * 1024)
+#define GIT_PACK_CACHE_LARGE_LIMIT (16 * 1024 * 1024)
 
 struct git_pack_entry {
 	off64_t offset;
@@ -106,8 +112,11 @@ typedef struct {
 	size_t memory_used;
 	size_t memory_borrowed;
 	git_mutex lock;
+	size_t memory_large;
 	git_pack_offsetmap entries;
-	git_pack_cache_entry *oldest, *newest;
+	struct git_pack_cache_order {
+		git_pack_cache_entry *oldest, *newest;
+	} ordinary, large; /* ("small" is a macro of the Windows headers) */
 } git_pack_cache;
 
 /* Simple Git Desktop: what all packs have borrowed now; and other limits, for a test */

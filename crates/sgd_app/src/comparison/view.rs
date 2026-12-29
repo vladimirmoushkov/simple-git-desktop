@@ -67,6 +67,8 @@ pub enum DiffEvent {
     Complete,
     /// The scroll position of a painted frame differs from the one before it (emitted after that frame).
     ViewportChanged,
+    /// Another line of a whole file is pointed out.
+    Marked,
 }
 
 /// What the pane runs for a right-click: the window position, the side clicked and whether text is selected.
@@ -224,6 +226,18 @@ pub struct DiffView {
     hover_row: Option<usize>,
     /// Where the hunk action was drawn (window coordinates): a press there is the button's, not the diff's.
     hunk_button: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The whole of one file rather than a comparison: one column of line numbers and no marks.
+    whole_file: bool,
+    /// The line pointed out in a whole file (its row).
+    marked: Option<usize>,
+    /// A row to bring into view at the next paint, when the view knows its height.
+    reveal: Option<usize>,
+    /// A row to have at the top at the next paint.
+    start: Option<usize>,
+    /// Places marked in a whole file, by row: the row, the first column and the column after the last one.
+    highlights: Vec<(usize, usize, usize)>,
+    /// Up and Down move the pointed out line, and a click points one out (blame).
+    line_keys: bool,
     /// The hitbox of the whole diff in the current frame.
     surface: Option<Hitbox>,
     _lines_observer: Option<Subscription>,
@@ -279,6 +293,12 @@ impl DiffView {
             hover_staged: false,
             hover_row: None,
             hunk_button: Rc::default(),
+            whole_file: false,
+            marked: None,
+            reveal: None,
+            start: None,
+            highlights: Vec::new(),
+            line_keys: false,
             surface: None,
             _lines_observer: None,
         }
@@ -313,7 +333,7 @@ impl DiffView {
 
     /// Up and Down move the keyboard's line (it was placed with Space or a gutter press).
     pub fn keeps_arrows(&self) -> bool {
-        self.line_cursor.is_some() && self.staging_on()
+        self.line_keys || (self.line_cursor.is_some() && self.staging_on())
     }
 
     /// Lines of the document on screen can be picked.
@@ -337,6 +357,110 @@ impl DiffView {
         }
     }
 
+    /// Makes this view show whole files: its documents have every line once, unchanged.
+    pub fn set_whole_file(&mut self) {
+        self.whole_file = true;
+        self.layout = Layout::Unified;
+    }
+
+    /// Points out a line of a whole file (from 1) and brings it into view; None points out nothing.
+    pub fn mark_line(&mut self, line: Option<u32>, cx: &mut Context<Self>) {
+        let rows = self.row_count();
+        self.marked = line.filter(|_| rows > 0).map(|line| (line.max(1) as usize - 1).min(rows - 1));
+        self.reveal = self.marked;
+        cx.notify();
+    }
+
+    /// Points out `line` again after its file was read once more, wherever the view is scrolled to.
+    pub(super) fn keep_mark(&mut self, line: Option<u32>) {
+        let rows = self.row_count();
+        self.marked = line.filter(|_| rows > 0).map(|line| (line.max(1) as usize - 1).min(rows - 1));
+    }
+
+    /// Has `line` of a whole file (from 1) at the top at the next paint.
+    pub(super) fn start_at(&mut self, line: u32) {
+        self.start = Some(line.max(1) as usize - 1);
+    }
+
+    /// The number, in the new file, of the first line on screen that has one.
+    pub(super) fn top_new_line(&self) -> Option<u32> {
+        let doc = self.doc.as_ref()?;
+        let rows = doc.pane_rows(self.layout, if self.layout == Layout::Unified { 0 } else { 1 });
+        let top = (self.offset_y / LINE_HEIGHT) as usize;
+        rows.iter().skip(top).filter(|&&id| id != FILLER).map(|&id| doc.row(id).new_line()).find(|&line| line > 0)
+    }
+
+    /// The pointed out line, from 1.
+    pub fn marked_line(&self) -> Option<u32> {
+        self.marked.map(|row| row as u32 + 1)
+    }
+
+    /// Up and Down move the pointed out line, and a click in the text points its line out.
+    pub fn set_line_keys(&mut self, on: bool) {
+        self.line_keys = on;
+    }
+
+    /// The lines of the document, and the first of them that is wholly on screen (from 1).
+    pub fn line_count(&self) -> u32 {
+        self.row_count() as u32
+    }
+
+    pub fn top_line(&self) -> u32 {
+        (self.offset_y / LINE_HEIGHT).ceil() as u32 + 1
+    }
+
+    /// Points out `line` (from 1) and scrolls just enough to show it.
+    pub fn move_mark_to(&mut self, line: u32, cx: &mut Context<Self>) {
+        let rows = self.row_count();
+        if rows == 0 {
+            return;
+        }
+        let row = (line.max(1) as usize - 1).min(rows - 1);
+        self.marked = Some(row);
+        self.reveal_row(row, cx);
+        cx.emit(DiffEvent::Marked);
+        cx.notify();
+    }
+
+    /// Moves the pointed out line by `lines`; without one, the top line on screen is pointed out.
+    pub fn move_mark(&mut self, lines: isize, cx: &mut Context<Self>) {
+        let to = match self.marked {
+            Some(row) => row.saturating_add_signed(lines) as u32 + 1,
+            None => self.top_line(),
+        };
+        self.move_mark_to(to, cx);
+    }
+
+    pub fn move_mark_by_page(&mut self, down: bool, cx: &mut Context<Self>) {
+        let page = ((self.pane_height(self.content().1) / LINE_HEIGHT) as isize - 1).max(1);
+        self.move_mark(if down { page } else { -page }, cx);
+    }
+
+    /// Scrolls down by `pixels` (a wheel turned beside the view).
+    pub fn scroll_by(&mut self, pixels: f32, cx: &mut Context<Self>) {
+        self.scroll_to(self.offset_y + pixels, None, cx);
+    }
+
+    /// Marks places of a whole file (sorted by row and column). The first one of the pointed out line is brought into
+    /// view with that line.
+    pub(super) fn set_highlights(&mut self, highlights: Vec<(usize, usize, usize)>, cx: &mut Context<Self>) {
+        self.highlights = highlights;
+        if self.highlights_of(self.marked).next().is_some() {
+            self.reveal = self.marked;
+        }
+        cx.notify();
+    }
+
+    fn highlights_of(&self, row: Option<usize>) -> impl Iterator<Item = (usize, usize)> + use<'_> {
+        let from = row.map_or(self.highlights.len(), |row| self.highlights.partition_point(|mark| mark.0 < row));
+        self.highlights[from..].iter().take_while(move |mark| Some(mark.0) == row).map(|mark| (mark.1, mark.2))
+    }
+
+    #[cfg(any(test, feature = "selfcheck"))]
+    pub(super) fn highlights(&self) -> &[(usize, usize, usize)] {
+        &self.highlights
+    }
+
     /// What a right-click does (the pane opens its Copy and Select all menu).
     pub fn set_context_menu_handler(&mut self, handler: ContextMenuHandler) {
         self.on_context_menu = Some(handler);
@@ -352,6 +476,10 @@ impl DiffView {
     pub fn set_document(&mut self, doc: Option<Arc<Document>>, same_file: bool, cx: &mut Context<Self>) {
         let restore = if same_file { self.restore.take().or_else(|| self.capture()) } else { None };
         self.selection = None;
+        self.marked = None;
+        self.reveal = None;
+        self.start = None;
+        self.highlights = Vec::new();
         self.forget_lines();
         self.doc_id += 1;
         self.doc = doc;
@@ -396,7 +524,7 @@ impl DiffView {
     }
 
     pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
-        if layout == self.layout {
+        if layout == self.layout || self.whole_file {
             return;
         }
         // Keep the same source line at the top when switching between unified and split.
@@ -625,6 +753,9 @@ impl DiffView {
     }
 
     fn gutter_width(&self, doc: &Document) -> f32 {
+        if self.whole_file {
+            return self.number_width(doc);
+        }
         let numbers = if self.layout == Layout::Unified { 2.0 } else { 1.0 };
         let pick = if self.staging_on() { PICK_WIDTH } else { 0.0 };
         let status = if self.has_staged_column() { MARKER_WIDTH } else { 0.0 };
@@ -864,6 +995,10 @@ impl DiffView {
         }
         if !modifiers.modified() && self.staging_on() && self.line_key(key, window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        // These move the pointed out line: the view around this one has what it takes.
+        if self.line_keys && !modifiers.shift && !ctrl && matches!(key, "up" | "down" | "pageup" | "pagedown") {
             return;
         }
         let (y, x) = (self.offset_y, self.offset_x);
@@ -1420,6 +1555,7 @@ impl DiffView {
         self.line_cursor = None;
         self.line_anchor = None;
         let Some((pane, row, column)) = self.hit_text(px_, py) else { return };
+        self.mark_clicked(row, cx);
         let extend = shift && self.selection.is_some_and(|selection| selection.pane == pane);
         self.selection = Some(match self.selection {
             Some(existing) if extend => Selection { caret_row: row, caret_col: column, ..existing },
@@ -1437,6 +1573,14 @@ impl DiffView {
         cx.notify();
     }
 
+    fn mark_clicked(&mut self, row: usize, cx: &mut Context<Self>) {
+        if self.line_keys && self.marked != Some(row) {
+            self.marked = Some(row);
+            cx.emit(DiffEvent::Marked);
+            cx.notify();
+        }
+    }
+
     /// A right-click: focus, and the pane opens its menu.
     fn right_click(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
@@ -1449,6 +1593,9 @@ impl DiffView {
         self.drag = Drag::None;
         self.target_line(hit, cx);
         self.point_at(hit.map(|line| line.row), cx);
+        if let Some(line) = hit {
+            self.mark_clicked(line.row, cx);
+        }
         if let Some(handler) = &self.on_context_menu {
             window.prevent_default();
             handler(position, hit.map(|line| line.pane), self.has_selection(), window, cx);
@@ -1644,7 +1791,34 @@ impl DiffView {
         }
         self.size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         self.window_bounds = Some(bounds);
+        let before = self.offset_y;
+        if let Some(row) = self.start.take() {
+            self.offset_y = row as f32 * LINE_HEIGHT;
+        }
+        if let Some(row) = self.reveal.take() {
+            // A third from the top, so that what is around the line is seen.
+            let height = self.pane_height(self.content().1);
+            let top = row as f32 * LINE_HEIGHT;
+            if top < self.offset_y || top + LINE_HEIGHT > self.offset_y + height {
+                self.offset_y = (top - height / 3.0).max(0.0).round();
+            }
+            let first = self.highlights_of(Some(row)).next();
+            if let Some((from, to)) = first {
+                let (start, end) = (from as f32 * self.cw, to as f32 * self.cw);
+                let width = self.code_viewport_width() - CODE_PADDING;
+                if start < self.offset_x {
+                    self.offset_x = start;
+                } else if end > self.offset_x + width {
+                    self.offset_x = (end - width).min(start).round();
+                }
+            }
+        }
         self.clamp();
+        // (what is drawn beside a whole file follows its scroll position: it is told when painting moves it)
+        if self.whole_file && self.offset_y != before {
+            let entity = cx.entity();
+            cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(DiffEvent::Viewport)));
+        }
         let origin = bounds.origin;
         window.paint_quad(fill(bounds, palette.surface_bg));
         self.register_listeners(bounds, window, cx);
@@ -1857,8 +2031,14 @@ impl DiffView {
                 let _ = window.paint_svg(check, ic::CHECK.into(), None, Default::default(), palette.accent, cx);
             }
 
+            if self.marked == Some(index) {
+                window.paint_quad(fill(rel(pane.x, top, pane.w, LINE_HEIGHT), palette.row_selected));
+                window.paint_quad(fill(rel(pane.x, top, 3.0, LINE_HEIGHT), palette.accent));
+            }
             // Line numbers and marker.
-            if unified {
+            if self.whole_file {
+                self.paint_number(window, cx, palette, row.new_line(), numbers_left + number_w - 8.0, top, origin);
+            } else if unified {
                 self.paint_number(window, cx, palette, row.old_line(), numbers_left + number_w - 8.0, top, origin);
                 self.paint_number(
                     window,
@@ -1892,6 +2072,17 @@ impl DiffView {
             let code_mask = ContentMask { bounds: rel(code_left, pane.y, code_w, pane.h) };
             let x = code_left + CODE_PADDING - self.offset_x;
             window.with_content_mask(Some(code_mask), |window| {
+                // (under the selection and the text, in a colour of its own)
+                for (from, to) in self.highlights_of(Some(index)) {
+                    window.paint_quad(quad(
+                        rel(x + from as f32 * self.cw, top + 1., (to - from) as f32 * self.cw, LINE_HEIGHT - 2.),
+                        px(2.),
+                        palette.warning_soft,
+                        1.0,
+                        palette.warning_line,
+                        BorderStyle::default(),
+                    ));
+                }
                 if let Some(range) = selection
                     && index >= range.anchor_row
                     && index <= range.caret_row
@@ -2497,13 +2688,14 @@ impl Render for DiffView {
         }
         // Expose the range without building a copy of the selected text on every frame. Row
         // positions include folded context and alignment fillers, so these are display rows.
-        let mut comparison = A11y::group("Comparison").help(if self.staging_on() {
+        let mut comparison = A11y::group(if self.whole_file { "File" } else { "Comparison" }).help(if self.staging_on() {
             "Space selects a line. Left and Right switch sides. Enter applies the selection. Shift+F10 offers the current line."
         } else {
             "Select text to copy."
         });
         if let Some(selected) = self.selection.filter(|s| !s.is_empty()).map(Selection::normalized) {
             let side = match (self.layout, selected.pane) {
+                _ if self.whole_file => "File",
                 (Layout::Unified, _) => "Unified",
                 (_, 0) => "Before",
                 _ => "After",

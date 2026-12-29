@@ -2053,7 +2053,7 @@ fn engine(d: &Path, act: &Act, time: i64, _: Option<&str>) -> Result<Vec<String>
     let nothing_left_out = |names: Vec<String>| assert!(names.is_empty(), "names left out: {names:?}");
     let done: anyhow::Result<()> = match act {
         Switch(branch) => git.switch(&at, branch, None, &cancel),
-        Merge(branch) => git.merge_branch(&at, &on, &head(), branch, None, &cancel),
+        Merge(branch) => git.merge_branch(&at, &on, &head(), *branch, None, &cancel),
         AbortMerge => {
             return git
                 .merge_to_abort(&at)

@@ -133,6 +133,8 @@ fn the_more_menu_lists_the_files_commands(cx: &mut TestAppContext) {
     assert_eq!(
         labels,
         [
+            "History of this file",
+            "Blame",
             "Reveal in the file manager",
             "Open terminal here",
             "Copy path",

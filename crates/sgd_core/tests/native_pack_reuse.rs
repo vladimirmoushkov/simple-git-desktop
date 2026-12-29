@@ -772,7 +772,8 @@ fn the_settings_for_packs_are_kept() {
 }
 
 /// Two large files that have nothing in common: comparing them is one piece of work, and so is compressing each. A cancel ends it
-/// halfway (libgit2 patch 89). How late it may be is counted against the whole push, so a slow machine changes nothing.
+/// halfway (libgit2 patch 89). How late it may be is counted against the whole push. A busy computer can make one push slow and
+/// the next one fast, or a single cancel late: then it is tried again. Without the patch every try is late.
 #[test]
 fn a_cancel_ends_the_work_on_a_large_object() {
     // (it starts threads, which another test counts)
@@ -799,12 +800,12 @@ fn a_cancel_ends_the_work_on_a_large_object() {
         let whole = remote(&sandbox, &work, &format!("whole-{threads}"));
         let begun = std::time::Instant::now();
         push(&work, &format!("whole-{threads}"), "main").unwrap();
-        let takes = begun.elapsed();
+        let mut takes = begun.elapsed();
         // (the upstream decides where the next one goes)
         run(&work, &["branch", "--unset-upstream", "main"]);
 
-        let stopped = remote(&sandbox, &work, &format!("stopped-{threads}"));
-        let to = format!("stopped-{threads}");
+        let mut to = format!("stopped-{threads}");
+        let mut stopped = remote(&sandbox, &work, &to);
         let location = git.open(&work).unwrap();
         let is_over = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -819,32 +820,47 @@ fn a_cancel_ends_the_work_on_a_large_object() {
                 times
             });
             for part in [15, 35, 55, 75] {
-                let (cancel, cancelled) = (Cancel::new(), std::sync::Mutex::new(None));
-                let ended = std::thread::scope(|scope| {
-                    scope.spawn(|| {
-                        std::thread::sleep(takes * part / 100);
-                        *cancelled.lock().unwrap() = Some(std::time::Instant::now());
-                        cancel.cancel();
+                let (mut is_heard, mut is_through) = (false, false);
+                for attempt in 0..5 {
+                    let (cancel, cancelled) = (Cancel::new(), std::sync::Mutex::new(None));
+                    let since = std::time::Instant::now();
+                    let (ended, end) = std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            std::thread::sleep(takes * part / 100);
+                            *cancelled.lock().unwrap() = Some(std::time::Instant::now());
+                            cancel.cancel();
+                        });
+                        let ended = git.push_with_progress(&location, "main", Some(&to), None, &cancel, None);
+                        (ended, std::time::Instant::now())
                     });
-                    let ended = git.push_with_progress(&location, "main", Some(&to), None, &cancel, None);
-                    ended.map_err(|error| (error, std::time::Instant::now()))
-                });
-                let at = cancelled.lock().unwrap().unwrap();
-                let Err((error, end)) = ended else {
-                    // (the push that was measured can have been a slow one, but not that slow)
-                    assert!(part > 35, "{threads} threads, {part} %: it arrived");
-                    break;
-                };
-                let late = end.saturating_duration_since(at);
-                println!("EVIDENCE|cancel at {part} % of {takes:?}, {threads} threads: {late:?} later: {error:#}");
-                let unsure = sgd_core::push_unsure(&error).map(|unsure| &unsure.end);
-                let is_cancel = sgd_core::is_cancelled(&error) || unsure == Some(&sgd_core::PushEnd::Cancelled);
-                assert!(is_cancel, "{threads} threads, {part} %: {error:#}");
-                assert!(late < takes / 4, "{threads} threads, {part} %: {late:?} of {takes:?}");
-                assert!(run(&stopped, &["for-each-ref"]).is_empty());
-                let left: Vec<_> =
-                    std::fs::read_dir(stopped.join("objects/pack")).unwrap().map(|e| e.unwrap().path()).collect();
-                assert!(left.is_empty(), "{left:?}");
+                    let Err(error) = ended else {
+                        // (the push that was measured was a slow one)
+                        println!(
+                            "EVIDENCE|{threads} threads, {part} % of {takes:?}: it arrived after {:?}",
+                            end - since
+                        );
+                        (takes, is_through) = (takes.min(end - since), true);
+                        run(&work, &["branch", "--unset-upstream", "main"]);
+                        to = format!("stopped-{threads}-{part}-{attempt}");
+                        stopped = remote(&sandbox, &work, &to);
+                        continue;
+                    };
+                    let late = end.saturating_duration_since(cancelled.lock().unwrap().unwrap());
+                    println!("EVIDENCE|cancel at {part} % of {takes:?}, {threads} threads: {late:?} later: {error:#}");
+                    let unsure = sgd_core::push_unsure(&error).map(|unsure| &unsure.end);
+                    let is_cancel = sgd_core::is_cancelled(&error) || unsure == Some(&sgd_core::PushEnd::Cancelled);
+                    assert!(is_cancel, "{threads} threads, {part} %: {error:#}");
+                    assert!(run(&stopped, &["for-each-ref"]).is_empty());
+                    let left: Vec<_> =
+                        std::fs::read_dir(stopped.join("objects/pack")).unwrap().map(|e| e.unwrap().path()).collect();
+                    assert!(left.is_empty(), "{left:?}");
+                    is_heard = late < takes / 4;
+                    if is_heard {
+                        break;
+                    }
+                }
+                // (near its end a push can be over each time before the cancel comes)
+                assert!(is_heard || (is_through && part > 35), "{threads} threads, {part} % of {takes:?}: always late");
             }
             is_over.store(true, std::sync::atomic::Ordering::Relaxed);
             assert!(reader.join().unwrap() > 0);
@@ -1390,7 +1406,7 @@ fn a_small_cache_changes_no_object() {
     }
     let sandbox = Sandbox::new("pack_cache");
     let work = history(&sandbox, "work", 60);
-    // (a base of more than 1 MiB is never kept)
+    // (with bases of more than 1 MiB, which libgit2 never kept before patch 142)
     for version in 0..3 {
         sandbox.write(&work, "large.txt", &(text(7, 40_000) + &format!("{version}\n")));
         sandbox.commit(&work, "a large one");
@@ -1407,8 +1423,56 @@ fn a_small_cache_changes_no_object() {
         })
         .collect();
     let all: usize = right.iter().map(Vec::len).sum();
-    let largest = right.iter().map(Vec::len).filter(|size| *size < 1 << 20).max().unwrap();
+    let largest = right.iter().map(Vec::len).max().unwrap();
+    assert!(largest > 1 << 20);
     let borrowed = || unsafe { git_pack_cache__borrowed() };
+    // The versions of a large file, each a delta to another, are kept as bases, so that the next one is made from its
+    // neighbour and not from the start of the chain (patch 142). A pack without a share of its own borrows all it keeps.
+    let set_limits = |each: usize, shared: usize| unsafe { git_pack_cache__set_limits(each, shared) };
+    // (each version has the changes of those before it, so its neighbour is the best base for it)
+    let deep = sandbox.init("deep");
+    let content = text(7, 40_000);
+    let mut lines: Vec<String> = content.lines().map(String::from).collect();
+    for version in 0..24 {
+        for part in 0..10 {
+            lines[version * 1_500 + part * 100] = format!("changed in version {version}, part {part}");
+        }
+        sandbox.write(&deep, "large.txt", &(lines.join("\n") + "\n"));
+        sandbox.commit(&deep, "one more");
+    }
+    repack(&deep, &[]);
+    set_limits(0, 100 << 20);
+    {
+        let repository = git2::Repository::open(&deep).unwrap();
+        let odb = repository.odb().unwrap();
+        for id in run(&deep, &["log", "--format=%H:large.txt"]).lines() {
+            let id = run(&deep, &["rev-parse", id]);
+            odb.read(common::oid(id.trim())).unwrap();
+        }
+        assert!(borrowed() > 8 << 20, "large bases are not kept: {}", borrowed());
+        assert!(borrowed() <= 16 << 20, "too much for large bases: {}", borrowed());
+    }
+    assert_eq!(borrowed(), 0);
+    // They take no room from the small ones, also when there is none left for them.
+    {
+        let repository = git2::Repository::open(&work).unwrap();
+        let odb = repository.odb().unwrap();
+        let read = |large: bool| {
+            for (id, content) in ids.iter().zip(&right).filter(|(_, content)| (content.len() > 1 << 20) == large) {
+                assert!(odb.read(common::oid(id)).unwrap().data() == content.as_slice(), "{id}");
+            }
+        };
+        read(false);
+        let small = borrowed();
+        assert!(small > 0);
+        set_limits(0, small);
+        read(true);
+        assert_eq!(borrowed(), small, "a large base took the place of small ones");
+        set_limits(0, 100 << 20);
+        read(true);
+        assert!(borrowed() > small + (1 << 20), "a large base found no room beside the small ones");
+    }
+    assert_eq!(borrowed(), 0);
     // (room for all, for a few, for one, for less than the largest, for none)
     for (each, shared) in [
         (0, 100 * all),

@@ -620,9 +620,11 @@ impl CherryPickActions {
                 if !same {
                     return;
                 }
-                // (the page "Compare branches" would cover the rows)
+                // (the page "Compare branches" or "Find in files" would cover the rows)
                 let compare = workspace.read(cx).compare().clone();
                 compare.update(cx, |compare, cx| compare.close(cx));
+                let find = workspace.read(cx).find().clone();
+                find.update(cx, |find, cx| find.close(cx));
                 if !history.update(cx, |history, cx| history.show_commits(&created, cx)) {
                     return;
                 }

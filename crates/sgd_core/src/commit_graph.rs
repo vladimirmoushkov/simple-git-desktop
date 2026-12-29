@@ -313,6 +313,16 @@ impl CommitGraph {
         Some(((word >> 34) as u32, word & ((1 << 34) - 1)))
     }
 
+    /// The name of the tree of the commit at `position`.
+    pub(crate) fn tree(&self, position: u32) -> Option<Oid> {
+        let file = self.file_of(position)?;
+        let local = (position - file.first) as usize;
+        let mut name = [0; LONGEST_RAW];
+        file.data.read(file.commits + local * (self.hash_len + 16), &mut name[..self.hash_len])?;
+        let format = [Format::Sha1, Format::Sha256].into_iter().find(|format| format.raw_len() == self.hash_len)?;
+        format.id_of(&name[..self.hash_len]).ok()
+    }
+
     /// The positions of the parents of the commit at `position`, in order, into `out` (cleared first). None when the
     /// file says something impossible (a parent beyond the graph, an edge list that does not end): the caller then
     /// stops using the graph.

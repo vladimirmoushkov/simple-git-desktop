@@ -100,6 +100,88 @@ fn pair_renames_within(
     Ok(matching.found.into_iter().flatten().collect())
 }
 
+/// A file of the commit before, which a file that a commit adds may be the rename or a copy of.
+pub(crate) struct Origin {
+    pub file: Candidate,
+    /// The commit deletes it: the new file is a rename of it and not a copy.
+    pub gone: bool,
+    /// The commit changes or deletes it. Only these are compared when there are more files than `diff.renameLimit` allows.
+    pub changed: bool,
+    /// Its file name is that of the new file.
+    pub namesake: bool,
+}
+
+/// The file that `git log --follow` takes for the origin of the one new file `target`, as a place in `origins` (all files of
+/// the commit before, in the order of their paths). Found by running it; `tests/native_file_history.rs` holds it against
+/// the program:
+///
+/// - With the same content, of the first hundred: one that is deleted or has the same file name counts for more, both
+///   for most; among equals the first.
+/// - Else, a text only, and only when not more files are changed than `diff.renameLimit` squared (the unchanged ones join
+///   when all together are not more): of the four most alike (an equal file name before an equal score), the best deleted
+///   one that is half alike, else the best one that is.
+pub(crate) fn find_source(
+    origins: &[Origin],
+    target: &Candidate,
+    limit: usize,
+    files: &dyn Files,
+) -> Result<Option<usize>, Decline> {
+    let rank = |origin: &Origin| u8::from(origin.gone) + u8::from(origin.namesake);
+    let same =
+        origins.iter().enumerate().filter(|(_, o)| o.file.id == target.id && kind(o.file.mode) == kind(target.mode));
+    let mut exact: Option<(usize, u8)> = None;
+    for (place, origin) in same.take(NAMES_LOOKED_AT) {
+        if exact.is_none_or(|(_, best)| rank(origin) > best) {
+            exact = Some((place, rank(origin)));
+        }
+    }
+    if let Some((place, _)) = exact {
+        return Ok(Some(place));
+    }
+    let limit = if limit == 0 { NO_LIMIT } else { limit };
+    let most = limit.saturating_mul(limit);
+    if !has_text(target) || origins.iter().filter(|origin| origin.changed).count() > most {
+        return Ok(None);
+    }
+    let all = origins.len() <= most;
+    let compared = || origins.iter().enumerate().filter(move |(_, origin)| all || origin.changed);
+    if compared().filter(|(_, origin)| has_text(&origin.file)).count() > MOST_PAIRS {
+        return Err(Decline::new("there are too many files to look for the one that was renamed or copied"));
+    }
+    let size = files.size(target.id)?;
+    let mut tally = Tally::default();
+    let new: ByClass = read(files, target, |content| {
+        let classes = tally.count(content);
+        let mut table = ByClass::with_room_for(classes.len());
+        for &(class, bytes) in classes {
+            table.add(class, bytes);
+        }
+        table
+    })?;
+    let mut contest = Contest::default();
+    for (place, origin) in compared() {
+        let mut score = 0;
+        if has_text(&origin.file) && size > 0 {
+            let old_size = files.size(origin.file.id)?;
+            if sizes_allow_a_rename(old_size, size) {
+                let shared = read(files, &origin.file, |content| {
+                    let shared =
+                        |&(class, bytes): &(u32, u32)| new.get(class).map_or(0, |has| u64::from(has.min(bytes)));
+                    tally.count(content).iter().map(shared).sum::<u64>()
+                })?;
+                score = score_of_shared(shared, old_size, size);
+            }
+        }
+        contest.enter(Runner { source: place, score, namesake: origin.namesake });
+    }
+    let mut runners: Vec<Runner> =
+        contest.places.into_iter().flatten().filter(|runner| runner.score >= MINIMUM_SCORE).collect();
+    // (the sort is stable: equals keep the order of their places)
+    runners.sort_by_key(|runner| std::cmp::Reverse(runner.rank()));
+    let gone = runners.iter().find(|runner| origins[runner.source].gone);
+    Ok(gone.or(runners.first()).map(|runner| runner.source))
+}
+
 /// Shows the content of `file`, with the rule for it, to `look`.
 fn read<R>(files: &dyn Files, file: &Candidate, look: impl FnOnce(Content) -> R) -> Result<R, Decline> {
     let refusal = RefCell::new(None);

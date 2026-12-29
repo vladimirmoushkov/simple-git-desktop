@@ -149,6 +149,8 @@ pub fn align<'a>(patch: &'a [PatchLine], mut emit: impl FnMut(Aligned<'a>) -> bo
                     Some("Binary file changed")
                 } else if text.starts_with("rename from ") {
                     Some("File renamed")
+                } else if text.starts_with("copy from ") {
+                    Some("File copied")
                 } else if text.starts_with("old mode ") {
                     Some("File permissions changed")
                 } else {

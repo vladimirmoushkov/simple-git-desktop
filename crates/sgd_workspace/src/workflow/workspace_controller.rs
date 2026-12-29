@@ -35,8 +35,9 @@ use sgd_core::{
 
 use super::submodule_scan::SubmoduleScanEvent;
 use super::{
-    ChangesWorkflow, CheckoutWatch, CompareEvent, CompareSide, CompareWorkflow, HistoryEvent, HistoryWorkflow,
-    Remembered, StartupRead, StashEvent, StashWorkflow, SubmoduleScan, SubmodulesEvent, SubmodulesWorkflow,
+    ChangesWorkflow, CheckoutWatch, CompareEvent, CompareSide, CompareWorkflow, FindCommit, FindEvent, FindWorkflow,
+    HistoryEvent, HistoryWorkflow, Remembered, StartupRead, StashEvent, StashWorkflow, SubmoduleScan, SubmodulesEvent,
+    SubmodulesWorkflow,
 };
 use crate::comparison::ComparisonService;
 use crate::operations::{OperationError, OperationEvent, OperationHandle, OperationOptions, OperationTracker};
@@ -288,6 +289,7 @@ pub struct WorkspaceController {
     history: Entity<HistoryWorkflow>,
     stashes: Entity<StashWorkflow>,
     compare: Entity<CompareWorkflow>,
+    find: Entity<FindWorkflow>,
     /// Of Changes, the stash pane, History and "Compare branches" (see `all_comparisons`).
     all_comparisons: [Entity<super::ComparisonWorkflow>; 4],
     submodule_scan: Entity<SubmoduleScan>,
@@ -364,7 +366,7 @@ impl WorkspaceController {
         cx.subscribe(&compare, |this, compare, event: &CompareEvent, cx| match event {
             // History was left for the page: it is shown again when the page closes.
             CompareEvent::PageChanged => {
-                let open = compare.read(cx).is_open();
+                let open = compare.read(cx).is_open() || this.find.read(cx).is_open();
                 if !open && this.view == WorkspaceView::History && this.session.is_some() {
                     this.history.update(cx, |history, cx| history.enter(cx));
                 }
@@ -372,6 +374,21 @@ impl WorkspaceController {
             }
             CompareEvent::ReadBusy => this.read_again_later(cx),
             _ => {}
+        })
+        .detach();
+        let find = {
+            let operations = operations.clone();
+            cx.new(|cx| FindWorkflow::new(operations, cx))
+        };
+        cx.subscribe(&find, |this, find, event: &FindEvent, cx| {
+            // History was left for the page: it is shown again when the page closes.
+            if *event == FindEvent::PageChanged {
+                let open = find.read(cx).is_open() || this.compare.read(cx).is_open();
+                if !open && this.view == WorkspaceView::History && this.session.is_some() {
+                    this.history.update(cx, |history, cx| history.enter(cx));
+                }
+                cx.notify();
+            }
         })
         .detach();
         let all_comparisons = [
@@ -455,6 +472,7 @@ impl WorkspaceController {
             history,
             stashes,
             compare,
+            find,
             all_comparisons,
             submodule_scan,
             submodule_list,
@@ -517,12 +535,43 @@ impl WorkspaceController {
         &self.compare
     }
 
+    /// The page "Find in files", which covers History.
+    pub fn find(&self) -> &Entity<FindWorkflow> {
+        &self.find
+    }
+
+    /// Opens "Find in files" in the History tab.
+    pub fn open_find(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else { return };
+        // A bare repository has no files on the disk: the commit that History shows is searched, or the newest one.
+        let commit = session.location.worktree_path.is_none().then(|| {
+            let shown = self.history.read(cx).selected_commit();
+            let shown = shown.map(|item| FindCommit { id: item.commit.id.clone(), subject: item.subject.to_string() });
+            shown.or_else(|| session.status.head.clone().map(|id| FindCommit { id, subject: String::new() }))
+        });
+        let commit = commit.flatten();
+        if session.location.worktree_path.is_none() && commit.is_none() {
+            return;
+        }
+        self.compare.update(cx, |compare, cx| compare.close(cx));
+        let history_shown = self.view == WorkspaceView::History;
+        if history_shown {
+            self.history.update(cx, |history, cx| history.leave(cx));
+        }
+        self.find.update(cx, |find, cx| find.open(commit, cx));
+        if !history_shown {
+            self.switch_view(WorkspaceView::History, false, cx);
+        }
+    }
+
     /// Opens "Compare branches" in the History tab: the checked-out branch against `two` (None: the one whose history is
     /// shown, else the usual one).
     pub fn open_compare(&mut self, two: Option<CompareSide>, cx: &mut Context<Self>) {
         if !self.session.as_ref().is_some_and(|session| session.status.head.is_some()) {
             return;
         }
+        // (what the search found stays for the next time)
+        self.find.update(cx, |find, cx| find.close(cx));
         let mut two = two;
         if self.view == WorkspaceView::History {
             if two.is_none() && !self.compare.read(cx).is_open() {
@@ -1004,6 +1053,7 @@ impl WorkspaceController {
         });
         self.stashes.update(cx, |stashes, cx| stashes.opened(Some(session.clone()), cx));
         self.compare.update(cx, |compare, cx| compare.opened(Some(session.clone()), cx));
+        self.find.update(cx, |find, cx| find.opened(Some(session.clone()), cx));
         let current = self.changes.read(cx).unstaged().clone();
         self.submodule_list.update(cx, |list, cx| list.apply(session.clone(), entries, current, cx));
         self.merge_inside(&session, &mut unstaged, &mut staged, cx);
@@ -1190,9 +1240,10 @@ impl WorkspaceController {
         // F5 reads every submodule again; an automatic refresh reads only those that may have changed.
         self.submodule_scan.update(cx, |scanner, cx| scanner.scan(&next, !background, Some(scan), cx));
         let comparing = self.compare.read(cx).is_open();
+        let finding = self.find.read(cx).is_open();
         self.history.update(cx, |history, cx| {
             history.set_session(Some(next.clone()), cx);
-            if !changes_view && !comparing {
+            if !changes_view && !comparing && !finding {
                 history.enter(cx);
             }
         });
@@ -1201,6 +1252,13 @@ impl WorkspaceController {
                 compare.refreshed_while_hidden(next.clone(), !background);
             } else {
                 compare.enter(next.clone(), !background, cx);
+            }
+        });
+        self.find.update(cx, |find, cx| {
+            if changes_view {
+                find.refreshed_while_hidden(next.clone());
+            } else {
+                find.enter(next.clone(), !background, cx);
             }
         });
         cx.emit(WorkspaceEvent::Refreshed { changed });
@@ -1295,6 +1353,7 @@ impl WorkspaceController {
         });
         self.stashes.update(cx, |stashes, cx| stashes.opened(None, cx));
         self.compare.update(cx, |compare, cx| compare.opened(None, cx));
+        self.find.update(cx, |find, cx| find.opened(None, cx));
         self.submodule_scan.update(cx, |scan, cx| scan.reset(None, cx));
         self.submodule_list.update(cx, |list, cx| list.reset(cx));
         self.watch.stop();
@@ -1329,14 +1388,20 @@ impl WorkspaceController {
             comparison.update(cx, |comparison, cx| comparison.suspend(ChangesWorkflow::COMPARISON_PLACEHOLDER, cx));
             let comparison = self.stashes.read(cx).comparison().clone();
             comparison.update(cx, |comparison, cx| comparison.suspend(StashWorkflow::FILE_PLACEHOLDER, cx));
+            let finding = self.find.read(cx).is_open();
             match (comparing, self.session.clone()) {
+                (false, _) if finding => {}
                 (false, _) => self.history.update(cx, |history, cx| history.enter(cx)),
                 (true, Some(session)) => self.compare.update(cx, |compare, cx| compare.enter(session, false, cx)),
                 (true, None) => {}
             }
+            if finding && let Some(session) = self.session.clone() {
+                self.find.update(cx, |find, cx| find.enter(session, false, cx));
+            }
         } else {
             self.history.update(cx, |history, cx| history.leave(cx));
             self.compare.update(cx, |compare, cx| compare.leave(cx));
+            self.find.update(cx, |find, cx| find.leave(cx));
             if self.stashes.read(cx).is_open() {
                 self.stashes.update(cx, |stashes, cx| stashes.reveal(cx));
             } else {

@@ -9,7 +9,7 @@ mod inline;
 
 pub use document::{
     CHARACTER_STEP, Document, FILLER, FileHeader, Layout, MAX_ESTIMATED_BYTES, MAX_SOURCE_ROWS, NO_NEWLINE_NOTE, Row,
-    RowKind, Span, Status, TAB_SIZE,
+    RowKind, Span, Status, TAB_SIZE, display_columns,
 };
 
 #[cfg(test)]

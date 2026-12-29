@@ -5,16 +5,59 @@ use std::sync::Arc;
 
 use gpui::{AppContext as _, Context, SharedString};
 use sgd_core::BranchReference;
+use sgd_core::MergeSource;
 use sgd_core::merge_cancelled_before_commit;
 
 use super::header_actions::{CHECKOUT_CHANGED, HeaderActions, parts};
 use super::header_dialogs::NewBranchDialog;
 use crate::operations::{Beside, Download, OperationOptions};
 use crate::selectors::BranchItem;
-use crate::workflow::group;
+use crate::workflow::{WorkspaceSession, group};
 
 /// Short, to stand whole on the status row: the band below says how the merge is finished or aborted.
 const MERGE_CANCELLED: &str = "Merge cancelled before the commit.";
+
+/// What a confirmed merge merges.
+enum Source {
+    Branch(String),
+    /// The upstream that is on a remote, as it was when the question opened.
+    Upstream {
+        shown: String,
+        reference: String,
+        expected: String,
+    },
+}
+
+impl Source {
+    fn name(&self) -> &str {
+        match self {
+            Source::Branch(name) => name,
+            Source::Upstream { shown, .. } => shown,
+        }
+    }
+
+    fn source(&self) -> MergeSource<'_> {
+        match self {
+            Source::Branch(name) => MergeSource::Branch(name),
+            Source::Upstream { reference, expected, .. } => MergeSource::RemoteTracking { reference, expected },
+        }
+    }
+}
+
+/// What a diverged branch's "Merge" asks.
+fn diverged_question(current: &str, upstream: &str, ahead: u32, behind: u32) -> String {
+    let ours = if ahead == 1 {
+        format!("1 commit that isn't on {upstream}")
+    } else {
+        format!("{ahead} commits that aren't on {upstream}")
+    };
+    let theirs =
+        if behind == 1 { format!("1 that isn't in {current}") } else { format!("{behind} that aren't in {current}") };
+    format!(
+        "{current} has {ours}, and {upstream} has {theirs}. A merge commit joins them; after it you can push. \
+         If there are conflicts, the merge stops for you to resolve them."
+    )
+}
 
 fn names<'a>(branches: impl IntoIterator<Item = &'a BranchReference>) -> HashSet<String> {
     branches.into_iter().map(|branch| branch.name.clone()).collect()
@@ -156,50 +199,130 @@ impl HeaderActions {
                     this.show_notice(CHECKOUT_CHANGED, cx);
                     return;
                 }
-                let (git, location) = parts(&session);
-                let subject = format!("Merging {source} into {current}");
-                let clock = this.clock(cx);
-                // As a switch: the files the built-in engine left as they are, said beside the result.
-                let notes: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-                let (sink, merged) = (notes.clone(), format!("Merged {source} into {current}"));
-                let engine_git = git.clone();
-                let task = this.run_write_with_sign_in(
-                    format!("{subject}…"),
-                    Some(merged.clone()),
-                    OperationOptions::UNCANCELLABLE_WRITE,
-                    &engine_git,
-                    Arc::new(move |handle: crate::operations::OperationHandle| {
-                        let row = handle.clone();
-                        handle.downloads_for(Some(Download::Merge));
-                        Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
-                            *sink.lock().expect("the notes are not poisoned") = git
-                                .merge_branch_noticing(&location, &current, &head, &source, Some(progress), cancel)
-                                .map_err(|error| match merge_cancelled_before_commit(&error) {
-                                    // the person asked for the stop: said as a notice, not as a failure
-                                    true => {
-                                        row.say_when_cancelled(MERGE_CANCELLED);
-                                        sgd_core::Cancelled.into()
-                                    }
-                                    false => error,
-                                })?;
-                            Ok(())
-                        })
-                    }),
-                    None,
-                    cx,
-                );
-                cx.spawn(async move |this, cx| {
-                    if task.await {
-                        let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
-                        if !notes.is_empty() {
-                            let short = short_notice(0, 0, &notes);
-                            this.update(cx, |this, cx| this.show_shortened(&noted(&merged, &notes), short, cx)).ok();
-                        }
-                    }
-                })
-                .detach();
+                this.write_merge(&session, current, head, Source::Branch(source), cx);
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// "Merge" of a diverged branch: asks, with both counts, and merges the upstream as it was when the question opened.
+    pub fn merge_upstream(&mut self, cx: &mut Context<Self>) {
+        self.close_flyouts(cx);
+        let Some(session) = self.session(cx) else { return };
+        let status = &session.status;
+        let (Some(current), Some(head), Some(upstream)) =
+            (status.branch.clone(), status.head.clone(), status.upstream.clone())
+        else {
+            return;
+        };
+        let (ahead, behind) = (status.ahead, status.behind);
+        if ahead == 0 || behind == 0 {
+            return;
+        }
+        // What the person is asked about, read while the question opens.
+        let (git, location) = parts(&session);
+        let branch = current.clone();
+        let tip =
+            cx.background_spawn(crate::threading::guarded_read(async move { git.upstream_tip(&location, &branch) }));
+        let confirmed = self.dialogs.update(cx, |dialogs, cx| {
+            dialogs.confirm(
+                format!("Merge {upstream} into {current}?"),
+                diverged_question(&current, &upstream, ahead, behind),
+                Some(format!("{upstream} → {current}").into()),
+                "Merge",
+                false,
+                cx,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            if !confirmed.await {
+                return;
+            }
+            let tip = tip.await;
+            this.update(cx, |this, cx| {
+                if !this.can_still_write(&session, cx) {
+                    return;
+                }
+                let asked = (Some(head.as_str()), Some(upstream.as_str()), ahead, behind);
+                let same = this.session(cx).is_some_and(|now| {
+                    let now = &now.status;
+                    (now.head.as_deref(), now.upstream.as_deref(), now.ahead, now.behind) == asked
+                });
+                let tip = match tip {
+                    Ok(tip) => tip,
+                    Err(error) => {
+                        let what = format!("Merging {upstream} into {current}");
+                        let shown = crate::operations::OperationError::from_error(&error, Some(&what));
+                        this.operations.update(cx, |tracker, cx| tracker.report_error(shown, cx));
+                        return;
+                    }
+                };
+                let (true, Some((reference, id))) = (same, tip) else {
+                    this.show_notice(CHECKOUT_CHANGED, cx);
+                    return;
+                };
+                let source = match reference.strip_prefix("refs/heads/") {
+                    Some(branch) => Source::Branch(branch.to_string()),
+                    None => Source::Upstream { shown: upstream.clone(), reference, expected: id },
+                };
+                this.write_merge(&session, current, head, source, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The write of a merge that was confirmed.
+    fn write_merge(
+        &mut self,
+        session: &WorkspaceSession,
+        current: String,
+        head: String,
+        from: Source,
+        cx: &mut Context<Self>,
+    ) {
+        let (git, location) = parts(session);
+        let source = from.name().to_string();
+        let subject = format!("Merging {source} into {current}");
+        let clock = self.clock(cx);
+        // As a switch: the files the built-in engine left as they are, said beside the result.
+        let notes: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let (sink, merged) = (notes.clone(), format!("Merged {source} into {current}"));
+        let engine_git = git.clone();
+        let task = self.run_write_with_sign_in(
+            format!("{subject}…"),
+            Some(merged.clone()),
+            OperationOptions::UNCANCELLABLE_WRITE,
+            &engine_git,
+            Arc::new(move |handle: crate::operations::OperationHandle| {
+                let row = handle.clone();
+                handle.downloads_for(Some(Download::Merge));
+                Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
+                    *sink.lock().expect("the notes are not poisoned") = git
+                        .merge_branch_noticing(&location, &current, &head, from.source(), Some(progress), cancel)
+                        .map_err(|error| match merge_cancelled_before_commit(&error) {
+                            // the person asked for the stop: said as a notice, not as a failure
+                            true => {
+                                row.say_when_cancelled(MERGE_CANCELLED);
+                                sgd_core::Cancelled.into()
+                            }
+                            false => error,
+                        })?;
+                    Ok(())
+                })
+            }),
+            None,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if task.await {
+                let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
+                if !notes.is_empty() {
+                    let short = short_notice(0, 0, &notes);
+                    this.update(cx, |this, cx| this.show_shortened(&noted(&merged, &notes), short, cx)).ok();
+                }
+            }
         })
         .detach();
     }

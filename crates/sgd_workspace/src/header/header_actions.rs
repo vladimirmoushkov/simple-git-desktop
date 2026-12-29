@@ -221,6 +221,13 @@ impl HeaderGates {
             })
     }
 
+    /// The branch and its upstream each have commits that the other lacks.
+    fn is_diverged(&self, cx: &App) -> bool {
+        self.session(cx).is_some_and(|session| {
+            session.status.ahead > 0 && session.status.behind > 0 && session.status.upstream.is_some()
+        })
+    }
+
     fn branches_blocked(&self, what: Option<Beside>, cx: &App) -> Option<String> {
         if let Some(reason) = self.not_ready_for(what, cx) {
             return Some(reason);
@@ -238,7 +245,7 @@ impl HeaderGates {
         let write = match command {
             ids::SWITCH_BRANCH => WriteKind::Switch,
             ids::NEW_BRANCH => WriteKind::CreateBranch,
-            ids::MERGE_BRANCH => WriteKind::Merge,
+            ids::MERGE_BRANCH | ids::RESOLVE_DIVERGED => WriteKind::Merge,
             ids::DELETE_BRANCH => WriteKind::DeleteBranch,
             ids::NEW_WORKTREE => WriteKind::AddWorktree,
             ids::LOCK_WORKTREE => WriteKind::LockWorktree,
@@ -281,6 +288,7 @@ impl HeaderGates {
             }
             ids::NEW_BRANCH => self.ready_beside(Beside::NewBranch, cx) && self.can_use_branches(cx),
             ids::MERGE_BRANCH => self.can_edit_history(cx) && branch.is_none_or(|item| !item.item.is_current),
+            ids::RESOLVE_DIVERGED => self.can_edit_history(cx) && self.is_diverged(cx),
             ids::DELETE_BRANCH => {
                 self.ready(cx)
                     && self.can_use_branches(cx)
@@ -291,6 +299,13 @@ impl HeaderGates {
                 !self.is_opening(cx)
                     && self.session(cx).is_some_and(|session| session.status.head.is_some())
                     && branch.is_none_or(|item| !item.item.is_current)
+            }
+            // Only reads. A bare repository is searched in a commit.
+            ids::FIND_IN_FILES => {
+                !self.is_opening(cx)
+                    && self.session(cx).is_some_and(|session| {
+                        session.location.worktree_path.is_some() || session.status.head.is_some()
+                    })
             }
             ids::NEW_WORKTREE => self.ready(cx),
             ids::LOCK_WORKTREE => self.ready(cx) && worktree.is_none_or(|item| WorktreeRules::can_lock(&item.tree)),
@@ -332,10 +347,17 @@ impl HeaderGates {
                     .is_some_and(|session| session.status.branch.is_none())
                     .then(|| "Switch to a branch to merge into it".to_string())
             }),
+            ids::RESOLVE_DIVERGED => self.branches_blocked(None, cx),
             ids::COMPARE_BRANCHES => match self.session(cx) {
                 None => Some("Open a repository first".into()),
                 Some(_) if self.is_opening(cx) => Some("Wait for the checkout to open".into()),
                 Some(session) => session.status.head.is_none().then(|| "This branch has no commits yet".into()),
+            },
+            ids::FIND_IN_FILES => match self.session(cx) {
+                None => Some("Open a repository first".into()),
+                Some(_) if self.is_opening(cx) => Some("Wait for the checkout to open".into()),
+                Some(session) => (session.location.worktree_path.is_none() && session.status.head.is_none())
+                    .then(|| "This repository has no commits yet".into()),
             },
             ids::NEW_WORKTREE
             | ids::LOCK_WORKTREE
@@ -436,7 +458,7 @@ impl HeaderActions {
         let this = cx.weak_entity();
         let gates = self.gates.clone();
         type Run = fn(&mut HeaderActions, &mut Context<HeaderActions>);
-        let table: [(&'static str, Run); 18] = [
+        let table: [(&'static str, Run); 19] = [
             (ids::ADD_EXISTING, |this, cx| this.add_existing(cx)),
             (ids::CLONE, |this, cx| this.clone_repository(cx)),
             (ids::INITIALIZE, |this, cx| this.initialize(cx)),
@@ -455,8 +477,10 @@ impl HeaderActions {
             (ids::FETCH, |this, cx| this.fetch(cx)),
             (ids::PULL, |this, cx| this.pull(cx)),
             (ids::COMPARE_BRANCHES, |this, cx| this.compare_branch(None, cx)),
+            (ids::FIND_IN_FILES, |this, cx| this.find_in_files(cx)),
         ];
-        let more: [(&'static str, Run); 3] = [
+        let more: [(&'static str, Run); 4] = [
+            (ids::RESOLVE_DIVERGED, |this, cx| this.merge_upstream(cx)),
             (ids::PUSH, |this, cx| this.push(cx)),
             (ids::REWRITE_REMOTE, |this, cx| this.rewrite_remote(cx)),
             (ids::DOWNLOAD_LFS, |this, cx| this.download_large_files(cx)),
@@ -520,6 +544,10 @@ impl HeaderActions {
     fn compare_branch(&mut self, row: Option<Arc<BranchItem>>, cx: &mut Context<Self>) {
         let two = row.map(|item| CompareSide::Branch(format!("refs/heads/{}", item.branch.name)));
         self.workspace.update(cx, |workspace, cx| workspace.open_compare(two, cx));
+    }
+
+    fn find_in_files(&mut self, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |workspace, cx| workspace.open_find(cx));
     }
 
     pub(super) fn session(&self, cx: &App) -> Option<Rc<WorkspaceSession>> {

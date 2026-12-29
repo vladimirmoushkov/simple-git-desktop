@@ -419,6 +419,16 @@ impl Case {
     }
 }
 
+/// The files hold their pointers again, and the index says so. After a download it has the sizes of the contents, and
+/// `git checkout -f` leaves such a file alone, except when the index was written in the same second.
+fn only_the_pointers(copy: &Path) {
+    for file in ["a.bin", "b.bin"] {
+        std::fs::write(copy.join(file), run(copy, &["show", &format!("HEAD:{file}")])).unwrap();
+    }
+    run(copy, &["add", "a.bin", "b.bin"]);
+    assert_eq!(run(copy, &["diff", "--cached", "--name-only"]), "");
+}
+
 fn answer(href: &str) -> String {
     format!("{{\"href\":\"{href}\",\"header\":{{\"Authorization\":\"RemoteAuth {TOKEN}\"}},\"expires_in\":600}}")
 }
@@ -621,10 +631,7 @@ fn without_a_sign_in_over_ssh_the_server_is_asked_over_https() {
         let name = format!("{by:?} {code}");
         case.ssh.says("", err, code, "");
         let _ = std::fs::remove_dir_all(copy.join(".git/lfs"));
-        run(&copy, &["checkout", "--quiet", "-f", "HEAD"]);
-        for file in ["a.bin", "b.bin"] {
-            std::fs::write(copy.join(file), run(&copy, &["show", &format!("HEAD:{file}")])).unwrap();
-        }
+        only_the_pointers(&copy);
         // (nobody has signed in yet: the question says why it is asked)
         let git = case.engine(by);
         let at = git.open(&copy).unwrap();
@@ -647,8 +654,7 @@ fn without_a_sign_in_over_ssh_the_server_is_asked_over_https() {
     let nobody = listens(drop);
     run(&copy, &["config", "http.proxy", &format!("http://127.0.0.1:{nobody}")]);
     let _ = std::fs::remove_dir_all(copy.join(".git/lfs"));
-    run(&copy, &["checkout", "--quiet", "-f", "HEAD"]);
-    std::fs::write(copy.join("a.bin"), run(&copy, &["show", "HEAD:a.bin"])).unwrap();
+    only_the_pointers(&copy);
     for (by, err, code, says) in [
         (By::TheBuiltIn, denied, 255, Some("your ssh program was not let in")),
         (By::TheProgram, "sh: other-ssh: not found\n", 127, Some("ended with \"sh: other-ssh: not found\"")),
@@ -667,9 +673,7 @@ fn without_a_sign_in_over_ssh_the_server_is_asked_over_https() {
     let nothing = case.sandbox.path(&["nothing"]);
     std::fs::create_dir(&nothing).unwrap();
     let _ = std::fs::remove_dir_all(copy.join(".git/lfs"));
-    // (the index must say again that the pointers are there)
-    run(&copy, &["checkout", "--quiet", "-f", "HEAD"]);
-    std::fs::write(copy.join("a.bin"), run(&copy, &["show", "HEAD:a.bin"])).unwrap();
+    only_the_pointers(&copy);
     let git = case.engine_that_finds(By::TheBuiltIn, &nothing);
     let error = git.download_large_files(&git.open(&copy).unwrap(), None, &Cancel::new()).unwrap_err();
     let said = format!("{error:#}");

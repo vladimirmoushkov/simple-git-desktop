@@ -60,8 +60,8 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
 - `src/index.rs`: `Index::write_into` (new) writes the index and gives back the bytes of its file; it calls the function that the
   patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 119).
 - `src/index.rs`: `Index::views`, `IndexViews` and `IndexEntryView` (new) go over the entries of an index without a copy of
-  each path. They use `git_index_iterator_new` and its companions, whose declarations are added to libgit2-sys's `lib.rs`;
-  no C source changes for this.
+  each path; `IndexEntryView::to_entry_without_path` copies the rest of an entry. They use `git_index_iterator_new` and its
+  companions, whose declarations are added to libgit2-sys's `lib.rs`; no C source changes for this.
 - `src/repo.rs`: `Repository::read_index` (new) reads the index file once and makes it the repository's; no C source changes for this.
 - `src/index.rs`: `Index::cmp_path_at` (new) compares the path of the entry at a position without a copy of the entry.
 - `src/merge.rs`: `MergeOptions::default_driver` (new) sets the field of that name, so that libgit2 does not read `merge.default` itself;
@@ -104,9 +104,16 @@ crate; `src/repo.rs`, `src/submodule.rs` and `src/config.rs` count them. For the
 `src/odb.rs`: `Odb::open_ext` (new) opens the object database of a folder without a repository around it
 (`git_odb_open_ext`), so that a thread needs no configuration to read and write objects.
 
+`src/diff.rs`: `DiffOptions::histogram` (new) asks for Git's histogram diff; it sets `GIT_DIFF_HISTOGRAM` (patch 138
+of `third_party/libgit2-sys`).
+
 `src/repo.rs`: `Repository::forget_index` (new) is the first half of `read_index`: the repository lets go of its index, and
 reads the file again when somebody asks for it.
 
 `src/odb.rs`: `Odb::read_unchecked` (new) reads an object without the look whether its content is that of its name, and puts
 it into no cache, for reads that show something; it calls `git_odb__read_unchecked` (patch 98 of `third_party/libgit2-sys`
 made it), whose declaration is added to libgit2-sys's `lib.rs` (section 139 there).
+
+`src/diff.rs`: `DiffOptions::skip_buffer_ids` (new) asks a diff of buffers not to name them; it sets
+`GIT_DIFF_SKIP_BUFFER_IDS` (patch 141 of `third_party/libgit2-sys`). The bit was `GIT_DIFF_UPDATE_INDEX`, which means
+nothing for buffers and keeps its meaning for all other diffs (`update_index` is a field of its own).

@@ -54,6 +54,7 @@ mod moved_names;
 
 use super::checkout_guards::Change;
 use super::merge_state::Labels;
+use super::tree_paths::TreePaths;
 use crate::Cancel;
 use crate::config_value;
 use crate::native_patch::attributes::{Attributes, NoIndex, Setting};
@@ -1881,6 +1882,9 @@ fn refuse_renormalized_changes(
             }
         }
     }
+    let known: std::result::Result<Vec<TreePaths<'_>>, git2::Error> =
+        trees.iter().map(|tree| TreePaths::of(repo, tree.id())).collect();
+    let mut known = known.or_else(|error| unread(&error))?;
     for path in paths {
         let Ok(text) = std::str::from_utf8(&path) else {
             return refuse(
@@ -1895,10 +1899,10 @@ fn refuse_renormalized_changes(
                 format!("the setting merge.renormalize is on, and an attribute may convert '{text}'"),
             );
         }
-        for tree in trees {
-            if let Ok(entry) = tree.get_path(std::path::Path::new(text))
-                && entry.kind() == Some(git2::ObjectType::Blob)
-                && let Ok(blob) = repo.find_blob(entry.id())
+        for tree in &mut known {
+            if let Ok(Some((id, mode))) = tree.get(text)
+                && ![0o040_000, 0o160_000].contains(&mode)
+                && let Ok(blob) = repo.find_blob(id)
                 && blob.content().contains(&b'\r')
             {
                 return refuse(

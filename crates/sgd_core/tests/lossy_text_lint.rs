@@ -68,10 +68,40 @@ const OWN: &str = "a switch of this engine's own, for its tests";
 
 const LOSSY: &[Place] = &[
     ("attribute_lines.rs", "state", 1, "open LOW, core: the name of a diff driver in the configuration"),
+    ("blame/settings.rs", "ignored", 1, "the path in the words of an error"),
+    (
+        "blame/walk.rs",
+        "commit_record",
+        4,
+        "shown; and the name of a character set: one that is not text is none that is known, and the answer says so",
+    ),
+    ("blame/walk.rs", "deleted", 1, "a name that is not text is marked, and refused by name if the file had it before"),
     ("cherry_pick.rs", "sequencer_files", 1, "ids and options; the subjects and the message are shown"),
     ("config_context.rs", "include_directory", 1, TEXT),
     ("config_value.rs", "file_of", 1, SHOWN),
     ("config_value.rs", "shown", 1, SHOWN),
+    ("file_history.rs", "shown", 1, SHOWN),
+    (
+        "grep/mod.rs",
+        "file",
+        1,
+        "shown; attribute rules see a name that is not text with its bytes replaced (ARCHITECTURE)",
+    ),
+    ("grep/mod.rs", "search", 1, SHOWN),
+    ("grep/pattern.rs", "class", 1, TEXT),
+    ("grep/scan.rs", "replaced", 3, SHOWN),
+    (
+        "grep/sources.rs",
+        "entry_names",
+        1,
+        "a key to meet the names that were read with U+FFFD; the bytes are what is kept and used",
+    ),
+    (
+        "grep/sources.rs",
+        "untracked",
+        1,
+        "counted against the names that the walk replaced in the same way: how many of them are tracked; no file is opened by it",
+    ),
     ("ignored_submodules.rs", "of", 1, SHOWN),
     ("ignored_submodules.rs", "word", 1, SHOWN),
     ("index.rs", "expand_sparse_dirs", 1, "`invalid_text` goes with it and is asked before a decision"),
@@ -130,6 +160,7 @@ const LOSSY: &[Place] = &[
     ("native_stash_apply.rs", "apply_commit", 1, SHOWN),
     ("native_stash_apply.rs", "flatten", 1, SHOWN),
     ("native_stash_apply.rs", "refuse_changed_under_staged", 1, SHOWN),
+    ("native_stash_apply.rs", "refuse_unreadable", 1, SHOWN),
     ("native_worktree_remove.rs", "finish_folder", 1, SHOWN),
     (
         "native_worktree_remove.rs",

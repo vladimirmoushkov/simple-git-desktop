@@ -23,7 +23,12 @@ mod commit_list;
 mod compare_pane;
 #[cfg(any(test, feature = "selfcheck"))]
 mod compare_tests;
+#[cfg(any(test, feature = "selfcheck"))]
+mod file_tests;
 mod files;
+mod find_pane;
+#[cfg(any(test, feature = "selfcheck"))]
+pub(crate) mod find_tests;
 mod search;
 mod selection_bar;
 mod state;
@@ -37,9 +42,12 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use sgd_workspace::commands::history_commands;
-use sgd_workspace::workflow::{CommitItem, CompareWorkflow, FileItem, HistoryWorkflow};
+use sgd_workspace::workflow::{
+    CommitItem, CompareWorkflow, FileHistoryOf, FileItem, FindWorkflow, HistoryActions, HistoryWorkflow,
+};
 
 use self::compare_pane::ComparePane;
+use self::find_pane::FindPane;
 
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::{CommandMenu, Dropdown, DropdownEvent, focus_stop};
@@ -69,6 +77,8 @@ pub struct HistoryTab {
     parent_picker: Entity<Dropdown>,
     pub(super) compare_pane: Entity<ComparePane>,
     compare: Entity<CompareWorkflow>,
+    find_pane: Entity<FindPane>,
+    find: Entity<FindWorkflow>,
     commit_menu: Entity<CommandMenu>,
     file_menu: Entity<CommandMenu>,
     commits_scroll: UniformListScrollHandle,
@@ -83,6 +93,8 @@ pub struct HistoryTab {
     stops: [FocusHandle; 3],
     /// The branch row's "Compare branches…".
     compare_stop: FocusHandle,
+    /// The cross of "Only src/a.rs".
+    only_stop: FocusHandle,
     /// The selection bar's button and its ×.
     selection_stops: [FocusHandle; 2],
     /// The row a Shift-click extends from (the last plain or Ctrl-click).
@@ -99,6 +111,7 @@ impl HistoryTab {
     pub fn new(
         history: Entity<HistoryWorkflow>,
         compare: Entity<CompareWorkflow>,
+        find: Entity<FindWorkflow>,
         selection_shown: SelectionShown,
         focus: FocusHandle,
         cx: &mut Context<Self>,
@@ -125,7 +138,9 @@ impl HistoryTab {
             )
         };
         let compare_pane = cx.new(|cx| ComparePane::new(compare.clone(), selection_shown.clone(), focus.clone(), cx));
+        let find_pane = cx.new(|cx| FindPane::new(find.clone(), focus.clone(), cx));
         let mut subscriptions = vec![
+            redraw_on(&find, cx),
             redraw_on(&compare, cx),
             redraw_on(&history, cx),
             redraw_on(&commits_state, cx),
@@ -149,9 +164,19 @@ impl HistoryTab {
                     });
                 }
                 TextInputEvent::Cancel => {
-                    // Esc clears while there is text or a search (the box's own Esc has nothing else to do).
-                    input.update(cx, |input, cx| input.set_text("", cx));
-                    this.history.update(cx, |history, cx| history.clear_search(cx));
+                    // Esc clears while there is text or a search; in an empty box it does what it does elsewhere in
+                    // History: "Only src/a.rs" goes.
+                    let idle = {
+                        let history = this.history.read(cx);
+                        input.read(cx).is_empty() && !history.is_search_active() && !history.has_search_text()
+                    };
+                    if idle {
+                        // (the box is left alone: it follows the search that may come back)
+                        this.history.update(cx, |history, cx| history.show_all_commits(cx));
+                    } else {
+                        input.update(cx, |input, cx| input.set_text("", cx));
+                        this.history.update(cx, |history, cx| history.clear_search(cx));
+                    }
                 }
             }),
             cx.subscribe(&file_filter, |this, input, event: &TextInputEvent, cx| match event {
@@ -189,11 +214,16 @@ impl HistoryTab {
                 }
             }),
             // The search box follows the workflow when it clears the search itself (Esc, Clear search, a new
-            // checkout); a selection the workflow makes by itself is scrolled to; another commit's or parent's
-            // files start at the top (C#: `OnWorkflowChanged`).
+            // checkout), starts one ("Show in History") or brings one back (after one file's history), and the files'
+            // filter goes with the commit it was for; a selection the workflow makes by itself is scrolled to; another
+            // commit's or parent's files start at the top (C#: `OnWorkflowChanged`).
             cx.observe(&history, |this, history, cx| {
-                if history.read(cx).search_text().is_empty() && !this.search.read(cx).is_empty() {
-                    this.search.update(cx, |input, cx| input.set_text("", cx));
+                let text = history.read(cx).search_text().to_string();
+                if this.search.read(cx).text() != text {
+                    this.search.update(cx, |input, cx| input.set_text(&text, cx));
+                }
+                if history.read(cx).file_filter().is_empty() && !this.file_filter.read(cx).is_empty() {
+                    this.file_filter.update(cx, |input, cx| input.set_text("", cx));
                 }
                 this.follow_workflow(cx);
             }),
@@ -204,6 +234,8 @@ impl HistoryTab {
         HistoryTab {
             compare_pane,
             compare,
+            find_pane,
+            find,
             history,
             search,
             file_filter,
@@ -219,6 +251,7 @@ impl HistoryTab {
             stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             selection_stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             compare_stop: cx.focus_handle().tab_stop(true),
+            only_stop: cx.focus_handle().tab_stop(true),
             anchor: None,
             suppress_scroll: false,
             last_shown,
@@ -238,6 +271,9 @@ impl HistoryTab {
         if self.comparing(cx) {
             return self.compare_pane.read(cx).list_anchor(cx);
         }
+        if self.finding(cx) {
+            return self.find_pane.read(cx).list_anchor(cx);
+        }
         self.search.read(cx).focus_handle(cx)
     }
 
@@ -246,9 +282,57 @@ impl HistoryTab {
         self.compare.read(cx).is_open()
     }
 
-    /// The keys of the page "Compare branches".
+    /// The page "Find in files" covers History.
+    pub fn finding(&self, cx: &gpui::App) -> bool {
+        !self.comparing(cx) && self.find.read(cx).is_open()
+    }
+
+    /// The window's part of "Find in files", done once.
+    pub fn connect_find(&mut self, actions: Entity<HistoryActions>, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_pane.update(cx, |pane, cx| pane.connect(actions, window, cx));
+    }
+
+    /// A box of "Find in files" has the keyboard.
+    pub fn find_field_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.finding(cx) && self.find_pane.read(cx).field_focused(window, cx)
+    }
+
+    /// Down from such a box into what was found; false with nothing found.
+    pub fn enter_find_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.find_pane.update(cx, |pane, cx| pane.enter_list(window, cx))
+    }
+
+    /// The keys of the pages "Compare branches" and "Find in files", and Esc while the list holds the commits of one file.
     pub fn handle_key(&mut self, event: &gpui::KeyDownEvent, window: &Window, cx: &mut Context<Self>) -> bool {
-        self.comparing(cx) && self.compare_pane.update(cx, |pane, cx| pane.handle_key(event, window, cx))
+        if self.finding(cx) {
+            return self.find_pane.update(cx, |pane, cx| pane.handle_key(event, window, cx));
+        }
+        if self.comparing(cx) {
+            return self.compare_pane.update(cx, |pane, cx| pane.handle_key(event, window, cx));
+        }
+        // (in a menu, a picker or a box the key is theirs)
+        let theirs = self.commit_menu.read(cx).is_open()
+            || self.file_menu.read(cx).is_open()
+            || self.branch_picker.read(cx).is_open()
+            || self.parent_picker.read(cx).is_open()
+            || self.search.read(cx).focus_handle(cx).is_focused(window)
+            || self.file_filter.read(cx).focus_handle(cx).is_focused(window);
+        let plain = !event.keystroke.modifiers.modified();
+        if !plain || theirs || self.history.read(cx).only_file().is_none() {
+            return false;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => self.history.update(cx, |history, cx| history.show_all_commits(cx)),
+            // (on a commit that moved the file on: the history under the new name)
+            "enter" if self.focus.is_focused(window) => {
+                let Some(to) = self.history.read(cx).selected_commit().and_then(|row| row.renamed_to.clone()) else {
+                    return false;
+                };
+                self.history.update(cx, |history, cx| history.show_file_history(&to, FileHistoryOf::Shown, cx));
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Primary+F: the search box takes the keyboard.
@@ -283,13 +367,21 @@ impl HistoryTab {
             .as_ref()
             .filter(|_| !same && !user)
             .and_then(|shown| history.commits().iter().position(|item| Arc::ptr_eq(item, shown)));
+        let file = history
+            .selected_file()
+            .filter(|_| new_files)
+            .and_then(|shown| history.visible_files().iter().position(|item| Arc::ptr_eq(item, shown)));
         self.last_shown = shown;
         self.last_files = files;
         if let Some(index) = index {
             self.commits_scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
         }
         if new_files {
-            self.files_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            // (the file that is selected at once is not always the first: "Show in History" names one)
+            match file.filter(|index| *index > 0) {
+                Some(index) => self.files_scroll.scroll_to_item(index, gpui::ScrollStrategy::Center),
+                None => self.files_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top),
+            }
         }
     }
 
@@ -297,6 +389,10 @@ impl HistoryTab {
     pub fn move_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         if self.comparing(cx) {
             self.compare_pane.update(cx, |pane, cx| pane.move_selection(step, cx));
+            return;
+        }
+        if self.finding(cx) {
+            self.find_pane.update(cx, |pane, cx| pane.move_selection(step, cx));
             return;
         }
         let history = self.history.read(cx);
@@ -311,7 +407,7 @@ impl HistoryTab {
 
     /// The same keys with Shift: the selection grows (or shrinks) from its anchor.
     pub fn extend_selection(&mut self, step: Step, cx: &mut Context<Self>) {
-        if self.comparing(cx) {
+        if self.comparing(cx) || self.finding(cx) {
             return;
         }
         let history = self.history.read(cx);
@@ -358,9 +454,13 @@ impl Render for HistoryTab {
         if self.comparing(cx) {
             return probe_scope(cx.entity_id(), div().size_full().child(self.compare_pane.clone()));
         }
+        if self.finding(cx) {
+            return probe_scope(cx.entity_id(), div().size_full().child(self.find_pane.clone()));
+        }
         let palette = *Palette::get(cx);
         // What updates a child entity first (the pickers, the filter), then what only reads.
         let branch_row = self.branch_row(&palette, window, cx);
+        let only_row = self.only_row(&palette, window, cx);
         let header = self.commit_header(&palette, window, cx);
         let history_entity = self.history.clone();
         let history = history_entity.read(cx);
@@ -416,6 +516,7 @@ impl Render for HistoryTab {
             .flex()
             .flex_col()
             .child(branch_row)
+            .children(only_row)
             .child(search)
             .children(legend)
             .child(

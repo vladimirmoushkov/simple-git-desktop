@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Sandbox, run, run_with};
-use sgd_core::{Cancel, Git, Progress};
+use sgd_core::{Cancel, Git, MergeSource, Progress};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1139,6 +1139,30 @@ fn a_sparse_checkout_without_its_large_files_stays_as_it_was() {
     run(&clone, &["restore", "0.txt"]);
     switch(&engine(), &clone).unwrap();
     assert_eq!(run(&clone, &["status", "--porcelain"]), "");
+}
+
+/// The branch has another name on the server than the one a fetch rule keeps it under here.
+#[test]
+fn a_merge_of_the_upstream_asks_the_server_about_the_branch_as_it_has_it() {
+    let case = case("lfs_download_upstream");
+    let ours = behind(&case, "ours");
+    run(&case.seed, &["branch", "--quiet", "team/main", "main"]);
+    run(&ours, &["config", "remote.origin.fetch", "+refs/heads/team/*:refs/remotes/origin/*"]);
+    run(&ours, &["config", "branch.main.merge", "refs/heads/team/main"]);
+    run(&ours, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    run(&ours, &["fetch", "--quiet", "origin"]);
+    let (head, tip) = (id_of(&ours, "main"), id_of(&ours, "refs/remotes/origin/main"));
+    assert_ne!(head, tip, "the premise");
+    case.server.asked();
+    let git = engine();
+    let source = MergeSource::RemoteTracking { reference: "refs/remotes/origin/main", expected: &tip };
+    git.merge_branch(&git.open(&ours).unwrap(), "main", &head, source, None, &Cancel::new()).unwrap();
+    assert_eq!(files(&ours), files(&case.seed));
+    let asked = case.server.asked();
+    assert_eq!(batches(&asked).len(), 1);
+    let body = &batches(&asked)[0].body;
+    assert!(body.contains("refs/heads/team/main"), "{body}");
+    assert!(git.cli_attempts().is_empty());
 }
 
 /// The case with a third commit on `side`, which has a large file of its own. Its server has that one too.

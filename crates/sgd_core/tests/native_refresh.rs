@@ -292,7 +292,8 @@ fn a_switch_refreshes_the_index_as_git_does() {
     }
 }
 
-/// Many files that three threads look at, some touched, edited or gone, with the troubles of the other tests among them.
+/// So many files that several threads look at them, some touched, edited or gone, with the troubles of the other tests among
+/// them.
 #[test]
 fn a_switch_with_many_files_refreshes_the_index_as_git_does() {
     for racy in [false, true] {
@@ -322,10 +323,7 @@ fn a_switch_with_many_files_refreshes_the_index_as_git_does() {
             index_time(d, racy);
         });
         std::thread::sleep(Duration::from_millis(1100));
-        set_workers(Some(3));
-        let done = switch(&what, &pair, "other");
-        set_workers(None);
-        assert!(done, "{what}: Git switches");
+        assert!(switch(&what, &pair, "other"), "{what}: Git switches");
         compare(&what, &pair.git, &pair.native);
         let status = git_ok(&pair.native, &["status", "--porcelain", "--", "many"]);
         let of = |mark: &str| status.lines().filter(|line| line.starts_with(mark)).count();
@@ -362,6 +360,44 @@ fn a_file_beyond_a_link_that_is_newer_than_the_index_is_marked_as_git_does() {
         assert_eq!((size("linked/inside.txt").as_str(), size("touched.txt") == "0"), ("0", false), "{found:?}");
     }
     compare("newer", &pair.git, &pair.native);
+}
+
+/// The same where the link is not the folder of the files but one further above, with several folders of files behind it, and
+/// beside it a folder that is one still.
+#[cfg(unix)]
+#[test]
+fn files_further_below_a_link_are_marked_as_git_does() {
+    const BEHIND: [&str; 4] = ["top/link/a/1.txt", "top/link/b/2.txt", "top/link/b/c/3.txt", "top/link/z/4.txt"];
+    const BESIDE: &str = "top/real/b/5.txt";
+    let sb = Sandbox::new("refresh_further_below");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        two_branches(d);
+        for file in BEHIND.into_iter().chain([BESIDE]) {
+            write(d, file, "deep\r\n");
+        }
+        commit_all(d, T0 + 90, "deep files");
+        git_ok(d, &["switch", "-q", "other"]);
+        git_dated_ok(d, T0 + 95, &["cherry-pick", "main"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        rewrite(d);
+        let later = time_of(&d.join("keep.txt")) + Duration::from_secs(2);
+        for file in BEHIND.into_iter().chain([BESIDE]) {
+            set_time(&d.join(file), later);
+        }
+        git_ok(d, &["update-index", "-q", "--refresh"]);
+        std::fs::rename(d.join("top/link"), d.join("top/moved")).unwrap();
+        std::os::unix::fs::symlink("moved", d.join("top/link")).unwrap();
+        index_time(d, false);
+    });
+    assert!(switch("further below", &pair, "other"), "Git switches");
+    for d in [&pair.git, &pair.native] {
+        let found = entries(d);
+        let deep = found.iter().filter(|line| line.starts_with("top/") && line.contains(" size 0 "));
+        let marked: Vec<&str> = deep.filter_map(|line| line.split(' ').next()).collect();
+        assert_eq!(marked, BEHIND, "{found:?}");
+    }
+    compare("further below", &pair.git, &pair.native);
 }
 
 /// The same size and the time put back: the change time tells, and where the settings leave it out and the index is newer,

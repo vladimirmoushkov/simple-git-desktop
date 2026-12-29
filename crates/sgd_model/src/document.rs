@@ -68,6 +68,8 @@ pub struct FileHeader {
     pub is_binary: bool,
     pub renamed_from: Option<String>,
     pub renamed_to: Option<String>,
+    /// The old file is still there: a copy (`renamed_from` and `renamed_to` are its two names).
+    pub is_copy: bool,
     pub similarity: Option<u32>,
     pub old_object: Option<String>,
     pub new_object: Option<String>,
@@ -114,6 +116,7 @@ impl FileHeader {
         } else if line.starts_with("rename from ") || line.starts_with("copy from ") {
             let at = line.find(" from ").unwrap_or(0) + 6;
             self.renamed_from = Some(line[at..].to_string());
+            self.is_copy = line.starts_with("copy ");
         } else if line.starts_with("rename to ") || line.starts_with("copy to ") {
             let at = line.find(" to ").unwrap_or(0) + 4;
             self.renamed_to = Some(line[at..].to_string());
@@ -460,14 +463,15 @@ impl Document {
             return None;
         }
         if header.is_rename() {
+            let how = if header.is_copy { "copied" } else { "renamed" };
             return Some(if header.mode_changed() {
                 format!(
-                    "File renamed and its mode changed from {} to {}",
+                    "File {how} and its mode changed from {} to {}",
                     header.old_mode.as_deref().unwrap_or(""),
                     header.new_mode.as_deref().unwrap_or("")
                 )
             } else {
-                "File renamed without changes".into()
+                format!("File {how} without changes")
             });
         }
         if header.mode_changed() {
@@ -503,9 +507,10 @@ impl Document {
         }
         let mut parts = Vec::new();
         if header.is_rename() {
+            let how = if header.is_copy { "Copied" } else { "Renamed" };
             parts.push(match header.similarity {
-                Some(similarity) if similarity < 100 => format!("Renamed · {similarity}% similar"),
-                _ => "Renamed".to_string(),
+                Some(similarity) if similarity < 100 => format!("{how} · {similarity}% similar"),
+                _ => how.to_string(),
             });
         }
         if header.mode_changed() {

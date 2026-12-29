@@ -1494,14 +1494,10 @@ pub(crate) fn prove_move_with(
             // nothing is there to go, and the entry gets the bit
             Look::FileAbove(_) if may_stay(path) => continue,
             Look::FileAbove(file) => {
-                // a file where a folder is needed: fine when the move removes that file (rule 2 judges it). A tracked file
-                // that was in the folder has changed for Git, also when the move removes it (a submodule there leaves
-                // nothing to remove)
-                if change.old.is_some_and(|(_, mode)| mode != GITLINK) {
+                // a file where a folder is needed: fine when the move removes that file (rule 2 judges it). A tracked file or
+                // a submodule that was in the folder has changed for Git, also when the move removes it
+                if change.old.is_some() {
                     found.modified.push(path.to_string());
-                    continue;
-                }
-                if change.new.is_none() {
                     continue;
                 }
                 if !removed.contains(file.as_str()) {

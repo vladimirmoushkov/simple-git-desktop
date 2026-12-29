@@ -349,6 +349,13 @@ pub struct CommitItem {
     pub tooltip: SharedString,
     pub short_id: SharedString,
     pub author: SharedString,
+    /// In the history of one file: what this commit did to it.
+    pub file: Option<CommitFile>,
+    /// In the history of one file: "was src/old.rs", where the commit had it under another name, or "renamed to
+    /// src/new.rs", where it left this name.
+    pub was: Option<SharedString>,
+    /// The name the newest commit of one file's history moved the file to: its history goes on there.
+    pub renamed_to: Option<String>,
     is_unpushed: AtomicBool,
     is_missing: AtomicBool,
     is_present: AtomicBool,
@@ -374,11 +381,33 @@ impl CommitItem {
             absolute_date: absolute_date.into(),
             tooltip: tooltip.into(),
             commit,
+            file: None,
+            was: None,
+            renamed_to: None,
             is_unpushed: AtomicBool::new(false),
             is_missing: AtomicBool::new(false),
             is_present: AtomicBool::new(false),
             can_undo: AtomicBool::new(false),
         }
+    }
+
+    /// A row of the history of the file `path`: `file` is what the commit did to it.
+    pub fn of_file(commit: Commit, file: Option<CommitFile>, path: &str, renamed_to: Option<String>) -> CommitItem {
+        let mut item = CommitItem::new(commit);
+        let was = file.as_ref().and_then(|file| match file.old_path.as_deref().filter(|old| *old != path) {
+            Some(old) if file.code == 'C' => Some(format!("copied from {old}")),
+            Some(old) => Some(format!("was {old}")),
+            None => (file.path != path).then(|| format!("was {}", file.path)),
+        });
+        let was = renamed_to.as_ref().map(|to| format!("renamed to {to}")).or(was);
+        // (a name that is not text cannot be asked for again: it is said, and no more)
+        item.renamed_to = renamed_to.filter(|to| !to.contains(char::REPLACEMENT_CHARACTER));
+        if let Some(was) = was {
+            item.tooltip = format!("{}\n{was}", item.tooltip).into();
+            item.was = Some(was.into());
+        }
+        item.file = file;
+        item
     }
 
     /// "5 days ago". Counted when it is shown: a row stays on the screen for hours.
@@ -389,9 +418,10 @@ impl CommitItem {
         }
     }
 
-    /// "1f970a32 · Author · 5 days ago".
+    /// "1f970a32 · Author · 5 days ago[ · was src/old.rs]".
     pub fn meta(&self, now: DateTime<Utc>) -> String {
-        format!("{} · {} · {}", self.short_id, self.author, self.age(now))
+        let was = self.was.as_ref().map(|was| format!(" · {was}")).unwrap_or_default();
+        format!("{} · {} · {}{was}", self.short_id, self.author, self.age(now))
     }
 
     pub fn first_parent(&self) -> Option<&str> {
@@ -446,6 +476,9 @@ impl CommitItem {
     /// What a screen reader says for the row: "Subject, 1f970a32, Author, 5 days ago[, not pushed]".
     pub fn accessible_name(&self, now: DateTime<Utc>) -> String {
         let mut text = format!("{}, {}, {}, {}", self.subject, self.short_id, self.author, self.age(now));
+        if let Some(was) = &self.was {
+            text.push_str(&format!(", {was}"));
+        }
         if self.is_unpushed() {
             text.push_str(", not pushed");
         }

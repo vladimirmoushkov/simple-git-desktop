@@ -16,6 +16,7 @@ mod compare_workflow;
 mod comparison_workflow;
 mod conflict_kind;
 mod draft_store;
+mod find_workflow;
 mod history_actions;
 mod history_dialogs;
 mod history_rules;
@@ -53,11 +54,12 @@ pub use conflict_kind::ConflictKind;
 #[cfg(any(test, feature = "test-support"))]
 pub use draft_store::test_hooks as draft_test_hooks;
 pub use draft_store::{Draft, DraftStore};
-pub use history_actions::{HistoryActions, HistoryPlatform};
+pub use find_workflow::{FIND_DELAY, FindCommit, FindEvent, FindQuestion, FindRow, FindWorkflow, FoundFile, FoundView};
+pub use history_actions::{HistoryActions, HistoryPlatform, file_history_refusal, show_file_history};
 pub use history_dialogs::{SquashDialog, SquashedCommit};
 pub use history_rules::{Eligibility, HistoryRules, SquashPlan};
 pub use history_workflow::{
-    HistoryBranch, HistoryEvent, HistoryPage, HistoryPageKey, HistoryWorkflow, PAGE_SIZE, ParentChoice,
+    FileHistoryOf, HistoryBranch, HistoryEvent, HistoryPage, HistoryPageKey, HistoryWorkflow, PAGE_SIZE, ParentChoice,
 };
 pub use interrupted_merge::{InterruptedMergeAction, InterruptedMergeBanner, interrupted_merge_text};
 pub use items::{CommitItem, FileItem, FileStatusKind};

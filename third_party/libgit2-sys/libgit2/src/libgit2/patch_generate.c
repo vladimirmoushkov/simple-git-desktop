@@ -199,6 +199,14 @@ static bool patch_generated_diffable(git_patch_generated *patch)
 	if (!olen && !nlen)
 		return false;
 
+	/*
+	 * Simple Git Desktop: README.md, patch 141. Sides without IDs are not
+	 * taken for the same: their lines are compared. (A patch of a diff has
+	 * no such sides; there the bit is GIT_DIFF_UPDATE_INDEX.)
+	 */
+	if (!patch->diff && (patch->ofile.opts_flags & GIT_DIFF_SKIP_BUFFER_IDS) != 0)
+		return true;
+
 	/* otherwise, check the file sizes and the oid */
 	return (olen != nlen ||
 		!git_oid_equal(&patch->ofile.file->id, &patch->nfile.file->id));
@@ -423,6 +431,13 @@ typedef struct {
 	char paths[GIT_FLEX_ARRAY];
 } patch_generated_with_delta;
 
+/* Simple Git Desktop: README.md, patch 141. A buffer whose ID was skipped. */
+GIT_INLINE(bool) is_unnamed(const git_diff_file_content *side)
+{
+	return (side->flags & GIT_DIFF_FLAG__LOADED) != 0 &&
+		(side->file->flags & GIT_DIFF_FLAG_VALID_ID) == 0;
+}
+
 static int diff_single_generate(patch_generated_with_delta *pd, git_xdiff_output *xo)
 {
 	int error = 0;
@@ -434,7 +449,9 @@ static int diff_single_generate(patch_generated_with_delta *pd, git_xdiff_output
 		(has_old ? GIT_DELTA_MODIFIED : GIT_DELTA_ADDED) :
 		(has_old ? GIT_DELTA_DELETED : GIT_DELTA_UNTRACKED);
 
-	if (git_oid_equal(&patch->nfile.file->id, &patch->ofile.file->id))
+	/* Simple Git Desktop: README.md, patch 141. An unnamed buffer is the same as nothing. */
+	if (!is_unnamed(&patch->ofile) && !is_unnamed(&patch->nfile) &&
+	    git_oid_equal(&patch->nfile.file->id, &patch->ofile.file->id))
 		pd->delta.status = GIT_DELTA_UNMODIFIED;
 
 	patch->base.delta = &pd->delta;

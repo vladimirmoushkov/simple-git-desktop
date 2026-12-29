@@ -4,15 +4,15 @@
 //! box. The ● mark and the muted rows of commits the checked-out branch already has belong to `commit_list.rs`.
 
 use gpui::{
-    Context, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px,
+    Context, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px,
 };
-use sgd_workspace::commands::repository_commands;
+use sgd_workspace::commands::{history_commands, repository_commands};
 use sgd_workspace::workflow::HistoryBranch;
 
 use super::{HistoryTab, command_stop};
-use crate::controls::a11y::AccessibleExt as _;
+use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::{DropItem, Dropdown};
-use crate::kit::{ic, icon_button, tip};
+use crate::kit::{self, ic, icon_button, middle_text, tip};
 use crate::palette::Palette;
 use crate::views::command::{self, BindCommand as _};
 use crate::views::title_bar::layout::text_width;
@@ -119,6 +119,56 @@ impl HistoryTab {
                 window,
                 cx,
             ))
+    }
+}
+
+impl HistoryTab {
+    /// "Only src/a.rs" with its cross, under the branch row while the list holds the commits of one file.
+    pub(super) fn only_row(&self, palette: &Palette, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let path = self.history.read(cx).only_file()?.to_string();
+        let show_all = command::command(history_commands::SHOW_ALL_COMMITS, cx);
+        let cross = icon_button(
+            "history-only-clear",
+            ic::CLOSE,
+            12.,
+            20.,
+            palette.text_muted,
+            palette.row_hover,
+            palette.text,
+            4.,
+        )
+        .relative()
+        .child(kit::probe("history:only-clear"))
+        .bind_command(history_commands::SHOW_ALL_COMMITS, cx)
+        .a11y(show_all.a11y());
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .ml(px(12.))
+                .mr(px(8.))
+                .mt(px(2.))
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .id("history-only")
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .a11y(A11y::status(format!("Only {path}"), LiveSetting::Polite))
+                        .tooltip(tip(format!("Only the commits of {path}. Esc shows all commits.")))
+                        .child(kit::probe("history:only"))
+                        .child(div().flex_none().mr(px(4.)).text_color(palette.text_muted).child("Only"))
+                        .child(middle_text(path, palette.text).size(12.).path()),
+                )
+                .child(command_stop(cross, &self.only_stop, history_commands::SHOW_ALL_COMMITS, window, cx)),
+        )
     }
 }
 

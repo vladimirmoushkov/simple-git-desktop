@@ -849,7 +849,7 @@ impl Writes for Plain {
         let said = [done.output, done.error].concat();
         let left = said.lines().filter_map(|line| line.strip_prefix("Ignoring path ")).map(str::to_string).collect();
         let id = self.asked(directory, &TIP).filter(|tip| before.as_ref() != Some(tip));
-        Ok(StashPushResult { created: id.is_some(), id, left })
+        Ok(StashPushResult { created: id.is_some(), id, left, with_a_git: Vec::new() })
     }
 
     /// `git stash apply --index <stash>`, without `--index` when Git says that the staged state does not fit, then

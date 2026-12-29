@@ -12,6 +12,7 @@ use super::index_txn::IndexTxn;
 use super::lock_owner::{self, SwitchOwner};
 use super::refs::HeadState;
 use super::sparse_move::{Border, Conflicts, SKIP_WORKTREE, entry_without_stat};
+use super::tree_paths::TreePaths;
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer::{GITLINK, Record, Token, Told, forget_record};
 use crate::lfs::bring;
@@ -19,7 +20,7 @@ use crate::object_id::Format;
 use crate::process::git_error;
 use crate::{Cancel, Git, RepositoryLocation, WriteKind};
 use anyhow::Result;
-use git2::{Index, ObjectType, Oid, Repository, RepositoryState, Tree};
+use git2::{Index, Oid, Repository, RepositoryState};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -81,11 +82,10 @@ fn branch_of(repo: &Repository) -> Option<String> {
     }
 }
 
-fn entry_of(tree: Option<&Tree<'_>>, path: &str) -> Option<(Oid, u32)> {
+fn entry_of(tree: Option<&mut TreePaths<'_>>, path: &str) -> Option<(Oid, u32)> {
     // (a folder is no entry of the index)
-    let entry = tree?.get_path(Path::new(path)).ok().filter(|entry| entry.kind() != Some(ObjectType::Tree))?;
-    let mode = entry.filemode() as u32;
-    Some((entry.id(), if mode == 0o100664 { 0o100644 } else { mode }))
+    let (id, mode) = tree?.get(path).ok()?.filter(|(_, mode)| *mode != 0o040_000)?;
+    Some((id, if mode == 0o100664 { 0o100644 } else { mode }))
 }
 
 /// The switch that stopped halfway in the checkout of `repo`, if there is one. Without a record it costs one look for a
@@ -103,7 +103,8 @@ pub(crate) fn find(git: &Git, repo: &Repository, cancel: &Cancel) -> Result<Opti
         return Ok(None);
     }
     let head = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
-    let in_head = |path: &str| entry_of(head.as_ref(), path);
+    let mut head = head.and_then(|tree| TreePaths::of(repo, tree.id()).ok());
+    let mut in_head = |path: &str| entry_of(head.as_mut(), path);
     let index = repo.index().map_err(|e| super::fatal(&e))?;
     let look = worktree_guard::AsWritten::new(git, repo, &index, OP, cancel)?;
     let mut found = StoppedSwitch { target, current: branch_of(repo), files: Vec::new(), more: false };
@@ -247,11 +248,11 @@ pub(crate) fn remove_cut_files(git: &Git, repo: &Repository, index: &Index, canc
         return Ok(());
     };
     let head = HeadState::read(repo)?.commit().and_then(|id| repo.find_commit(id).ok());
-    let tree = head.and_then(|commit| commit.tree().ok());
+    let mut tree = head.and_then(|commit| TreePaths::of(repo, commit.tree_id()).ok());
     let look = worktree_guard::AsWritten::new(git, repo, index, super::branches::SWITCH, cancel)?;
     for (path, new) in &record.files {
         cancel.check()?;
-        if is_cut(&look, &record, path, [Some(*new), entry_of(tree.as_ref(), path)]) {
+        if is_cut(&look, &record, path, [Some(*new), entry_of(tree.as_mut(), path)]) {
             look.remove(path)?;
         }
     }
@@ -289,8 +290,11 @@ pub(crate) fn go_back(
     let Some(record) = record else {
         return Err(git_error("fatal: no switch has stopped halfway here; nothing was changed", 1));
     };
-    let tree = match head.commit() {
-        Some(id) => Some(repo.find_commit(id).and_then(|commit| commit.tree()).map_err(|e| super::fatal(&e))?),
+    let mut tree = match head.commit() {
+        Some(id) => {
+            let tree = repo.find_commit(id).and_then(|commit| TreePaths::of(&repo, commit.tree_id()));
+            Some(tree.map_err(|e| super::fatal(&e))?)
+        }
         None => None,
     };
 
@@ -304,7 +308,7 @@ pub(crate) fn go_back(
         let look = worktree_guard::AsWritten::new(git, &repo, &txn.index, BACK, cancel)?;
         for (path, new) in paths {
             cancel.check()?;
-            let old = entry_of(tree.as_ref(), path);
+            let old = entry_of(tree.as_mut(), path);
             if old == new {
                 continue;
             }
@@ -345,7 +349,7 @@ pub(crate) fn go_back(
         }
         // (nothing is on the disk of these: the entry goes back where the switch has saved its own)
         for (path, new) in &record.outside {
-            let old = entry_of(tree.as_ref(), path);
+            let old = entry_of(tree.as_mut(), path);
             let staged = checkout_guards::exact_entry(&txn.index, path).map(|entry| (entry.id, entry.mode));
             if old != *new && staged == *new {
                 is_saved = true;
@@ -383,7 +387,7 @@ pub(crate) fn go_back(
     if is_saved {
         // The switch had saved its index. HEAD's is saved before the first file goes back: a stop on the way then leaves what
         // a switch leaves that stopped among the files, and both ways stay open.
-        let of_head: Vec<_> = entries.iter().map(|(path, _)| (*path, entry_of(tree.as_ref(), path))).collect();
+        let of_head: Vec<_> = entries.iter().map(|(path, _)| (*path, entry_of(tree.as_mut(), path))).collect();
         set_entries(&mut txn, &of_head, &outside)?;
         txn.commit().map_err(|error| {
             git_error(format!("fatal: the index could not be saved ({}); nothing was changed", error.message()), 128)

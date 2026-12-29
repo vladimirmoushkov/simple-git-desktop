@@ -50,13 +50,15 @@ impl Recorder {
     /// The connections so far. One of our own closes the row: connections are accepted in order, so once it is on the
     /// list, every earlier one is too.
     fn connections(&self) -> usize {
+        // (what is on the list before: Git may just have given back the port that ours gets)
+        let before = self.callers.lock().unwrap().len();
         let last = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         let from = last.local_addr().unwrap().port();
         let mut own = self.own.lock().unwrap();
         loop {
             let callers = self.callers.lock().unwrap();
             // (a port can come back: ours is the last one)
-            if callers.last() == Some(&from) {
+            if callers[before..].last() == Some(&from) {
                 *own += 1;
                 return callers.len() - *own;
             }

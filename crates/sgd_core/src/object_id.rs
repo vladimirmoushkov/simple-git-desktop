@@ -55,6 +55,11 @@ thread_local! {
     static CONFIGURATIONS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether `text` begins with the digits of an id, of either format: the shorter one's digits are enough.
+pub(crate) fn begins_with_an_id(text: &[u8]) -> bool {
+    text.get(..Format::Sha1.hex_len()).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+}
+
 /// Whether the text of a configuration file has this word (in small letters) somewhere, in any capitals. Then the file has to
 /// be parsed: the word can also be in a comment or in a value.
 pub(crate) fn has_word(text: &[u8], word: &[u8]) -> bool {

@@ -15,6 +15,7 @@
 
 use super::index_txn::IndexTxn;
 use super::stand::Digest;
+use super::tree_paths::TreePaths;
 use super::{lock_error, lock_owner};
 use crate::ancestry::leads_to;
 use crate::links::is_link;
@@ -23,6 +24,7 @@ use crate::process::git_error;
 use crate::{Cancel, Git, RepositoryLocation, WriteKind};
 use anyhow::Result;
 use git2::{Index, Oid, Repository, Tree};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -499,8 +501,9 @@ fn state_of(
     }
     let mut files = staged;
     files.extend(made.in_the_folder(repo)?);
-    let in_head = head.and_then(|head| repo.find_commit(head).ok()).and_then(|commit| commit.tree().ok());
-    files.retain(|path| in_head.as_ref().is_none_or(|tree| !made.is_made(tree, path)));
+    let in_head = head.and_then(|head| repo.find_commit(head).ok());
+    let mut in_head = in_head.and_then(|commit| TreePaths::of(repo, commit.tree_id()).ok());
+    files.retain(|path| in_head.as_mut().is_none_or(|tree| !made.is_made(tree, path)));
     Ok(InterruptedMergeState::NothingToRestore { files: files.into_iter().collect() })
 }
 
@@ -508,12 +511,14 @@ fn state_of(
 struct Made<'r> {
     note: &'r Note,
     tree: Tree<'r>,
-    from: Tree<'r>,
+    /// The same tree and the one before the merge, to be asked for paths.
+    made: RefCell<TreePaths<'r>>,
+    from: RefCell<TreePaths<'r>>,
     changed: BTreeSet<String>,
 }
 
-fn entry_of(tree: &Tree<'_>, path: &str) -> Option<(Oid, i32)> {
-    tree.get_path(Path::new(path)).ok().map(|entry| (entry.id(), entry.filemode()))
+fn entry_of(tree: &mut TreePaths<'_>, path: &str) -> Option<(Oid, u32)> {
+    tree.get(path).ok().flatten()
 }
 
 impl<'r> Made<'r> {
@@ -527,19 +532,20 @@ impl<'r> Made<'r> {
             changed.extend(delta.new_file().path().and_then(Path::to_str).map(str::to_string));
         }
         drop(diff);
-        Ok(Made { note, tree, from, changed })
+        let paths = |tree: &Tree<'_>| TreePaths::of(repo, tree.id()).map(RefCell::new).map_err(|e| super::fatal(&e));
+        Ok(Made { note, made: paths(&tree)?, from: paths(&from)?, tree, changed })
     }
 
-    fn is_made(&self, tree: &Tree<'_>, path: &str) -> bool {
-        entry_of(tree, path) == entry_of(&self.tree, path)
+    fn is_made(&self, tree: &mut TreePaths<'_>, path: &str) -> bool {
+        entry_of(tree, path) == entry_of(&mut self.made.borrow_mut(), path)
     }
 
     /// Whether `tree` holds what the merge made. A conflict is resolved to anything: it counts when it was changed.
-    fn is_in(&self, tree: &Tree<'_>) -> bool {
+    fn is_in(&self, tree: &mut TreePaths<'_>) -> bool {
         let (open, settled): (Vec<_>, Vec<_>) =
             self.changed.iter().partition(|path| self.note.plan.conflicted.contains(path));
         match settled.is_empty() {
-            true => open.iter().any(|path| entry_of(tree, path) != entry_of(&self.from, path)),
+            true => open.iter().any(|path| entry_of(tree, path) != entry_of(&mut self.from.borrow_mut(), path)),
             false => settled.iter().all(|path| self.is_made(tree, path)),
         }
     }
@@ -554,10 +560,10 @@ impl<'r> Made<'r> {
             .take(LIMIT)
             .flatten()
             .find(|id| repo.find_commit(*id).is_ok_and(|c| c.parent_ids().eq([self.note.plan.head])));
-        on_it
-            .into_iter()
-            .chain([head])
-            .find(|id| repo.find_commit(*id).and_then(|commit| commit.tree()).is_ok_and(|tree| self.is_in(&tree)))
+        on_it.into_iter().chain([head]).find(|id| {
+            let tree = repo.find_commit(*id).and_then(|commit| TreePaths::of(repo, commit.tree_id()));
+            tree.is_ok_and(|mut tree| self.is_in(&mut tree))
+        })
     }
 
     /// The paths that the index has as the merge made them (or as conflicts).
@@ -568,7 +574,7 @@ impl<'r> Made<'r> {
             if entry.is_none() && (1..4).any(|stage| index.get_path(at, stage).is_some()) {
                 return true;
             }
-            entry.map(|entry| (entry.id, entry.mode as i32)) == entry_of(&self.tree, path)
+            entry.map(|entry| (entry.id, entry.mode)) == entry_of(&mut self.made.borrow_mut(), path)
         };
         self.changed.iter().filter(as_made).cloned().collect()
     }

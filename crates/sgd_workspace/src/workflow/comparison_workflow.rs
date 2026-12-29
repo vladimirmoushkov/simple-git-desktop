@@ -159,6 +159,14 @@ impl ComparisonWorkflow {
         self.document.as_ref()
     }
 
+    /// The document, where it is the answer to the request (see `is_current`).
+    pub fn current_document(&self) -> Option<&Arc<Document>> {
+        self.document
+            .as_ref()
+            .filter(|shown| Some(&shown.request) == self.request.as_ref())
+            .map(|shown| &shown.document)
+    }
+
     /// Colours of the current document (patch-text colours first, full-file colours later).
     pub fn tokens(&self) -> Option<&Arc<Tokens>> {
         self.tokens.as_ref()
@@ -167,6 +175,11 @@ impl ComparisonWorkflow {
     /// The request being shown or read (with the toolbar's options).
     pub fn request(&self) -> Option<&DiffRequest> {
         self.request.as_ref()
+    }
+
+    /// Where the comparisons shown here come from: the Git, the checkout and its `HEAD`.
+    pub fn source(&self) -> Option<(Git, RepositoryLocation, Option<String>)> {
+        self.last.as_ref().map(|last| (last.git.clone(), last.checkout.clone(), last.head.clone()))
     }
 
     /// The shown file's unmerged state (header tag, empty-state text); None for any other comparison.

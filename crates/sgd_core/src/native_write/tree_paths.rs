@@ -9,7 +9,7 @@ pub(crate) struct TreePaths<'r> {
     repo: &'r Repository,
     top: Tree<'r>,
     /// The folders from the top down, each with its own name.
-    open: Vec<(String, Tree<'r>)>,
+    open: Vec<(Vec<u8>, Tree<'r>)>,
     #[cfg(test)]
     read: usize,
 }
@@ -26,23 +26,25 @@ impl<'r> TreePaths<'r> {
     }
 
     /// The id and the mode at `path`, with the answers of `get_path`: a folder above it that cannot be read is an error.
-    pub fn get(&mut self, path: &str) -> Result<Option<(Oid, u32)>, Error> {
-        let (folders, name) = path.rsplit_once('/').map_or((None, path), |(folders, name)| (Some(folders), name));
-        let folders = || folders.into_iter().flat_map(|folders| folders.split('/'));
+    pub fn get(&mut self, path: impl AsRef<[u8]>) -> Result<Option<(Oid, u32)>, Error> {
+        let path = path.as_ref();
+        let end = path.iter().rposition(|byte| *byte == b'/');
+        let (folders, name) = end.map_or((None, path), |end| (Some(&path[..end]), &path[end + 1..]));
+        let folders = || folders.into_iter().flat_map(|folders| folders.split(|byte| *byte == b'/'));
         let (depth, known) = (folders().count(), folders().zip(&self.open).take_while(|(a, (b, _))| a == b).count());
         if known < depth {
             self.open.truncate(known);
         }
         for (above, folder) in folders().enumerate().skip(known) {
-            let entry = self.at(above).get_name(folder).filter(|entry| entry.kind() == Some(ObjectType::Tree));
+            let entry = self.at(above).get_name_bytes(folder).filter(|entry| entry.kind() == Some(ObjectType::Tree));
             let Some(id) = entry.map(|entry| entry.id()) else { return Ok(None) };
-            self.open.push((folder.to_string(), self.repo.find_tree(id)?));
+            self.open.push((folder.to_vec(), self.repo.find_tree(id)?));
             #[cfg(test)]
             {
                 self.read += 1;
             }
         }
-        Ok(self.at(depth).get_name(name).map(|entry| (entry.id(), entry.filemode().cast_unsigned())))
+        Ok(self.at(depth).get_name_bytes(name).map(|entry| (entry.id(), entry.filemode().cast_unsigned())))
     }
 
     /// The folder that has so many above it.
@@ -147,6 +149,23 @@ mod tests {
         assert_eq!(paths.get("a/x/file").unwrap(), None);
         assert!(paths.get("a/b/file").unwrap().is_some());
         assert_eq!(paths.read, 3, "the folder that was left is read again");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// An index and a tree can have such names on every system.
+    #[test]
+    fn a_name_that_is_not_text_is_found() {
+        let (folder, repo) = repository("bytes");
+        let file = repo.blob(b"text").unwrap();
+        let mut builder = repo.treebuilder(None).unwrap();
+        builder.insert(b"\xe9".as_slice(), file, FILE).unwrap();
+        let below = builder.write().unwrap();
+        builder.insert(b"\xe8".as_slice(), below, FOLDER).unwrap();
+        let mut paths = TreePaths::of(&repo, builder.write().unwrap()).unwrap();
+        let mut get = |path: &[u8]| paths.get(path).unwrap();
+        assert_eq!(get(b"\xe9"), Some((file, 0o100_644)));
+        assert_eq!(get(b"\xe8/\xe9"), Some((file, 0o100_644)));
+        assert_eq!((get(b"\xe8/\xe8"), get(b"\xe7/\xe9"), get(b"")), (None, None, None));
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

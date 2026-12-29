@@ -189,13 +189,13 @@ fn diverged_shows_pull_first_and_says_what_the_resolve_verb_does() {
     assert!(content.sections[0].is_first);
     assert!(content.sections[1].has_separator());
     assert_eq!(content.footer.as_deref(), Some(SyncCardRules::DIVERGED_ADVICE));
-    // The footer agrees with the button: Resolve opens a terminal, and Pull cannot fast-forward a diverged branch.
+    // The footer agrees with the button: the verb merges, and Pull cannot fast-forward a diverged branch.
     assert_eq!(state.verb, SyncVerb::Diverged);
     assert!(!state.can_pull());
     assert!(state.pull_blocked.as_deref().unwrap().contains("cannot be fast-forwarded"));
     let footer = content.footer.unwrap();
     assert!(!footer.contains("Pull first"));
-    assert!(footer.contains("terminal"));
+    assert!(footer.starts_with("Merge "), "{footer}");
 }
 
 #[test]

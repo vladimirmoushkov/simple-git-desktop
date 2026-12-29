@@ -8,6 +8,7 @@ mod sync_card_view_model;
 mod sync_view_model;
 mod title_bar_view_model;
 mod view_state;
+mod window_place;
 mod window_sizing;
 
 pub use composer_view_model::{
@@ -21,4 +22,5 @@ pub use sync_card_view_model::{
 pub use sync_view_model::{CONFIGURE_REMOTE, SyncCell, SyncViewModel};
 pub use title_bar_view_model::{TitleBarEvent, TitleBarViewModel, TitleSelectors, row_stamp};
 pub use view_state::{ViewState, ViewStateKind};
+pub use window_place::{Opening, ScreenArea, WindowState, remember, restore};
 pub use window_sizing::{WindowFit, WindowSizing};

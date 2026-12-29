@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use chrono::Utc;
 use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
 use sgd_core::{BranchComparison, Cancel, CommonCommit, DiffKind, DiffRequest, Linked, RepositoryStatus};
 
@@ -1098,14 +1097,13 @@ impl CompareWorkflow {
         let person = operation.as_ref().map(|operation| operation.cancel().clone());
         let (git, location) = (session.git.clone(), session.location.clone());
         let seam = self.busy_readings.clone();
-        let now = Utc::now();
         let task = cx.spawn(async move |this, cx| {
             let _walk = walk;
             let read = cx.background_spawn(crate::threading::guarded_read(async move {
                 seam.check("compare-commits")?;
                 let page =
                     git.list_commits_without(&location, &tip, &without, number, Self::PAGE_SIZE, total, &cancel)?;
-                let items = page.items.into_iter().map(|commit| Arc::new(CommitItem::new(commit, now)));
+                let items = page.items.into_iter().map(|commit| Arc::new(CommitItem::new(commit)));
                 anyhow::Ok(Arc::new(items.collect::<Vec<_>>()))
             }));
             let outcome = unless_cancelled(read, person).await;

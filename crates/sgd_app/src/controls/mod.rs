@@ -9,6 +9,7 @@ pub mod button;
 pub mod check_box;
 pub mod combo_text;
 pub mod dropdown;
+pub mod editing;
 pub mod field;
 pub mod list_box;
 pub mod menu;

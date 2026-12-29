@@ -40,3 +40,25 @@ file (`SIMPLE_GIT_DESKTOP_SETTINGS_PATH`, see AGENTS.md "Keep the user's data ou
    Click Settings, Sync and the folder button without moving the window.
 3. The portable tar.gz starts after installing the libraries its README lists.
 4. A large repository does not hit the inotify watch limit silently: a lost event leads to a refresh, not a stale list.
+
+## The window's place from one start to the next
+
+CI cannot move a real window between screens, and no window manager runs where the Linux build is tried by hand.
+Close the app, start it again, and compare the window's size, place and maximized state:
+
+1. Linux with a window manager: close maximized, start, restore; the window goes back to its size from before.
+2. Two monitors: close on the second one. Unplug it and start: the window is on the one that is left, and its title
+   bar can be grabbed. Plug it in again (without moving the window before): it is back on the second one.
+3. Windows at 150 %: several closes and starts in a row move nothing; then change the scale to 100 % and start.
+4. macOS: close in full screen; the next start has the size from before full screen.
+
+## The system ends the app during a commit
+
+In a throwaway repository, make a `pre-commit` hook with `sleep 20`, stage a file, write a message and press Commit.
+While the hook runs:
+
+1. macOS: Quit in the Dock's menu. The app ends at once. At the next start the message and the staged file are there and
+   no commit is; `.git` has neither `index.lock` nor `HEAD.lock`. The same after logging out.
+2. macOS: Cmd+Q and the red button wait for the hook instead, the status row says "closing when done", and the commit is
+   made.
+3. Windows: log out, or shut the computer down. The same as 1.

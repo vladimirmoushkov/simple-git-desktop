@@ -14,8 +14,8 @@ use std::rc::Rc;
 
 use gpui::TestAppContext;
 use sgd_core::{Git, ReadOptions, ReadRoute};
-use sgd_workspace::settings::AppSettings;
-use sgd_workspace::workflow::WorkspaceView;
+use sgd_workspace::settings::{AppSettings, RecentRepository};
+use sgd_workspace::workflow::{StartupRead, WorkspaceView};
 
 use common::{Harness, Sandbox};
 
@@ -196,13 +196,38 @@ fn a_missing_folder_and_a_folder_that_is_not_a_repository_fail_as_git_fails(cx: 
 }
 
 #[gpui::test]
-fn no_path_shows_the_welcome_state_and_does_no_git_work(cx: &mut TestAppContext) {
+fn no_path_and_an_empty_list_show_the_welcome_state_and_do_no_git_work(cx: &mut TestAppContext) {
     let (harness, git) = start(cx, None);
     assert!(!harness.controller.read_with(cx, |c, _| c.has_session()));
     assert!(!harness.controller.read_with(cx, |c, _| c.is_opening()));
     assert_eq!(error_text(&harness, cx), None);
     common::drain(cx, 5000);
     assert_nothing_asked_for_git(&git);
+    // What `main` starts for an empty list: no read at all.
+    assert!(StartupRead::first_remembered(&[], git).is_none());
+}
+
+#[gpui::test]
+fn no_path_opens_the_remembered_checkout_without_a_git_program(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("git_missing_remembered");
+    let checkout = sandbox.repository("last", &[("a.txt", "one\n")]);
+    sandbox.write(&checkout, "a.txt", "changed\n");
+    let text = checkout.to_string_lossy().into_owned();
+    let entry = RecentRepository::new(checkout.join(".git").to_string_lossy(), &text, &text, None);
+    let folder = Sandbox::new("git_missing");
+    let git = native(&folder);
+    let startup = StartupRead::first_remembered(std::slice::from_ref(&entry), git.clone()).expect("a read");
+    while !startup.is_ready() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let harness = Harness::start_with(cx, git.clone(), None, Some(startup), None, Rc::new(folder), |settings| {
+        settings.recent = vec![entry]
+    });
+    assert!(common::pump(cx, |cx| harness.controller.read_with(cx, |c, _| c.has_session() && !c.is_opening())));
+    assert_eq!(harness.unstaged_paths(cx), ["a.txt"]);
+    common::drain(cx, 5000);
+    assert_eq!(error_text(&harness, cx), None);
+    assert_only_allowed_attempts(&git);
 }
 
 #[gpui::test]

@@ -25,15 +25,14 @@ use gpui::{App, AppContext as _, Entity, Subscription, Task, WeakEntity};
 use sgd_core::{Cancel, Git, RepositoryLocation};
 
 use super::{
-    AuthenticationRules, CommitIdentities, DiagnosticsFacts, DiagnosticsReport, GitAuthentication,
-    GitHubAccountsDialog, IdentitiesDialog, IdentityEditor, OpenCheckout, PathKeys, RecentRepository,
-    RemoteAuthenticationStore, RepositoryDiagnostics, RepositoryPreferences, RepositorySettingsDialog,
-    SettingsAuthenticationChoice, SettingsDialog, SettingsHost, SettingsShell, SettingsStore, SpeedUpFeature,
-    UpdateCheck,
+    AuthenticationFields, AuthenticationRules, CommitIdentities, DiagnosticsFacts, DiagnosticsReport,
+    GitAuthentication, GitHubAccountsDialog, IdentitiesDialog, IdentityEditor, OpenCheckout, PathKeys,
+    RecentRepository, RemoteAuthenticationStore, RepositoryDiagnostics, RepositoryPreferences,
+    RepositorySettingsDialog, SettingsDialog, SettingsHost, SettingsShell, SettingsStore, SpeedUpFeature, UpdateCheck,
 };
 use crate::commands::{CommandRegistry, repository_commands, settings_commands};
 use crate::dialogs::{Completion, DialogModel, DialogService};
-use crate::header::{AuthenticationChoice, HeaderHooks};
+use crate::header::HeaderHooks;
 use crate::operations::{OperationError, OperationTracker};
 use crate::platform::{KnownFolder, PlatformServices, ShellLaunchError, ToolDiscovery};
 use crate::shell::TitleBarViewModel;
@@ -580,8 +579,9 @@ impl HeaderHooks for SettingsFeature {
         SettingsFeature::forget_repository(self, common_directory, cx);
     }
 
-    fn authentication_choice(&self, _cx: &App) -> Option<Box<dyn AuthenticationChoice>> {
-        Some(Box::new(SettingsAuthenticationChoice::new(self.host.discovery.clone())))
+    fn clone_authentication(&self, cx: &mut App) -> Option<Entity<AuthenticationFields>> {
+        let (discovery, files) = (self.host.discovery.clone(), self.host.platform.files.clone());
+        Some(cx.new(|_| AuthenticationFields::new(discovery, Some(files)).for_clone()))
     }
 
     fn configure_remote(&self, cx: &mut App) -> bool {

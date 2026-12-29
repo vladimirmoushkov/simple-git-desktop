@@ -2,7 +2,8 @@
 //! the start-up read begins before GPUI, the settings load on the main thread meanwhile, and the window hosts the
 //! shell (`sgd_workspace::shell::ShellViewModel`).
 //!
-//! Environment: `SGD_THEME=light|dark` overrides the saved theme, `SGD_WINDOW=<w>x<h>` (default 1270x810).
+//! Environment: `SGD_THEME=light|dark` overrides the saved theme, `SGD_WINDOW=<w>x<h>` (default 1270x810; the window
+//! of such a run takes nothing from the settings and keeps nothing there, `window_place`).
 //! The renders of dialogs and states are `--shots` (`selfcheck::shots`), not environment variables.
 
 use std::path::PathBuf;
@@ -173,6 +174,7 @@ pub(crate) fn build_shell_with_git(
             },
             cx,
         );
+        shell.report_failed_saves(cx);
         if let Some(startup) = startup {
             shell.use_startup_read(startup, cx);
         }
@@ -216,10 +218,21 @@ pub fn run() {
     // The settings load meanwhile (C#: on a thread of its own; the store is not `Send` here, and the file is small).
     let mut settings = SettingsStore::new(location);
     settings.load();
+    // Without a path the start opens the first remembered checkout that still exists (not in a bench run, which measures
+    // what it was told to open).
+    let startup = startup.or_else(|| {
+        if sgd_trace::enabled() {
+            return None;
+        }
+        StartupRead::first_remembered(&settings.current().recent, git.clone()).map(Arc::new)
+    });
     // The servers the person approved for the Windows account in an earlier run (the engine keeps them in memory only).
     sgd_workspace::signin::adapter::restore_windows_accounts(&git, &settings.current().windows_sign_in_origins());
     // The certificates the person trusted (host, port, fingerprint): the same.
     sgd_workspace::signin::adapter::restore_trusted_certificates(&git, &settings.current().trusted_servers);
+    // The window opens where it was closed. The bench and a run with a window size of its own do not take part.
+    let keeps_place = !sgd_trace::enabled() && std::env::var_os("SGD_WINDOW").is_none();
+    let entry = settings.current().window.clone().filter(|_| keeps_place);
     // Closing the last window quits on every system (GPUI keeps a macOS app running by default; Avalonia's
     // `ShutdownMode.OnLastWindowClose` did not).
     let app = application();
@@ -231,11 +244,13 @@ pub fn run() {
         init_globals(cx);
 
         let (width, height) = window_size();
-        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        let centred = Bounds::centered(None, size(px(width), px(height)), cx);
+        let place = crate::window_place::start(entry, cx);
         // The title row over the system's frame: per OS (`views::title_bar::chrome`, C#: `WindowChrome`).
         let chrome = crate::views::title_bar::chrome::Chrome::current();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(place.bounds.unwrap_or(WindowBounds::Windowed(centred))),
+            display_id: place.display,
             window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
             // Linux: the Wayland application ID and the X11 window class, which the desktop entry's `StartupWMClass`
             // names so the launcher groups the window under the app's icon (the entry is `simple-git-desktop.desktop`).
@@ -260,7 +275,11 @@ pub fn run() {
             {
                 updates.update(cx, |updates, cx| updates.enable(Arc::new(UreqFetcher), cx));
             }
+            let store = shell.read(cx).settings().clone();
             let workspace = cx.new(|cx| Workspace::new(shell, repository, window, cx));
+            if keeps_place {
+                crate::window_place::keep(&workspace, place, store, window, cx);
+            }
             sgd_workspace::latency::set_main_window(window);
             crate::bench::start(&workspace, window, cx);
             if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {

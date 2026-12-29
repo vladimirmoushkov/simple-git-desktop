@@ -20,6 +20,7 @@
 use super::abort::{GoBack, go_back, with_advice};
 use super::commit::{Cleanup, cleaned, git_path};
 use super::config_text::with_notices;
+use super::cut_off;
 use super::guards;
 use super::head::LogEntry;
 use super::hooks::{HookFailed, HookSet, RefTransaction, Strength, end_auto_merge, end_pseudo, hook_failed};
@@ -469,6 +470,7 @@ impl<'a> Run<'a> {
         let failed = |text: String| git_error(format!("{text}\nfatal: cherry-pick failed"), 128);
         let parent = match (commit.parent_count(), self.mainline) {
             (0, _) => {
+                cut_off::refuse_at_a_cut(&commit, OP)?;
                 return Err(unsupported_error(
                     OP.to_string(),
                     format!(
@@ -1110,7 +1112,11 @@ pub(crate) fn cherry_pick(
                 .to_string(),
         ));
     }
-    if picked.len() > 1 && picked.iter().any(|id| run.repo.find_commit(*id).is_ok_and(|c| c.parent_count() == 0)) {
+    let mut opened = picked.iter().filter_map(|id| run.repo.find_commit(*id).ok());
+    if picked.len() > 1
+        && let Some(first) = opened.find(|commit| commit.parent_count() == 0)
+    {
+        cut_off::refuse_at_a_cut(&first, OP)?;
         // Git picks it; here it is declined before anything is picked, so that nothing is left half done
         return Err(unsupported_error(
             OP.to_string(),

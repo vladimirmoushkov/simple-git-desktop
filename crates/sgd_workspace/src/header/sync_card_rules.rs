@@ -1,7 +1,7 @@
 //! Port of `Header/SyncCardRules.cs`: the texts of the sync button's commits card and of its accessible summary, from
 //! the status and the sync verb (`SyncRules`), as pure functions. The card and the button agree: its headers count
 //! the commits the button counts (the status's ahead and behind), and a diverged branch is resolved in a terminal, as
-//! the Resolve verb and the disabled Pull ("it cannot be fast-forwarded") say.
+//! the Diverged verb and the disabled Pull ("it cannot be fast-forwarded") say.
 
 use chrono::{DateTime, Utc};
 use sgd_core::{Commit, GitCommitRange, GitSyncTips, RepositoryStatus, SYNC_COMMIT_LIMIT};
@@ -22,7 +22,7 @@ pub enum SyncCardKind {
     Ahead,
     /// Commits to pull (the Pull verb with a count).
     Behind,
-    /// Both: the Resolve verb, because a fast-forward pull cannot combine them.
+    /// Both: the Diverged verb, because a fast-forward pull cannot combine them.
     Diverged,
     /// A branch without an upstream (the Publish verb): its commits that no remote has.
     Publish,
@@ -231,7 +231,7 @@ impl SyncCardRules {
     pub const NOT_FETCHED: &'static str = "Not fetched yet";
 
     /// The diverged footer. Not "Pull first": Pull fast-forwards only, so it is disabled for a diverged branch and the
-    /// verb is Resolve (open a terminal).
+    /// verb is Diverged (open a terminal).
     pub const DIVERGED_ADVICE: &'static str = "Merge or rebase in a terminal, then push.";
 
     pub fn kind_of(verb: SyncVerb, status: Option<&RepositoryStatus>) -> SyncCardKind {
@@ -251,11 +251,7 @@ impl SyncCardRules {
             {
                 SyncCardKind::UpToDate
             }
-            SyncVerb::Resolve
-                if status.operation.is_none() && status.ahead > 0 && status.behind > 0 && status.upstream.is_some() =>
-            {
-                SyncCardKind::Diverged
-            }
+            SyncVerb::Diverged if status.upstream.is_some() => SyncCardKind::Diverged,
             SyncVerb::Publish => SyncCardKind::Publish,
             _ => SyncCardKind::Message,
         }

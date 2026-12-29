@@ -25,7 +25,7 @@ use crate::kit::{self, badge, hline, ic, icon_button_named, path_text, tip};
 use crate::palette::Palette;
 use crate::views::command;
 use crate::views::redraw_on;
-use crate::views::rows::keyboard_in;
+use crate::views::rows::{Step, keyboard_in};
 use crate::views::sidebar_pane::{MenuHandle, back_button, command_button, list_row, probed};
 
 /// An entity embedded uncached in `ChangesTab` (its probes belong to that area, see `views::probe`).
@@ -94,17 +94,11 @@ impl SubmodulesPane {
     // Input (forwarded by the window)
 
     /// Up and down: the next or previous submodule; the detail follows.
-    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub fn move_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         let list = self.list.read(cx);
         let items = list.items();
-        if items.is_empty() {
-            return;
-        }
         let current = list.list_selection().and_then(|s| items.iter().position(|i| Arc::ptr_eq(i, s)));
-        let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, items.len() as isize - 1) as usize,
-            None => 0,
-        };
+        let Some(next) = step.from(current, items.len(), &self.scroll) else { return };
         let item = items[next].clone();
         self.scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
         self.list.update(cx, |list, cx| list.set_list_selection(Some(item), cx));

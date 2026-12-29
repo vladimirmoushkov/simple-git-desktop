@@ -108,7 +108,6 @@ fn undo_inspecting(app: &Harness, cx: &mut TestAppContext, inspect: impl FnOnce(
     let result = Slot::of(task, cx);
     let dialog = app.wait_dialog::<UndoCommitDialog>(cx);
     dialog.read_with(cx, |dialog, _| {
-        use sgd_workspace::dialogs::DialogModel;
         inspect(dialog.explanation());
         assert!(dialog.dialog().destructive);
         assert_eq!(dialog.dialog().default_button(), DialogDefault::Cancel);
@@ -287,7 +286,14 @@ fn the_first_commit_of_an_empty_repository_and_its_undo(cx: &mut TestAppContext)
     assert!(app.composer.read_with(cx, |composer, cx| composer.pending_caption(cx)).contains("Not published"));
 
     // Undo the root commit: the branch is unborn again, the file is untracked, the message is back.
-    assert!(undo(&app, cx));
+    let task = app.actions.update(cx, |actions, cx| actions.undo(cx));
+    let result = Slot::of(task, cx);
+    let dialog = app.wait_dialog::<UndoCommitDialog>(cx);
+    let asked = dialog.read_with(cx, |dialog, _| dialog.dialog().subtitle.clone().unwrap_or_default());
+    assert!(asked.starts_with("It is the first one: main will have no commits."), "{asked}");
+    app.accept(cx);
+    assert!(result.wait(cx));
+    app.when_idle(cx);
     assert_eq!(status(&repo), pairs(&[("??", "first.txt")]));
     assert_eq!(app.message(cx), "First commit\n\nBody");
     assert!(app.composer.read_with(cx, |composer, _| composer.pending_commit().is_none()));
@@ -1019,6 +1025,7 @@ fn cancel_stops_a_running_commit_hook_and_leaves_the_repository_as_it_was(cx: &m
             let operation = tracker.read(cx).running().iter().find(|op| op.text().starts_with("Committing"));
             if let Some(operation) = operation {
                 assert!(operation.can_cancel(), "{} offers Cancel", operation.text());
+                assert!(!operation.ends_with_the_window(), "closing the window waits for the commit");
                 done.set(true);
                 let token = operation.cancel_token().clone();
                 let marker = repo.join(".git/started");

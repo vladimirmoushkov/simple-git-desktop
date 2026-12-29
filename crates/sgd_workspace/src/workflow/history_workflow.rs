@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use chrono::Utc;
 use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
 use sgd_core::{Cancel, CancelOnDrop, Commit, DiffKind, DiffRequest, WriteKind};
 
@@ -1127,7 +1126,6 @@ impl HistoryWorkflow {
         let (git, location) = (session.git.clone(), session.location.clone());
         let read_query = query.clone();
         let read_tip = tip.clone();
-        let now = Utc::now();
         let seam = self.busy_readings.clone();
         self.commits_task = Some(cx.spawn(async move |this, cx| {
             let read = cx.background_spawn(crate::threading::guarded_read(async move {
@@ -1137,7 +1135,7 @@ impl HistoryWorkflow {
                     Some(query) => git.history_search_page(&location, &read_tip, query, number, PAGE_SIZE),
                 }?;
                 let items: Vec<Arc<CommitItem>> =
-                    page.items.into_iter().map(|commit| Arc::new(CommitItem::new(commit, now))).collect();
+                    page.items.into_iter().map(|commit| Arc::new(CommitItem::new(commit))).collect();
                 anyhow::Ok((items, page.has_next))
             }));
             let outcome = unless_cancelled(read, cancel).await;

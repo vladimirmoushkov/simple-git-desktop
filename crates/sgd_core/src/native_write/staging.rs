@@ -710,17 +710,6 @@ fn is_embedded_repository(workdir: &Path, path: &str) -> bool {
         && other_repository::is_repository(&inner)
 }
 
-/// With `core.ignorecase`: whether the index tracks `path` under a spelling that differs only in ASCII case.
-fn folded_tracked(txn: &IndexTxn, path: &str, folded: &mut Option<HashSet<Vec<u8>>>) -> bool {
-    if !txn.settings.ignorecase {
-        return false;
-    }
-    let set = folded.get_or_insert_with(|| {
-        txn.index.iter().filter(|e| entry_stage(e) == 0).map(|e| e.path.to_ascii_lowercase()).collect()
-    });
-    set.contains(&path.as_bytes().to_ascii_lowercase())
-}
-
 /// Whether Git's rules ignore each of `paths`, by lane A's reader (never libgit2's, which mishandles `!` rules): one
 /// call reads the rule files once. The index it reads is the one on disk, which is the one `txn` holds locked and has
 /// not changed yet. A path it cannot decide is refused by name.
@@ -804,7 +793,8 @@ fn plan_stage(
     let mut plan = StagePlan::default();
     let rules = Rules::new(git, location, &txn.repo);
     let outside = Outside { rules: SparseRules::read(&txn.repo, STAGE)?, index: &txn.index };
-    let mut folded: Option<HashSet<Vec<u8>>> = None;
+    // Files that the index has under a name that differs only in capitals.
+    let mut tracked_as_another: HashSet<&str> = HashSet::new();
     // (made when the first folder is met, and used for all of them)
     let tracked = std::cell::OnceCell::new();
     let compared = std::cell::OnceCell::new();
@@ -828,8 +818,12 @@ fn plan_stage(
         };
         if super::leading_link::is_folder(&workdir.join(path), &meta) {
             asked.insert(format!("{path}/"));
-        } else if entries_named(&txn.index, path).is_empty() && !folded_tracked(txn, path, &mut folded) {
-            asked.insert(path.clone());
+        } else if entries_named(&txn.index, path).is_empty() {
+            if txn.has_in_other_capitals(path).map_err(|e| super::fatal(&e))? {
+                tracked_as_another.insert(path);
+            } else {
+                asked.insert(path.clone());
+            }
         }
         // (a tracked file asks only about the folders above it: Git names an ignored one even then)
         for folder in ancestor_folders(path) {
@@ -916,7 +910,7 @@ fn plan_stage(
             }
             Ok(_) => {
                 // Git matches the path as it was spelled, so a tracked file asked for in another case is left alone.
-                if named.is_empty() && folded_tracked(txn, path, &mut folded) {
+                if tracked_as_another.contains(path.as_str()) {
                     continue;
                 }
                 let hint = reported(path, false);
@@ -1962,8 +1956,6 @@ pub fn stage(
             txn.stage_delete(path).map_err(|e| super::fatal(&e))?;
         }
     }
-    // (the spellings of the folders that are left come from the index as it is now)
-    txn.forget_folder_spellings();
     {
         let batch = super::flush::batch(&txn.repo);
         add_files(&mut txn, STAGE, &workdir, &plan.adds, &plans, &converter, (&storing, large), cancel)?;

@@ -201,7 +201,7 @@ dialog host, the window's keys and the bench's hooks. Every area of the C# windo
 | Sidebar seam and splitter | `views/splitter.rs` | `MainWindow.axaml` (`SidebarSplitter`) |
 | Shared row pieces | `views/rows.rs` | the `StatusKind` brushes, `ViewState` overlay |
 | Command binding, bounds probes, test harness | `views/command.rs`, `views/probe.rs`, `views/test_support.rs` | `Input/CommandBinder.cs`, the self-checks' lookups |
-| Dialogs, controls, text box, drawing helpers | `dialogs/`, `controls/` (`menu.rs`: `CommandMenu`, the context and More menus: items are commands, so label, gesture, icon, enabled state and help come from the registry; opens at the pointer or under a button; Up, Down, Home, End, Enter, Esc; focus returns to the opener), `text_input.rs`, `kit.rs` | `Views/Dialogs`, `Theme/Controls.axaml`, `MenuFlyout` with `CommandBinder` |
+| Dialogs, controls, text box, drawing helpers | `dialogs/`, `controls/` (`menu.rs`: `CommandMenu`, the context and More menus: items are commands, so label, gesture, icon, enabled state and help come from the registry; opens at the pointer or under a button; Up, Down, Home, End, Enter, Esc; focus returns to the opener; `editing.rs`: what every text field does with the keys and the mouse, and its undo), `text_input.rs`, `kit.rs` | `Views/Dialogs`, `Theme/Controls.axaml`, `MenuFlyout` with `CommandBinder` |
 
 ### Entities and components
 
@@ -255,7 +255,7 @@ is answered: text up to 4 MiB per side for the preview and for an export (cold p
 about 180 ms, a complete rewrite 200 ms), binary files of any size (only their first 8000 bytes are read, a working
 file is hashed as a stream), a submodule's pointer in a commit or the staged changes, empty renamed files, and text that is
 not UTF-8 (a preview shows what the command route's parser showed, invalid bytes as U+FFFD; an export is Git's bytes).
-Attributes are read per path and per name by one matcher that follows Git's attr.c for every file (`native_attributes.rs`,
+Attributes are read per path and per name by one matcher that answers as Git for every file (`native_attributes.rs`,
 checked against `git check-attr -a` on generated files, `native_patch_recheck_tests.rs`): quoted patterns, lines Git
 ignores (a leading `!`, an invalid attribute name), `**`, brackets, `core.ignorecase`, macros where Git accepts them,
 `!name` kept apart from "not mentioned", and Git's order of files (system, then `core.attributesFile` or else the XDG
@@ -339,7 +339,12 @@ holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` gua
   keep that place. History's commits and the lists of the stash and Submodules panes stand under other controls, so
   `Workspace::step_tab_stop` passes over the handle there and enters it after the pane's `list_anchor` (the search
   box, or the header's last button). History's changed files have a handle of their own (`files_focus`), after their
-  filter: Up and Down move in the files while it has the focus, and F6 counts it as the sidebar.
+  filter: the list keys move in the files while it has the focus, and F6 counts it as the sidebar.
+- **List keys** (`rows::Step`): Up and Down, and for the list that has the focus Home, End, Page Up and Page Down (a page is
+  the rows in view); with Shift they grow the selection of the Changes lists and of History's commits. In Changes, Up and
+  Down go on into the other list, the rest stay in theirs.
+- **Ages** ("5 minutes ago") are counted when a row is drawn (`views::ages`), and a visible window draws itself every 30
+  seconds for them.
 - **Buttons drawn as a `div`** become tab stops with `controls::button::focus_stop` (a handle the view keeps, Enter
   and Space, the ring outside); `Button` takes its handle with `Button::focus`.
 - **The view tabs** are one tab stop (a named tab list); Left and Right switch the tab through the commands.

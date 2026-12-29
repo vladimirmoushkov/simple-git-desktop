@@ -14,4 +14,5 @@ pub mod platform;
 pub mod selfcheck;
 pub mod text_input;
 pub mod views;
+mod window_place;
 pub mod workspace;

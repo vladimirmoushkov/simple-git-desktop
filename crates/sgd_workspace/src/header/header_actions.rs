@@ -379,8 +379,8 @@ impl HeaderActions {
         } = deps;
         let gates = HeaderGates::new(&workspace, &operations, sync);
         let close_guard = {
-            let operations = operations.clone();
-            cx.new(|cx| CloseGuard::new(operations, cx))
+            let (operations, dialogs) = (operations.clone(), dialogs.clone());
+            cx.new(|cx| CloseGuard::new(operations, Some(dialogs), cx))
         };
         let subscription = cx.subscribe(&workspace, |this, _, event: &WorkspaceEvent, cx| {
             if matches!(event, WorkspaceEvent::Opened) {
@@ -391,7 +391,7 @@ impl HeaderActions {
         // (after every write: it may have left pointers, or filled them)
         let mut writing = false;
         let writes = cx.subscribe(&operations, move |this, _, event: &OperationEvent, cx| {
-            let OperationEvent::StateChanged { writing: now } = *event;
+            let OperationEvent::StateChanged { writing: now } = *event else { return };
             match (std::mem::replace(&mut writing, now), now) {
                 (false, true) => this.stop_large_files_look(),
                 (true, false) => this.look_for_large_files(cx),

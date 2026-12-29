@@ -45,6 +45,9 @@ const TRAFFIC_LIGHT_INSET: f32 = 78.;
 /// The width of the resize edges of a client-decorated window.
 const RESIZE_EDGE: f32 = 6.;
 
+/// The window's title while nothing is open, and what follows the repository's name otherwise.
+pub const WINDOW_TITLE: &str = "Simple Git Desktop";
+
 impl Chrome {
     pub fn for_os(os: OsFamily, linux_system_frame: bool) -> Chrome {
         let kind = match os {
@@ -128,7 +131,7 @@ impl Chrome {
     /// What the window is opened with (`WindowOptions::titlebar`).
     pub fn titlebar_options(self) -> TitlebarOptions {
         TitlebarOptions {
-            title: Some("Simple Git Desktop".into()),
+            title: Some(WINDOW_TITLE.into()),
             // The title row is drawn over the frame's own title (Windows, macOS); on Linux `decorations` decides.
             appears_transparent: self.kind != ChromeKind::SystemFrame,
             // The traffic lights sit in the middle of the 44 px row.

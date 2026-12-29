@@ -199,19 +199,18 @@ fn history_rows_have_names_not_type_names() {
     assert_eq!(modified.accessible_name(), "app.txt in src, Modified");
 
     let now = Utc.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
-    let commit = CommitItem::new(
-        Commit {
-            id: "1f970a32c0ffee00000000000000000000000000".into(),
-            parents: Vec::new(),
-            author: "Ada".into(),
-            date: "2026-12-01T12:00:00+00:00".into(),
-            subject: "Fix the parser".into(),
-        },
-        now,
-    );
-    assert_eq!(commit.accessible_name(), format!("Fix the parser, {}, Ada, {}", commit.short_id, commit.relative_date));
+    let commit = CommitItem::new(Commit {
+        id: "1f970a32c0ffee00000000000000000000000000".into(),
+        parents: Vec::new(),
+        author: "Ada".into(),
+        date: "2026-12-01T12:00:00+00:00".into(),
+        subject: "Fix the parser".into(),
+    });
+    assert_eq!(commit.accessible_name(now), format!("Fix the parser, {}, Ada, 5 days ago", commit.short_id));
+    // The same row a day later.
+    assert_eq!(commit.age(now + chrono::Duration::days(1)), "6 days ago");
     assert!(commit.set_unpushed(true));
-    assert!(commit.accessible_name().ends_with(", not pushed"));
+    assert!(commit.accessible_name(now).ends_with(", not pushed"));
 }
 
 // C#: ChangesGitTests.Refresh_with_nothing_changed_keeps_lists_selection_and_comparison.

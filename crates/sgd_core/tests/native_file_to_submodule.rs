@@ -420,3 +420,58 @@ fn a_file_that_becomes_a_submodule_gives_way_to_its_folder() {
     }
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// A new file is staged and then gone from the disk, and the other branch brings a folder at its name, or a file at the
+/// name of its folder. The index cannot hold both. Git goes on: the staged file leaves the index without a word, or the
+/// file that the branch brought is staged as deleted. The engine stops, names the file and leaves everything as it was.
+#[test]
+fn a_staged_file_gone_from_the_disk_stops_a_move_that_brings_a_folder_or_a_file_at_its_name() {
+    let mut wrong = Vec::new();
+    for (theirs, staged) in [("x/f", "x"), ("x", "x/f")] {
+        for action in ["switch", "fast-forward"] {
+            let sb = Sandbox::new("staged_and_gone");
+            let pair = Pair::empty(&sb);
+            pair.both(|d| {
+                write(d, "base", "1\n");
+                git_ok(d, &["add", "-A"]);
+                commit(d, T0, "base");
+                git_ok(d, &["switch", "-q", "-c", "side"]);
+                write(d, theirs, "theirs\n");
+                git_ok(d, &["add", "-A"]);
+                commit(d, T0 + 60, "side");
+                git_ok(d, &["switch", "-q", "main"]);
+                write(d, staged, "mine\n");
+                git_ok(d, &["add", staged]);
+                if staged == "x" {
+                    std::fs::remove_file(d.join("x")).unwrap();
+                } else {
+                    std::fs::remove_dir_all(d.join("x")).unwrap();
+                }
+            });
+            let entry = git_ok(&pair.native, &["ls-files", "-s", "--", staged]);
+            assert!(!entry.is_empty(), "fixture");
+            let before = whole_state(&pair.native);
+            let gits = by_git(&pair.git, action, T0 + 600);
+            let ours = by_the_engine(&pair.native, action, T0 + 600);
+            // what Git does with it, so that a Git which does otherwise is noticed
+            let status = git_ok(&pair.git, &["status", "--porcelain"]);
+            let gits_way = if staged == "x" { "" } else { "D  x\nAD x/f\n" };
+            let said = ours.as_ref().err().map(|error| format!("{error:#}")).unwrap_or_default();
+            if !gits.ok()
+                || status != gits_way
+                || !said.contains("a staged change lies where a folder becomes a file")
+                || !said.contains(staged)
+                || whole_state(&pair.native) != before
+                || git_ok(&pair.native, &["ls-files", "-s", "--", staged]) != entry
+            {
+                wrong.push(format!(
+                    "{staged} is staged, {theirs} comes, {action}: Git {} {:?}, its status {status:?}; the engine {ours:?}\n--- before:\n{before}\n--- after:\n{}",
+                    gits.code,
+                    gits.text(),
+                    whole_state(&pair.native)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+}

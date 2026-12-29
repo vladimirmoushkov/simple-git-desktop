@@ -2,6 +2,7 @@
 //! the ids of either object format.
 //! It never writes and never takes the index lock.
 
+use crate::folded_names::FoldedPaths;
 use crate::object_id::{Format, IdHead, IdTail};
 use std::collections::HashMap;
 use std::io::Read;
@@ -75,6 +76,8 @@ pub(crate) struct IndexFile {
     /// The checksum at its end is right, or left out (`index.skipHash`). Git does not look at it when it reads.
     pub is_whole: bool,
     left_out_rules: std::sync::OnceLock<Vec<usize>>,
+    /// See [`IndexFile::folded`]. It belongs to this reading of the file: another one has a table of its own.
+    folded: std::sync::OnceLock<FoldedPaths>,
 }
 
 /// A sparse index keeps a folder outside the sparse checkout as one entry (mode 040000, a path ending in `/`, the id
@@ -145,6 +148,7 @@ pub(crate) fn expand_sparse_dirs(
         timestamp: index.timestamp,
         is_whole: index.is_whole,
         left_out_rules: Default::default(),
+        folded: Default::default(),
     }))
 }
 
@@ -159,7 +163,7 @@ impl IndexFile {
     /// The index of a repository where nothing was staged yet: there is no file.
     pub fn empty(ids: Format) -> IndexFile {
         let (entries, id_tails, extensions) = (Vec::new(), Vec::new(), Vec::new());
-        let left_out_rules = Default::default();
+        let (left_out_rules, folded) = Default::default();
         let trees = Vec::new();
         IndexFile {
             version: 2,
@@ -171,6 +175,7 @@ impl IndexFile {
             timestamp: 0,
             is_whole: true,
             left_out_rules,
+            folded,
         }
     }
 
@@ -187,6 +192,31 @@ impl IndexFile {
             };
             (0..self.entries.len()).filter(|at| is_one(&self.entries[*at])).collect()
         })
+    }
+
+    /// The names whatever their capitals, as Git asks for them with `core.ignorecase`. Made once, when somebody asks: who has the
+    /// same file from the [`IndexCache`] has the table, too. (Nobody edits an index that was read: it is shared.)
+    fn folded(&self) -> &FoldedPaths {
+        self.folded.get_or_init(|| FoldedPaths::of(self.entries.len() as u32, |place| self.path_at(place)))
+    }
+
+    fn path_at(&self, place: u32) -> &[u8] {
+        self.entries[place as usize].path.as_bytes()
+    }
+
+    /// The place of the entry of this name, whatever its capitals and its stage; of several, the one that comes first in an index file.
+    pub fn place_in_any_capitals(&self, path: &str) -> Option<usize> {
+        self.folded().file(path.as_bytes(), |place| self.path_at(place)).map(|place| place as usize)
+    }
+
+    /// Whether an entry is below the folder of this name, whatever its capitals.
+    pub fn is_below_in_any_capitals(&self, folder: &str) -> bool {
+        self.folded().is_below(folder.as_bytes(), self.entries.len() as u32, |place| self.path_at(place))
+    }
+
+    /// The entries whose name is in the index in other capitals, too, in their order.
+    pub fn in_several_capitals(&self) -> impl Iterator<Item = &IndexEntry> {
+        self.folded().with_other_spellings().map(|place| &self.entries[place as usize])
     }
 
     /// The object id of an entry of this file.
@@ -523,9 +553,18 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
         extensions.push(signature);
         offset += 8 + size;
     }
-    let left_out_rules = Default::default();
-    let index =
-        IndexFile { version, ids, entries, id_tails, extensions, trees, timestamp: 0, is_whole: false, left_out_rules };
+    let index = IndexFile {
+        version,
+        ids,
+        entries,
+        id_tails,
+        extensions,
+        trees,
+        timestamp: 0,
+        is_whole: false,
+        left_out_rules: Default::default(),
+        folded: Default::default(),
+    };
     (offset == end).then_some(index)
 }
 

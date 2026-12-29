@@ -357,7 +357,7 @@ nothing. No outward step is retried by itself.
 
 | Stage | What it does | Switch |
 | --- | --- | --- |
-| `preflight` | On `main`; no uncommitted change to a tracked file (untracked files are listed: a push does not send them); `origin/main` is an ancestor; LF endings; the version is `Cargo.toml`'s; `CHANGELOG.md` has its section and nothing under Unreleased; the tag is free; the licences check; the suites and benchmarks records (below); `gh` signed in | |
+| `preflight` | On `main`; no uncommitted change to a tracked file (untracked files are listed: a push does not send them); `origin/main` is an ancestor; LF endings; the version is `Cargo.toml`'s; `CHANGELOG.md` has its section and nothing under Unreleased; the text of the release (`notes.md` when it is there, else the section) is not longer than GitHub takes, and neither has a place left to fill (`TO FILL`, `DATE`, `<tag>`, `[to be added`); the tag is free; the licences check; the suites and benchmarks records (below); `gh` signed in | |
 | `notes` | The `CHANGELOG.md` section becomes `notes.md`; edit it there if you like | |
 | `sweep-commits` | Searches what the push would send, and the notes, for private text (AGENTS.md, "Pushing to GitHub") | |
 | `push` | `git push origin <commit>:refs/heads/main`, a fast-forward only | `-ApprovePush` |

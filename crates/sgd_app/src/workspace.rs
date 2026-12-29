@@ -20,7 +20,7 @@ use gpui::{
 };
 use sgd_core::Commit;
 use sgd_workspace::commands::{
-    CommandHandler, CommandRegistry, history_commands, repository_commands, workspace_commands,
+    CommandHandler, CommandRegistry, changes_commands, history_commands, repository_commands, workspace_commands,
 };
 use sgd_workspace::shell::{ShellViewModel, TitleBarViewModel};
 use sgd_workspace::workflow::{
@@ -31,6 +31,7 @@ use sgd_workspace::workflow::{
 use crate::comparison::ComparisonPane;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::access_keys::AccessKeys;
+use crate::controls::button::tab_moved_focus;
 use crate::dialogs::DialogHost;
 use crate::kit::UiBounds;
 use crate::palette::Palette;
@@ -39,14 +40,18 @@ use crate::views::cherry_pick_banner::CherryPickBannerView;
 use crate::views::history::{HistoryList, HistoryTab};
 use crate::views::interrupted_merge_banner::InterruptedMergeBannerView;
 use crate::views::merge_banner::MergeBannerView;
+use crate::views::rows::Step;
 use crate::views::sidebar::SidebarTabs;
 use crate::views::splitter::{self, SidebarLayout, SidebarWidth, Splitter, SplitterDrag, WidthChanged};
 use crate::views::status_bar::StatusBar;
 use crate::views::stopped_switch_banner::StoppedSwitchBannerView;
 use crate::views::submodules::detail::SubmoduleDetailView;
-use crate::views::title_bar::{TitleBar, chrome::Chrome};
+use crate::views::title_bar::{
+    TitleBar,
+    chrome::{Chrome, WINDOW_TITLE},
+};
 use crate::views::welcome::WelcomeView;
-use crate::views::{SelectionShown, area};
+use crate::views::{SelectionShown, ages, area};
 
 pub use crate::views::sidebar::Tab;
 pub use crate::views::title_bar::FlyoutKind;
@@ -55,6 +60,14 @@ actions!(
     sg_workspace,
     [SelectNextRow, SelectPrevRow, ExtendNextRow, ExtendPrevRow, NextTabStop, PreviousTabStop, ShowContextMenu]
 );
+
+/// Home, End, Page Up and Page Down in a list; with Shift the selection grows to there.
+#[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
+#[action(namespace = sg_workspace, no_json)]
+struct JumpToRow {
+    step: Step,
+    extend: bool,
+}
 
 /// Up and down move the selection of the shown list (the lists' own keys in C#); Tab and Shift+Tab move through the
 /// window's tab stops (a dialog's own bindings, in its deeper context, win while one is open). Every other shortcut is
@@ -73,6 +86,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("menu", ShowContextMenu, Some("SgWorkspace")),
         KeyBinding::new("shift-f10", ShowContextMenu, Some("SgWorkspace")),
     ]);
+    for (key, with_shift, step) in [
+        ("home", "shift-home", Step::First),
+        ("end", "shift-end", Step::Last),
+        ("pageup", "shift-pageup", Step::Pages(-1)),
+        ("pagedown", "shift-pagedown", Step::Pages(1)),
+    ] {
+        cx.bind_keys([
+            KeyBinding::new(key, JumpToRow { step, extend: false }, Some("SgWorkspace")),
+            KeyBinding::new(with_shift, JumpToRow { step, extend: true }, Some("SgWorkspace")),
+        ]);
+    }
     splitter::bind_keys(cx);
     crate::views::sidebar::bind_keys(cx);
 }
@@ -177,6 +201,10 @@ pub struct Workspace {
     selection_shown: SelectionShown,
     /// Events of the frame being rendered; the root's painted marker sends them after the frame is presented.
     frame_events: Rc<std::cell::RefCell<Vec<ShellEvent>>>,
+    /// What the window is called now (`name_window`).
+    window_title: String,
+    /// Keeps the ages in the rows going while the window is visible.
+    ages: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -265,8 +293,11 @@ impl Workspace {
             let list = controller.read(cx).submodule_list().clone();
             cx.new(|cx| SubmoduleDetailView::new(list, cx))
         };
+        ages::count_by(controller.read(cx).clock().clone(), cx);
         let mut subscriptions = vec![
             cx.subscribe(&controller, |this, _, event: &WorkspaceEvent, cx| this.on_workspace_event(event, cx)),
+            // The window is named after the open repository: the list of windows and the taskbar tell them apart.
+            cx.observe_in(&controller, window, |this, _, window, cx| this.name_window(window, cx)),
             cx.observe(&sidebar, |_, _, cx| cx.notify()),
             cx.subscribe(&sidebar, |this, _, _: &WidthChanged, cx| this.save_sidebar_width_soon(cx)),
             // The welcome view takes over when nothing is open; its first action is where focus starts.
@@ -302,6 +333,14 @@ impl Workspace {
             })
         };
         subscriptions.push(activation);
+        let this = cx.weak_entity();
+        subscriptions.push(window.observe_window_visibility(move |visibility, window, cx| {
+            this.update(cx, |this, cx| {
+                this.ages = visibility.is_visible().then(|| ages::redraw(window, cx));
+            })
+            .ok();
+            window.refresh();
+        }));
         // Nothing focused (the focused element left the tree: a closed flyout's row, a button that went away): focus
         // returns to where the keyboard is at home, so the window's shortcuts keep working.
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
@@ -347,11 +386,25 @@ impl Workspace {
             milestones: Milestones::default(),
             selection_shown,
             frame_events: Rc::default(),
+            window_title: WINDOW_TITLE.to_string(),
+            ages: window.is_visible().then(|| ages::redraw(window, cx)),
             _subscriptions: subscriptions,
         };
         this.attach_view_commands(cx);
         shell.update(cx, |shell, cx| shell.start(repository.as_deref(), cx));
         this
+    }
+
+    /// The window's title: "atlas · Simple Git Desktop" (C#: `MainWindow.OnWorkspaceChanged`).
+    fn name_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = match self.controller.read(cx).session() {
+            Some(session) => format!("{} · {WINDOW_TITLE}", session.repository_name()),
+            None => WINDOW_TITLE.to_string(),
+        };
+        if self.window_title != title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
     }
 
     fn on_workspace_event(&mut self, event: &WorkspaceEvent, cx: &mut Context<Self>) {
@@ -429,6 +482,7 @@ impl Workspace {
             (history_commands::FIND, view(|this, window, cx| this.find_match(false, window, cx))),
             (history_commands::FIND_PREVIOUS, view(|this, window, cx| this.find_match(true, window, cx))),
             (history_commands::SEARCH, view(|this, window, cx| this.focus_search(window, cx))),
+            (changes_commands::SHOW_CONFLICTS, view(|this, window, cx| this.show_conflicts(window, cx))),
             (repository_commands::SHOW_REPOSITORIES, flyout(FlyoutKind::Repository)),
             (repository_commands::SHOW_WORKTREES, flyout(FlyoutKind::Worktree)),
             (repository_commands::SHOW_BRANCHES, flyout(FlyoutKind::Branch)),
@@ -559,6 +613,17 @@ impl Workspace {
         });
     }
 
+    /// "Resolve" in the header: the Changes lists, from whatever is shown, at the first file in conflict.
+    fn show_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let controller = self.controller.read(cx);
+        let (stashes, submodules) = (controller.stashes().clone(), controller.submodule_list().clone());
+        stashes.update(cx, |stashes, cx| stashes.close(cx));
+        submodules.update(cx, |submodules, cx| submodules.close(cx));
+        self.controller.update(cx, |controller, cx| controller.set_view(WorkspaceView::Changes, cx));
+        self.changes_tab.update(cx, |changes, cx| changes.select_first_conflict(cx));
+        window.focus(&self.focus, cx);
+    }
+
     fn find_match(&self, previous: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.shows_submodule_detail(cx) {
             self.active_pane(cx).update(cx, |pane, cx| pane.move_match(previous, window, cx));
@@ -585,17 +650,17 @@ impl Workspace {
         self.shell.read(cx).dialogs().read(cx).is_open()
     }
 
-    fn move_selection(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
+    fn move_selection(&mut self, step: Step, window: &Window, cx: &mut Context<Self>) {
         if self.dialog_open(cx) {
             return;
         }
         match self.tab(cx) {
-            Tab::Changes => self.changes_tab.update(cx, |changes, cx| changes.move_selection(delta, cx)),
+            Tab::Changes => self.changes_tab.update(cx, |changes, cx| changes.move_selection(step, cx)),
             Tab::History => self.history_tab.update(cx, |history, cx| {
                 if history.files_focused(window, cx) {
-                    history.move_file_selection(delta, cx);
+                    history.move_file_selection(step, cx);
                 } else {
-                    history.move_selection(delta, cx);
+                    history.move_selection(step, cx);
                 }
             }),
         }
@@ -604,7 +669,7 @@ impl Workspace {
     /// Shift+Down and Shift+Up grow the commit selection of History's list (C#: the list's own extend-selection keys).
     /// Anywhere else the key goes on to the key-down handlers (GPUI dispatches bindings first and falls through only
     /// when the action propagates): the Changes lists extend their own selection there.
-    fn extend_selection(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
+    fn extend_selection(&mut self, step: Step, window: &Window, cx: &mut Context<Self>) {
         if self.dialog_open(cx)
             || self.tab(cx) != Tab::History
             || !self.focus.contains_focused(window, cx)
@@ -613,15 +678,30 @@ impl Workspace {
             cx.propagate();
             return;
         }
-        self.history_tab.update(cx, |history, cx| history.extend_selection(delta, cx));
+        self.history_tab.update(cx, |history, cx| history.extend_selection(step, cx));
+    }
+
+    /// Only for the list that has the keyboard: the comparison and a text box have these keys for themselves.
+    fn on_jump_to_row(&mut self, jump: &JumpToRow, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tab(cx);
+        let files = tab == Tab::History && self.history_tab.read(cx).files_focused(window, cx);
+        if self.dialog_open(cx) || !(files || self.focus.is_focused(window)) {
+            cx.propagate();
+        } else if !jump.extend {
+            self.move_selection(jump.step, window, cx);
+        } else if tab == Tab::History {
+            self.extend_selection(jump.step, window, cx);
+        } else if !self.changes_tab.read(cx).lists_covered(cx) {
+            self.changes_tab.update(cx, |changes, cx| changes.extend_selection(jump.step, cx));
+        }
     }
 
     fn on_extend_next(&mut self, _: &ExtendNextRow, window: &mut Window, cx: &mut Context<Self>) {
-        self.extend_selection(1, window, cx);
+        self.extend_selection(Step::Rows(1), window, cx);
     }
 
     fn on_extend_prev(&mut self, _: &ExtendPrevRow, window: &mut Window, cx: &mut Context<Self>) {
-        self.extend_selection(-1, window, cx);
+        self.extend_selection(Step::Rows(-1), window, cx);
     }
 
     /// Down in History's search box moves into the results (C#: `OnSearchKeyDown`: the selected row, or the first,
@@ -648,7 +728,7 @@ impl Workspace {
             cx.propagate();
             return;
         }
-        self.move_selection(1, window, cx);
+        self.move_selection(Step::Rows(1), window, cx);
     }
 
     fn on_prev_row(&mut self, _: &SelectPrevRow, window: &mut Window, cx: &mut Context<Self>) {
@@ -659,7 +739,7 @@ impl Workspace {
             cx.propagate();
             return;
         }
-        self.move_selection(-1, window, cx);
+        self.move_selection(Step::Rows(-1), window, cx);
     }
 
     /// The diff has the keyboard and a line picked from it (line staging): Up and Down move that line, not the list.
@@ -706,11 +786,13 @@ impl Workspace {
         // (a bound key: the window's key listener does not see it, and start-up focus must not take focus back)
         self.initial_focus_pending = false;
         self.step_tab_stop(true, window, cx);
+        tab_moved_focus(window, cx);
     }
 
     fn on_previous_tab_stop(&mut self, _: &PreviousTabStop, window: &mut Window, cx: &mut Context<Self>) {
         self.initial_focus_pending = false;
         self.step_tab_stop(false, window, cx);
+        tab_moved_focus(window, cx);
     }
 
     /// The lists of the sidebar have one focus, which the window paints before everything in the column, so in paint
@@ -1131,6 +1213,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_next_row))
             .on_action(cx.listener(Self::on_prev_row))
             .on_action(cx.listener(Self::on_extend_next))
+            .on_action(cx.listener(Self::on_jump_to_row))
             .on_action(cx.listener(Self::on_extend_prev))
             .on_action(cx.listener(Self::on_show_context_menu))
             // The access keys show while Alt is held.

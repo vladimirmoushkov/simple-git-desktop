@@ -2,6 +2,7 @@
 //! elements that trim by themselves (a middle-trimmed name and a file path with a muted folder).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{
     AnyView, App, Bounds, Element, ElementId, EntityId, Global, GlobalElementId, Hsla, InspectorElementId, IntoElement,
@@ -96,7 +97,11 @@ pub fn icon(path: &'static str, px_size: f32, color: Hsla) -> Svg {
     svg().path(path).size(px(px_size)).flex_none().text_color(color)
 }
 
-struct TextTip(SharedString);
+/// How far below the pointer a tooltip begins.
+pub(crate) const TOOLTIP_BELOW: f32 = 18.;
+
+/// The text, asked for each time the tooltip is drawn.
+struct TextTip(Rc<dyn Fn(&App) -> SharedString>);
 
 impl Render for TextTip {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
@@ -107,7 +112,7 @@ impl Render for TextTip {
         }
         let palette = Palette::get(cx);
         // (a tooltip is not inside the window's root element, so it does not inherit its font)
-        div()
+        let text = div()
             .font_family(UI_FONT)
             .px(px(8.))
             .py(px(5.))
@@ -118,15 +123,25 @@ impl Render for TextTip {
             .max_w(px(420.))
             .relative()
             .child(probe("tooltip:text"))
-            .child(self.0.clone())
-            .into_any_element()
+            .child((self.0)(cx));
+        // GPUI puts a tooltip's corner at the pointer, where it would cover the rest of the row and its buttons.
+        div().pt(px(TOOLTIP_BELOW)).child(text).into_any_element()
     }
 }
 
 /// A tooltip builder for `.tooltip(...)`.
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text: SharedString = text.into();
-    move |_window, cx| cx.new(|_| TextTip(text.clone())).into()
+    live_tip(move |_| text.clone())
+}
+
+/// As [`tip`], for a control whose text can change while the pointer rests on it: the open tooltip says the new one.
+pub fn live_tip(text: impl Fn(&App) -> SharedString + 'static) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = Rc::new(text);
+    move |_window, cx| {
+        let text = text.clone();
+        cx.new(|_| TextTip(text)).into()
+    }
 }
 
 /// Where the pointer rested when the newest dialog opened, while one is open.
@@ -285,19 +300,10 @@ pub fn icon_button_named(
 // The bounds probes moved to `views::probe` (the window is split into areas); the old paths still work.
 pub use crate::views::probe::{UiBounds, probe};
 
-/// A thin overlay scrollbar thumb for a `uniform_list` (not draggable); `None` while the content fits.
-pub fn scrollbar(handle: &gpui::UniformListScrollHandle, palette: &Palette) -> Option<gpui::Div> {
-    let base = handle.0.borrow().base_handle.clone();
-    let max = base.max_offset().y;
-    let viewport = base.bounds().size.height;
-    if max <= px(1.) || viewport <= px(0.) {
-        return None;
-    }
-    let content = viewport + max;
-    let thumb = (viewport * (viewport / content)).max(px(28.));
-    let travel = (viewport - thumb).max(px(0.));
-    let top = travel * ((-base.offset().y) / max).clamp(0., 1.);
-    Some(div().absolute().right(px(2.)).top(top).w(px(2.)).h(thumb).rounded(px(1.)).bg(palette.scroll_thumb))
+/// The scroll thumb of a `uniform_list` (not draggable); nothing while the rows fit. Put it beside the list, after it: as
+/// `scroll_thumb` it is measured when it is painted.
+pub fn scrollbar(handle: &gpui::UniformListScrollHandle, palette: &Palette) -> Option<gpui::AnyElement> {
+    crate::controls::field::scroll_thumb(&handle.0.borrow().base_handle, palette)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -613,7 +613,7 @@ fn initialize_open_and_back(cx: &mut TestAppContext) {
     assert!(harness.execute(cx, ids::OPEN));
     harness.wait_for_checkout(cx, &fixture.web);
     let session = harness.controller.read_with(cx, |c, _| c.session().cloned()).expect("a session");
-    assert_eq!(session.repository_name, "web");
+    assert_eq!(session.repository_name(), "web");
     let superproject = session.superproject.as_ref().expect("a superproject");
     assert_eq!((superproject.path.as_str(), superproject.name().as_str()), ("libs/web", "platform"));
     assert!(PathKeys::same(Some(&fixture.web.display().to_string()), Some(&session.main_path)));

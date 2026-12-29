@@ -36,7 +36,7 @@ use crate::process::Decline;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Larger than any real `.gitignore`; Git itself reads up to 100 MB.
 const FILE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -680,15 +680,11 @@ pub(crate) fn is_special(kind: &std::fs::FileType) -> bool {
 pub(crate) struct Tracked<'a> {
     index: Option<&'a IndexFile>,
     fold: bool,
-    /// Lower-case names of every entry and the place of its first one (only when folding).
-    folded: HashMap<String, usize>,
-    /// The lower-case names sorted, for the question of a folder (made when it is first asked, when folding).
-    folded_sorted: OnceLock<Vec<String>>,
     /// How the stat data of the entries are compared, when the walk is to name the files that no longer fit them.
     stat: Option<StatRules>,
     /// The walk looks at tracked files only: it lists no untracked file and enters no folder without a tracked one.
     no_untracked: bool,
-    /// The submodules (gitlinks), as `folded` is.
+    /// The submodules (gitlinks), in small letters when folding.
     gitlinks: HashSet<String>,
     /// For each entry whether the walk came to its file, when it is to say so (`with_every_file`).
     met: Vec<AtomicBool>,
@@ -703,21 +699,12 @@ pub(crate) struct Tracked<'a> {
 impl<'a> Tracked<'a> {
     pub(crate) fn new(index: Option<&'a IndexFile>, fold: bool) -> Tracked<'a> {
         let entries = index.map(|index| index.entries.as_slice()).unwrap_or_default();
-        let mut folded = HashMap::with_capacity(if fold { entries.len() } else { 0 });
-        let mut gitlinks = HashSet::new();
-        for (place, entry) in entries.iter().enumerate() {
-            if entry.mode == 0o160000 {
-                gitlinks.insert(if fold { entry.path.to_ascii_lowercase() } else { entry.path.clone() });
-            }
-            if fold {
-                folded.entry(entry.path.to_ascii_lowercase()).or_insert(place);
-            }
-        }
+        let gitlinks = entries.iter().filter(|entry| entry.mode == 0o160000);
+        let gitlinks =
+            gitlinks.map(|entry| if fold { entry.path.to_ascii_lowercase() } else { entry.path.clone() }).collect();
         Tracked {
             index,
             fold,
-            folded,
-            folded_sorted: OnceLock::new(),
             gitlinks,
             stat: None,
             no_untracked: false,
@@ -816,7 +803,7 @@ impl<'a> Tracked<'a> {
     /// The place of the first entry of a tracked name (with `core.ignorecase`, whatever its case).
     fn place(&self, path: &str) -> Option<usize> {
         if self.fold {
-            return self.folded.get(&path.to_ascii_lowercase()).copied();
+            return self.index?.place_in_any_capitals(path);
         }
         Some(self.index?.entries.partition_point(|entry| entry.path.as_bytes() < path.as_bytes()))
     }
@@ -922,8 +909,7 @@ impl<'a> Tracked<'a> {
     fn entry(&self, path: &str) -> Option<&IndexEntry> {
         let index = self.index?;
         if self.fold {
-            let place = *self.folded.get(&path.to_ascii_lowercase())?;
-            index.entries.get(place).filter(|entry| entry.stage == 0)
+            index.entries.get(index.place_in_any_capitals(path)?).filter(|entry| entry.stage == 0)
         } else {
             index.find(path)
         }
@@ -945,7 +931,7 @@ impl<'a> Tracked<'a> {
 
     pub(crate) fn has_file(&self, path: &str) -> bool {
         if self.fold {
-            self.folded.contains_key(&path.to_ascii_lowercase())
+            self.index.is_some_and(|index| index.place_in_any_capitals(path).is_some())
         } else {
             // (not `find`, which gives the stage-0 entry only: an unmerged file has none, and it is tracked)
             self.index.is_some_and(|index| {
@@ -966,14 +952,7 @@ impl<'a> Tracked<'a> {
     fn holds_files_below(&self, path: &str) -> bool {
         let Some(index) = self.index else { return false };
         if self.fold {
-            let sorted = self.folded_sorted.get_or_init(|| {
-                let mut names: Vec<String> = self.folded.keys().cloned().collect();
-                names.sort_unstable();
-                names
-            });
-            let prefix = format!("{}/", path.to_ascii_lowercase());
-            let at = sorted.partition_point(|name| name.as_bytes() < prefix.as_bytes());
-            return sorted.get(at).is_some_and(|name| name.starts_with(&prefix));
+            return index.is_below_in_any_capitals(path);
         }
         let prefix = format!("{path}/");
         let at = index.entries.partition_point(|entry| entry.path.as_bytes() < prefix.as_bytes());

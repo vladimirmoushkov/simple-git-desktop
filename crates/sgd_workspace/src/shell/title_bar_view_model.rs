@@ -952,7 +952,7 @@ impl TitleBarViewModel {
             (None, None) => format!("Choose or manage a branch ({branches})\n{}", session.branch_name),
         };
         Texts {
-            repository: session.repository_name.clone().into(),
+            repository: session.repository_name().into(),
             repository_parent: session
                 .superproject
                 .as_ref()
@@ -961,11 +961,11 @@ impl TitleBarViewModel {
             repository_tooltip: match &session.superproject {
                 Some(superproject) => format!(
                     "{}, a submodule of {}\n{}",
-                    session.repository_name,
+                    session.repository_name(),
                     superproject.name(),
                     session.main_path
                 ),
-                None => format!("{}\n{}", session.repository_name, session.main_path),
+                None => format!("{}\n{}", session.repository_name(), session.main_path),
             }
             .into(),
             worktree: session.worktree_name.clone().into(),

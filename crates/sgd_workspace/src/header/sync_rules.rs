@@ -27,8 +27,12 @@ pub enum SyncVerb {
     Pull,
     Push,
     Publish,
-    /// An operation is in progress or the branch has diverged: open a terminal.
+    /// Files are in conflict, or a cherry-pick has stopped: the Changes view, at the first file in conflict.
     Resolve,
+    /// Another operation (a rebase, say) is in progress and no file is in conflict: it goes on in a terminal.
+    Continue,
+    /// The branch and its upstream each have commits the other lacks.
+    Diverged,
     /// A merge is in progress and no file is in conflict: the commit finishes it.
     Commit,
     /// No remote: "Add remote…".
@@ -138,28 +142,31 @@ impl SyncRules {
         let can_pull = has_remote && is_worktree && status.upstream.is_some() && status.operation.is_none();
         let can_push = can_pull && status.ahead > 0 && status.behind == 0;
         let diverged = status.ahead > 0 && status.behind > 0;
-        let requires_resolution = is_worktree && (status.operation.is_some() || diverged);
 
         // Pull only when the upstream has commits this branch lacks; a branch level with its upstream (at the last
         // fetch) offers Fetch, which is what can bring something new (correction 4).
-        let verb =
-            if is_worktree && status.operation.as_deref() == Some(MERGE_IN_PROGRESS) && !status.may_have_conflicts() {
-                SyncVerb::Commit
-            } else if requires_resolution {
-                SyncVerb::Resolve
-            } else if !known {
-                SyncVerb::Pending
-            } else if !has_remote {
-                SyncVerb::Configure
-            } else if can_push {
-                SyncVerb::Push
-            } else if can_pull && status.behind > 0 {
-                SyncVerb::Pull
-            } else if is_worktree && status.branch.is_some() && status.head.is_some() && status.upstream.is_none() {
-                SyncVerb::Publish
-            } else {
-                SyncVerb::Fetch
-            };
+        let operation = status.operation.as_deref().filter(|_| is_worktree);
+        let verb = if operation == Some(CHERRY_PICK_IN_PROGRESS) || operation.is_some() && status.may_have_conflicts() {
+            SyncVerb::Resolve
+        } else if operation == Some(MERGE_IN_PROGRESS) {
+            SyncVerb::Commit
+        } else if operation.is_some() {
+            SyncVerb::Continue
+        } else if is_worktree && diverged {
+            SyncVerb::Diverged
+        } else if !known {
+            SyncVerb::Pending
+        } else if !has_remote {
+            SyncVerb::Configure
+        } else if can_push {
+            SyncVerb::Push
+        } else if can_pull && status.behind > 0 {
+            SyncVerb::Pull
+        } else if is_worktree && status.branch.is_some() && status.head.is_some() && status.upstream.is_none() {
+            SyncVerb::Publish
+        } else {
+            SyncVerb::Fetch
+        };
 
         let counts = if status.operation.is_some() {
             String::new()
@@ -194,13 +201,15 @@ impl SyncRules {
                 "IconPublish",
                 format!("Publish {} to a remote and track it", status.branch.clone().unwrap_or_default()),
             ),
-            SyncVerb::Resolve => (
+            SyncVerb::Resolve | SyncVerb::Continue => (
+                "Resolve".to_string(),
+                if verb == SyncVerb::Resolve { "IconWarning" } else { "IconTerminal" },
+                operation_line(operation.unwrap_or_default(), status.may_have_conflicts()),
+            ),
+            SyncVerb::Diverged => (
                 "Resolve".to_string(),
                 "IconTerminal",
-                match &status.operation {
-                    Some(operation) => operation_line(operation, status.may_have_conflicts()),
-                    None => format!("This branch and {upstream} have diverged. Resolve it in a terminal"),
-                },
+                format!("This branch and {upstream} have diverged. Resolve it in a terminal"),
             ),
             SyncVerb::Commit => ("Commit".to_string(), "IconCheck", operation_line(MERGE_IN_PROGRESS, false)),
             SyncVerb::Configure => {
@@ -375,6 +384,7 @@ pub(crate) fn operation_line(operation: &str, conflicted: bool) -> String {
         MERGE_IN_PROGRESS if conflicted => format!("{operation}. Resolve, then commit"),
         MERGE_IN_PROGRESS => format!("{operation}. Commit to finish the merge"),
         CHERRY_PICK_IN_PROGRESS => format!("{operation}. Continue or abort it below the header"),
+        _ if conflicted => format!("{operation}. Resolve the conflicts, then continue in a terminal"),
         _ => format!("{operation}. Continue in a terminal"),
     }
 }

@@ -1,5 +1,6 @@
-//! The authentication fields of one remote: the mode, the private key file and what was found for the mode. Port of `Views/Dialogs/AuthenticationFieldsView.axaml`. Reusable: Repository settings places it
-//! with the entity of its fields. (The clone dialog's authentication fields are ordinary form fields here.)
+//! The authentication fields of one remote: the mode, the private key file and what was found for the mode. Port of
+//! `Views/Dialogs/AuthenticationFieldsView.axaml`. The repository settings and the clone dialog (as a field of its form,
+//! `form_view.rs`) place it with the entity of their fields.
 //!
 //! Accessibility (C#'s names): a group "Authentication" holding the mode drop-down, "Private key file" and its browse
 //! button; what was detected is announced (a polite live region).

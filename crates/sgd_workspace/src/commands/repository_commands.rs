@@ -37,6 +37,8 @@ pub const FETCH: &str = "sync.fetch";
 pub const PULL: &str = "sync.pull";
 pub const PUSH: &str = "sync.push";
 pub const REWRITE_REMOTE: &str = "sync.rewriteRemote";
+/// "Resolve" in the header for a branch that has diverged from its upstream.
+pub const RESOLVE_DIVERGED: &str = "sync.resolveDiverged";
 pub const DOWNLOAD_LFS: &str = "repository.downloadLargeFiles";
 
 /// C#: `SyncRules.FetchDefault`.
@@ -207,6 +209,9 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .flags(write)
             .access_key('R')
             .access_scope("sync"),
+    )?;
+    registry.register(
+        CommandSpec::new(RESOLVE_DIVERGED, "Resolve a diverged branch in a terminal").icon("IconTerminal").flags(needs),
     )?;
     Ok(())
 }

@@ -7,41 +7,11 @@
 //! here with a default that does nothing, so the header works without a settings feature. `SettingsFeature`
 //! implements `HeaderHooks`; `ShellViewModel::attach_settings` hands it to `attach_header_actions`.
 
-use gpui::App;
+use gpui::{App, Entity};
 use sgd_core::{GitAuthentication, GitAuthenticationKind};
 
-use crate::dialogs::{FieldId, Form, FormField};
-use crate::settings::RecentRepository;
+use crate::settings::{AuthenticationFields, RecentRepository};
 use crate::workflow::WorkspaceSession;
-
-/// The authentication choice inside the clone dialog (Git defaults, Git Credential Manager, OpenSSH key or agent,
-/// Pageant). C#: `IAuthenticationChoice`; the settings feature provides it.
-pub trait AuthenticationChoice {
-    /// Fields inserted after the URL (for example "Authentication", "SSH client", "Private key file").
-    fn fields(&self) -> Vec<FormField>;
-
-    /// The ids the dialog gave the fields (in the order of `fields`).
-    fn attach(&mut self, _ids: Vec<FieldId>) {}
-
-    /// The URL changed (the fields may follow it).
-    fn url_changed(&mut self, _url: &str, _form: &mut Form) {}
-
-    /// One of the choice's own fields changed (the mode: the fields it needs show). The URL is `url_changed`.
-    fn field_changed(&mut self, _field: FieldId, _form: &mut Form) {}
-
-    /// The chosen authentication; `None` for Git's defaults.
-    fn authentication(&self, form: &Form) -> Option<GitAuthentication>;
-
-    /// Checks the choice against `url` before the clone starts: a job for a worker that gives the first problem, or
-    /// `None`. By default Core's `GitAuthentication::validate`; the settings area applies its own per-OS rules.
-    fn check(&self, url: &str, form: &Form) -> Box<dyn FnOnce() -> Option<String> + Send> {
-        let authentication = self.authentication(form);
-        let url = url.to_string();
-        Box::new(move || {
-            authentication.and_then(|authentication| authentication.validate(&url).err()).map(|error| error.to_string())
-        })
-    }
-}
 
 /// What the header asks of the settings feature. Every method has the behaviour of "no settings feature yet".
 pub trait HeaderHooks {
@@ -54,8 +24,8 @@ pub trait HeaderHooks {
     /// authentication are forgotten by the header). C#: `SettingsFeature.ForgetRepository` (identity part).
     fn forget_repository(&self, _common_directory: &str, _cx: &mut App) {}
 
-    /// The authentication fields of the clone dialog. C#: `TitleBarViewModel.AuthenticationChoice`.
-    fn authentication_choice(&self, _cx: &App) -> Option<Box<dyn AuthenticationChoice>> {
+    /// The authentication fields of a new clone dialog. C#: `TitleBarViewModel.AuthenticationChoice`.
+    fn clone_authentication(&self, _cx: &mut App) -> Option<Entity<AuthenticationFields>> {
         None
     }
 

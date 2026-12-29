@@ -107,6 +107,15 @@ fn the_change_buttons_and_f7_move_through_the_changes_and_the_position_follows(c
     view.click("toolbar:previous");
     view.settle();
     assert_eq!(position(&mut view), "1 / 2");
+    // "Reading changes…" in its place: no counter of the one before.
+    let state = view.read(|workspace, cx| {
+        let history = workspace.shell().read(cx).workspace().read(cx).history().read(cx);
+        history.comparison().read(cx).state().clone()
+    });
+    state.update(&mut view.cx, |state, cx| state.show_loading("Reading changes…", cx));
+    view.advance(std::time::Duration::from_secs(1));
+    view.draw();
+    assert_eq!(position(&mut view), "");
 }
 
 #[sgd_selfcheck_macros::view_test]

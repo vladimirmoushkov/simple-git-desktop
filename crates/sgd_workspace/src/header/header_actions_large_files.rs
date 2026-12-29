@@ -106,7 +106,7 @@ impl HeaderActions {
         let task = self.run_write_with_sign_in(
             "Downloading LFS files…",
             None,
-            OperationOptions::WRITE,
+            OperationOptions::TRANSFER,
             &engine_git,
             Arc::new(move |handle| {
                 let said = handle.clone();

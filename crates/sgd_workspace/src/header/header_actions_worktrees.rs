@@ -95,7 +95,7 @@ impl HeaderActions {
         let cached_details = self.cache.details(&common);
         let dialog = cx.new(|_| {
             NewWorktreeDialog::new(
-                &session.repository_name,
+                &session.repository_name(),
                 &session.main_path,
                 cached.clone(),
                 &start_points(&cached, cached_details.as_ref()),

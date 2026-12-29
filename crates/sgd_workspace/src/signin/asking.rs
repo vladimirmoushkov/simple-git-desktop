@@ -34,7 +34,8 @@ pub(crate) async fn run_asking<T: Send + 'static>(
     let (id, cancel) = (handle.id(), handle.cancel().clone());
     let once = async |cx: &mut AsyncApp| {
         let (handle, attempt) = (handle.clone(), attempt.clone());
-        cx.background_executor().spawn(guarded(async move { attempt(handle) })).await
+        let work = handle.clone();
+        cx.background_executor().spawn(guarded(handle.job(async move { attempt(work) }))).await
     };
     let result = match &flow {
         Some(flow) => flow.run(&cancel, still_valid, cx, once).await,

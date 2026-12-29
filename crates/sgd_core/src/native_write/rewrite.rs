@@ -22,6 +22,7 @@
 use super::branches::{ended, prepared};
 use super::checkout_guards::{self, Change, Leaf};
 use super::commit::{ref_error, transaction_line};
+use super::cut_off;
 use super::guards;
 use super::head::{HeadLock, LogEntry};
 use super::hooks::{HookSet, RefTransaction, Strength};
@@ -314,6 +315,7 @@ pub fn undo_commit_agreed(
     let expected = super::format_of(&repo)?.parse(expected_head).map_err(|e| super::fatal(&e))?;
     verify_checkout(&repo, branch, expected)?;
     let commit = repo.find_commit(expected).map_err(|_| changed())?;
+    cut_off::refuse_at_a_cut(&commit, OP)?;
     // (a commit whose parent is missing is not the first one)
     let parent = match commit.parent_count() {
         0 => None,
@@ -566,16 +568,19 @@ pub fn squash_with_progress(
     }
     let newest = tips[0].clone();
     let mut walked = 0;
+    let mut oldest = &newest;
     let mut oldest_parent: Option<Oid> = Some(newest.id());
     while let Some(current) = oldest_parent
         && let Some(commit) = selected.iter().find(|c| c.id() == current)
     {
         oldest_parent = commit.parent_id(0).ok();
+        oldest = commit;
         walked += 1;
     }
     if walked != commits.len() {
         return Err(consecutive());
     }
+    cut_off::refuse_at_a_cut(oldest, OP)?;
 
     // the commits after the selection, newest first, on one first-parent line
     let mut replay: Vec<Replay> = Vec::new();

@@ -31530,6 +31530,95 @@ index 1e2787ce..6b409367 100644
  			goto done;
 ```
 
+### 136. streams/openssl.c (a connection over https is closed also when its end can't be announced)
+
+TLS ends a session with a message of its own (`SSL_shutdown`), and the connection is closed after it. When that message could not be
+sent, `openssl_close` returned with the error, and the socket stayed open. Nothing else closes it: the stream is freed next, and with it
+the last thing that knows the socket. The connection was then open until the application ended, and the server or whatever stands
+between kept its side for as long.
+
+The message can't be sent after a cancel, since a cancelled operation writes nothing more (patch 30), nor in a session that has failed.
+Seen on Linux with OpenSSL 3.0.2, one connection each: a fetch and a push that are cancelled while the answer is awaited, a push that is
+cancelled at its first number, a fetch or a push that ends with a reset, and a fetch that goes well from a server that closes without
+TLS's own goodbye. None stayed after a fetch or a push with an orderly end, after a certificate that is refused, after a handshake that
+broke off or was cancelled, or over http.
+
+Now the socket is closed in each case. A connection that isn't this stream's own (`owned`) is left to its owner, as before, and a second
+close finds nothing to do. `close_stream` in httpclient.c keeps the error that was there first.
+
+`streams/schannel.c` and the plain `socket.c` close always. `streams/mbedtls.c` and `stransport.c` have the old form; neither is built
+here.
+
+`closes.rs` in `crates/sgd_core/tests/native_push_connection` counts the open sockets of the process before and after each of these.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/openssl.c b/libgit2/src/libgit2/streams/openssl.c
+index 3e65d9a5..1ce4323b 100644
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -804,14 +804,21 @@ static ssize_t openssl_read(git_stream *stream, void *data, size_t len)
+ static int openssl_close(git_stream *stream)
+ {
+ 	openssl_stream *st = (openssl_stream *) stream;
+-	int ret;
++	int error = 0;
+ 
+-	if (st->connected && (ret = ssl_teardown(st->ssl)) < 0)
+-		return -1;
++	if (st->connected && ssl_teardown(st->ssl) < 0)
++		error = -1;
+ 
+ 	st->connected = false;
+ 
+-	return st->owned ? git_stream_close(st->io) : 0;
++	/*
++	 * Simple Git Desktop: README.md, patch 136. TLS can't end a session that
++	 * was broken off; its connection is closed all the same.
++	 */
++	if (st->owned && git_stream_close(st->io) < 0)
++		error = -1;
++
++	return error;
+ }
+ 
+ #ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+```
+
+### 139. lib.rs (a read that shows something need not look whether an object is that of its name)
+
+libgit2 names the content of every object it reads and compares the name with the one that was asked for. `git log` and `git blame`
+do not. For a walk over a long history that look is a good part of the time. Patch 98 made `git_odb__read_unchecked` (`odb.c`),
+which leaves it out for one call and puts nothing into the cache that the process shares, so that nobody else can be handed an object
+that was not looked at. This declares it; no C source changes. Its only caller is `Odb::read_unchecked` in `third_party/git2/src/odb.rs`.
+
+Only reads that show something use it, never one that decides what is written. The option for the whole process
+(`GIT_OPT_ENABLE_STRICT_HASH_VERIFICATION`) stays on: it would take the look away from writes, pushes and other repositories too.
+
+An object that cannot be unpacked is an error of this read too. Its words need not name the object: the caller does.
+
+Tests: with each read that uses it, beside Git; for the history of one file `cargo test -p sgd_core --test native_file_history`.
+
+```diff
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -4841,6 +4841,14 @@ extern "C" {
+         odb: *mut git_odb,
+         oid: *const git_oid,
+     ) -> c_int;
++    // Simple Git Desktop: odb.c's read without the look whether the content is that of the name, which puts nothing into
++    // the cache that the process shares (odb.h; README.md, patches 98 and 139). Only for reads that show something,
++    // never one that decides what is written.
++    pub fn git_odb__read_unchecked(
++        out: *mut *mut git_odb_object,
++        odb: *mut git_odb,
++        oid: *const git_oid,
++    ) -> c_int;
+ 
+     pub fn git_odb_read_header(
+         len_out: *mut size_t,
+```
+
 ## Upgrading libgit2-sys
 
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out

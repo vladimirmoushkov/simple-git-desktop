@@ -27,7 +27,7 @@ pub use header_actions_large_files::LargeFilesLook;
 pub use header_actions_sync::SyncTransport;
 pub use header_cache::HeaderCache;
 pub use header_dialogs::*;
-pub use hooks::{AuthenticationChoice, HeaderHooks, NoHeaderHooks, default_may_prompt};
+pub use hooks::{HeaderHooks, NoHeaderHooks, default_may_prompt};
 pub use repository_registry::{RepositoryRegistry, WorktreeRules};
 pub use sync_card_reads::SyncCardReads;
 pub use sync_card_rules::*;

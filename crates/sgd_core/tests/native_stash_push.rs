@@ -1105,6 +1105,379 @@ fn an_untracked_file_at_the_place_of_a_tracked_one_comes_back_or_changes_nothing
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// What has happened on the branch between a stash and its return.
+type Later = fn(&Path);
+
+fn commit_since(dir: &Path) {
+    git_ok(dir, &["add", "-A"]);
+    git_dated_ok(dir, T0 + 700, &["commit", "-q", "-m", "since"]);
+}
+
+/// `a.txt`, whose edit is in the stash, has another name on the branch, so that the edit comes to that name.
+fn moved(dir: &Path, to: &str) {
+    if let Some((folder, _)) = to.rsplit_once('/') {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    git_ok(dir, &["mv", "a.txt", to]);
+    commit_since(dir);
+}
+
+fn edited(dir: &Path, name: &str) {
+    write(dir, name, &lines("the branch's"));
+    commit_since(dir);
+}
+
+fn added(dir: &Path, name: &str) {
+    write(dir, name, "the branch's\n");
+    commit_since(dir);
+}
+
+/// Takes a tracked file and the folder that it leaves empty off the disk.
+fn off_the_disk(dir: &Path, name: &str) {
+    std::fs::remove_file(dir.join(name)).unwrap();
+    if let Some((folder, _)) = name.rsplit_once('/') {
+        std::fs::remove_dir(dir.join(folder)).unwrap();
+    }
+}
+
+fn only_a_txt_is_inside(dir: &Path) {
+    git_ok(dir, &["sparse-checkout", "set", "--no-cone", "/a.txt"]);
+}
+
+/// Nine lines and `last`: long enough that an edited copy under another name is known for the same file.
+fn lines(last: &str) -> String {
+    (1..10).map(|n| format!("line {n}\n")).chain([format!("{last}\n")]).collect()
+}
+
+/// Two copies of a repository with a stash of the edit of `a.txt` and of the untracked files `new`.
+fn stashed_with(new: &[&str], ignorecase: bool, later: Later) -> Sides {
+    stashed_over(&[], new, ignorecase, later)
+}
+
+/// The same, where the untracked files are in the place of the tracked files `old`.
+fn stashed_over(old: &[&str], new: &[&str], ignorecase: bool, later: Later) -> Sides {
+    sides("stash-one-name", true, &|dir| {
+        git_ok(dir, &["config", "core.ignorecase", if ignorecase { "true" } else { "false" }]);
+        for name in old.iter().chain(&["a.txt"]) {
+            write(dir, name, &lines("last"));
+        }
+        git_ok(dir, &["add", "-A"]);
+        git_dated_ok(dir, T0 + 500, &["commit", "-q", "-m", "before"]);
+        old.iter().for_each(|name| off_the_disk(dir, name));
+        write(dir, "a.txt", &lines("the stash's"));
+        for name in new {
+            write(dir, name, "untracked\n");
+        }
+        git_dated_ok(dir, T0 + 600, &["stash", "push", "-q", "-u"]);
+        later(dir);
+    })
+}
+
+/// What the person sees of a checkout: the files, the status and how many stashes there are.
+fn seen(dir: &Path) -> String {
+    let stashes = git_ok(dir, &["stash", "list"]).lines().count();
+    let marks = git_ok(dir, &["ls-files", "-v"]);
+    format!("{marks}{}{}{stashes} stashes", git_ok(dir, &["status", "--porcelain", "-uall"]), worktree_files(dir))
+}
+
+/// A known difference from Git: where the branch has a file at the name that an untracked file of the stash needs for a
+/// folder, or the other way round, nothing is written, and both names are said. Git writes its half of the files and stops then,
+/// with the stash kept.
+#[test]
+fn an_untracked_file_whose_name_the_branch_uses_in_another_way_is_refused_before_the_first_write() {
+    // what is stashed as untracked, what has happened since, the two names, and the status that Git leaves
+    type Row<'a> = (&'a str, &'a [&'a str], Later, [&'a str; 2], &'a str);
+    let rows: &[Row] = &[
+        ("a moved file", &["f/x"], |d| moved(d, "f"), ["f/x", "f"], " M f\n"),
+        ("and a file besides", &["f/x", "z"], |d| moved(d, "f"), ["f/x", "f"], " M f\n"),
+        ("the moved file is gone", &["f/x"], |d| (moved(d, "f"), off_the_disk(d, "f")).1, ["f/x", "f"], " M f\n"),
+        ("deeper", &["sub/f/x/y"], |d| moved(d, "sub/f"), ["sub/f/x/y", "sub/f"], " M sub/f\n"),
+        ("a file moved into the folder", &["f"], |d| moved(d, "f/x"), ["f", "f/x"], " M f/x\n"),
+        (
+            "a file moved into the folder is gone",
+            &["f"],
+            |d| (moved(d, "f/x"), off_the_disk(d, "f/x")).1,
+            ["f", "f/x"],
+            " M f/x\n",
+        ),
+        ("a new file", &["f/x"], |d| added(d, "f"), ["f/x", "f"], " M a.txt\n"),
+        ("a new file in the folder", &["f"], |d| added(d, "f/x"), ["f", "f/x"], " M a.txt\n"),
+        (
+            "a moved file in conflict",
+            &["f/x"],
+            |d| {
+                write(d, "a.txt", &lines("the branch's"));
+                moved(d, "f");
+            },
+            ["f/x", "f"],
+            "UU f\n",
+        ),
+        ("outside a sparse checkout", &["f/x"], |d| (moved(d, "f"), only_a_txt_is_inside(d)).1, ["f/x", "f"], " M f\n"),
+        (
+            "outside a sparse checkout, a file moved into the folder",
+            &["f"],
+            |d| (moved(d, "f/x"), only_a_txt_is_inside(d)).1,
+            ["f", "f/x"],
+            " M f/x\n",
+        ),
+        (
+            "outside a sparse checkout, and in conflict",
+            &["f"],
+            |d| {
+                write(d, "a.txt", &lines("the branch's"));
+                moved(d, "f/x");
+                only_a_txt_is_inside(d);
+            },
+            ["f", "f/x"],
+            "UU f/x\n",
+        ),
+        #[cfg(unix)]
+        (
+            "a new link",
+            &["f/x"],
+            |d| {
+                std::os::unix::fs::symlink("sub", d.join("f")).unwrap();
+                commit_since(d);
+            },
+            ["f/x", "f"],
+            " M a.txt\n",
+        ),
+    ];
+    for (what, new, later, [untracked, path], by_git) in rows {
+        for drop in [false, true] {
+            let s = stashed_with(new, false, *later);
+            let how = if drop { "pop" } else { "apply" };
+            let git = git_try_env(&s.command, &dated(T0 + 800), &["stash", how, "--index"]);
+            assert!(!git.ok() && git.text().contains("could not restore untracked files"), "{what}: {}", git.text());
+            assert_eq!(git_ok(&s.command, &["status", "--porcelain", "-uall"]), *by_git, "{what}: Git's status");
+            assert_eq!(git_ok(&s.command, &["stash", "list"]).lines().count(), 1, "{what}: Git's list");
+            refused_with_both_names(what, &s.native, untracked, path, drop);
+        }
+    }
+    // the stash has an untracked file in the place of a tracked one that the branch has changed since. Where the tracked one is
+    // not on the disk, Git finds room for the untracked one: the file `f` shows as deleted then, and `f/x` is in conflict
+    type Over<'a> = (&'a str, [&'a str; 2], Later, &'a str);
+    let rows: [Over; 5] = [
+        ("a changed file of the folder", ["f", "f/x"], |d| edited(d, "f/x"), "M  a.txt\nUD f/x\n"),
+        (
+            "a changed file of the folder, gone",
+            ["f", "f/x"],
+            |d| (edited(d, "f/x"), off_the_disk(d, "f/x")).1,
+            "M  a.txt\nUD f/x\n?? f\n",
+        ),
+        (
+            "a changed file of the folder, outside",
+            ["f", "f/x"],
+            |d| (edited(d, "f/x"), only_a_txt_is_inside(d)).1,
+            "M  a.txt\nUD f/x\n",
+        ),
+        ("a changed file", ["f/x", "f"], |d| edited(d, "f"), " M a.txt\n"),
+        (
+            "a changed file, outside",
+            ["f/x", "f"],
+            |d| (edited(d, "f"), only_a_txt_is_inside(d)).1,
+            " M a.txt\n D f\n?? f/x\n",
+        ),
+    ];
+    for (what, [untracked, path], later, by_git) in rows {
+        for drop in [false, true] {
+            let s = stashed_over(&[path], &[untracked], false, later);
+            let how = if drop { "pop" } else { "apply" };
+            let git = git_try_env(&s.command, &dated(T0 + 800), &["stash", how, "--index"]);
+            let (is_there, is_done) = (by_git.contains(&format!("?? {untracked}\n")), by_git.contains(" D f\n"));
+            let stopped = git.text().contains("could not restore untracked files");
+            assert_eq!((stopped, git.ok()), (!is_there, is_done), "{what}: {}", git.text());
+            assert_eq!(git_ok(&s.command, &["status", "--porcelain", "-uall"]), by_git, "{what}: Git's status");
+            let left = usize::from(!(drop && is_done));
+            assert_eq!(git_ok(&s.command, &["stash", "list"]).lines().count(), left, "{what}: Git's list");
+            if is_there && !is_done {
+                let ours = native_dated(T0 + 800);
+                let entry = ours.stashes(&location(&s.native)).unwrap().remove(0);
+                let done = ours.apply_stash(&location(&s.native), &entry, drop, &Cancel::new()).expect(what);
+                assert!(!done.dropped && done.conflicts == [path], "{what}: {done:?}");
+                assert_eq!(seen(&s.native), seen(&s.command), "{what}, {how}");
+            } else {
+                refused_with_both_names(what, &s.native, untracked, path, drop);
+            }
+        }
+    }
+}
+
+/// The apply of the newest stash names both and changes nothing.
+fn refused_with_both_names(what: &str, d: &Path, untracked: &str, path: &str, drop: bool) {
+    let root = d.parent().unwrap();
+    let git = native_dated(T0 + 800);
+    let entry = git.stashes(&location(d)).unwrap().remove(0);
+    let before = (dump::dump(d, root), seen(d));
+    let error = git.apply_stash(&location(d), &entry, drop, &Cancel::new()).expect_err(what).to_string();
+    let named = error.contains(&format!("the untracked file '{untracked}' of the stash needs"))
+        && error.contains(&format!("'{path}'. Nothing was changed. "));
+    assert!(named && !error.contains("capitals"), "{what}: {error}");
+    assert_eq!((dump::dump(d, root), seen(d)), before, "{what}: something was changed");
+}
+
+/// With `core.ignorecase` both ways of writing are one name. (Git writes both files where the disk can hold them.)
+#[test]
+fn with_ignorecase_a_name_in_other_capitals_is_the_same_name_for_a_stash() {
+    let rows: [(&str, &str, Later, &str); 6] = [
+        ("a new file", "f/x", |d| added(d, "F"), "F"),
+        ("a new file in the folder", "f", |d| added(d, "F/x"), "F/x"),
+        ("a moved file", "f/x", |d| moved(d, "F"), "F"),
+        ("a file moved into the folder", "f", |d| moved(d, "F/x"), "F/x"),
+        ("a new file, deeper", "new/é/x", |d| added(d, "NEW/É"), "NEW/É"),
+        ("a new file in the folder, deeper", "new/é", |d| added(d, "NEW/É/x/y"), "NEW/É/x/y"),
+    ];
+    for (what, untracked, later, path) in rows {
+        for drop in [false, true] {
+            let s = stashed_with(&[untracked], true, later);
+            refused_with_both_names(what, &s.native, untracked, path, drop);
+        }
+    }
+}
+
+/// What is not on the disk is not in the way: the stash comes back as with Git.
+#[test]
+fn a_name_that_nothing_on_the_disk_has_is_free_for_a_stash() {
+    let capitals = || {
+        let sb = Sandbox::new("stash-capitals");
+        std::fs::create_dir_all(sb.path("a")).unwrap();
+        !sb.path("A").exists()
+    };
+    let rows: [(&str, &str, Later, bool); 7] = [
+        ("a new file, gone", "f/x", |d| (added(d, "f"), off_the_disk(d, "f")).1, true),
+        ("a new file in the folder, gone", "f", |d| (added(d, "f/x"), off_the_disk(d, "f/x")).1, true),
+        ("a new file outside", "f/x", |d| (added(d, "f"), only_a_txt_is_inside(d)).1, true),
+        ("a new file in the folder, outside", "f", |d| (added(d, "f/x"), only_a_txt_is_inside(d)).1, true),
+        (
+            "a submodule",
+            "f/x",
+            |d| {
+                let id = "3".repeat(head_id(d).len());
+                git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("160000,{id},f")]);
+                git_dated_ok(d, T0 + 700, &["commit", "-q", "-m", "since"]);
+                std::fs::create_dir_all(d.join("f")).unwrap();
+            },
+            true,
+        ),
+        ("other capitals", "f/x", |d| moved(d, "F"), capitals()),
+        ("other capitals in the folder", "f", |d| moved(d, "F/x"), capitals()),
+    ];
+    for (what, untracked, later, _) in rows.into_iter().filter(|(.., runs)| *runs) {
+        for drop in [false, true] {
+            let s = stashed_with(&[untracked], false, later);
+            let how = if drop { "pop" } else { "apply" };
+            let git = git_try_env(&s.command, &dated(T0 + 800), &["stash", how, "--index"]);
+            assert!(git.ok(), "{what}: {}", git.text());
+            let ours = native_dated(T0 + 800);
+            let entry = ours.stashes(&location(&s.native)).unwrap().remove(0);
+            let done = ours.apply_stash(&location(&s.native), &entry, drop, &Cancel::new());
+            assert!(done.as_ref().is_ok_and(|done| done.dropped == drop), "{what}: {done:?}");
+            assert_eq!(seen(&s.native), seen(&s.command), "{what}, {how}");
+        }
+    }
+}
+
+/// A stash of an untracked folder in the place of a tracked file does not say that the file is deleted (Git leaves it in the
+/// tree). Where the branch has no file of that name any more, there is nothing to delete and no conflict. A stash that says
+/// so itself is in conflict with a branch that moved the file.
+#[test]
+fn a_moved_file_is_in_conflict_only_with_a_stash_that_deletes_it() {
+    let stashes: [(&str, Later, bool); 4] = [
+        (
+            "a folder in its place",
+            |d| {
+                off_the_disk(d, "a.txt");
+                write(d, "a.txt/x", "untracked\n");
+            },
+            false,
+        ),
+        (
+            "edited and staged, then a folder in its place",
+            |d| {
+                write(d, "a.txt", &lines("the stash's"));
+                git_ok(d, &["add", "a.txt"]);
+                off_the_disk(d, "a.txt");
+                write(d, "a.txt/x", "untracked\n");
+            },
+            false,
+        ),
+        ("deleted", |d| off_the_disk(d, "a.txt"), true),
+        (
+            "deleted, and an untracked file besides",
+            |d| {
+                off_the_disk(d, "a.txt");
+                write(d, "z", "untracked\n");
+            },
+            true,
+        ),
+    ];
+    let branches: [(&str, Later, bool); 3] = [
+        (
+            "moved and edited",
+            |d| {
+                write(d, "a.txt", &lines("the branch's"));
+                moved(d, "h");
+            },
+            true,
+        ),
+        ("moved", |d| moved(d, "h"), true),
+        (
+            "deleted",
+            |d| {
+                off_the_disk(d, "a.txt");
+                commit_since(d);
+            },
+            false,
+        ),
+    ];
+    for (stash, before, deletes) in stashes {
+        for (branch, later, keeps) in branches {
+            for drop in [false, true] {
+                let what = format!("stash: {stash}, branch: {branch}, drop {drop}");
+                let s = sides("stash-moved", true, &|dir| {
+                    write(dir, "a.txt", &lines("last"));
+                    git_ok(dir, &["add", "-A"]);
+                    git_dated_ok(dir, T0 + 500, &["commit", "-q", "-m", "before"]);
+                    before(dir);
+                    git_dated_ok(dir, T0 + 600, &["stash", "push", "-q", "-u"]);
+                    later(dir);
+                });
+                let how = if drop { "pop" } else { "apply" };
+                let git = git_try_env(&s.command, &dated(T0 + 800), &["stash", how, "--index"]);
+                let is_staged = stash.starts_with("edited");
+                assert!(is_staged || git.ok() != (deletes && keeps), "{what}: {}", git.text());
+                let ours = native_dated(T0 + 800);
+                let entry = ours.stashes(&location(&s.native)).unwrap().remove(0);
+                let before = seen(&s.native);
+                let done = ours.apply_stash(&location(&s.native), &entry, drop, &Cancel::new());
+                evidence("a moved file", format!("{what}: {}\n{}ours {done:?}", git.text(), seen(&s.command)));
+                match done {
+                    Ok(done) => {
+                        assert_eq!(done.dropped, drop && git.ok(), "{what}");
+                        assert_eq!(seen(&s.native), seen(&s.command), "{what}");
+                    }
+                    Err(error) => {
+                        assert!(is_staged && !git.ok(), "{what}: {error:#}");
+                        assert_eq!(seen(&s.native), before, "{what}: something was changed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The same for the changes that a merge had put aside, which are no entry of the list.
+#[test]
+fn what_a_merge_had_put_aside_does_not_come_back_over_a_name_for_two() {
+    let s = stashed_with(&["f/x"], false, |d| moved(d, "f"));
+    let d = &s.native;
+    let id = git_ok(d, &["rev-parse", "stash@{0}"]).trim().to_string();
+    let before = dump::dump(d, &s.native_root);
+    let error = sgd_core::native_write::apply_autostash(&native_dated(T0 + 800), &location(d), &id).unwrap_err();
+    assert!(error.to_string().contains("the untracked file 'f/x' of the stash needs a folder"), "{error:#}");
+    assert_eq!(dump::dump(d, &s.native_root), before, "something was changed");
+}
+
 /// A stash whose two halves hold different contents of one path (not made by Git, but by a program that builds one) is
 /// refused: neither is more right than the other.
 #[test]

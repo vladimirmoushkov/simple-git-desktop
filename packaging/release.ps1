@@ -499,6 +499,15 @@ function Invoke-Preflight {
     if ($declared -ne $Version) { $problems.Add("Cargo.toml says version $declared, not $Version") }
     $section = Get-ChangelogSection
     if (-not $section) { $problems.Add("CHANGELOG.md has no '## $Version - <date>' section with text") }
+    # The text of the release is refused by GitHub only after main and the tag are public. (.Length counts no less than GitHub does)
+    $text = if (Test-Path -LiteralPath $notesPath) { Get-Content -LiteralPath $notesPath -Raw -Encoding utf8 } else { $section }
+    if ("$text".Length -gt 125000) { $problems.Add("the text of the release has $("$text".Length) characters, and GitHub takes 125000: write a shorter one to $notesPath") }
+    # A place that was left to fill is public for good once the tag is. ("to fill" and "date" in small letters are ordinary words)
+    foreach ($source in @(@('CHANGELOG.md', $section), @('notes.md', $(if (Test-Path -LiteralPath $notesPath) { $text })))) {
+        foreach ($line in "$($source[1])" -split '\r?\n' -cmatch '\bTO FILL\b|\bDATE\b|<tag>|\[to be added') {
+            $problems.Add("$($source[0]) still has a place to fill: $($line.Trim())")
+        }
+    }
     $changelog = Get-Content -LiteralPath (Join-Path $Repository 'CHANGELOG.md') -Raw -Encoding utf8
     if ($changelog -match '(?ms)^## Unreleased\s*?\n(.*?)(?=^## |\z)' -and $Matches[1].Trim()) { $problems.Add('CHANGELOG.md still has text under ## Unreleased') }
 

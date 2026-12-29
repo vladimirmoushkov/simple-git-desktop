@@ -190,7 +190,7 @@ fn diverged_shows_pull_first_and_says_what_the_resolve_verb_does() {
     assert!(content.sections[1].has_separator());
     assert_eq!(content.footer.as_deref(), Some(SyncCardRules::DIVERGED_ADVICE));
     // The footer agrees with the button: Resolve opens a terminal, and Pull cannot fast-forward a diverged branch.
-    assert_eq!(state.verb, SyncVerb::Resolve);
+    assert_eq!(state.verb, SyncVerb::Diverged);
     assert!(!state.can_pull());
     assert!(state.pull_blocked.as_deref().unwrap().contains("cannot be fast-forwarded"));
     let footer = content.footer.unwrap();
@@ -410,16 +410,7 @@ impl Card {
             worktree_path: Some(folder.into()),
             is_bare: false,
         };
-        Rc::new(WorkspaceSession {
-            git: self.git.clone(),
-            location,
-            status: card_status(ahead, behind),
-            repository_name: "r".into(),
-            worktree_name: "r".into(),
-            branch_name: "feature/x".into(),
-            main_path: folder.into(),
-            superproject: None,
-        })
+        Rc::new(WorkspaceSession::new(self.git.clone(), location, card_status(ahead, behind), folder.into(), Some("r")))
     }
 
     fn state(ahead: u32, behind: u32) -> SyncState {

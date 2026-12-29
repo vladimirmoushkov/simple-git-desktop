@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use gpui::{AppContext as _, TestAppContext};
 use sgd_core::{BranchReference, BranchTracking, RepositoryStatus, Worktree};
-use sgd_workspace::commands::{self, CommandRegistry, repository_commands as ids};
+use sgd_workspace::commands::{
+    self, CommandRegistry, changes_commands, repository_commands as ids, workspace_commands,
+};
+use sgd_workspace::dialogs::DialogService;
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::header::{
     CloneDialog, CloseGuard, NewWorktreeDialog, RepositoryRegistry, SyncCardKind, SyncRules, SyncVerb, WorktreeRules,
@@ -70,7 +73,7 @@ fn the_verb_follows_r32() {
         Case(0, 3, Some("origin/main"), Some("main"), SyncVerb::Pull, "Pull", "↓3"),
         Case(0, 0, Some("origin/main"), Some("main"), SyncVerb::Fetch, "Fetch", ""),
         Case(0, 0, None, Some("main"), SyncVerb::Publish, "Publish", ""),
-        Case(2, 1, Some("origin/main"), Some("main"), SyncVerb::Resolve, "Resolve", "↑2 ↓1"),
+        Case(2, 1, Some("origin/main"), Some("main"), SyncVerb::Diverged, "Resolve", "↑2 ↓1"),
         Case(0, 0, None, None, SyncVerb::Fetch, "Fetch", ""),
         Case(12, 0, Some("origin/main"), Some("main"), SyncVerb::Push, "Push", "↑12"),
     ];
@@ -107,7 +110,7 @@ fn level_with_the_upstream_the_verb_is_fetch_and_pull_stays_in_the_menu() {
 }
 
 #[test]
-fn an_operation_in_progress_resolves_in_a_terminal() {
+fn conflicts_are_resolved_in_the_app_and_only_what_it_cannot_continue_goes_to_a_terminal() {
     let mut value = status(0, 0);
     value.operation = Some("Merge in progress".into());
     let clean = SyncRules::compute(Some(&value), true, Some(&origin()));
@@ -134,6 +137,31 @@ fn an_operation_in_progress_resolves_in_a_terminal() {
     assert!(!state.can_pull());
     assert!(!state.can_push());
     assert!(!state.can_rewrite());
+
+    let conflicted = std::mem::take(&mut value.changes);
+    // (the operation, with a file in conflict, the verb, its command, the tooltip's end)
+    let (here, terminal) = (changes_commands::SHOW_CONFLICTS, workspace_commands::OPEN_TERMINAL);
+    for (operation, conflict, verb, command, says) in [
+        ("Merge in progress", true, SyncVerb::Resolve, here, "Resolve, then commit"),
+        ("Merge in progress", false, SyncVerb::Commit, changes_commands::COMMIT, "Commit to finish the merge"),
+        ("Cherry-pick in progress", true, SyncVerb::Resolve, here, "Continue or abort it below the header"),
+        ("Cherry-pick in progress", false, SyncVerb::Resolve, here, "Continue or abort it below the header"),
+        ("Rebase in progress", true, SyncVerb::Resolve, here, "Resolve the conflicts, then continue in a terminal"),
+        ("Rebase in progress", false, SyncVerb::Continue, terminal, "Continue in a terminal"),
+    ] {
+        value.operation = Some(operation.into());
+        value.changes = if conflict { conflicted.clone() } else { Vec::new() };
+        // (a branch that has diverged as well: the operation comes first)
+        for (ahead, behind) in [(0, 0), (1, 1)] {
+            (value.ahead, value.behind) = (ahead, behind);
+            let state = SyncRules::compute(Some(&value), true, Some(&origin()));
+            assert_eq!(state.verb, verb, "{operation}, conflict {conflict}");
+            assert_eq!(SyncViewModel::verb_command(&state), Some(command), "{operation}, conflict {conflict}");
+            assert!(state.tooltip.starts_with(&format!("{operation}. {says}\n")), "{}", state.tooltip);
+        }
+    }
+    let diverged = SyncRules::compute(Some(&status(1, 1)), true, Some(&origin()));
+    assert_eq!(SyncViewModel::verb_command(&diverged), Some(ids::RESOLVE_DIVERGED));
 }
 
 #[test]
@@ -157,7 +185,7 @@ fn unknown_remotes_show_a_neutral_pending_state_not_add_remote() {
     assert!(!state.is_actionable());
     assert_eq!(state.fetch_blocked.as_deref(), Some(SyncRules::READING_REMOTES));
     // A verb that does not depend on remotes is shown at once.
-    assert_eq!(SyncRules::compute(Some(&status(1, 1)), true, None).verb, SyncVerb::Resolve);
+    assert_eq!(SyncRules::compute(Some(&status(1, 1)), true, None).verb, SyncVerb::Diverged);
 }
 
 #[test]
@@ -262,7 +290,7 @@ fn the_view_model_relabels_push_as_publish_and_routes_the_primary_segment(cx: &m
     apply(cx, &registry, &mut sync, &status(1, 0), Some(&remotes));
     assert_eq!(label(cx), "Push");
     assert_eq!(apply(cx, &registry, &mut sync, &unpublished, Some(&[])), Some(sgd_workspace::shell::CONFIGURE_REMOTE));
-    assert_eq!(apply(cx, &registry, &mut sync, &status(1, 1), Some(&remotes)), Some("workspace.openTerminal"));
+    assert_eq!(apply(cx, &registry, &mut sync, &status(1, 1), Some(&remotes)), Some(ids::RESOLVE_DIVERGED));
     assert_eq!(apply(cx, &registry, &mut sync, &unpublished, None), None);
     let tooltip = registry.read_with(cx, |r, _| r.get(ids::SYNC_PRIMARY).unwrap().tooltip().to_string());
     assert_eq!(tooltip, SyncRules::READING_REMOTES);
@@ -453,7 +481,7 @@ fn tracker_and_guard(cx: &mut TestAppContext) -> (gpui::Entity<OperationTracker>
     let tracker = cx.new(OperationTracker::new);
     let guard = {
         let tracker = tracker.clone();
-        cx.new(|cx| CloseGuard::new(tracker, cx))
+        cx.new(|cx| CloseGuard::new(tracker, None, cx))
     };
     (tracker, guard)
 }
@@ -472,7 +500,8 @@ fn closing_is_immediate_without_a_write_and_cancels_reads(cx: &mut TestAppContex
 #[gpui::test]
 fn a_cancellable_write_is_cancelled_and_the_window_closes_when_it_stopped(cx: &mut TestAppContext) {
     let (tracker, guard) = tracker_and_guard(cx);
-    let fetch = tracker.update(cx, |t, cx| t.start("Fetching…", OperationOptions::WRITE, cx)).expect("a write starts");
+    let fetch =
+        tracker.update(cx, |t, cx| t.start("Fetching…", OperationOptions::TRANSFER, cx)).expect("a write starts");
     let closed = std::rc::Rc::new(std::cell::Cell::new(0));
     let counter = closed.clone();
     let now = cx.update(|cx| CloseGuard::request_close(&guard, Box::new(move |_| counter.set(counter.get() + 1)), cx));
@@ -480,7 +509,7 @@ fn a_cancellable_write_is_cancelled_and_the_window_closes_when_it_stopped(cx: &m
     assert!(fetch.is_cancelled());
     assert_eq!(closed.get(), 0);
     tracker.update(cx, |t, cx| t.cancelled(fetch.id(), cx));
-    cx.run_until_parked();
+    a_moment_later(cx);
     assert_eq!(closed.get(), 1);
     assert!(!guard.read_with(cx, |g, _| g.is_close_pending()));
 }
@@ -506,11 +535,188 @@ fn a_write_that_must_finish_finishes_first_and_says_the_window_will_close(cx: &m
         .update(cx, |t, cx| t.start("Refreshing…", OperationOptions::BACKGROUND_READ, cx))
         .expect("a read starts");
     tracker.update(cx, |t, cx| t.complete(read.id(), None, Vec::new(), cx));
-    cx.run_until_parked();
+    a_moment_later(cx);
     assert_eq!(closed.get(), 0);
     tracker.update(cx, |t, cx| t.complete(push.id(), None, Vec::new(), cx));
-    cx.run_until_parked();
+    a_moment_later(cx);
     assert_eq!(closed.get(), 1);
+}
+
+/// The guard's moment after the last write has passed.
+fn a_moment_later(cx: &mut TestAppContext) {
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+}
+
+/// Asks the guard to close; the counter says how often the window went.
+fn close(
+    cx: &mut TestAppContext,
+    guard: &gpui::Entity<CloseGuard>,
+    closed: &std::rc::Rc<std::cell::Cell<i32>>,
+) -> bool {
+    let closed = closed.clone();
+    cx.update(|cx| CloseGuard::request_close(guard, Box::new(move |_| closed.set(closed.get() + 1)), cx))
+}
+
+/// The rule goes by the kind of the write, not by whether Cancel is offered.
+#[gpui::test]
+fn closing_waits_for_every_local_write_and_cancels_only_what_a_server_is_waited_for(cx: &mut TestAppContext) {
+    for (options, waited) in [
+        (OperationOptions::WRITE, true),
+        (OperationOptions::UNCANCELLABLE_WRITE, true),
+        (OperationOptions::TRANSFER, false),
+    ] {
+        let (tracker, guard) = tracker_and_guard(cx);
+        let closed = std::rc::Rc::default();
+        let write = tracker.update(cx, |t, cx| t.start("Working…", options, cx)).expect("a write starts");
+        assert!(!close(cx, &guard, &closed));
+        assert_eq!(!write.is_cancelled(), waited, "{options:?}");
+        let (text, can_cancel) =
+            tracker.read_with(cx, |t, _| (t.running()[0].text().to_string(), t.running()[0].can_cancel()));
+        let expected = if waited { "Working… · closing when done" } else { "Cancelling…" };
+        assert_eq!((text.as_str(), can_cancel), (expected, waited && options.can_cancel));
+        // The text that the work reports meanwhile says it too.
+        write.report(Some("Still working…"), None);
+        cx.run_until_parked();
+        let text = tracker.read_with(cx, |t, _| t.running()[0].text().to_string());
+        assert_eq!(text, if waited { "Still working… · closing when done" } else { "Cancelling…" });
+        tracker.update(cx, |t, cx| match waited {
+            true => t.complete(write.id(), None, Vec::new(), cx),
+            false => t.cancelled(write.id(), cx),
+        });
+        a_moment_later(cx);
+        assert_eq!(closed.get(), 1, "{options:?}");
+    }
+}
+
+/// A pull that has come to the merge changes files here: it is waited for from there on, also while it is signed.
+#[gpui::test]
+fn closing_waits_for_a_transfer_that_has_come_to_its_local_part(cx: &mut TestAppContext) {
+    for signing in [false, true] {
+        let (tracker, guard) = tracker_and_guard(cx);
+        let pull =
+            tracker.update(cx, |t, cx| t.start("Pulling…", OperationOptions::TRANSFER, cx)).expect("a write starts");
+        match signing {
+            true => pull.wait_for_program("Waiting for your signing program…"),
+            false => pull.enter_finishing(Some("Finishing…")),
+        }
+        cx.run_until_parked();
+        assert!(!close(cx, &guard, &std::rc::Rc::default()));
+        assert!(!pull.is_cancelled(), "signing: {signing}");
+    }
+}
+
+/// After an error, and after a Cancel of the person's own, the window stays and the row says what happened.
+#[gpui::test]
+fn the_window_stays_when_the_write_it_waited_for_failed_or_was_cancelled(cx: &mut TestAppContext) {
+    for cancelled in [false, true] {
+        let (tracker, guard) = tracker_and_guard(cx);
+        let closed = std::rc::Rc::default();
+        let commit = tracker.update(cx, |t, cx| t.start("Committing…", OperationOptions::WRITE, cx)).unwrap();
+        assert!(!close(cx, &guard, &closed));
+        if cancelled {
+            assert!(tracker.update(cx, |t, cx| t.cancel(cx)), "Cancel is still offered");
+            tracker.update(cx, |t, cx| t.cancelled(commit.id(), cx));
+        } else {
+            tracker.update(cx, |t, cx| t.fail_with(commit.id(), &anyhow::anyhow!("The hook said no."), cx));
+        }
+        a_moment_later(cx);
+        assert_eq!(closed.get(), 0, "cancelled: {cancelled}");
+        assert!(!guard.read_with(cx, |guard, _| guard.is_close_pending()));
+        tracker.read_with(cx, |t, _| match cancelled {
+            true => assert_eq!(t.notice().map(|notice| notice.as_ref()), Some("Cancelled")),
+            false => {
+                let error = t.error().expect("the error is shown");
+                assert_eq!(
+                    (error.summary.as_str(), error.operation.as_deref()),
+                    ("The hook said no.", Some("Committing…"))
+                );
+            }
+        });
+        // The next close goes at once.
+        assert!(close(cx, &guard, &closed));
+    }
+}
+
+/// Cancel first and Close after it: the person knows of the Cancel, and the window goes when the write has ended.
+#[gpui::test]
+fn the_window_goes_after_a_write_that_was_cancelled_before(cx: &mut TestAppContext) {
+    for cancel_after_the_first_close in [false, true] {
+        let (tracker, guard) = tracker_and_guard(cx);
+        let closed = std::rc::Rc::default();
+        let commit = tracker.update(cx, |t, cx| t.start("Committing…", OperationOptions::WRITE, cx)).unwrap();
+        if cancel_after_the_first_close {
+            assert!(!close(cx, &guard, &closed));
+        }
+        assert!(tracker.update(cx, |t, cx| t.cancel(cx)));
+        assert!(!close(cx, &guard, &closed), "closed before the write had ended");
+        tracker.update(cx, |t, cx| t.cancelled(commit.id(), cx));
+        a_moment_later(cx);
+        assert_eq!(closed.get(), 1, "Cancel after a first close: {cancel_after_the_first_close}");
+    }
+}
+
+/// What follows a write is waited for as well: another write it starts, and what the window's own parts still do.
+#[gpui::test]
+fn the_window_waits_for_what_follows_the_write(cx: &mut TestAppContext) {
+    let (tracker, guard) = tracker_and_guard(cx);
+    let closed = std::rc::Rc::default();
+    let busy = std::rc::Rc::new(std::cell::Cell::new(true));
+    let seen = busy.clone();
+    guard.update(cx, |guard, _| guard.wait_also(move |_| seen.get()));
+    let first = tracker.update(cx, |t, cx| t.start("Stashing…", OperationOptions::WRITE, cx)).unwrap();
+    assert!(!close(cx, &guard, &closed));
+    tracker.update(cx, |t, cx| t.complete(first.id(), None, Vec::new(), cx));
+    cx.run_until_parked();
+    let second = tracker.update(cx, |t, cx| t.start("Switching…", OperationOptions::WRITE, cx)).unwrap();
+    a_moment_later(cx);
+    assert_eq!(closed.get(), 0, "closed between two writes");
+    let text = tracker.read_with(cx, |t, _| t.running()[0].text().to_string());
+    assert_eq!(text, "Switching… · closing when done");
+    tracker.update(cx, |t, cx| t.complete(second.id(), None, Vec::new(), cx));
+    a_moment_later(cx);
+    assert_eq!(closed.get(), 0, "closed before the message was cleared");
+    busy.set(false);
+    a_moment_later(cx);
+    assert_eq!(closed.get(), 1);
+}
+
+/// A question that comes at the end of the write keeps the window; one that was open at the close does not, nor one that
+/// was there when the person closed a second time.
+#[gpui::test]
+fn a_question_at_the_end_of_the_write_keeps_the_window(cx: &mut TestAppContext) {
+    for (before, after, again, goes) in
+        [(false, true, false, false), (true, false, false, true), (false, true, true, true)]
+    {
+        let tracker = cx.new(OperationTracker::new);
+        let dialogs = cx.new(|_| DialogService::new());
+        let guard = {
+            let (tracker, dialogs) = (tracker.clone(), dialogs.clone());
+            cx.new(|cx| CloseGuard::new(tracker, Some(dialogs), cx))
+        };
+        let ask = |cx: &mut TestAppContext| {
+            dialogs.update(cx, |dialogs, cx| drop(dialogs.show_message("A question", "Anything?", None, false, cx)));
+        };
+        let closed = std::rc::Rc::default();
+        if before {
+            ask(cx);
+        }
+        let write = tracker.update(cx, |t, cx| t.start("Undoing…", OperationOptions::WRITE, cx)).unwrap();
+        assert!(!close(cx, &guard, &closed));
+        if after {
+            ask(cx);
+        }
+        if again {
+            assert!(!close(cx, &guard, &closed));
+        }
+        tracker.update(cx, |t, cx| t.complete(write.id(), None, Vec::new(), cx));
+        a_moment_later(cx);
+        assert_eq!(closed.get(), i32::from(goes), "before: {before}, after: {after}, closed again: {again}");
+        let says_that_it_closes =
+            tracker.read_with(cx, |t, _| t.notice().is_some_and(|notice| notice == CloseGuard::CLOSING_NOTICE));
+        assert!(goes || !says_that_it_closes, "the window stays and says that it closes");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- CloneDialogTests
@@ -518,14 +724,14 @@ fn a_write_that_must_finish_finishes_first_and_says_the_window_will_close(cx: &m
 #[gpui::test]
 fn the_clone_dialog_suggests_the_destination_from_the_url(cx: &mut TestAppContext) {
     let parent = rooted(r"C:\dev");
-    let dialog = cx.new(|_| CloneDialog::new(Some(parent.clone()), None, false, OsFamily::Windows));
+    let dialog = cx.new(|cx| CloneDialog::new(Some(parent.clone()), None, false, OsFamily::Windows, cx));
     dialog.update(cx, |dialog, cx| {
         let url = dialog.url;
         edit(dialog, cx, |form| form.set_text(url, "https://github.com/team/orchard.git"));
     });
     let destination = dialog.read_with(cx, |dialog, _| dialog.destination_text());
     assert_eq!(Path::new(&destination), Path::new(&parent).join("orchard"));
-    assert_eq!(dialog.read_with(cx, |dialog, _| dialog.authentication()), None);
+    assert_eq!(dialog.read_with(cx, |dialog, cx| dialog.authentication(cx)), None);
 }
 
 // ---------------------------------------------------------------------------------------------- HeaderSelectorTests

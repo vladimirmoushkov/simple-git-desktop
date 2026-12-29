@@ -663,7 +663,8 @@ impl SubmoduleActions {
         }
         let listed: HashSet<String> =
             self.handles.list.read(cx).entries().iter().map(|entry| entry.path.clone()).collect();
-        let dialog = cx.new(|_| AddSubmoduleDialog::new(&session.repository_name, &worktree.to_string_lossy(), listed));
+        let dialog =
+            cx.new(|_| AddSubmoduleDialog::new(&session.repository_name(), &worktree.to_string_lossy(), listed));
         let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
         cx.spawn(async move |this, cx| {
             if !completion.await {
@@ -858,7 +859,7 @@ impl SubmoduleActions {
     ) -> Task<bool> {
         let (git, location) = (session.git.clone(), session.location.clone());
         let session = session.clone();
-        let options = if may_prompt { OperationOptions::WRITE } else { OperationOptions::UNCANCELLABLE_WRITE };
+        let options = if may_prompt { OperationOptions::TRANSFER } else { OperationOptions::UNCANCELLABLE_WRITE };
         let clock = self.handles.workspace.read(cx).clock().clone();
         let tracker = self.operations.clone();
         let started = tracker.update(cx, |tracker, cx| {

@@ -106,3 +106,7 @@ crate; `src/repo.rs`, `src/submodule.rs` and `src/config.rs` count them. For the
 
 `src/repo.rs`: `Repository::forget_index` (new) is the first half of `read_index`: the repository lets go of its index, and
 reads the file again when somebody asks for it.
+
+`src/odb.rs`: `Odb::read_unchecked` (new) reads an object without the look whether its content is that of its name, and puts
+it into no cache, for reads that show something; it calls `git_odb__read_unchecked` (patch 98 of `third_party/libgit2-sys`
+made it), whose declaration is added to libgit2-sys's `lib.rs` (section 139 there).

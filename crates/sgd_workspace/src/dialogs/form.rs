@@ -10,7 +10,8 @@
 
 use super::DialogModel;
 use crate::platform::FileFilter;
-use gpui::{App, Context, SharedString};
+use crate::settings::AuthenticationFields;
+use gpui::{App, Context, Entity, SharedString};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -206,6 +207,10 @@ pub enum FieldKind {
     Check(CheckField),
     /// A paragraph of text inside the form (no input).
     Note(SharedString),
+    /// The authentication of a remote: the same fields, drawn by the same view, as in the repository settings. Whether they
+    /// are valid is the dialog's to say (`FormModel::validate`): this needs the app's context. C#:
+    /// `AuthenticationFormField`.
+    Authentication(Entity<AuthenticationFields>),
 }
 
 impl FormField {
@@ -216,6 +221,10 @@ impl FormField {
     /// A paragraph of text (C#: `NoteField`).
     pub fn note(text: impl Into<SharedString>) -> Self {
         Self::new(SharedString::default(), FieldKind::Note(text.into()))
+    }
+
+    pub fn authentication(fields: Entity<AuthenticationFields>) -> Self {
+        Self::new("Authentication".into(), FieldKind::Authentication(fields))
     }
 
     pub fn with_hint(mut self, hint: impl Into<SharedString>) -> Self {
@@ -252,7 +261,7 @@ impl FormField {
             FieldKind::Choice(field) => {
                 (field.required && field.selected.is_none()).then(|| format!("Choose {lower}."))
             }
-            FieldKind::Check(_) | FieldKind::Note(_) => None,
+            FieldKind::Check(_) | FieldKind::Note(_) | FieldKind::Authentication(_) => None,
         }
     }
 

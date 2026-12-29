@@ -260,17 +260,23 @@ impl SubmoduleItem {
 
 /// One commit named in a submodule's detail: "Recorded" or "Checked out", its short ID, subject and byline.
 /// C#: `SubmoduleCommitLine`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SubmoduleCommitLine {
     pub label: String,
     pub short_id: String,
     pub subject: String,
-    pub meta: String,
+    /// None: the commit isn't in the submodule's repository.
+    commit: Option<Arc<CommitItem>>,
 }
 
 impl SubmoduleCommitLine {
-    pub fn accessible_name(&self) -> String {
-        format!("{}: {}, {}, {}", self.label, self.subject, self.short_id, self.meta)
+    /// "Author · 5 days ago".
+    pub fn meta(&self, now: DateTime<Utc>) -> String {
+        self.commit.as_ref().map(|commit| format!("{} · {}", commit.author, commit.age(now))).unwrap_or_default()
+    }
+
+    pub fn accessible_name(&self, now: DateTime<Utc>) -> String {
+        format!("{}: {}, {}, {}", self.label, self.subject, self.short_id, self.meta(now))
     }
 }
 
@@ -1246,15 +1252,14 @@ impl SubmodulesWorkflow {
                 self.unreferenced.try_get(&(repository.to_string_lossy().into_owned(), to.id.clone()))
             });
         self.detail.loading_text.clear();
-        let now = Utc::now();
         let from_label = if staged { "Last commit records" } else { "Recorded" };
         let to_label = if staged { "Staged" } else { "Checked out" };
         let same = matches!((&commits.from, &commits.to), (Some(from), Some(to)) if from.id == to.id);
         // One commit at both ends: one line says so.
         let from_label =
             if same { if staged { "Recorded and staged" } else { "Recorded and checked out" } } else { from_label };
-        self.detail.from = line(from_label, commits.from.as_ref(), commits.from_missing, now);
-        self.detail.to = if same { None } else { line(to_label, commits.to.as_ref(), commits.to_missing, now) };
+        self.detail.from = line(from_label, commits.from.as_ref(), commits.from_missing);
+        self.detail.to = if same { None } else { line(to_label, commits.to.as_ref(), commits.to_missing) };
         let at = commits.to.as_ref().map(|commit| commit.short_id()).unwrap_or("?").to_string();
         let recorded = commits.from.as_ref().map(|commit| commit.short_id()).unwrap_or("?").to_string();
         let name = entry.name().to_string();
@@ -1300,7 +1305,7 @@ impl SubmodulesWorkflow {
             .ahead_commits
             .iter()
             .chain(commits.behind_commits.iter())
-            .map(|commit: &Commit| Arc::new(CommitItem::new(commit.clone(), now)))
+            .map(|commit: &Commit| Arc::new(CommitItem::new(commit.clone())))
             .collect();
         let side = if staged { "staged" } else { "checked out" };
         self.detail.distance_text = match (commits.ahead, commits.behind) {
@@ -1367,22 +1372,22 @@ impl SubmodulesWorkflow {
     }
 }
 
-fn line(label: &str, commit: Option<&Commit>, missing: bool, now: DateTime<Utc>) -> Option<SubmoduleCommitLine> {
+fn line(label: &str, commit: Option<&Commit>, missing: bool) -> Option<SubmoduleCommitLine> {
     match commit {
         None if missing => Some(SubmoduleCommitLine {
             label: label.to_string(),
             short_id: String::new(),
             subject: "Not in this submodule's repository (not fetched)".to_string(),
-            meta: String::new(),
+            commit: None,
         }),
         None => None,
         Some(commit) => {
-            let item = CommitItem::new(commit.clone(), now);
+            let item = CommitItem::new(commit.clone());
             Some(SubmoduleCommitLine {
                 label: label.to_string(),
                 short_id: commit.short_id().to_string(),
                 subject: item.subject.to_string(),
-                meta: format!("{} · {}", commit.author, item.relative_date),
+                commit: Some(Arc::new(item)),
             })
         }
     }

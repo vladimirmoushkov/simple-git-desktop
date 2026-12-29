@@ -273,7 +273,9 @@ pub(crate) fn file_name(path: &str) -> &str {
     }
 }
 
-/// Main window bounds in device-independent pixels, and whether it was maximized.
+/// The main window when it was closed, in the shape of 0.34.3: `X` and `Y` in pixels of the screen, `Width` and
+/// `Height` in device-independent pixels, and whether it was maximized (`shell::restore`, `shell::remember`). `Scale`
+/// is one value more: the pixels for one device-independent pixel. 0.34.3 passes over it and writes none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct WindowPlacement {
@@ -286,11 +288,20 @@ pub struct WindowPlacement {
     #[serde(serialize_with = "json::serialize_f64")]
     pub height: f64,
     pub maximized: bool,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_scale")]
+    pub scale: Option<f64>,
+}
+
+fn serialize_scale<S: serde::Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => json::serialize_f64(value, serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 impl Default for WindowPlacement {
     fn default() -> Self {
-        WindowPlacement { x: 0.0, y: 0.0, width: 0.0, height: 0.0, maximized: false }
+        WindowPlacement { x: 0.0, y: 0.0, width: 0.0, height: 0.0, maximized: false, scale: None }
     }
 }
 
@@ -688,7 +699,8 @@ mod tests {
         let mut settings = AppSettings { git_path: Some("git".into()), ..Default::default() };
         settings.author_profiles.push(GitIdentity::new("Robin Example", "robin@example.invalid"));
         settings.recent.push(RecentRepository::new("c/.git", "c", "c", Some("orchard")));
-        settings.window = Some(WindowPlacement { x: 10.0, y: 20.5, width: 1270.0, height: 810.0, maximized: true });
+        settings.window =
+            Some(WindowPlacement { x: 10.0, y: 20.5, width: 1270.0, height: 810.0, maximized: true, scale: None });
         settings.sidebar_width = Some(400.0);
         settings.extra.push(("FutureSetting".into(), serde_json::from_str(r#"{"Value":"kept"}"#).unwrap()));
         let expected = concat!(

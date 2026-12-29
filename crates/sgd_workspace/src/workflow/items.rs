@@ -345,9 +345,7 @@ pub struct CommitItem {
     pub subject: SharedString,
     /// The commit date, for the relative-date control (its tooltip shows the absolute local date).
     pub when: Option<DateTime<FixedOffset>>,
-    pub relative_date: SharedString,
     pub absolute_date: SharedString,
-    pub meta: SharedString,
     pub tooltip: SharedString,
     pub short_id: SharedString,
     pub author: SharedString,
@@ -358,19 +356,14 @@ pub struct CommitItem {
 }
 
 impl CommitItem {
-    pub fn new(commit: Commit, now: DateTime<Utc>) -> CommitItem {
+    pub fn new(commit: Commit) -> CommitItem {
         let subject: SharedString =
             if commit.subject.is_empty() { "(no message)".into() } else { commit.subject.clone().into() };
         let when = DateTime::parse_from_rfc3339(&commit.date).ok();
-        let relative_date = match &when {
-            Some(date) => RelativeTimeFormatter::relative_at(date, &now),
-            None => commit.date.clone(),
-        };
         let absolute_date = match &when {
             Some(date) => RelativeTimeFormatter::absolute(date),
             None => commit.date.clone(),
         };
-        let meta = format!("{} · {} · {relative_date}", commit.short_id(), commit.author);
         // (the subject first: the row and the detail cut a long one, and nothing else shows it whole)
         let tooltip = format!("{subject}\n{}\n{}\n{absolute_date}", commit.id, commit.author);
         CommitItem {
@@ -378,9 +371,7 @@ impl CommitItem {
             author: commit.author.clone().into(),
             subject,
             when,
-            relative_date: relative_date.into(),
             absolute_date: absolute_date.into(),
-            meta: meta.into(),
             tooltip: tooltip.into(),
             commit,
             is_unpushed: AtomicBool::new(false),
@@ -390,9 +381,17 @@ impl CommitItem {
         }
     }
 
-    /// "  ·  Author  ·  relative date".
-    pub fn byline(&self) -> String {
-        format!("  ·  {}  ·  {}", self.commit.author, self.relative_date)
+    /// "5 days ago". Counted when it is shown: a row stays on the screen for hours.
+    pub fn age(&self, now: DateTime<Utc>) -> String {
+        match &self.when {
+            Some(date) => RelativeTimeFormatter::relative_at(date, &now),
+            None => self.commit.date.clone(),
+        }
+    }
+
+    /// "1f970a32 · Author · 5 days ago".
+    pub fn meta(&self, now: DateTime<Utc>) -> String {
+        format!("{} · {} · {}", self.short_id, self.author, self.age(now))
     }
 
     pub fn first_parent(&self) -> Option<&str> {
@@ -445,9 +444,8 @@ impl CommitItem {
     }
 
     /// What a screen reader says for the row: "Subject, 1f970a32, Author, 5 days ago[, not pushed]".
-    pub fn accessible_name(&self) -> String {
-        let mut text =
-            format!("{}, {}, {}, {}", self.subject, self.commit.short_id(), self.commit.author, self.relative_date);
+    pub fn accessible_name(&self, now: DateTime<Utc>) -> String {
+        let mut text = format!("{}, {}, {}, {}", self.subject, self.short_id, self.author, self.age(now));
         if self.is_unpushed() {
             text.push_str(", not pushed");
         }

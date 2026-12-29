@@ -20,7 +20,7 @@ use crate::kit::{self, ic, icon_button, middle_text, path_text, tip};
 use crate::palette::Palette;
 use crate::text_input::field_frame;
 use crate::views::command::{self, BindCommand as _};
-use crate::views::rows::{current_row_marks, selection_bar, status_letter};
+use crate::views::rows::{Step, current_row_marks, selection_bar, status_letter};
 
 /// The file list's context menu (C#: the `ContextFlyout` of `CommitFiles`).
 pub(super) const FILE_MENU: &[MenuEntry] = &[
@@ -166,23 +166,17 @@ impl HistoryTab {
         self.files_focus.is_focused(window)
     }
 
-    /// Up and down in the files list: the next or previous file of the shown commit.
-    pub fn move_file_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    /// The arrows, Home, End and the page keys in the files list: another file of the shown commit.
+    pub fn move_file_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         if self.comparing(cx) {
-            self.compare_pane.update(cx, |pane, cx| pane.move_file_selection(delta, cx));
+            self.compare_pane.update(cx, |pane, cx| pane.move_file_selection(step, cx));
             return;
         }
         let history = self.history.read(cx);
         let files = history.visible_files().clone();
-        if files.is_empty() {
-            return;
-        }
         let current =
             history.selected_file().and_then(|selected| files.iter().position(|item| Arc::ptr_eq(item, selected)));
-        let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, files.len() as isize - 1) as usize,
-            None => 0,
-        };
+        let Some(next) = step.from(current, files.len(), &self.files_scroll) else { return };
         self.select_file(next, cx);
         self.files_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
         cx.notify();

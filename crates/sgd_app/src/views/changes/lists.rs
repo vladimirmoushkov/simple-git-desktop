@@ -27,7 +27,7 @@ use crate::controls::menu::{MenuChoice, MenuEntry, MenuItemSpec};
 use crate::kit::{self, badge, ic, icon, icon_button, path_text, tip};
 use crate::palette::Palette;
 use crate::views::command::{BindCommand as _, command, execute};
-use crate::views::rows::{current_row_marks, selection_bar, status_letter};
+use crate::views::rows::{Step, current_row_marks, selection_bar, status_letter};
 
 pub(super) fn section_name(section: ChangeSection) -> &'static str {
     match section {
@@ -397,13 +397,13 @@ impl ChangesTab {
     /// Space and Enter stage or unstage the selection (or say why nothing can be staged).
     pub fn on_key(&mut self, keystroke: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // While the stash pane or the Submodules list replace the lists, the lists' keys are not theirs to take.
-        if self.stash_pane.read(cx).is_shown(cx) || self.submodules_pane.read(cx).is_shown(cx) {
+        if self.lists_covered(cx) {
             return false;
         }
         let modifiers = &keystroke.modifiers;
         match keystroke.key.as_str() {
             "down" | "up" if modifiers.shift && !secondary(modifiers) && !modifiers.alt => {
-                self.extend_selection(if keystroke.key == "down" { 1 } else { -1 }, cx);
+                self.extend_selection(Step::Rows(if keystroke.key == "down" { 1 } else { -1 }), cx);
                 true
             }
             "a" if secondary(modifiers) && !modifiers.shift && !modifiers.alt => {
@@ -422,12 +422,12 @@ impl ChangesTab {
         }
     }
 
-    /// Shift+Up and Shift+Down: the range from the anchor to the row one step from the primary.
-    fn extend_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    /// The list keys with Shift: the range from the anchor to the row that the step leads to from the primary.
+    pub fn extend_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         let changes = self.changes.read(cx);
         let selection = changes.selection().clone();
         let Some(primary) = selection.primary().cloned() else {
-            self.move_selection(delta, cx);
+            self.move_selection(step, cx);
             return;
         };
         let section = selection.section();
@@ -439,7 +439,7 @@ impl ChangesTab {
             .filter(|anchor| anchor.staged == (section == ChangeSection::Staged))
             .and_then(|anchor| position(&list, anchor))
             .unwrap_or(cursor);
-        let target = (cursor as isize + delta).clamp(0, list.len() as isize - 1) as usize;
+        let Some(target) = step.from(Some(cursor), list.len(), self.scroll_handle(section)) else { return };
         let (from, to) = (anchor.min(target), anchor.max(target));
         let items = list[from..=to].to_vec();
         self.anchor = Some(list[anchor].clone());
@@ -515,11 +515,14 @@ fn file_row(
     let hover = palette.row_hover;
     let RowState { selected, primary, hovered, list_focused, keyboard } = state;
     let prefix = probe_prefix(section);
-    let can_stage = row.can_stage();
     let (action_icon, action_command) =
         if row.staged { (ic::MINUS, changes_commands::UNSTAGE_FILE) } else { (ic::PLUS, changes_commands::STAGE_FILE) };
-    let reason = (!can_stage).then(|| row.stage_blocked_reason());
-    let tip_text = reason.clone().unwrap_or_else(|| command(action_command, cx).description.to_string());
+    let said = command(action_command, cx);
+    let can_stage = row.can_stage() && said.enabled;
+    // A file that cannot be staged says why; so does the command while a write runs.
+    let reason =
+        (!can_stage).then(|| if row.can_stage() { said.tooltip.to_string() } else { row.stage_blocked_reason() });
+    let tip_text = reason.clone().unwrap_or_else(|| said.description.to_string());
     let action_name = row.stage_action_name();
     let mut action = div()
         .id(("row-action", ix))

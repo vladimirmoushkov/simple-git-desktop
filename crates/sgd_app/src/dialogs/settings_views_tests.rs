@@ -457,6 +457,67 @@ fn repository_settings_offer_refresh_from_file_changes_and_turn_off_for_git_s_ow
     view.press("escape");
 }
 
+/// The Clone dialog and the repository settings say the same about the way to sign in: what was found of an SSH agent, an
+/// example of a key's path, what becomes of its passphrase, and why a way does not fit the address.
+#[sgd_selfcheck_macros::view_test]
+fn clone_says_about_the_authentication_what_the_repository_settings_say(cx: &mut TestAppContext) {
+    use crate::controls::a11y::testing::A11yTree;
+    use crate::views::test_support::{Sandbox, ViewHarness};
+    use gpui::Role;
+    use sgd_workspace::commands::repository_commands;
+    use sgd_workspace::header::CloneDialog;
+    use sgd_workspace::settings::{AuthenticationFields, AuthenticationMode, RepositorySettingsDialog};
+
+    const ADDRESS: &str = "https://git.example.com/team/orchard.git";
+    const NO_SSH: &str = "Choose an SSH URL for this authentication method.";
+
+    fn fields_of(view: &ViewHarness, is_clone: bool) -> Entity<AuthenticationFields> {
+        let service = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+        let dialog = service.read_with(&view.cx, |service, _| service.current().cloned()).expect("a dialog is open");
+        if is_clone {
+            let dialog = dialog.downcast::<CloneDialog>().expect("the Clone dialog is open");
+            return dialog.read_with(&view.cx, |dialog, _| dialog.authentication_fields().unwrap().clone());
+        }
+        let dialog = dialog.downcast::<RepositorySettingsDialog>().expect("the repository settings are open");
+        dialog.read_with(&view.cx, |dialog, _| dialog.authentication().clone())
+    }
+
+    let sandbox = Sandbox::new("view_clone_authentication");
+    let checkout = sandbox.repository("orchard", &[("tree.txt", "pear\n")]);
+    crate::views::test_support::common::run(&checkout, &["remote", "add", "origin", ADDRESS]);
+    let mut view = ViewHarness::open(cx, &checkout);
+    for command in [repository_commands::REPOSITORY_SETTINGS, repository_commands::CLONE] {
+        let is_clone = command == repository_commands::CLONE;
+        assert!(view.command(command));
+        view.settle();
+        let fields = fields_of(&view, is_clone);
+        if is_clone {
+            // (the dialog starts in the address)
+            view.cx.simulate_input(ADDRESS);
+        }
+        let has = |view: &mut ViewHarness, role, text: &str| {
+            view.settle();
+            let tree = A11yTree::of(&mut view.cx);
+            tree.nodes().iter().any(|node| node.is(role) && node.name().starts_with(text))
+        };
+        assert!(!has(&mut view, Role::Label, NO_SSH), "{command}: Automatic fits every address");
+
+        fields.update(&mut view.cx, |fields, cx| fields.set_mode(AuthenticationMode::OPEN_SSH_AGENT, cx));
+        view.settle();
+        let found = fields.read_with(&view.cx, |fields, _| fields.detection_text().unwrap_or_default().to_string());
+        assert!(!found.is_empty(), "{command}: nothing was said of the agent");
+        assert!(has(&mut view, Role::Label, &found), "{command}: {found}");
+        assert!(has(&mut view, Role::Label, NO_SSH), "{command}: why it cannot be used");
+
+        fields.update(&mut view.cx, |fields, cx| fields.set_mode(AuthenticationMode::OPEN_SSH_KEY, cx));
+        assert!(has(&mut view, Role::TextInput, "Private key file"), "{command}");
+        assert!(has(&mut view, Role::Button, "Choose the private key file"), "{command}");
+        assert!(has(&mut view, Role::Label, "You are asked for the passphrase when the key has one."), "{command}");
+        view.press("escape");
+        view.settle();
+    }
+}
+
 /// Remove of a trust row is a tab stop: Space removes the row.
 #[sgd_selfcheck_macros::view_test]
 fn tab_reaches_the_remove_button_of_a_trust_row(cx: &mut TestAppContext) {

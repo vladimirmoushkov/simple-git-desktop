@@ -7,6 +7,7 @@
 //! - Everything else is a component (`RenderOnce`) or a function returning an element, drawn by its area.
 //! - A view only reads view models and calls their methods or commands (`command`): no Git, no rules.
 
+pub mod ages;
 pub mod changes;
 pub mod cherry_pick_banner;
 pub mod command;

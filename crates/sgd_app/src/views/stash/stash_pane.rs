@@ -24,10 +24,9 @@ use crate::controls::a11y::{self, A11y, AccessibleExt as _};
 use crate::controls::{ButtonKind, CommandMenu, MenuEntry, focus_stop};
 use crate::kit::{self, badge, hline, ic, icon, icon_button_named, middle_text, path_text, tip};
 use crate::palette::Palette;
-use crate::views::command;
-use crate::views::redraw_on;
-use crate::views::rows::{keyboard_in, state_message, state_overlay, status_letter};
+use crate::views::rows::{Step, keyboard_in, state_message, state_overlay, status_letter};
 use crate::views::sidebar_pane::{MenuHandle, back_button, command_button, command_icon_button, list_row, probed};
+use crate::views::{ages, command, redraw_on};
 
 /// An entity embedded uncached in `ChangesTab` (its probes belong to that area, see `views::probe`).
 pub struct StashPane {
@@ -78,27 +77,21 @@ impl StashPane {
     // Input (forwarded by the window)
 
     /// Up and down: the next or previous stash in the list, or file in the open stash.
-    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub fn move_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         let workflow = self.stashes.read(cx);
         match workflow.page() {
             StashPage::List => {
                 let items = workflow.items();
-                if items.is_empty() {
-                    return;
-                }
                 let current = workflow.list_selection().and_then(|s| items.iter().position(|i| Arc::ptr_eq(i, s)));
-                let next = step(current, delta, items.len());
+                let Some(next) = step.from(current, items.len(), &self.list_scroll) else { return };
                 let item = items[next].clone();
                 self.list_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
                 self.stashes.update(cx, |stashes, cx| stashes.set_list_selection(Some(item), cx));
             }
             StashPage::Detail => {
                 let files = workflow.files();
-                if files.is_empty() {
-                    return;
-                }
                 let current = workflow.selected_file().and_then(|s| files.iter().position(|f| Arc::ptr_eq(f, s)));
-                let next = step(current, delta, files.len());
+                let Some(next) = step.from(current, files.len(), &self.files_scroll) else { return };
                 let file = files[next].clone();
                 self.files_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
                 self.stashes.update(cx, |stashes, cx| stashes.select_file(Some(file), cx));
@@ -320,7 +313,7 @@ impl StashPane {
                                 .child(shown.branch_text.clone()),
                         )
                         .child(div().flex_none().child("  ·  "))
-                        .child(div().flex_none().child(shown.relative_date.clone()))
+                        .child(div().flex_none().child(shown.age(ages::now(cx))))
                         .child(div().flex_none().child("  ·  "))
                         .child(div().flex_none().font_family(MONO_FONT).child(shown.name())),
                 )
@@ -464,14 +457,6 @@ impl Stops {
     }
 }
 
-/// The row after `current` moved by `delta`, kept inside the list (nothing selected: the first).
-fn step(current: Option<usize>, delta: isize, count: usize) -> usize {
-    match current {
-        Some(i) => (i as isize + delta).clamp(0, count as isize - 1) as usize,
-        None => 0,
-    }
-}
-
 /// A stash row, 44 px like a commit row: the message, then the branch it was made on and when.
 fn stash_item_row(
     ix: usize,
@@ -482,6 +467,7 @@ fn stash_item_row(
     cx: &mut Context<StashPane>,
 ) -> Stateful<gpui::Div> {
     let palette = *palette;
+    let now = ages::now(cx);
     let branch_color = if item.is_current_branch { palette.accent } else { palette.text_muted };
     let content = div()
         .flex_1()
@@ -509,10 +495,10 @@ fn stash_item_row(
                         .child(item.branch_text.clone()),
                 )
                 .child(div().flex_none().child("  ·  "))
-                .child(div().flex_none().child(item.relative_date.clone())),
+                .child(div().flex_none().child(item.age(now))),
         );
     list_row(("stash-item", ix), format!("stash:{ix}"), 46., 6., (selected, framed), &palette, content)
-        .a11y(A11y::option(item.accessible_name(), ix, count, selected).help(item.absolute_date.clone()))
+        .a11y(A11y::option(item.accessible_name(now), ix, count, selected).help(item.absolute_date.clone()))
         // The sidebar's handle keeps the focus: the highlighted stash is the list's active descendant.
         .when(selected, |d| d.aria_active_descendant())
         .tooltip(tip(item.tooltip.clone()))

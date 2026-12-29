@@ -15,13 +15,8 @@
 //! feature as their `HeaderHooks`. `start` then makes the one-time speed-up offer and the update check's start.
 //! `ShellOptions::clock` is the C# `TimeProvider`: the workspace controller holds it for every timed wait.
 //!
-//! Seams (C# members not ported yet; each later task plugs in here):
-//! - `SubmoduleActions` and `Submodules` (`SubmodulesWorkflow`).
-//! - `Platform.Shell`: `attach_settings` hands the launcher to the handlers of the project's page, Get Git…, the
-//!   checkout's folder and terminal and the error's details; until then those commands are "Not available yet".
-//!   History's actions take the clipboard, the launcher, the editor and the file picker with `set_platform` (until the
-//!   app hands the shell its `PlatformServices`, the clipboard is GPUI's and the launches are off).
-//! - The start without a path (the first existing recent checkout) and the settings problem report.
+//! `attach_settings` also hands the platform's launcher, clipboard, editor and file picker to the handlers that need
+//! them; without it (a test of the view models alone) the clipboard is GPUI's and the launches are off.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -29,11 +24,12 @@ use std::time::Duration;
 
 use std::rc::Rc;
 
+use futures::StreamExt as _;
 use gpui::{AppContext as _, Context, Entity, Task, WeakEntity};
 use sgd_core::Identity;
 
-use super::{ComposerEvent, ComposerViewModel, StatusViewModel, TitleBarViewModel};
-use crate::commands::{self, CommandFailed, CommandHandler, CommandRegistry, workspace_commands};
+use super::{ComposerEvent, ComposerViewModel, StatusViewModel, TitleBarEvent, TitleBarViewModel};
+use crate::commands::{self, CommandFailed, CommandHandler, CommandRegistry, repository_commands, workspace_commands};
 use crate::comparison::ComparisonService;
 use crate::dialogs::DialogService;
 use crate::header::{HeaderActions, HeaderHooks};
@@ -41,7 +37,7 @@ use crate::operations::{Beside, OperationError, OperationTracker};
 use crate::platform::{
     FilePicker, FileWatcher, OsFamily, PlatformServices, ShellLaunchError, ShellLauncher, ToolDiscovery,
 };
-use crate::settings::{ReleaseVersion, SettingsFeature, SettingsParts, SettingsStore, UpdateCheck};
+use crate::settings::{ReleaseVersion, SettingsFeature, SettingsParts, SettingsProblem, SettingsStore, UpdateCheck};
 use crate::threading::Clock;
 use crate::workflow::{
     ChangesActions, ChangesWorkflow, CherryPickActions, CherryPickBanner, CherryPickEvent, HistoryActions,
@@ -209,6 +205,11 @@ impl ShellViewModel {
             }),
             // The chip, the Commit button and the strip follow the composer.
             cx.subscribe(&composer, |_, _, _: &ComposerEvent, cx| cx.notify()),
+            // "Remove from list" says that the unsent message is forgotten.
+            cx.subscribe(&title, |this, _, event: &TitleBarEvent, cx| {
+                let TitleBarEvent::RepositoryRemoved(common) = event;
+                this.composer.update(cx, |composer, cx| composer.forget_repository(common, cx));
+            }),
             // C#: `Commands.Failed`: a handler that failed shows in the status row under the command's label.
             cx.subscribe(&commands, |this, _, failed: &CommandFailed, cx| {
                 let label = this
@@ -314,7 +315,10 @@ impl ShellViewModel {
         cx: &mut Context<Self>,
     ) -> Entity<HeaderActions> {
         let (dialogs, os) = (self.dialogs.clone(), self.os);
-        self.title.update(cx, |title, cx| title.attach_actions(dialogs, files, hooks, os, cx))
+        let actions = self.title.update(cx, |title, cx| title.attach_actions(dialogs, files, hooks, os, cx));
+        let (guard, composer) = (actions.read(cx).close_guard().clone(), self.composer.clone());
+        guard.update(cx, |guard, _| guard.wait_also(move |cx| composer.read(cx).is_committing()));
+        actions
     }
 
     /// The settings feature, once `attach_settings` made it (C#: `SettingsFeature`).
@@ -432,15 +436,21 @@ impl ShellViewModel {
         self.workspace.update(cx, |workspace, _| workspace.use_startup_read(startup));
     }
 
-    /// Opens `path`, or shows the welcome state (C#: `Start`; the recent-checkout fallback is a seam).
+    /// Opens `path`, else the remembered checkout that the start-up read looks for (`use_startup_read`), or shows the
+    /// welcome state. Without a start-up read nobody's list is opened by itself: renders, self-checks. C#: `Start`.
     pub fn start(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
         // The list as loaded, before this start's open adds its checkout: what the one-time speed-up offer counts.
         let listed = self.settings.read(cx).current().recent.clone();
-        if let Some(path) = path {
-            self.workspace.update(cx, |workspace, cx| workspace.open(path, cx));
-        }
+        self.workspace.update(cx, |workspace, cx| match path {
+            Some(path) => workspace.open(path, cx),
+            None => workspace.open_remembered(cx),
+        });
         self.starting = false;
         cx.notify();
+        // After the opening began, which clears the status row. A damaged or unreadable file: its list is not there.
+        if let Some(problem) = self.settings.read(cx).problem() {
+            self.report_settings_problem(&problem, cx);
+        }
         if let Some(feature) = self.settings_feature.clone() {
             feature.speed_up().update(cx, |speed_up, cx| speed_up.offer_once(listed, cx));
         }
@@ -449,6 +459,30 @@ impl ShellViewModel {
             let opening = self.workspace.read(cx).is_opening();
             updates.update(cx, |check, cx| check.start_after_startup(opening, cx));
         }
+    }
+
+    /// Settings that cannot be saved are said on the status row from now on (C#: `settings.WriteFailed`). The writer's own
+    /// thread tells it, which wakes the app from outside: the app's start asks for it, and a test that is about it.
+    pub fn report_failed_saves(&mut self, cx: &mut Context<Self>) {
+        let (not_saved, mut problems) = futures::channel::mpsc::unbounded::<SettingsProblem>();
+        self.settings.read(cx).on_write_failed(move |problem| {
+            let _ = not_saved.unbounded_send(problem.clone());
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(problem) = problems.next().await {
+                if this.update(cx, |this, cx| this.report_settings_problem(&problem, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The settings file was damaged or unreadable at the start, or a save failed: the person reads it on the status row,
+    /// with the whole message in Details.
+    fn report_settings_problem(&mut self, problem: &SettingsProblem, cx: &mut Context<Self>) {
+        let error = OperationError::from_text(&problem.message, Some("Settings"));
+        self.operations.update(cx, |tracker, cx| tracker.report_error(error, cx));
     }
 
     /// The window lost activation: the next activation refreshes (R32's focus refresh).
@@ -637,6 +671,11 @@ impl ShellViewModel {
                 }),
             ));
         }
+        // The app can't join a branch with its upstream yet.
+        handlers.push((
+            repository_commands::RESOLVE_DIVERGED,
+            CommandHandler::delegating(|_| Some(workspace_commands::OPEN_TERMINAL.into())),
+        ));
         {
             let (run, when) = (operations.clone(), operations.clone());
             handlers.push((

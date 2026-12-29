@@ -315,6 +315,43 @@ fn rows_of_ours(status: &RepositoryStatus) -> Vec<String> {
 /// Which stages a path has, by its name and a content for each (0: no conflict).
 type Entries<'a> = &'a [(&'a str, &'a [u8])];
 
+/// A repository in `sb` whose index has these entries, made there and not from files; HEAD has "ours" of each path, or its content.
+/// `core.ignorecase` is off.
+fn with_entries(sb: &Sandbox, entries: Entries<'_>) -> std::path::PathBuf {
+    let dir = sb.path("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    for (key, value) in [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.ignorecase", "false")] {
+        git_ok(&dir, &["config", key, value]);
+    }
+    let blob = |text: &str| {
+        std::fs::write(sb.path("text"), text).unwrap();
+        git_ok(&dir, &["hash-object", "-w", sb.path("text").to_str().unwrap()]).trim().to_string()
+    };
+    // HEAD has "ours" of each path
+    for (path, stages) in entries {
+        if stages.contains(&0) || stages.contains(&2) {
+            let entry = format!("100644,{},{path}", blob(&format!("{path} 2\n")));
+            git_ok(&dir, &["update-index", "--add", "--cacheinfo", &entry]);
+        }
+    }
+    // (without "ours" HEAD has no file)
+    git_dated_ok(&dir, T0, &["commit", "-q", "--allow-empty", "-m", "head"]);
+    git_ok(&dir, &["reset", "-q", "--hard"]);
+    let mut lines = String::new();
+    for (path, stages) in entries.iter().filter(|(_, stages)| !stages.contains(&0)) {
+        lines += &format!("0 {}\t{path}\n", "0".repeat(40));
+        for stage in *stages {
+            lines += &format!("100644 {} {stage}\t{path}\n", blob(&format!("{path} {stage}\n")));
+        }
+    }
+    std::fs::write(sb.path("lines"), lines).unwrap();
+    let input = std::fs::File::open(sb.path("lines")).unwrap();
+    let done = common::command().current_dir(&dir).args(["update-index", "--index-info"]).stdin(input).status();
+    assert!(done.unwrap().success());
+    dir
+}
+
 /// One row for each path, in Git's words, and no change that is neither listed nor named. The states are made in the index, so
 /// that they are there also where the disk has one file for two names; the files of both names are then what the disk makes of them.
 /// (There `core.ignorecase` is on: see `stage_all_with_the_setting_wrongly_off_keeps_what_git_keeps`.)
@@ -344,39 +381,7 @@ fn the_status_beside_other_capitals_has_one_row_for_each_path() {
         for edits in ["", "edited", "deleted", "staged"] {
             for ignore in if is_one_disk { &["true"][..] } else { &["false", "true"] } {
                 let sb = Sandbox::new("other_capitals_status");
-                let dir = sb.path("repo");
-                std::fs::create_dir_all(&dir).unwrap();
-                git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
-                for (key, value) in
-                    [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.ignorecase", "false")]
-                {
-                    git_ok(&dir, &["config", key, value]);
-                }
-                let blob = |text: &str| {
-                    std::fs::write(sb.path("text"), text).unwrap();
-                    git_ok(&dir, &["hash-object", "-w", sb.path("text").to_str().unwrap()]).trim().to_string()
-                };
-                // HEAD has "ours" of each path
-                for (path, stages) in entries {
-                    if stages.contains(&0) || stages.contains(&2) {
-                        let entry = format!("100644,{},{path}", blob(&format!("{path} 2\n")));
-                        git_ok(&dir, &["update-index", "--add", "--cacheinfo", &entry]);
-                    }
-                }
-                git_dated_ok(&dir, T0, &["commit", "-q", "-m", "head"]);
-                git_ok(&dir, &["reset", "-q", "--hard"]);
-                let mut lines = String::new();
-                for (path, stages) in entries.iter().filter(|(_, stages)| !stages.contains(&0)) {
-                    lines += &format!("0 {}\t{path}\n", "0".repeat(40));
-                    for stage in *stages {
-                        lines += &format!("100644 {} {stage}\t{path}\n", blob(&format!("{path} {stage}\n")));
-                    }
-                }
-                std::fs::write(sb.path("lines"), lines).unwrap();
-                let input = std::fs::File::open(sb.path("lines")).unwrap();
-                let done =
-                    common::command().current_dir(&dir).args(["update-index", "--index-info"]).stdin(input).status();
-                assert!(done.unwrap().success());
+                let dir = with_entries(&sb, entries);
                 let last = entries[1].0;
                 if entries[1].1.is_empty() {
                     write(&dir, last, "untracked\n");
@@ -411,6 +416,226 @@ fn the_status_beside_other_capitals_has_one_row_for_each_path() {
                     ));
                 }
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A file is staged while the index has a conflict under its name in other capitals, or in its folder; also where the index has a
+/// plain entry in a third spelling beside the conflict, before it or after it by their bytes. Which entry gets the content, and
+/// what stays of the conflict, is as with Git. Where nothing but a conflict has the name, Git says that it staged the file and stages
+/// nothing; ours stages it, below its folders as the index spells them, and the conflict stays as it is. That is for who asks by
+/// name: the list doesn't offer such a file, as Git's doesn't, whether the disk has one file for both names or two.
+#[test]
+fn a_file_staged_beside_a_conflict_in_other_capitals_is_staged_as_by_git() {
+    // (the last: the name that ours gives a file that Git leaves out)
+    let states: [(Entries<'_>, &str, Option<&str>); 12] = [
+        (&[("A", &[1, 2, 3])], "a", Some("a")),
+        (&[("a", &[1, 2, 3])], "A", Some("A")),
+        (&[("A", &[1, 3])], "a", Some("a")),
+        (&[("d/X", &[1, 2, 3])], "D/x", Some("d/x")),
+        (&[("d/X", &[1, 2, 3])], "D/new", None),
+        (&[("d/X", &[1, 2, 3]), ("D/y", &[0])], "D/x", Some("D/x")),
+        // the plain entry is the file of that name, not the conflict, and Git leaves it as it is
+        (&[("AB", &[1, 2, 3]), ("aB", &[0])], "ab", None),
+        (&[("aB", &[1, 2, 3]), ("AB", &[0])], "ab", None),
+        (&[("AB", &[1, 3]), ("aB", &[0])], "ab", None),
+        (&[("D/X", &[1, 2, 3]), ("d/X", &[0])], "d/x", None),
+        (&[("d/X", &[1, 2, 3]), ("D/X", &[0])], "d/x", None),
+        (&[("AB", &[1, 2, 3]), ("aB", &[1, 2, 3])], "ab", Some("ab")),
+    ];
+    let is_one_disk = has_one_file_for_two_names();
+    let new_id = "3e757656cf36eca53338e520d134963a44f793f8";
+    let mut wrong = Vec::new();
+    for (entries, path, own_name) in states {
+        let [ours, git] = [true, false].map(|is_ours| {
+            let sb = Sandbox::new("other_capitals_beside");
+            let dir = with_entries(&sb, entries);
+            if is_one_disk {
+                // (the disk lists the file under the name that is staged)
+                for (name, _) in entries.iter().filter(|(name, _)| name.eq_ignore_ascii_case(path)) {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+            }
+            write(&dir, path, "new\n");
+            git_ok(&dir, &["config", "core.ignorecase", "true"]);
+            let git: Box<dyn Writes> = if is_ours { Box::new(native()) } else { Box::new(Plain::with(Vec::new())) };
+            let entries = || git_ok(&dir, &["-c", "core.ignorecase=false", "ls-files", "--stage"]);
+            let (at, before) = (location(&dir), entries());
+            let listed = if is_ours { rows_of_ours(&native().status(&at).unwrap()) } else { rows_of_git(&dir) };
+            let mut row = git.rows(&at).unwrap().first().unwrap().clone();
+            (row.path, row.old_path, row.is_untracked, row.is_unmerged) = (path.to_string(), None, true, false);
+            (row.index_code, row.worktree_code) = ('?', '?');
+            let done = git.stage(&at, &[row]).map_err(|error| format!("{error:#}"));
+            (done, entries(), before, listed)
+        });
+        let is_offered = [&ours, &git].map(|side| side.3.contains(&format!("? {path}")));
+        let is_right = ours.0.is_ok() && git.0.is_ok() && is_offered[0] == is_offered[1];
+        let is_right = is_right
+            && match own_name {
+                None => ours.1 == git.1,
+                Some(_) if is_offered[0] => false,
+                Some(_) if is_one_disk => git.1 == git.2,
+                Some(name) => {
+                    let of = |line: &str| (line[50..].to_string(), line[48..49].to_string(), line.to_string());
+                    let mut lines: Vec<_> = ours.2.lines().map(of).collect();
+                    lines.push(of(&format!("100644 {new_id} 0\t{name}")));
+                    lines.sort();
+                    let expected: String = lines.iter().map(|line| format!("{}\n", line.2)).collect();
+                    git.1 == git.2 && ours.1 == expected
+                }
+            };
+        let said = format!(
+            "{path} beside {entries:?}: {is_right}\n ours {:?}, lists {:?}\n{} Git {:?}, lists {:?}\n{}",
+            ours.0, ours.3, ours.1, git.0, git.3, git.1
+        );
+        println!("{said}");
+        if !is_right {
+            wrong.push(said);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What a person sees after that, and what the commit has: the conflict is a row, the staged file beside it is named as one that is not
+/// compared, and once the conflict is resolved a commit holds both contents, as Git's without the setting (which leaves the folder of
+/// the file as it was asked for).
+#[test]
+fn a_file_staged_beside_a_conflict_in_other_capitals_is_in_the_commit() {
+    if has_one_file_for_two_names() {
+        common::not_run("a file beside a conflict in other capitals: this disk has one file for both names");
+        return;
+    }
+    // (the last: the name in the index)
+    for (conflict, path, own_name) in [("A", "a", "a"), ("a", "A", "A"), ("d/X", "D/x", "d/x")] {
+        let [ours, git] = [true, false].map(|is_ours| {
+            let sb = Sandbox::new("other_capitals_kept");
+            let dir = with_entries(&sb, &[(conflict, &[1, 2, 3])]);
+            write(&dir, path, "new\n");
+            git_ok(&dir, &["config", "core.ignorecase", if is_ours { "true" } else { "false" }]);
+            let git: Box<dyn Writes> = if is_ours {
+                Box::new(native_dated(T0 + 100))
+            } else {
+                Box::new(Plain::with([base_variables(), dated(T0 + 100)].concat()))
+            };
+            let at = location(&dir);
+            let staged = |path: &str| {
+                let rows = git.rows(&at).unwrap();
+                // (by name where the list doesn't have it)
+                let by_name = || Change {
+                    path: path.to_string(),
+                    index_code: '?',
+                    worktree_code: '?',
+                    is_untracked: true,
+                    is_unmerged: false,
+                    ..rows[0].clone()
+                };
+                let row = rows.iter().find(|row| row.path == path).cloned().unwrap_or_else(by_name);
+                git.stage(&at, &[row]).unwrap();
+            };
+            staged(path);
+            if is_ours {
+                let status = native().status(&at).unwrap();
+                assert_eq!(rows_of_ours(&status), [format!("u UU {conflict}")], "{path} beside {conflict}");
+                let named: Vec<&str> = status.unread.iter().map(|one| one.path.as_str()).collect();
+                assert_eq!(named, [own_name], "{path} beside {conflict}");
+            }
+            write(&dir, conflict, "resolved\n");
+            staged(conflict);
+            git.commit(&at, "both", None, None, &Cancel::new()).unwrap();
+            let in_commit = if is_ours { own_name } else { path };
+            for (name, on_disk, content) in [(conflict, conflict, "resolved\n"), (in_commit, path, "new\n")] {
+                assert_eq!(git_ok(&dir, &["show", &format!("HEAD:{name}")]), content, "{name}, ours {is_ours}");
+                assert_eq!(std::fs::read_to_string(dir.join(on_disk)).unwrap(), content, "{on_disk}, ours {is_ours}");
+            }
+            git_ok(&dir, &["ls-tree", "-r", "HEAD"]).replace(&format!("\t{in_commit}\n"), &format!("\t{own_name}\n"))
+        });
+        let sorted = |tree: &str| {
+            let mut lines: Vec<String> = tree.lines().map(str::to_string).collect();
+            lines.sort_by(|a, b| a.rsplit('\t').next().cmp(&b.rsplit('\t').next()));
+            lines
+        };
+        assert_eq!(sorted(&ours), sorted(&git), "{path} beside {conflict}");
+    }
+}
+
+/// "Unstage" of many files at once, which takes another way into the index than a few: HEAD's names come back where the index has
+/// them, or their folder, in other capitals, as with Git.
+#[test]
+fn many_files_unstaged_at_once_get_the_names_that_git_gives_them() {
+    const COUNT: usize = 80;
+    let mut wrong = Vec::new();
+    // (what the index has instead of HEAD's `Docs/f<n>.txt`, and which rows are unstaged)
+    for (instead, taken) in [
+        ("docs/f", "all"),
+        ("docs/f", "deletions"),
+        ("docs/f", "additions"),
+        ("Docs/F", "all"),
+        ("Docs/F", "deletions"),
+        // only the folder is there in the other spelling
+        ("", "all"),
+    ] {
+        let [ours, git] = [true, false].map(|is_ours| {
+            let sb = Sandbox::new("other_capitals_unstaged");
+            let dir = sb.path("repo");
+            std::fs::create_dir_all(&dir).unwrap();
+            git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+            for (key, value) in [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.ignorecase", "false")]
+            {
+                git_ok(&dir, &["config", key, value]);
+            }
+            write(&dir, "z.txt", "text");
+            let id = git_ok(&dir, &["hash-object", "-w", "z.txt"]).trim().to_string();
+            let enter = |names: &[String]| {
+                let lines: String = names.iter().map(|name| format!("100644 {id} 0\t{name}\n")).collect();
+                std::fs::write(sb.path("lines"), lines).unwrap();
+                let input = std::fs::File::open(sb.path("lines")).unwrap();
+                let done =
+                    common::command().current_dir(&dir).args(["update-index", "--index-info"]).stdin(input).status();
+                assert!(done.unwrap().success());
+            };
+            let named = |start: &str| (0..COUNT).map(|n| format!("{start}{n}.txt")).collect::<Vec<_>>();
+            enter(&["docs/other.txt".to_string(), "z.txt".to_string()]);
+            enter(&named("Docs/f"));
+            git_dated_ok(&dir, T0, &["commit", "-q", "-m", "one"]);
+            git_ok(&dir, &["reset", "-q", "--hard"]);
+            git_ok(&dir, &["read-tree", "--empty"]);
+            enter(&["docs/other.txt".to_string(), "z.txt".to_string()]);
+            if !instead.is_empty() {
+                enter(&named(instead));
+            }
+            // (a status shows both halves as one renamed file; here each is a row, so that one half can be taken alone)
+            let at = location(&dir);
+            write(&dir, "row", "");
+            let model = Plain::with(Vec::new()).rows(&at).unwrap().into_iter().find(|row| row.path == "row").unwrap();
+            std::fs::remove_file(dir.join("row")).unwrap();
+            let halves = |start: &str, code: char| {
+                let row =
+                    |path| Change { path, index_code: code, worktree_code: '.', is_untracked: false, ..model.clone() };
+                named(start).into_iter().map(row).collect::<Vec<Change>>()
+            };
+            let mut rows = if taken == "additions" { Vec::new() } else { halves("Docs/f", 'D') };
+            if taken != "deletions" && !instead.is_empty() {
+                rows.extend(halves(instead, 'A'));
+            }
+            git_ok(&dir, &["config", "core.ignorecase", "true"]);
+            let git: Box<dyn Writes> = if is_ours { Box::new(native()) } else { Box::new(Plain::with(Vec::new())) };
+            let done = git.unstage(&at, &rows).map_err(|error| format!("{error:#}"));
+            (done, git_ok(&dir, &["-c", "core.ignorecase=false", "ls-files", "--stage"]))
+        });
+        let first = |entries: &str| entries.lines().take(3).map(|line| line[50..].to_string()).collect::<Vec<_>>();
+        let said = format!(
+            "{instead:?}, {taken}: ours {:?}, {} entries {:?}; Git {:?}, {} entries {:?}",
+            ours.0,
+            ours.1.lines().count(),
+            first(&ours.1),
+            git.0,
+            git.1.lines().count(),
+            first(&git.1)
+        );
+        println!("{said}");
+        if ours.0.is_ok() != git.0.is_ok() || ours.1 != git.1 {
+            wrong.push(said);
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -582,6 +807,169 @@ fn both_halves_of_a_staged_rename_in_capitals_are_shown() {
     }
     assert!(wrong.is_empty(), "{} of {count}\n{}", wrong.len(), wrong.join("\n"));
     println!("{count} states");
+}
+
+/// One program that stays, as the app does, and Git that changes the index between two of its questions: what the engine keeps
+/// of an index counts for just that index, and for just that worktree. The setting is asked for each time.
+#[test]
+fn a_status_knows_the_capitals_that_the_index_has_now() {
+    let sb = Sandbox::new("other_capitals_kept");
+    let (dir, beside) = (sb.path("repo"), sb.path("beside"));
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    for (key, value) in [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.ignorecase", "true")] {
+        git_ok(&dir, &["config", key, value]);
+    }
+    write(&dir, ".gitignore", "out/\n");
+    for path in ["Readme", "src/a.txt", "src/Deep/b.txt", "z.txt"] {
+        write(&dir, path, "text\n");
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "one"]);
+    git_ok(&dir, &["worktree", "add", "-q", "-b", "beside", beside.to_str().unwrap()]);
+    let git = native();
+    let count = std::cell::Cell::new(0);
+    let compare = |dir: &Path, named: &[&str], what: &str| {
+        let ignore = git_ok(dir, &["config", "core.ignorecase"]).trim() == "true";
+        let several = if ignore { in_several_capitals(dir) } else { Vec::new() };
+        assert_eq!(several, named, "{what}: the test");
+        // (twice: the second one has the index from the first)
+        for time in ["", ", again"] {
+            let status = git.status(&location(dir)).unwrap();
+            let (mut ours, mut theirs) = (rows_of_ours(&status), rows_of_git(dir));
+            theirs.retain(|row| !several.iter().any(|path| row.ends_with(&format!(" {path}"))));
+            ours.sort();
+            theirs.sort();
+            assert_eq!(ours, theirs, "{what}{time}");
+            let mut unread: Vec<&str> = status.unread.iter().map(|one| one.path.as_str()).collect();
+            unread.sort();
+            assert_eq!(unread, several, "{what}{time}");
+        }
+        count.set(count.get() + 1);
+    };
+    // (a content of its own: it is no renamed file)
+    std::fs::write(sb.path("text"), "another file\n").unwrap();
+    let id = git_ok(&dir, &["hash-object", "-w", sb.path("text").to_str().unwrap()]).trim().to_string();
+    let enter = |dir: &Path, path: &str| {
+        let entry = format!("100644,{id},{path}");
+        git_ok(dir, &["-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", &entry]);
+    };
+    let leave = |dir: &Path, path: &str| {
+        git_ok(dir, &["-c", "core.ignorecase=false", "update-index", "--force-remove", path]);
+    };
+    compare(&dir, &[], "one spelling");
+    enter(&dir, "README");
+    compare(&dir, &["README", "Readme"], "another one staged by Git");
+    compare(&beside, &[], "the worktree beside it");
+    enter(&beside, "Z.TXT");
+    compare(&beside, &["Z.TXT", "z.txt"], "another one there");
+    compare(&dir, &["README", "Readme"], "the first one again");
+    if !has_one_file_for_two_names() {
+        git_ok(&dir, &["config", "core.ignorecase", "false"]);
+        compare(&dir, &[], "the setting off");
+        git_ok(&dir, &["config", "core.ignorecase", "true"]);
+        compare(&dir, &["README", "Readme"], "and on");
+    }
+    leave(&dir, "Readme");
+    compare(&dir, &[], "the first spelling gone");
+    enter(&dir, "Readme");
+    leave(&dir, "README");
+    compare(&dir, &[], "the first spelling back");
+    // the folders: an ignored one is looked into where the index has a file below it, whatever the capitals
+    write(&dir, "out/kept.txt", "kept\n");
+    compare(&dir, &[], "an ignored folder");
+    enter(&dir, "OUT/kept.txt");
+    compare(&dir, &[], "a file of it tracked in other capitals");
+    enter(&dir, "out/kept.txt");
+    compare(&dir, &["OUT/kept.txt", "out/kept.txt"], "in both");
+    leave(&dir, "OUT/kept.txt");
+    compare(&dir, &[], "in its own");
+    // a folder that the index has in two spellings, with files of its own in each
+    enter(&dir, "SRC/c.txt");
+    enter(&dir, "src/DEEP/d.txt");
+    write(&dir, "src/a.txt", "changed\n");
+    write(&dir, "src/Deep/new.txt", "new\n");
+    write(&dir, "SRC/c.txt", "changed\n");
+    write(&dir, "SRC/new.txt", "new\n");
+    compare(&dir, &[], "a folder in two spellings");
+    enter(&dir, "SRC/A.txt");
+    compare(&dir, &["SRC/A.txt", "src/a.txt"], "and one file of it");
+    println!("{} states", count.get());
+}
+
+/// Files that are staged and unstaged in one call, as few as the engine looks for one by one in the index, and so many that it makes
+/// a table: each gets the spelling that the index has for it and for its folders, also where the index has two of them, and a
+/// folder that is new itself the one of its first file.
+#[test]
+fn many_files_in_one_call_get_the_spellings_of_the_index() {
+    const TRACKED: [&str; 8] =
+        ["Src/a.txt", "Src/Deep/b.txt", "D/x.txt", "d/y.txt", "d/IN/x.txt", "D/in/y.txt", "Readme", "Old/gone.txt"];
+    const NEW: [&str; 14] = [
+        "src/new.txt",
+        "SRC/deep/new.txt",
+        "src/DEEP/More/one.txt",
+        "Src/deep/more/two.txt",
+        "D/new.txt",
+        "d/other.txt",
+        "d/in/new.txt",
+        "D/IN/other.txt",
+        "New/one.txt",
+        "new/two.txt",
+        "NEW/Sub/three.txt",
+        "new/sub/four.txt",
+        "old/here.txt",
+        "z.txt",
+    ];
+    // (the paths of a call, by their number: a few of the new ones, all of them, and others beside them)
+    for (first, count, more) in [(0, 3, 0), (3, 4, 0), (8, 4, 0), (0, 14, 0), (0, 14, 100)] {
+        let [(staged, unstaged), git] = [true, false].map(|is_ours| {
+            let sb = Sandbox::new("other_capitals_many");
+            let dir = sb.path("repo");
+            std::fs::create_dir_all(&dir).unwrap();
+            git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+            for (key, value) in [("user.name", COMMITTER.0), ("user.email", COMMITTER.1), ("core.ignorecase", "false")]
+            {
+                git_ok(&dir, &["config", key, value]);
+            }
+            for path in TRACKED {
+                write(&dir, path, path);
+                let id = git_ok(&dir, &["hash-object", "-w", path]);
+                git_ok(&dir, &["update-index", "--add", "--cacheinfo", &format!("100644,{},{path}", id.trim())]);
+            }
+            git_dated_ok(&dir, T0, &["commit", "-q", "-m", "one"]);
+            git_ok(&dir, &["config", "core.ignorecase", "true"]);
+            std::fs::remove_file(dir.join("Old/gone.txt")).unwrap();
+            let others = (0..more).map(|n| format!("{}/more{n}.txt", ["src", "SRC/Deep", "d", "D"][n % 4]));
+            for path in NEW[first..first + count].iter().map(|path| path.to_string()).chain(others) {
+                write(&dir, &path, &path);
+            }
+            let git: Box<dyn Writes> = if is_ours {
+                Box::new(native_dated(T0 + 100))
+            } else {
+                let mut variables = base_variables();
+                variables.extend(dated(T0 + 100));
+                Box::new(Plain::with(variables))
+            };
+            let at = location(&dir);
+            let mut rows = git.rows(&at).unwrap();
+            // a tracked file by its name in other capitals: Git leaves it alone
+            let mut again = rows.iter().find(|row| row.is_untracked).unwrap().clone();
+            again.path = "README".to_string();
+            if dir.join("README").exists() || !has_one_file_for_two_names() {
+                write(&dir, "README", "changed");
+                rows.push(again);
+            }
+            git.stage(&at, &rows).unwrap();
+            let entries = || git_ok(&dir, &["-c", "core.ignorecase=false", "ls-files", "--stage"]);
+            let staged = entries();
+            let rows: Vec<Change> = git.rows(&at).unwrap().into_iter().filter(|row| !row.is_untracked).collect();
+            git.unstage(&at, &rows).unwrap();
+            (staged, entries())
+        });
+        assert_eq!(staged, git.0, "{count} files from {first} and {more} more, staged");
+        assert_eq!(unstaged, git.1, "{count} files from {first} and {more} more, unstaged");
+        assert!(staged.lines().count() + 1 >= TRACKED.len() + count + more, "{staged}");
+    }
 }
 
 /// What the actions do with a change to the other name, which the status can only name: none of them loses it, and none ends

@@ -33,6 +33,13 @@ pub fn focus_with_ring(handle: &FocusHandle, window: &mut Window, cx: &mut App) 
     window.focus(handle, cx);
 }
 
+/// Tab moved the focus: a one-line text field that it came to selects its text (C#: `NavigationMethod.Tab`).
+pub fn tab_moved_focus(window: &mut Window, cx: &mut App) {
+    if let Some(focus) = window.focused(cx) {
+        cx.default_global::<HostFocus>().0 = Some(focus);
+    }
+}
+
 /// A mouse press: focus the user moves by clicking shows no ring.
 pub fn clear_host_ring(cx: &mut App) {
     if let Some(host) = cx.try_global::<HostFocus>()

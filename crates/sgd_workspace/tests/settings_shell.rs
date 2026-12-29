@@ -653,6 +653,54 @@ fn repository_settings_open_once_apply_the_speed_up_and_remotes_need_a_checkout(
     assert!(rig.can_execute(cx, settings_commands::CONFIGURE_REMOTE));
 }
 
+/// The alias names the open repository in the chip and its tooltip as soon as it is saved, and again after a refresh and
+/// when it is taken away. The checkout is the same one: nothing is read again for it.
+#[gpui::test]
+fn a_new_alias_names_the_open_repository_at_once(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("repository-settings-alias");
+    let (repo, other) = (repository(&sandbox, "plain-name"), repository(&sandbox, "other"));
+    let rig = Rig::with_git(cx, Git::native(Vec::new()), |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &other);
+    rig.open(cx, &repo);
+    let named = |cx: &mut TestAppContext| {
+        rig.title.read_with(cx, |title, _| {
+            let tooltip = title.repository_tooltip().lines().next().unwrap_or_default().to_string();
+            assert_eq!(title.repository_text().as_ref(), tooltip);
+            tooltip
+        })
+    };
+    assert_eq!(named(cx), "plain-name");
+
+    assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
+    let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| !dialog.is_working())));
+    dialog.update(cx, |dialog, cx| dialog.set_alias("Orchard", cx));
+    rig.accept(cx, &dialog);
+    cx.run_until_parked();
+    assert_eq!(named(cx), "Orchard");
+    rig.controller.update(cx, |controller, cx| controller.refresh(false, cx));
+    drain(cx, 300);
+    assert_eq!(named(cx), "Orchard", "a refresh keeps it");
+
+    // Another repository's alias changes nothing here; this one's going away brings the folder's name back.
+    let set = |cx: &mut TestAppContext, repository: &Path, alias: Option<&str>| {
+        let common = repository.join(".git").to_string_lossy().into_owned();
+        rig.settings.update(cx, |store, cx| {
+            store.update_in(cx, |settings| assert!(RepositoryPreferences::set_alias(settings, &common, alias)))
+        });
+        cx.run_until_parked();
+    };
+    let before = rig.controller.read_with(cx, |c, _| (c.generation(), c.session().cloned().unwrap()));
+    set(cx, &other, Some("Elsewhere"));
+    assert_eq!(named(cx), "Orchard");
+    set(cx, &repo, None);
+    assert_eq!(named(cx), "plain-name");
+    let after = rig.controller.read_with(cx, |c, _| (c.generation(), c.session().cloned().unwrap()));
+    assert_eq!(before.0, after.0, "nothing was read again");
+    assert!(std::rc::Rc::ptr_eq(&before.1, &after.1), "it is the same session");
+}
+
 /// With the built-in engine (no command route) Repository settings reads the remote, its URL and its website without a
 /// Git program, and refuses nothing.
 #[gpui::test]
@@ -1322,42 +1370,27 @@ fn the_clone_dialog_has_authentication_fields_and_refuses_a_mode_that_does_not_f
     let dialog = rig.dialog::<CloneDialog>(cx);
     let (url, destination) = dialog.read_with(cx, |d, _| (d.url, d.destination));
     // Git defaults: no authentication chosen.
-    assert_eq!(dialog.read_with(cx, |d, _| d.authentication()), None);
+    assert_eq!(dialog.read_with(cx, |d, cx| d.authentication(cx)), None);
     // The fields follow the dialog's own: after the URL and the destination, before "Speed up Git…".
     let labels: Vec<String> = dialog.read_with(cx, |d, _| {
         sgd_workspace::dialogs::FormModel::form(d).fields().map(|(_, field)| field.label().to_string()).collect()
     });
-    assert_eq!(
-        labels,
-        [
-            "Repository URL",
-            "Destination folder",
-            "Authentication",
-            "Private key file",
-            "Speed up Git for this repository"
-        ]
-    );
-    let mode = dialog.read_with(cx, |d, _| {
-        sgd_workspace::dialogs::FormModel::form(d)
-            .fields()
-            .find(|(_, field)| field.label().as_ref() == "Authentication")
-            .map(|(id, _)| id)
-            .unwrap()
-    });
+    assert_eq!(labels, ["Repository URL", "Destination folder", "Authentication", "Speed up Git for this repository"]);
     // HTTPS with an account name for a local path: refused before anything runs.
-    dialog.update(cx, |dialog, cx| {
-        sgd_workspace::dialogs::form::edit(dialog, cx, |form| form.select(mode, Some("1")));
-    });
+    let fields = dialog.read_with(cx, |d, _| d.authentication_fields().cloned()).expect("the settings give the fields");
+    fields.update(cx, |fields, cx| fields.set_mode(sgd_workspace::settings::AuthenticationMode::HTTPS_GCM, cx));
     assert_eq!(
-        dialog.read_with(cx, |d, _| d.authentication().map(|a| a.kind)),
+        dialog.read_with(cx, |d, cx| d.authentication(cx).map(|a| a.kind)),
         Some(sgd_core::GitAuthenticationKind::HttpsGcm)
     );
     set_text(cx, &dialog, url, &text_of(&sandbox.path(&["nowhere.git"])));
     set_text(cx, &dialog, destination, &text_of(&parent.join("never")));
-    rig.accept(cx, &dialog);
-    let error = dialog.read_with(cx, |d, _| d.dialog().error.clone());
-    assert_eq!(error.as_deref(), Some("Choose an HTTPS URL to sign in with an account name."));
-    assert!(!parent.join("never").exists());
+    assert!(!dialog.read_with(cx, |d, cx| d.can_accept(cx)));
+    let problem = fields.read_with(cx, |fields, _| fields.shown_problem());
+    assert_eq!(problem.as_deref(), Some("Choose an HTTPS URL to sign in with an account name."));
+    // Automatic goes with every address.
+    fields.update(cx, |fields, cx| fields.set_mode(sgd_workspace::settings::AuthenticationMode::GIT_DEFAULTS, cx));
+    assert!(dialog.read_with(cx, |d, cx| d.can_accept(cx)));
     rig.cancel(cx, &dialog);
 }
 
@@ -1400,6 +1433,35 @@ fn removing_a_repository_forgets_its_identity_and_remote_authentication(cx: &mut
     let after = rig.current_settings(cx);
     assert!(after.remote_authentications.is_empty());
     assert!(after.author_by_repository.is_empty(), "{:?}", after.author_by_repository);
+}
+
+/// The question says so, and the message must not be back when the repository is opened again.
+#[gpui::test]
+fn removing_a_repository_forgets_its_unsent_message_and_no_other(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("unsent");
+    let (removed, kept) = (repository(&sandbox, "removed"), repository(&sandbox, "kept"));
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    let composer = rig.shell.read_with(cx, |shell, _| shell.composer().clone());
+    let message = |cx: &mut TestAppContext| composer.read_with(cx, |composer, _| composer.message().to_string());
+    for (repository, text) in [(&kept, "Stays"), (&removed, "Not sent")] {
+        rig.open(cx, repository);
+        composer.update(cx, |composer, cx| composer.set_message(text, cx));
+    }
+    rig.open(cx, &kept);
+    assert_eq!(message(cx), "Stays");
+    rig.open(cx, &removed);
+    assert_eq!(message(cx), "Not sent");
+
+    assert!(rig.execute(cx, repository_commands::REMOVE_REPOSITORY));
+    let confirm = rig.current_dialog(cx).expect("asks first");
+    cx.update(|cx| confirm.accept(cx));
+    assert!(pump(cx, |cx| rig.settings.read_with(cx, |s, _| s.current().recent.len() == 1)));
+
+    rig.open(cx, &removed);
+    assert_eq!(message(cx), "", "the unsent message is back");
+    rig.open(cx, &kept);
+    assert_eq!(message(cx), "Stays");
 }
 
 // ---------------------------------------------------------------------------------------------- the one-time offer

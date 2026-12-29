@@ -8,12 +8,14 @@
 
 use super::checkout_guards::{Change, exact_entry};
 use super::index_txn::IndexTxn;
+use super::lock_owner::file_identity;
 use super::present::Walk;
 use super::sparse::{InOrder, Rules};
+use super::worktree_writer::fold_name;
 use crate::process::unsupported_error;
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, Oid};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 const GITLINK: u32 = 0o160000;
@@ -394,7 +396,10 @@ impl Border {
         // (looked at now: the writer leaves a file that was saved in between)
         let left: Vec<bool> = self.leaving.iter().map(|(path, _)| is_there(&workdir, path)).collect();
         let dropped = self.settled.iter().filter(|(_, target, _)| target.is_none());
-        remove_empty_folders(&workdir, dropped.map(|(path, _, _)| path.as_str()));
+        // (the writer has made the folder of a submodule that comes)
+        let come = self.changes.iter().filter(|change| change.new.is_some_and(|(_, mode)| mode == GITLINK));
+        let submodules: Vec<&str> = come.map(|change| change.path.as_str()).collect();
+        remove_empty_folders(&workdir, dropped.map(|(path, _, _)| path.as_str()), &submodules);
         // (no look at the objects: in a partial clone those of files outside may be missing)
         txn.without_repository(|index| {
             // the ones that go first, so that a file and a folder of one name never meet
@@ -427,16 +432,21 @@ impl Border {
 }
 
 /// Takes the bit off those of `paths` whose file is there. A stash that comes back leaves a file of the person where it is
-/// when it only stages a new one of that name outside.
+/// when it only stages a new one of that name outside. (A folder of that name is not the file, and without the bit the file
+/// would show as deleted. It is all that there is of a submodule.)
 pub(crate) fn show_what_is_there<'a>(
     txn: &mut IndexTxn,
     paths: impl Iterator<Item = &'a str>,
 ) -> Result<(), git2::Error> {
     let Some(workdir) = txn.repo.workdir().map(Path::to_path_buf) else { return Ok(()) };
-    let there: Vec<&str> = paths.filter(|path| is_there(&workdir, path)).collect();
+    let is_a_folder = |path: &str| std::fs::symlink_metadata(workdir.join(path)).is_ok_and(|meta| meta.is_dir());
+    let there: Vec<(&str, bool)> =
+        paths.filter(|path| is_there(&workdir, path)).map(|path| (path, is_a_folder(path))).collect();
     txn.without_repository(|index| {
-        for path in there {
-            if let Some(entry) = exact_entry(index, path) {
+        for (path, is_folder) in there {
+            if let Some(entry) = exact_entry(index, path)
+                && (!is_folder || entry.mode == GITLINK)
+            {
                 set_bit(index, entry, false)?;
             }
         }
@@ -462,8 +472,9 @@ pub(crate) fn is_there(workdir: &Path, path: &str) -> bool {
 }
 
 /// Removes the folders above `paths`, whose entries the target drops, where they are empty: Git does so although the files
-/// were not there. Only real folders below real folders, never through a link.
-pub(crate) fn remove_empty_folders<'a>(workdir: &Path, paths: impl Iterator<Item = &'a str>) {
+/// were not there. Only real folders below real folders, never through a link, and not the folder of one of `submodules`:
+/// it is empty until the submodule is checked out, and without it the submodule shows as deleted.
+pub(crate) fn remove_empty_folders<'a>(workdir: &Path, paths: impl Iterator<Item = &'a str>, submodules: &[&str]) {
     let folders: BTreeSet<&str> =
         paths.flat_map(|path| path.match_indices('/').map(move |(at, _)| &path[..at])).collect();
     let mut real: HashSet<&str> = HashSet::new();
@@ -474,7 +485,15 @@ pub(crate) fn remove_empty_folders<'a>(workdir: &Path, paths: impl Iterator<Item
             real.insert(folder);
         }
     }
-    for folder in folders.iter().rev().filter(|folder| real.contains(**folder)) {
+    let submodules: HashMap<String, &str> = submodules.iter().map(|path| (fold_name(path), *path)).collect();
+    // (written in another way, it is the same folder where the disk says so)
+    let is_a_submodules = |folder: &str| {
+        let submodule = if submodules.is_empty() { None } else { submodules.get(&fold_name(folder)) };
+        submodule.is_some_and(|path| {
+            *path == folder || file_identity(&workdir.join(path)) == file_identity(&workdir.join(folder))
+        })
+    };
+    for folder in folders.iter().rev().filter(|folder| real.contains(**folder) && !is_a_submodules(folder)) {
         // (one that holds anything stays: the system refuses it)
         let _ = std::fs::remove_dir(workdir.join(folder));
     }

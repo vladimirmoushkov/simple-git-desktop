@@ -5,7 +5,6 @@
 
 mod app_settings;
 mod authentication_fields;
-mod authentication_form_field;
 #[cfg(test)]
 mod authentication_tests;
 mod commit_identities;
@@ -52,7 +51,6 @@ pub use settings_store::{SettingsChanged, SettingsStore};
 pub use update_check::{AvailableUpdate, ReleaseInfo, UpdateCheck, UpdateCheckOutcome, UpdateChecked};
 
 pub use authentication_fields::{AuthenticationFields, AuthenticationFieldsChanged};
-pub use authentication_form_field::{AuthenticationFormField, SettingsAuthenticationChoice};
 pub use diagnostics_report::{DiagnosticsFacts, DiagnosticsReport, ProcessFacts, RepositoryDiagnostics};
 pub use github_accounts_dialog::{GitHubAccounts, GitHubAccountsDialog};
 pub use identities_dialog::{IdentitiesDialog, IdentityFormDialog};

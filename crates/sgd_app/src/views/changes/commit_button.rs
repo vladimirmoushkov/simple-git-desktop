@@ -15,7 +15,7 @@ use sgd_workspace::commands::changes_commands;
 use sgd_workspace::shell::ComposerViewModel;
 
 use crate::controls::a11y::{A11y, AccessibleExt as _};
-use crate::kit::{middle_text, tip};
+use crate::kit::{live_tip, middle_text};
 use crate::palette::Palette;
 use crate::views::command::{command, execute};
 
@@ -66,7 +66,8 @@ pub(super) fn commit_button(
             })
         })
         .px(px(8.))
-        .tooltip(tip(commit.tooltip.clone()))
+        // (after the click it can't run any more, and the pointer is still there)
+        .tooltip(live_tip(|cx| command(changes_commands::COMMIT, cx).tooltip))
         .on_click(|_, window, cx| {
             execute(changes_commands::COMMIT, window, cx);
         })

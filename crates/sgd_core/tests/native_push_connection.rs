@@ -27,6 +27,11 @@ macro_rules! gated {
 #[path = "native_push_connection/answers.rs"]
 mod answers;
 #[cfg(not(windows))]
+#[path = "native_push_connection/closes.rs"]
+mod closes;
+#[path = "native_push_connection/last_part.rs"]
+mod last_part;
+#[cfg(not(windows))]
 #[path = "native_push_connection/once_more.rs"]
 mod once_more;
 #[path = "native_push_connection/refused.rs"]

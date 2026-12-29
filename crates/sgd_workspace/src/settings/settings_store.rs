@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use gpui::{Context, EventEmitter};
 
-use super::app_settings::{AppSettings, RecentRepository};
+use super::app_settings::{AppSettings, RecentRepository, WindowPlacement};
 use super::path_keys::PathKeys;
 use super::settings_location::{SettingsLocation, SettingsProblem};
 use crate::threading::{Clock, SystemClock};
@@ -222,6 +222,21 @@ impl SettingsStore {
         self.update(change);
         cx.emit(SettingsChanged);
         cx.notify();
+    }
+
+    /// Saves the closed window's entry and returns when it is written. Another window of the app may have saved since
+    /// this one read the file, so what the file holds now is taken and only the entry changes. Blocking.
+    pub fn save_window(&mut self, window: WindowPlacement) {
+        self.writer.flush();
+        if !self.is_read_only
+            && self.problem().is_none()
+            && let Ok(Some(text)) = read_shared(&self.location.file)
+            && let Ok(on_disk) = AppSettings::parse(&text)
+        {
+            self.current = on_disk;
+        }
+        self.update(|settings| settings.window = Some(window));
+        self.writer.flush();
     }
 
     /// Returns when every scheduled snapshot has been written (or has failed). A snapshot kept after a failed write is
@@ -752,7 +767,8 @@ mod tests {
         store.update(|s| {
             s.theme = ThemePreference::Dark;
             s.sidebar_width = Some(400.0);
-            s.window = Some(WindowPlacement { x: 10.0, y: 20.0, width: 1270.0, height: 810.0, maximized: true });
+            s.window =
+                Some(WindowPlacement { x: 10.0, y: 20.0, width: 1270.0, height: 810.0, maximized: true, scale: None });
         });
         store.flush();
 
@@ -766,7 +782,7 @@ mod tests {
         assert_eq!(reread.theme, ThemePreference::Dark);
         assert_eq!(
             reread.window,
-            Some(WindowPlacement { x: 10.0, y: 20.0, width: 1270.0, height: 810.0, maximized: true })
+            Some(WindowPlacement { x: 10.0, y: 20.0, width: 1270.0, height: 810.0, maximized: true, scale: None })
         );
         assert_eq!(reread.sidebar_width, Some(400.0));
         assert!(reread.extra_value("FutureSetting").is_some());

@@ -700,7 +700,7 @@ fn a_commit_tooltip_starts_with_the_whole_subject() {
         date: "2026-12-27T07:53:00+00:00".into(),
         subject: subject.into(),
     };
-    let item = sgd_workspace::workflow::CommitItem::new(commit, chrono::Utc::now());
+    let item = sgd_workspace::workflow::CommitItem::new(commit);
     let lines: Vec<&str> = item.tooltip.lines().collect();
     assert_eq!(lines[..3], [subject, "2cb551ccab9c82ac5de0b0ee03885dc4185eafa7", "Ada Example"]);
 }

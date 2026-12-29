@@ -320,9 +320,23 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         let mark = if steps.is_empty() == is_known { " " } else { "!" };
         report.push(format!("{mark} {name}: {} steps, and in the list of those without any: {is_known}", steps.len()));
     }
+    // A run can have a step less than the one before (a file that is as new as the index is read again, and the clock decides which
+    // are). One that ended before the number came is made again: killed at the first step of that kind, where it had one.
+    let killed_at = |first: usize| {
+        let (wanted, mut at) = (kind(&steps[first]), first);
+        for _ in 0..5 {
+            copy(&kept, &folder);
+            let output = in_a_process(name, &at.to_string(), &folder);
+            let had = lines_of(&output, "STEP|");
+            match had.iter().position(|step| kind(step) == wanted) {
+                Some(there) if output.status.success() && lines_of(&output, "ANSWER|") == ["done"] => at = there,
+                _ => return output,
+            }
+        }
+        panic!("{name}: no run stops at {wanted}");
+    };
     for at in chosen {
-        copy(&kept, &folder);
-        let output = in_a_process(name, &at.to_string(), &folder);
+        let output = killed_at(at);
         let step = lines_of(&output, "STEP|").pop().unwrap_or_default();
         assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{name} at {step}: {output:?}");
         let locked = locks(&folder);

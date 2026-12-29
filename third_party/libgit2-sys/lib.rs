@@ -4841,6 +4841,14 @@ extern "C" {
         odb: *mut git_odb,
         oid: *const git_oid,
     ) -> c_int;
+    // Simple Git Desktop: odb.c's read without the look whether the content is that of the name, which puts nothing into
+    // the cache that the process shares (odb.h; README.md, patches 98 and 139). Only for reads that show something,
+    // never one that decides what is written.
+    pub fn git_odb__read_unchecked(
+        out: *mut *mut git_odb_object,
+        odb: *mut git_odb,
+        oid: *const git_oid,
+    ) -> c_int;
 
     pub fn git_odb_read_header(
         len_out: *mut size_t,

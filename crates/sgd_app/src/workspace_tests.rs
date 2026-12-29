@@ -63,6 +63,22 @@ fn the_view_shortcuts_show_history_and_changes(cx: &mut TestAppContext) {
 }
 
 #[sgd_selfcheck_macros::view_test]
+fn the_window_is_named_after_the_open_repository_and_follows_its_alias(cx: &mut TestAppContext) {
+    let (_sandbox, mut view) = open(cx, "window_title");
+    assert_eq!(view.cx.window_title().as_deref(), Some("orchard · Simple Git Desktop"));
+    let (settings, controller) =
+        view.shell.read_with(&view.cx, |shell, _| (shell.settings().clone(), shell.workspace().clone()));
+    settings.update(&mut view.cx, |store, cx| {
+        store.update_in(cx, |settings| settings.recent[0].alias = Some("Fruit".into()))
+    });
+    view.settle();
+    assert_eq!(view.cx.window_title().as_deref(), Some("Fruit · Simple Git Desktop"));
+    controller.update(&mut view.cx, |controller, cx| controller.close(cx));
+    view.settle();
+    assert_eq!(view.cx.window_title().as_deref(), Some("Simple Git Desktop"));
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn f5_refreshes_and_a_shortcut_opens_its_dialog(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_f5");
     let before = generation(&mut view);

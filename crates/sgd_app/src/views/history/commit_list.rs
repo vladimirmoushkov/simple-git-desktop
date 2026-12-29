@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use gpui::{
     App, Context, Div, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Stateful, Styled, div,
     point, prelude::*, px,
@@ -19,6 +20,7 @@ use crate::controls::MenuEntry;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::kit::{self, ic, icon, icon_button, tip};
 use crate::palette::Palette;
+use crate::views::ages;
 use crate::views::command::{self, BindCommand as _};
 use crate::views::rows::{current_row_marks, selection_bar};
 
@@ -78,13 +80,14 @@ impl HistoryTab {
         // A commit the checked-out branch already has (or its change) is muted.
         let subject_color = if row.is_present() { palette.text_muted } else { palette.text };
         let can_undo = row.can_undo();
+        let now = ages::now(cx);
         // A menu over the row has the pointer's attention: no tooltip behind it.
         let tooltips = !self.commit_menu.read(cx).is_open();
         Some(
             div()
                 .id(("commit", view_index))
                 .group("commit-row")
-                .a11y(A11y::option(row.accessible_name(), view_index, count, selected))
+                .a11y(A11y::option(row.accessible_name(now), view_index, count, selected))
                 .when(primary, |d| d.aria_active_descendant())
                 .w_full()
                 .h(px(46.))
@@ -181,7 +184,7 @@ impl HistoryTab {
                                                 .whitespace_nowrap()
                                                 .child(format!("  ·  {}  ·  ", row.author)),
                                         )
-                                        .child(relative_time(view_index, &row)),
+                                        .child(relative_time(view_index, &row, now)),
                                 ),
                         )
                         .when(can_undo, |d| {
@@ -321,6 +324,6 @@ impl HistoryTab {
 }
 
 /// The age ("5 days ago") with the absolute date in its tooltip (C#: `RelativeTime`).
-fn relative_time(index: usize, row: &CommitItem) -> impl IntoElement + use<> {
-    div().id(("age", index)).flex_none().tooltip(tip(row.absolute_date.clone())).child(row.relative_date.clone())
+fn relative_time(index: usize, row: &CommitItem, now: DateTime<Utc>) -> impl IntoElement + use<> {
+    div().id(("age", index)).flex_none().tooltip(tip(row.absolute_date.clone())).child(row.age(now))
 }

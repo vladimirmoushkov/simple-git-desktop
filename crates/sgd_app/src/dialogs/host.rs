@@ -28,7 +28,7 @@ use sgd_workspace::dialogs::{AnyDialog, DialogDefault, DialogService, DialogServ
 
 use super::{ModalOpen, ReturnFocusInstead};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
-use crate::controls::button::{clear_host_ring, focus_with_ring};
+use crate::controls::button::{clear_host_ring, focus_with_ring, tab_moved_focus};
 use crate::controls::{Button, ButtonKind, scroll_thumb};
 use crate::kit::Reveal;
 use crate::palette::Palette;
@@ -205,6 +205,7 @@ impl DialogHost {
                 window.focus_next(cx);
             }
             if self.surface.contains_focused(window, cx) {
+                tab_moved_focus(window, cx);
                 cx.default_global::<Reveal>().wanted = true;
                 return;
             }
@@ -309,7 +310,9 @@ fn reveal_end(scroll: ScrollHandle, host: EntityId) -> impl IntoElement {
 
 impl Render for DialogHost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(dialog) = self.shown.clone() else { return div().into_any_element() };
+        let Some(dialog) = self.shown.clone() else {
+            return div().into_any_element();
+        };
         let palette = *Palette::get(cx);
         let (title, subtitle, width, primary_text, cancel_text, secondary_text, destructive, busy) = {
             let state = dialog.state(cx);
@@ -579,6 +582,36 @@ mod tests {
         assert!(focused_is(&mut f, &first));
         f.cx.simulate_input("feature/x");
         assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.name_text()), "feature/x");
+    }
+
+    /// Tab into a one-line field selects what is in it: typing replaces it, and a further Tab leaves it as it is.
+    #[sgd_selfcheck_macros::view_test]
+    fn tab_into_a_field_selects_its_text(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let dialog = new_branch(&mut f);
+        f.cx.run_until_parked();
+        let first =
+            f.host.read_with(f.cx, |host, cx| (host.bodies.values().next().unwrap().1.first_focus)(cx).unwrap());
+        let name = |f: &mut Fixture| dialog.read_with(f.cx, |dialog, _| dialog.name_text().to_string());
+        f.cx.simulate_input("feature/x");
+        // (as after a click into it: the ring is gone, which the opening of the dialog gave this field)
+        f.cx.update(|_, cx| clear_host_ring(cx));
+        // Round the dialog once, back to the field.
+        let round = |f: &mut Fixture| {
+            for _ in 0..32 {
+                f.cx.simulate_keystrokes("tab");
+                f.cx.run_until_parked();
+                if focused_is(f, &first) {
+                    return;
+                }
+            }
+            panic!("Tab never came back to the first field");
+        };
+        round(&mut f);
+        round(&mut f);
+        assert_eq!(name(&mut f), "feature/x");
+        f.cx.simulate_input("y");
+        assert_eq!(name(&mut f), "y");
     }
 
     #[sgd_selfcheck_macros::view_test]

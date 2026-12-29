@@ -2,13 +2,47 @@
 //! centered state message (C#: the `ViewState` overlay) and the flex helper of the History split. The rows themselves
 //! are `sgd_workspace::workflow::{FileItem, CommitItem}`; colours stay in the views.
 
-use gpui::{AnyElement, App, Div, Entity, FocusHandle, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, Div, Entity, FocusHandle, Hsla, SharedString, UniformListScrollHandle, Window, div, prelude::*, px,
+};
 use sgd_workspace::shell::ViewState;
 use sgd_workspace::workflow::{FileItem, FileStatusKind};
 
 use crate::assets::MONO_FONT;
 use crate::kit::probe;
 use crate::palette::Palette;
+
+/// How far a key moves the selection of a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Rows(isize),
+    /// By as many rows as the list shows.
+    Pages(isize),
+    First,
+    Last,
+}
+
+impl Step {
+    /// The row this leads to from `current` in a list of `count` rows, never past its ends (nothing selected: the
+    /// first row). None: the list is empty.
+    pub fn from(self, current: Option<usize>, count: usize, list: &UniformListScrollHandle) -> Option<usize> {
+        let last = count.checked_sub(1)?;
+        let by = match self {
+            Step::First => return Some(0),
+            Step::Last => return Some(last),
+            Step::Rows(rows) => rows,
+            Step::Pages(pages) => pages.saturating_mul(rows_in_view(count, list)),
+        };
+        Some(current.map_or(0, |current| current.saturating_add_signed(by).min(last)))
+    }
+}
+
+/// How many of a list's `count` rows (all of one height) are in view, at least one.
+fn rows_in_view(count: usize, list: &UniformListScrollHandle) -> isize {
+    let Some(size) = list.0.borrow().last_item_size else { return 1 };
+    let row = size.contents.height / count.max(1) as f32;
+    if row <= px(0.) { 1 } else { ((size.item.height / row) as isize).max(1) }
+}
 
 /// The status letter's colour.
 pub fn status_color(kind: FileStatusKind, palette: &Palette) -> Hsla {

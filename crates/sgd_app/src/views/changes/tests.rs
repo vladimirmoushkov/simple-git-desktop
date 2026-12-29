@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, TestAppContext};
 use sgd_workspace::commands::changes_commands;
+use sgd_workspace::operations::OperationOptions;
 use sgd_workspace::shell::ComposerViewModel;
 use sgd_workspace::workflow::{ChangeSection, ChangeSelection, ChangesWorkflow, ComparisonEvent, FileItem};
 
@@ -127,6 +128,93 @@ fn the_row_action_shows_on_the_selected_row_only(cx: &mut TestAppContext) {
         tree.all(gpui::accesskit::Role::Button).iter().map(|node| node.name().to_string()).collect();
     assert!(buttons.contains(&format!("Stage {}", paths[0])), "{buttons:?}");
     assert!(!buttons.contains(&format!("Stage {}", paths[1])), "{buttons:?}");
+}
+
+/// "Commit 2 staged files" stood there after the commit, on a button that could not be pressed any more.
+#[sgd_selfcheck_macros::view_test]
+fn the_commit_buttons_tooltip_changes_with_the_button_under_a_resting_pointer(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_commit_tip");
+    let checkout = fixture(&sandbox, "repo");
+    let mut view = ViewHarness::open(cx, &checkout);
+    composer(&mut view).update(&mut view.cx, |composer, cx| composer.set_message("A message", cx));
+    view.settle();
+    let says = |view: &mut ViewHarness, when: &str| {
+        let text = view.cx.update(|_, cx| crate::views::command::command(changes_commands::COMMIT, cx).tooltip);
+        let width = view.cx.update(|window, _| {
+            crate::views::title_bar::layout::text_width(window, &text, 12., gpui::FontWeight::NORMAL)
+        });
+        let open = view.bounds("tooltip:text").unwrap_or_else(|| panic!("no tooltip {when}"));
+        let drawn = f32::from(open.size.width);
+        assert!((drawn - width - 16.).abs() < 2., "{when}, {text}: {width} in {drawn}");
+        text
+    };
+    let button = view.bounds("commit:prefix").unwrap().center();
+    view.cx.simulate_mouse_move(button, None, Modifiers::none());
+    view.cx.run_until_parked();
+    view.cx.executor().advance_clock(std::time::Duration::from_millis(600));
+    view.cx.run_until_parked();
+    view.draw();
+    let before = says(&mut view, "over the button");
+    composer(&mut view).update(&mut view.cx, |composer, cx| composer.set_message("", cx));
+    view.settle();
+    assert_ne!(says(&mut view, "when the button went off"), before);
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn home_end_and_the_page_keys_move_in_the_list_and_grow_the_selection_with_shift(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_jump");
+    let checkout = fixture(&sandbox, "repo");
+    for n in 0..60 {
+        sandbox.write(&checkout, &format!("src/new{n:02}.txt"), "new\n");
+    }
+    let mut view = ViewHarness::open(cx, &checkout);
+    let count = unstaged(&mut view).len();
+    assert_eq!((count, staged(&mut view).len()), (68, 2));
+    // (the section, the primary's place in its list, how many are selected)
+    let at = |view: &mut ViewHarness| {
+        let (section, selected, primary) = selection(view);
+        let list = if section == ChangeSection::Unstaged { unstaged(view) } else { staged(view) };
+        let place = list.iter().position(|item| Some(&item.path) == primary.as_ref()).expect("a primary row");
+        (section, place, selected.len())
+    };
+    use ChangeSection::{Staged, Unstaged};
+    view.click("unstaged:0");
+    view.press("end");
+    assert_eq!(at(&mut view), (Unstaged, count - 1, 1));
+    view.settle();
+    assert!(view.bounds(&format!("unstaged:{}", count - 1)).is_some(), "the list shows the row");
+    view.press("home");
+    assert_eq!(at(&mut view), (Unstaged, 0, 1));
+    view.settle();
+    let page = view.probes("unstaged:").len();
+    view.press("pagedown");
+    let (_, down, _) = at(&mut view);
+    assert!(down > 3 && down <= page, "a page is what the list shows: {down} of {page} drawn rows");
+    view.press("pagedown");
+    assert_eq!(at(&mut view), (Unstaged, 2 * down, 1));
+    view.press("pageup pageup pageup");
+    assert_eq!(at(&mut view), (Unstaged, 0, 1));
+
+    view.press("shift-pagedown");
+    assert_eq!(at(&mut view), (Unstaged, down, down + 1));
+    view.press("shift-end");
+    assert_eq!(at(&mut view), (Unstaged, count - 1, count));
+    view.press("shift-home");
+    assert_eq!(at(&mut view), (Unstaged, 0, 1), "the range starts at the row that was clicked");
+
+    // The arrows go on into the other list; these keys stay in the one they are pressed in.
+    view.press("end down");
+    assert_eq!(at(&mut view), (Staged, 0, 1));
+    view.press("end");
+    assert_eq!(at(&mut view), (Staged, 1, 1));
+    view.press("home");
+    assert_eq!(at(&mut view), (Staged, 0, 1));
+
+    // In the message box and in the comparison the keys are theirs.
+    composer(&mut view).update(&mut view.cx, |composer, cx| composer.request_message_focus(cx));
+    view.settle();
+    view.press("end home pagedown");
+    assert_eq!(at(&mut view), (Staged, 0, 1));
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -481,6 +569,13 @@ fn the_identity_picker_opens_with_the_choices_and_chooses_from_the_keyboard(cx: 
 
 /// A merge stopped with conflicts in four files (both modified, added by both, deleted on either side).
 fn conflict_checkout(sandbox: &Sandbox) -> PathBuf {
+    let checkout = checkout_before_a_conflict(sandbox);
+    // The merge stops with conflicts: Git exits 1.
+    let _ = common::try_run(&checkout, &["merge", "other"]);
+    checkout
+}
+
+fn checkout_before_a_conflict(sandbox: &Sandbox) -> PathBuf {
     let checkout = sandbox.repository("conflicts", &[("both.txt", "base\n"), ("gone.txt", "base\n")]);
     common::run(&checkout, &["branch", "other"]);
     sandbox.write(&checkout, "both.txt", "ours\n");
@@ -495,8 +590,6 @@ fn conflict_checkout(sandbox: &Sandbox) -> PathBuf {
     common::run(&checkout, &["add", "-A"]);
     sandbox.commit_staged(&checkout, "theirs");
     common::run(&checkout, &["checkout", "-q", "-"]);
-    // The merge stops with conflicts: Git exits 1.
-    let _ = common::try_run(&checkout, &["merge", "other"]);
     checkout
 }
 
@@ -977,6 +1070,85 @@ fn tab_reaches_the_header_buttons_refresh_expand_and_undo(cx: &mut TestAppContex
     view.press("space");
     wait_idle(&mut view);
     assert!(unstaged(&mut view).is_empty(), "+ did not stage all");
+}
+
+/// From History, and from the stash pane over the lists: nobody is sent to a terminal for a file in conflict.
+#[sgd_selfcheck_macros::view_test]
+fn resolve_in_the_header_goes_to_the_first_file_in_conflict(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_resolve");
+    let checkout = checkout_before_a_conflict(&sandbox);
+    sandbox.write(&checkout, "both.txt", "put aside\n");
+    common::run(&checkout, &["stash", "push"]);
+    let _ = common::try_run(&checkout, &["merge", "other"]);
+    sandbox.write(&checkout, "a-new.txt", "not in conflict, and before them in the list\n");
+    common::run(&checkout, &["add", "a-new.txt"]);
+    sandbox.write(&checkout, "a-new.txt", "and changed again\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let first = unstaged(&mut view).iter().position(|item| item.is_conflict()).expect("a conflict");
+    assert!(first > 0, "another file stands before it");
+    for from in ["history", "stash", "another file"] {
+        match from {
+            "history" => view.click("tab:history"),
+            "stash" => {
+                let stashes = view.shell.read_with(&view.cx, |shell, cx| shell.workspace().read(cx).stashes().clone());
+                stashes.update(&mut view.cx, |stashes, cx| stashes.open_list(cx));
+            }
+            _ => view.click("unstaged:0"),
+        }
+        view.settle();
+        assert!(from == "another file" || view.bounds("unstaged:0").is_none(), "{from} is shown");
+        view.click("sync:primary");
+        view.settle();
+        let paths: Vec<String> = unstaged(&mut view).iter().map(|item| item.path.clone()).collect();
+        assert_eq!(selection(&mut view).2.as_ref(), Some(&paths[first]), "from {from}");
+        assert!(view.bounds("conflict:use-ours").is_some(), "from {from}: the lists are there, with the tools for it");
+        // The keyboard is in the list: Down goes on from there.
+        view.press("down");
+        view.settle();
+        assert_eq!(selection(&mut view).2.as_ref(), Some(&paths[first + 1]), "from {from}");
+    }
+}
+
+/// While a write runs, the row's own Stage button is off as "Stage all" above it is, and comes back after it. (It has a
+/// help text only while it is off: the reason.)
+#[sgd_selfcheck_macros::view_test]
+fn the_rows_stage_button_is_off_while_a_write_runs(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_row_button");
+    let checkout = fixture(&sandbox, "row_button");
+    let mut view = ViewHarness::open(cx, &checkout);
+    view.click("unstaged:0");
+    view.settle();
+    let row = unstaged(&mut view)[0].clone();
+    let why_off = |view: &mut ViewHarness| {
+        A11yTree::of(&mut view.cx).expect(gpui::Role::Button, &row.stage_action_name()).description.clone()
+    };
+    assert_eq!(why_off(&mut view), None);
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    let write = operations.update(&mut view.cx, |tracker, cx| {
+        tracker.start("Committing…", OperationOptions::UNCANCELLABLE_WRITE, cx).unwrap()
+    });
+    view.cx.run_until_parked();
+    assert_ne!(why_off(&mut view), None, "the button looks usable and does nothing");
+    operations.update(&mut view.cx, |tracker, cx| tracker.complete(write.id(), None, Vec::new(), cx));
+    view.cx.run_until_parked();
+    assert_eq!(why_off(&mut view), None);
+}
+
+/// The lists get another height in the last frame there is: they are shared anew without waiting for an event that draws
+/// again (`settle` would draw one more frame, a person's window does not).
+#[sgd_selfcheck_macros::view_test]
+fn every_row_that_fits_is_shown_at_once_when_the_lists_get_another_height(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_lists_height");
+    let checkout = fixture(&sandbox, "height");
+    let mut view = ViewHarness::open(cx, &checkout);
+    for height in [1000., 720., 1000.] {
+        view.cx.simulate_resize(gpui::size(gpui::px(1270.), gpui::px(height)));
+        view.cx.run_until_parked();
+        for row in ["unstaged:7", "staged:1"] {
+            let shown = view.bounds(row).unwrap_or_else(|| panic!("{row} is not drawn at {height}"));
+            assert!((f32::from(shown.size.height) - 26.).abs() < 0.5, "{row} is cut at {height}: {shown:?}");
+        }
+    }
 }
 
 /// At the smallest window a long message does not push the lists away: four unstaged rows stay, beside many staged files.

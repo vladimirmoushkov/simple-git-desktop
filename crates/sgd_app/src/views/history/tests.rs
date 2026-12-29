@@ -6,6 +6,7 @@
 //! `cherry_pick_actions` tests.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::{Entity, Modifiers, MouseButton, Role, TestAppContext};
 use sgd_workspace::workflow::HistoryWorkflow;
@@ -46,10 +47,14 @@ pub(crate) fn fixture(sandbox: &Sandbox) -> PathBuf {
 }
 
 pub(crate) fn open_history(cx: &mut TestAppContext, dir: &Path) -> ViewHarness {
+    open_history_of(cx, dir, 8)
+}
+
+fn open_history_of(cx: &mut TestAppContext, dir: &Path, commits: usize) -> ViewHarness {
     let mut view = ViewHarness::open(cx, dir);
     view.click("tab:history");
     assert!(
-        view.wait_until(|workspace, cx| workspace.history_commits(cx).len() == 8),
+        view.wait_until(|workspace, cx| workspace.history_commits(cx).len() == commits),
         "History did not show the commits"
     );
     assert!(
@@ -138,6 +143,89 @@ fn history_shows_the_commits_selects_the_newest_and_its_first_file(cx: &mut Test
     assert!(view.bounds("file:0").is_some());
     assert!(view.bounds("undo:0").is_some(), "the tip row shows its Undo action");
     assert!(view.bounds("undo:1").is_none());
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn home_and_end_go_to_the_ends_of_the_commits_and_of_the_files(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_jump");
+    let dir = fixture(&sandbox);
+    sandbox.write(&dir, "a.txt", "a\n");
+    sandbox.write(&dir, "b.txt", "b\n");
+    sandbox.write(&dir, "c.txt", "c\n");
+    sandbox.commit(&dir, "Three files");
+    let mut view = open_history_of(cx, &dir, 9);
+    let subjects = |view: &mut ViewHarness| {
+        history(view).read_with(&view.cx, |history, _| {
+            history.commits().iter().map(|item| item.subject.to_string()).collect::<Vec<_>>()
+        })
+    };
+    let all = subjects(&mut view);
+    view.click("commit:0");
+    view.press("end");
+    assert_eq!(selected_subjects(&mut view), all[8..]);
+    view.press("home");
+    assert_eq!(selected_subjects(&mut view), all[..1]);
+    view.press("shift-end");
+    assert_eq!(selected_subjects(&mut view), all);
+    view.press("shift-home");
+    assert_eq!(selected_subjects(&mut view), all[..1]);
+    wait_history_idle(&mut view);
+
+    // The files have keys of their own once they have the keyboard; the commit stays.
+    let file = |view: &mut ViewHarness| {
+        history(view).read_with(&view.cx, |history, _| history.selected_file().map(|file| file.path.clone()))
+    };
+    let files = view.read(|workspace, cx| workspace.commit_file_paths(cx));
+    assert!(files.len() >= 3, "{files:?}");
+    view.click("file:0");
+    view.press("end");
+    assert_eq!(file(&mut view).as_ref(), files.last());
+    view.press("home");
+    assert_eq!(file(&mut view).as_ref(), files.first());
+    assert_eq!(selected_subjects(&mut view), all[..1]);
+}
+
+/// Nobody touches the window: the ages in it go on by themselves, and only while someone can see them.
+#[sgd_selfcheck_macros::view_test]
+fn an_age_goes_on_while_the_window_stands_open(cx: &mut TestAppContext) {
+    use sgd_workspace::threading::Clock as _;
+    let sandbox = Sandbox::new("view_history_ages");
+    let dir = fixture(&sandbox);
+    sandbox.write(&dir, "now.txt", "now\n");
+    common::run(&dir, &["add", "now.txt"]);
+    common::run(&dir, &["commit", "-m", "Made just now"]);
+    let mut view = open_history_of(cx, &dir, 9);
+    let age = |view: &mut ViewHarness| {
+        let row = A11yTree::of(&mut view.cx).all(Role::ListBoxOption)[0].name().to_string();
+        assert!(row.starts_with("Made just now, "), "{row}");
+        row.rsplit(", ").find(|part| part.ends_with("ago") || *part == "just now").unwrap_or_default().to_string()
+    };
+    age(&mut view);
+    let pass = |view: &mut ViewHarness, seconds: u64| {
+        view.clock.advance(Duration::from_secs(seconds));
+        view.cx.executor().advance_clock(Duration::from_secs(seconds));
+        view.cx.run_until_parked();
+    };
+    // The test's clock stands before the commit: up to the commit, and two minutes on.
+    let made = chrono::Utc::now();
+    view.clock.advance((made - view.clock.now()).to_std().unwrap() + Duration::from_secs(125));
+    pass(&mut view, 30);
+    assert_eq!(age(&mut view), "2 minutes ago");
+    pass(&mut view, 30);
+    assert_eq!(age(&mut view), "3 minutes ago");
+    pass(&mut view, 20);
+    assert_eq!(age(&mut view), "3 minutes ago");
+
+    // Behind other windows or minimized nothing is drawn; back in sight the ages are right at once.
+    view.cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    view.cx.run_until_parked();
+    pass(&mut view, 300);
+    assert_eq!(age(&mut view), "3 minutes ago");
+    view.cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    view.cx.run_until_parked();
+    assert_eq!(age(&mut view), "8 minutes ago");
+    pass(&mut view, 60);
+    assert_eq!(age(&mut view), "9 minutes ago");
 }
 
 #[sgd_selfcheck_macros::view_test]

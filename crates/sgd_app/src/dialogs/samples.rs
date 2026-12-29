@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Entity};
 use sgd_core::{BranchReference, Commit, Worktree};
@@ -14,7 +15,8 @@ use sgd_workspace::header::{
     CloneDialog, DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
     PublishDialog, RemoveLeftDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
 };
-use sgd_workspace::platform::OsInfo;
+use sgd_workspace::platform::{OsInfo, ToolDiscovery};
+use sgd_workspace::settings::AuthenticationFields;
 use sgd_workspace::shell::ShellViewModel;
 use sgd_workspace::signin::{
     CertificateDialog, CertificatePrompt, CredentialsDialog, CredentialsExtras, CredentialsPlace, CredentialsPrompt,
@@ -132,7 +134,15 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
     }
     let long_branch = "feature/orchard-irrigation-schedule-retry-with-exponential-backoff-and-jitter-for-sensors";
     match name {
-        "clone" => over!(CloneDialog::new(Some("C:/projects".into()), None, true, OsInfo::current())),
+        "clone" => {
+            let discovery = Arc::new(ToolDiscovery::current());
+            let fields = cx.new(|_| AuthenticationFields::new(discovery, None).for_clone());
+            let parent = Some("C:/projects".into());
+            let dialog = cx.new(|cx| CloneDialog::new(parent, Some(fields), true, OsInfo::current(), cx));
+            service.update(cx, |service, cx| {
+                service.show_over(dialog, cx);
+            });
+        }
         "new-worktree" => over!(NewWorktreeDialog::new(
             "orchard-planner",
             "C:/projects/orchard-planner",

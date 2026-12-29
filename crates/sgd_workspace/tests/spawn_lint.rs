@@ -25,6 +25,7 @@ const NEEDS_NONE: &[(&str, &str, usize, &str)] = &[
     ("sgd_workspace/src/workflow/checkout_watch.rs", "watch", 1, THREAD),
     ("sgd_workspace/src/workflow/comparison_workflow.rs", "load_syntax_context", 1, SCOPED),
     ("sgd_workspace/src/workflow/draft_store.rs", "schedule_save", 1, THREAD),
+    ("sgd_workspace/src/workflow/startup_read.rs", "first_remembered", 1, THREAD),
 ];
 
 const THREAD: &str = "a thread of its own: a panic ends that thread, not the app";

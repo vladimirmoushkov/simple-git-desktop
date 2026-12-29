@@ -898,8 +898,8 @@ fn pull_fast_forwards_and_a_diverged_pull_is_rejected_leaving_head_unchanged(cx:
     assert!(header.has_error(cx));
     assert_eq!(cli(&clone, &["rev-parse", "HEAD"]), local_tip);
     assert_eq!(cli(&clone, &["status", "--porcelain"]), "");
-    // After the failed pull the refreshed status knows it diverged: Resolve, with Rewrite offered (1 ahead, 1 behind).
-    assert_eq!(header.verb(cx), SyncVerb::Resolve);
+    // After the failed pull the refreshed status knows it diverged, with Rewrite offered (1 ahead, 1 behind).
+    assert_eq!(header.verb(cx), SyncVerb::Diverged);
     assert!(header.can_execute(cx, ids::REWRITE_REMOTE));
     assert!(!header.can_execute(cx, ids::PULL));
 }
@@ -1326,7 +1326,7 @@ fn the_window_closes_after_a_clone_whose_dialog_was_cancelled(cx: &mut TestAppCo
     let header = Header::new(cx);
     cancel_a_waiting_clone(cx, &header, &sandbox.path(&["copy"]), &silent);
     let closed = Rc::new(std::cell::Cell::new(false));
-    let guard = cx.new(|cx| CloseGuard::new(header.operations.clone(), cx));
+    let guard = cx.new(|cx| CloseGuard::new(header.operations.clone(), None, cx));
     let now = closed.clone();
     let may = cx.update(|cx| CloseGuard::request_close(&guard, Box::new(move |_| now.set(true)), cx));
     header.settle(cx);
@@ -1340,7 +1340,7 @@ fn closing_the_window_cancels_a_clone_and_then_closes(cx: &mut TestAppContext) {
     let header = Header::new(cx);
     clone_until(cx, &header, &silent, &sandbox.path(&["copy"]), |cx| cloning(cx, &header).is_some());
     let closed = Rc::new(std::cell::Cell::new(false));
-    let guard = cx.new(|cx| CloseGuard::new(header.operations.clone(), cx));
+    let guard = cx.new(|cx| CloseGuard::new(header.operations.clone(), None, cx));
     let now = closed.clone();
     assert!(!cx.update(|cx| CloseGuard::request_close(&guard, Box::new(move |_| now.set(true)), cx)));
     header.settle(cx);

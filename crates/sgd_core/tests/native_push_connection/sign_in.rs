@@ -26,6 +26,22 @@ impl Sent {
     }
 }
 
+/// Commits a file of so many bytes that nothing makes smaller.
+pub(super) fn commit_large(work: &Path, bytes: usize) {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let content: Vec<u8> = (0..bytes)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u8
+        })
+        .collect();
+    std::fs::write(work.join("big.bin"), content).unwrap();
+    run_git(work, &["add", "big.bin"]);
+    run_git(work, &["commit", "--quiet", "-m", "big"]);
+}
+
 /// How much the push has: less than a small request, most of the megabyte that is kept, or more.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Size {
@@ -46,19 +62,7 @@ impl Place {
         let made = made_once(&format!("place-{size:?}"), |folder| {
             copy_all(&small, folder);
             let work = folder.join("work");
-            // (nothing that compresses)
-            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-            let content: Vec<u8> = (0..bytes)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    (seed >> 32) as u8
-                })
-                .collect();
-            std::fs::write(work.join("big.bin"), content).unwrap();
-            run_git(&work, &["add", "big.bin"]);
-            run_git(&work, &["commit", "--quiet", "-m", "big"]);
+            commit_large(&work, bytes);
         });
         Place::from(&made, &name, secure, options)
     }

@@ -158,6 +158,7 @@ const PLACES: &[Place] = &[
         "a click on Open, which is the person's own request",
     ),
     ("sgd_workspace/src/workflow/history_actions.rs", "move_into_place", 1, PERSON),
+    ("sgd_workspace/src/workflow/startup_read.rs", "first_remembered", 1, TOP),
     ("sgd_workspace/src/workflow/submodules_workflow.rs", "read_declarations", 1, MODULES),
     ("sgd_app/src/platform", "*", 0, PERSON),
     ("sgd_app/src/views/minigit.rs", "*", 0, "a small Git of the app's own, for commands that a person types"),

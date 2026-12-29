@@ -204,6 +204,22 @@ impl<'repo> Odb<'repo> {
         }
     }
 
+    /// As `read`, without the look whether the content is that of the name, and without putting the object into the
+    /// cache that the whole process shares, so that nobody else can be handed an object that was not looked at. (One
+    /// that is in that cache already comes from there.)
+    ///
+    /// Only for reads that show something, as `git log` and `git blame` show what they read: never for one that decides
+    /// what is written. An object that cannot be unpacked is an error here as well, which need not name it.
+    ///
+    /// Added by Simple Git Desktop: `third_party/libgit2-sys/README.md`, section 139.
+    pub fn read_unchecked(&self, oid: Oid) -> Result<OdbObject<'_>, Error> {
+        let mut out = ptr::null_mut();
+        unsafe {
+            try_call!(raw::git_odb__read_unchecked(&mut out, self.raw, oid.raw()));
+            Ok(OdbObject::from_raw(out))
+        }
+    }
+
     /// Reads the header of an object from the database
     /// without reading the full content.
     pub fn read_header(&self, oid: Oid) -> Result<(usize, ObjectType), Error> {

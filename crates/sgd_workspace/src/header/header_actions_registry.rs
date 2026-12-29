@@ -153,11 +153,11 @@ impl HeaderActions {
         });
         let speed_up = self.settings.read(cx).current().speed_up_git.unwrap_or(true);
         let built_in = self.workspace.read(cx).git().is_native();
-        let choice = self.hooks.authentication_choice(cx);
+        let authentication = self.hooks.clone_authentication(cx);
         let os = self.os;
         let actions = cx.weak_entity();
-        let dialog = cx.new(|_| {
-            let mut dialog = CloneDialog::new(parent.clone(), choice, speed_up, os);
+        let dialog = cx.new(|cx| {
+            let mut dialog = CloneDialog::new(parent.clone(), authentication, speed_up, os, cx);
             if built_in {
                 dialog.hide_speed_up();
             }
@@ -217,7 +217,7 @@ impl HeaderActions {
         let url = dialog.url_text();
         let destination =
             std::path::absolute(dialog.destination_text()).unwrap_or_else(|_| PathBuf::from(dialog.destination_text()));
-        let authentication = dialog.authentication();
+        let authentication = dialog.authentication(cx);
         let work = cx.spawn(async move |dialog, cx| {
             let Ok(prepared) = actions.update(cx, |actions, cx| {
                 if actions.is_writing(cx) {
@@ -234,7 +234,7 @@ impl HeaderActions {
             let name = destination.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let text = format!("Cloning {name}…");
             let started = operations.update(cx, |tracker, cx| {
-                tracker.start_linked(text.clone(), OperationOptions::WRITE, Some(&cancel), cx)
+                tracker.start_linked(text.clone(), OperationOptions::TRANSFER, Some(&cancel), cx)
             })?;
             let id = started.id();
             // (from here on the operation is ended on every way out, whether the dialog is still there or not)

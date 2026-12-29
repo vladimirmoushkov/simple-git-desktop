@@ -280,148 +280,146 @@ fn repository_data_is_forgotten_with_the_registration() {
     assert!(RemoteAuthenticationStore::get(&settings, &other, "origin").is_some());
 }
 
-// ---------------------------------------------------------------------------------------------- the clone dialog's choice
+// ---------------------------------------------------------------------------------------------- the clone dialog
 
-mod choice {
+mod clone {
     use std::sync::Arc;
 
+    use gpui::{AppContext as _, Entity, TestAppContext};
+
     use super::*;
-    use crate::dialogs::{FieldId, FieldKind, Form};
-    use crate::header::AuthenticationChoice;
+    use crate::dialogs::form::edit;
+    use crate::dialogs::{DialogModel as _, FormModel as _};
+    use crate::header::CloneDialog;
     use crate::platform::ToolDiscovery;
-
-    struct Rig {
-        choice: SettingsAuthenticationChoice,
-        form: Form,
-        mode: FieldId,
-        key: FieldId,
-    }
-
-    impl Rig {
-        fn new(probe: FakeProbe) -> Self {
-            let discovery = Arc::new(ToolDiscovery::new(Arc::new(probe)));
-            let mut choice = SettingsAuthenticationChoice::new(discovery);
-            let mut form = Form::new();
-            let ids: Vec<FieldId> = choice.fields().into_iter().map(|field| form.add(field)).collect();
-            choice.attach(ids.clone());
-            Self { choice, form, mode: ids[0], key: ids[1] }
-        }
-
-        /// The user picks a mode (the clone dialog tells the choice, as `FormModel::field_changed`).
-        fn pick(&mut self, kind: GitAuthenticationKind) {
-            self.form.select(self.mode, Some(&kind.to_number().to_string()));
-            self.choice.field_changed(self.mode, &mut self.form);
-        }
-
-        fn type_into(&mut self, field: FieldId, text: &str) {
-            self.form.set_text(field, text);
-            self.choice.field_changed(field, &mut self.form);
-        }
-
-        fn key_visible(&self) -> bool {
-            self.form.field(self.key).visible
-        }
-
-        fn problem(&self, url: &str) -> Option<String> {
-            self.choice.check(url, &self.form)()
-        }
-
-        fn modes(&self) -> usize {
-            match self.form.field(self.mode).kind() {
-                FieldKind::Choice(choice) => choice.items().len(),
-                _ => 0,
-            }
-        }
-    }
 
     const REMOTE_SSH: &str = "git@git.example.com:team/project.git";
     const REMOTE_HTTPS: &str = "https://git.example.com/team/project.git";
 
-    #[test]
-    fn automatic_is_no_authentication_and_every_os_has_four_modes() {
-        let windows = Rig::new(windows());
-        let labels: Vec<String> = windows.choice.fields().iter().map(|field| field.label().to_string()).collect();
-        assert_eq!(labels, ["Authentication", "Private key file"]);
-        assert_eq!(
-            windows.form.selected(windows.mode).map(|item| item.label.to_string()).as_deref(),
-            Some("Automatic")
-        );
-        assert_eq!(windows.choice.authentication(&windows.form), None);
-        assert!(!windows.key_visible());
-        assert_eq!(windows.modes(), 4);
-        assert_eq!(Rig::new(linux()).modes(), 4);
+    struct Rig {
+        fields: Entity<AuthenticationFields>,
+        dialog: Entity<CloneDialog>,
+    }
+
+    impl Rig {
+        fn new(probe: FakeProbe, url: &str, cx: &mut TestAppContext) -> Self {
+            let discovery = Arc::new(ToolDiscovery::new(Arc::new(probe)));
+            let fields = cx.new(|_| AuthenticationFields::new(discovery, None).for_clone());
+            let shared = fields.clone();
+            let dialog = cx.new(|cx| CloneDialog::new(None, Some(shared), false, OsFamily::Windows, cx));
+            let rig = Self { fields, dialog };
+            rig.dialog.update(cx, |dialog, cx| {
+                let destination = dialog.destination;
+                edit(dialog, cx, |form| form.set_text(destination, "orchard"));
+            });
+            rig.type_url(url, cx);
+            rig
+        }
+
+        fn type_url(&self, url: &str, cx: &mut TestAppContext) {
+            self.dialog.update(cx, |dialog, cx| {
+                let field = dialog.url;
+                edit(dialog, cx, |form| form.set_text(field, url));
+            });
+            cx.run_until_parked();
+        }
+
+        fn pick(&self, mode: AuthenticationMode, cx: &mut TestAppContext) {
+            self.fields.update(cx, |fields, cx| fields.set_mode(mode, cx));
+            cx.run_until_parked();
+        }
+
+        fn type_key(&self, key: &str, cx: &mut TestAppContext) {
+            self.fields.update(cx, |fields, cx| fields.set_key_path(key, cx));
+            cx.run_until_parked();
+        }
+
+        /// Whether Clone can be pressed, and what is said when it cannot.
+        fn state(&self, cx: &mut TestAppContext) -> (bool, Option<String>) {
+            let can = self.dialog.read_with(cx, |dialog, cx| dialog.can_accept(cx));
+            let said = self.fields.read_with(cx, |fields, _| fields.key_error().or_else(|| fields.shown_problem()));
+            (can, said)
+        }
+
+        fn chosen(&self, cx: &mut TestAppContext) -> Option<sgd_core::GitAuthentication> {
+            self.dialog.read_with(cx, |dialog, cx| dialog.authentication(cx))
+        }
     }
 
     /// The Clone dialog does not know the Git settings for the address: its sentence is true with an empty
-    /// `credential.helper` too.
-    #[test]
-    fn automatic_promises_no_saved_sign_in_where_the_settings_switch_them_off() {
-        let mut rig = Rig::new(linux());
-        let hint = |rig: &Rig| rig.form.field(rig.mode).hint.as_ref().map(ToString::to_string).unwrap_or_default();
-        let said = hint(&rig);
+    /// `credential.helper` too. And it has no field for the account.
+    #[gpui::test]
+    fn two_sentences_under_the_mode_are_its_own(cx: &mut TestAppContext) {
+        let rig = Rig::new(linux(), REMOTE_HTTPS, cx);
+        let said = |rig: &Rig, cx: &mut TestAppContext| rig.fields.read_with(cx, |fields, _| fields.mode_description());
+        let automatic = said(&rig, cx);
         assert!(
-            said.contains("the sign-in saved for the server, unless your Git settings switch saved sign-ins off."),
-            "{said}"
+            automatic.contains("the sign-in saved for the server, unless your Git settings switch saved sign-ins off."),
+            "{automatic}"
         );
-        rig.pick(GitAuthenticationKind::OpenSshAgent);
-        assert_eq!(hint(&rig), AuthenticationMode::OPEN_SSH_AGENT.description);
-        rig.pick(GitAuthenticationKind::GitDefaults);
-        assert_eq!(hint(&rig), said, "chosen again");
+        assert_eq!(rig.chosen(cx), None);
+        rig.pick(AuthenticationMode::HTTPS_GCM, cx);
+        assert!(said(&rig, cx).starts_with("Put the account name in the address"));
+        for mode in [AuthenticationMode::OPEN_SSH_AGENT, AuthenticationMode::OPEN_SSH_KEY] {
+            rig.pick(mode, cx);
+            assert_eq!(said(&rig, cx), mode.description);
+        }
+        rig.pick(AuthenticationMode::GIT_DEFAULTS, cx);
+        assert_eq!(said(&rig, cx), automatic, "chosen again");
     }
 
-    #[test]
-    fn a_mode_shows_the_fields_it_uses() {
-        let mut rig = Rig::new(windows());
-        rig.pick(GitAuthenticationKind::OpenSshKey);
-        assert!(rig.key_visible());
-        // The key is needed: the dialog cannot be accepted without it.
-        assert!(!rig.form.all_valid());
-        rig.type_into(rig.key, WIN_KEY);
-        assert!(rig.form.all_valid());
-        rig.pick(GitAuthenticationKind::OpenSshAgent);
-        assert!(!rig.key_visible());
-        rig.pick(GitAuthenticationKind::HttpsGcm);
-        assert!(!rig.key_visible());
-        rig.pick(GitAuthenticationKind::GitDefaults);
-        assert!(!rig.key_visible());
-        assert_eq!(rig.choice.authentication(&rig.form), None);
-    }
-
-    #[test]
-    fn the_value_keeps_only_what_the_mode_uses() {
+    #[gpui::test]
+    fn the_clone_gets_only_what_the_mode_uses(cx: &mut TestAppContext) {
         use sgd_core::GitAuthenticationKind as Core;
-        let mut rig = Rig::new(windows());
-        rig.pick(GitAuthenticationKind::OpenSshKey);
-        rig.type_into(rig.key, WIN_KEY);
-        let key = rig.choice.authentication(&rig.form).unwrap();
+        let rig = Rig::new(windows(), REMOTE_SSH, cx);
+        rig.pick(AuthenticationMode::OPEN_SSH_KEY, cx);
+        rig.type_key(WIN_KEY, cx);
+        let key = rig.chosen(cx).unwrap();
         assert_eq!(
             (key.kind, key.client_path.as_deref(), key.key_path.as_deref()),
             (Core::OpenSshKey, None, Some(WIN_KEY))
         );
-
-        rig.pick(GitAuthenticationKind::OpenSshAgent);
-        let agent = rig.choice.authentication(&rig.form).unwrap();
+        rig.pick(AuthenticationMode::OPEN_SSH_AGENT, cx);
+        let agent = rig.chosen(cx).unwrap();
         assert_eq!((agent.kind, agent.client_path, agent.key_path), (Core::OpenSshAgent, None, None));
-
-        rig.pick(GitAuthenticationKind::HttpsGcm);
-        let account = rig.choice.authentication(&rig.form).unwrap();
+        rig.pick(AuthenticationMode::HTTPS_GCM, cx);
+        let account = rig.chosen(cx).unwrap();
         assert_eq!((account.kind, account.client_path, account.key_path), (Core::HttpsGcm, None, None));
     }
 
-    #[test]
-    fn the_check_refuses_a_mode_that_does_not_fit_the_url_or_names_a_missing_file() {
-        let mut rig = Rig::new(windows());
-        assert_eq!(rig.problem(REMOTE_HTTPS), None);
+    #[gpui::test]
+    fn clone_waits_for_a_mode_that_fits_the_address_and_a_key_that_is_there(cx: &mut TestAppContext) {
+        let rig = Rig::new(windows(), REMOTE_HTTPS, cx);
+        let no = |text: &str| (false, Some(text.to_string()));
+        assert_eq!(rig.state(cx), (true, None));
 
-        rig.pick(GitAuthenticationKind::HttpsGcm);
-        assert_eq!(rig.problem(REMOTE_HTTPS), None);
-        assert_eq!(rig.problem(REMOTE_SSH).as_deref(), Some("Choose an HTTPS URL to sign in with an account name."));
+        rig.pick(AuthenticationMode::HTTPS_GCM, cx);
+        assert_eq!(rig.state(cx), (true, None));
+        rig.type_url(REMOTE_SSH, cx);
+        assert_eq!(rig.state(cx), no("Choose an HTTPS URL to sign in with an account name."));
 
-        rig.pick(GitAuthenticationKind::OpenSshKey);
-        rig.type_into(rig.key, WIN_KEY);
-        assert_eq!(rig.problem(REMOTE_SSH), None);
-        assert_eq!(rig.problem(REMOTE_HTTPS).as_deref(), Some("Choose an SSH URL for this authentication method."));
-        rig.type_into(rig.key, r"C:\Users\alex\.ssh\missing");
-        assert_eq!(rig.problem(REMOTE_SSH).as_deref(), Some("Choose an existing private key file."));
+        rig.pick(AuthenticationMode::OPEN_SSH_KEY, cx);
+        assert_eq!(rig.state(cx), no("Choose the private key file."));
+        rig.type_key(WIN_KEY, cx);
+        assert_eq!(rig.state(cx), (true, None));
+        rig.type_url(REMOTE_HTTPS, cx);
+        assert_eq!(rig.state(cx), no("Choose an SSH URL for this authentication method."));
+        rig.type_url(REMOTE_SSH, cx);
+        rig.type_key(r"C:\Users\alex\.ssh\missing", cx);
+        assert_eq!(rig.state(cx), no("Choose an existing private key file."));
+        // No address yet: only the address is missing.
+        rig.pick(AuthenticationMode::OPEN_SSH_AGENT, cx);
+        rig.type_url("", cx);
+        assert_eq!(rig.state(cx), (false, None));
+    }
+
+    /// The error of a clone that failed goes when another way to sign in is chosen, as with the dialog's other fields.
+    #[gpui::test]
+    fn another_mode_takes_the_error_of_the_last_try_away(cx: &mut TestAppContext) {
+        let rig = Rig::new(windows(), REMOTE_HTTPS, cx);
+        rig.dialog.update(cx, |dialog, _| dialog.dialog_mut().error = Some("The server refused the sign-in.".into()));
+        rig.pick(AuthenticationMode::HTTPS_GCM, cx);
+        assert_eq!(rig.dialog.read_with(cx, |dialog, _| dialog.dialog().error.clone()), None);
+        assert_eq!(rig.dialog.read_with(cx, |dialog, _| dialog.form().fields().count()), 4);
     }
 }

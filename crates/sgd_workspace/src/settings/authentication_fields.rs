@@ -5,10 +5,8 @@
 //! URL as it changes and reads `value` and `validation_error`. Discovery and file checks run on workers; results
 //! apply on the UI thread, latest wins.
 //!
-//! Embedding (clone dialog): `let auth = host.create_authentication_fields(cx);` render it, call
-//! `auth.update(cx, |a, cx| a.set_url(text, cx))` on every change of the URL, include `validation_error` in the
-//! dialog's `FormModel::validate`, run `check` in `on_accepting`, and after the clone
-//! `RemoteAuthenticationStore::save(&settings, common_directory, "origin", value.as_ref(), cx)`.
+//! The clone dialog has them as a field of its form (`FieldKind::Authentication`): it sets the URL on every change,
+//! includes `validation_error` in its `FormModel::validate` and runs `check` when it is accepted.
 //!
 //! Deviations: C# raises `PropertyChanged` for `ValidationError` and `UsesHttpsAccount`; here every change calls
 //! `cx.notify()`, which an owner observes (`cx.observe`), and `AuthenticationFieldsChanged` is the C# `Changed`
@@ -42,6 +40,8 @@ pub struct AuthenticationFields {
     url: String,
     /// The address for which the Git settings switch saved sign-ins off (set by the host).
     asks_for: Option<String>,
+    /// In the clone dialog: see `for_clone`.
+    is_for_clone: bool,
     detection_text: Option<String>,
     detection_ok: bool,
     is_detecting: bool,
@@ -71,6 +71,7 @@ impl AuthenticationFields {
             key_path: String::new(),
             url: String::new(),
             asks_for: None,
+            is_for_clone: false,
             detection_text: None,
             detection_ok: false,
             is_detecting: false,
@@ -84,6 +85,13 @@ impl AuthenticationFields {
             path_task: Task::ready(()),
             pick_task: Task::ready(()),
         }
+    }
+
+    /// For the clone dialog, whose sentences under the mode differ in two: it has no field for the account, so the address
+    /// takes it, and it does not read what the Git settings say about saved sign-ins for the address that is typed.
+    pub fn for_clone(mut self) -> Self {
+        self.is_for_clone = true;
+        self
     }
 
     pub fn modes(&self) -> &[AuthenticationMode] {
@@ -155,7 +163,15 @@ impl AuthenticationFields {
         if self.mode == AuthenticationMode::GIT_DEFAULTS && self.asks_for.as_ref() == Some(&self.url) {
             return "Uses your SSH configuration, your SSH agent and default keys. Asks when it needs something.";
         }
-        self.mode.description
+        match self.mode.kind {
+            GitAuthenticationKind::GitDefaults if self.is_for_clone => {
+                "Uses your SSH configuration, your SSH agent and default keys, and the sign-in saved for the server, unless your Git settings switch saved sign-ins off. Asks when it needs something."
+            }
+            GitAuthenticationKind::HttpsGcm if self.is_for_clone => {
+                "Put the account name in the address, such as https://name@example.com/team/project.git."
+            }
+            _ => self.mode.description,
+        }
     }
 
     /// The HTTPS account field applies (Git defaults or GCM with an HTTPS URL).
@@ -215,6 +231,11 @@ impl AuthenticationFields {
     pub fn key_error(&self) -> Option<String> {
         let problem = self.path_problem.clone().filter(|problem| problem.contains("key"));
         self.picker_error.clone().or(problem).filter(|_| self.show_key())
+    }
+
+    /// `validation_error`, unless the line under the key already says it (the line under all the fields).
+    pub fn shown_problem(&self) -> Option<String> {
+        self.validation_error().filter(|problem| self.key_error().as_ref() != Some(problem))
     }
 
     /// Shows a saved mode without auto-filling or clearing anything.

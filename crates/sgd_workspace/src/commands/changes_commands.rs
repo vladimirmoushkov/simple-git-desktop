@@ -31,9 +31,13 @@ pub const STAGE_HUNK: &str = "changes.stageHunk";
 pub const UNSTAGE_HUNK: &str = "changes.unstageHunk";
 /// Unpicks the comparison's lines (Esc in the comparison).
 pub const CLEAR_LINES: &str = "changes.clearLines";
+/// The Changes lists, at the first file in conflict ("Resolve" in the header).
+pub const SHOW_CONFLICTS: &str = "changes.showConflicts";
 
 pub fn register(registry: &mut CommandRegistry) -> Result<()> {
     let (write, needs) = (CommandFlags::WRITE, CommandFlags::NEEDS_WORKSPACE);
+    registry
+        .register(CommandSpec::new(SHOW_CONFLICTS, "Show the files in conflict").icon("IconWarning").flags(needs))?;
     registry.register(
         CommandSpec::new(STAGE_ALL, "Stage all")
             .description("Stage all")

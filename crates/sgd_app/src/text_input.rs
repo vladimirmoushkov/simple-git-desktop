@@ -9,89 +9,37 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
-    Window, actions, div, fill, point, prelude::*, px, relative, size,
+    App, Bounds, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, prelude::*, px, relative, size,
 };
 use sgd_workspace::secret::{Secret, wipe_string};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::controls::editing::{self, Change, Edit, EditField, History, Press, Selected};
 use crate::palette::Palette;
 
-actions!(
-    sg_input,
-    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy, Confirm, Cancel]
-);
+actions!(sg_input, [Confirm, Cancel]);
+
+/// The key contexts of a field and of a secret one.
+const FIELD: &str = "SgInput";
+const SECRET_FIELD: &str = "SgSecretInput";
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings(cfg!(target_os = "macos")));
 }
 
-/// The field's keys. The clipboard and Select all follow the platform: Ctrl on Windows and Linux, Cmd on macOS; there,
-/// as in Cocoa's text system, Ctrl+A moves to the start of the line and Ctrl+E to its end (C#: Avalonia's
-/// `TextBox` on macOS).
-fn bindings(mac: bool) -> Vec<gpui::KeyBinding> {
-    use gpui::KeyBinding;
-    let ctx = Some("SgInput");
-    let mut keys = vec![
-        KeyBinding::new("backspace", Backspace, ctx),
-        KeyBinding::new("delete", Delete, ctx),
-        KeyBinding::new("left", Left, ctx),
-        KeyBinding::new("right", Right, ctx),
-        KeyBinding::new("shift-left", SelectLeft, ctx),
-        KeyBinding::new("shift-right", SelectRight, ctx),
-        KeyBinding::new("home", Home, ctx),
-        KeyBinding::new("end", End, ctx),
-        KeyBinding::new("enter", Confirm, ctx),
-        KeyBinding::new("escape", Cancel, ctx),
-    ];
-    if mac {
-        keys.extend([
-            KeyBinding::new("cmd-a", SelectAll, ctx),
-            KeyBinding::new("cmd-v", Paste, ctx),
-            KeyBinding::new("cmd-c", Copy, ctx),
-            KeyBinding::new("cmd-x", Cut, ctx),
-            KeyBinding::new("ctrl-a", Home, ctx),
-            KeyBinding::new("ctrl-e", End, ctx),
-        ]);
-    } else {
-        keys.extend([
-            KeyBinding::new("ctrl-a", SelectAll, ctx),
-            KeyBinding::new("ctrl-v", Paste, ctx),
-            KeyBinding::new("ctrl-c", Copy, ctx),
-            KeyBinding::new("ctrl-x", Cut, ctx),
-        ]);
+/// Enter and Escape beside the editing keys every field has (`controls::editing`).
+fn bindings(mac: bool) -> Vec<KeyBinding> {
+    let mut keys = Vec::new();
+    for (field, secret) in [(FIELD, false), (SECRET_FIELD, true)] {
+        keys.extend(editing::bindings(field, secret, mac));
+        keys.push(KeyBinding::new("enter", Confirm, Some(field)));
+        keys.push(KeyBinding::new("escape", Cancel, Some(field)));
     }
     keys
-}
-
-#[cfg(test)]
-mod key_tests {
-    use gpui::Keystroke;
-
-    /// The action name `typed` is bound to in the field.
-    fn bound(mac: bool, typed: &'static str) -> Option<&'static str> {
-        let typed = [Keystroke::parse(typed).unwrap()];
-        super::bindings(mac)
-            .iter()
-            .find(|binding| binding.match_keystrokes(&typed) == Some(false))
-            .map(|binding| binding.action().name())
-    }
-
-    #[test]
-    fn ctrl_a_selects_all_except_on_the_mac_where_it_is_the_line_start_and_ctrl_e_its_end() {
-        assert_eq!(bound(false, "ctrl-a"), Some("sg_input::SelectAll"));
-        assert_eq!(bound(false, "ctrl-e"), None);
-        assert_eq!(bound(false, "cmd-a"), None, "the Windows key is no Select all");
-        assert_eq!(bound(true, "ctrl-a"), Some("sg_input::Home"));
-        assert_eq!(bound(true, "ctrl-e"), Some("sg_input::End"));
-        assert_eq!(bound(true, "cmd-a"), Some("sg_input::SelectAll"));
-        assert_eq!(bound(true, "cmd-v"), Some("sg_input::Paste"));
-        assert_eq!(bound(true, "ctrl-v"), None, "Ctrl+V is no paste on the mac");
-        assert_eq!(bound(false, "ctrl-v"), Some("sg_input::Paste"));
-    }
 }
 
 /// What a secret field paints for each character.
@@ -121,7 +69,8 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     /// How far the line is moved left, so that the caret of a text longer than the field stays in sight.
     scroll: Pixels,
-    is_selecting: bool,
+    press: Press,
+    history: History,
     /// A disabled field shows its text in the disabled colour and takes no input and no focus by Tab.
     disabled: bool,
     /// The accessible name (the placeholder when empty) and help text.
@@ -147,7 +96,8 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             scroll: px(0.),
-            is_selecting: false,
+            press: Press::default(),
+            history: History::default(),
             disabled: false,
             label: SharedString::default(),
             help: SharedString::default(),
@@ -292,7 +242,8 @@ impl TextInput {
         }
     }
 
-    /// Puts `text` in the field without telling the owner (the owner changed its own model): the caret goes to the end.
+    /// Puts `text` in the field without telling the owner (the owner changed its own model): the caret goes to the end,
+    /// and Undo begins anew.
     pub fn sync_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.txt() != text {
             self.replace_all(text);
@@ -314,6 +265,7 @@ impl TextInput {
     fn replace_all(&mut self, text: &str) {
         let end = self.txt().len();
         self.splice(0..end, text);
+        self.history.clear();
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -322,65 +274,6 @@ impl TextInput {
         self.marked_range = None;
         cx.emit(TextInputEvent::Changed);
         cx.notify();
-    }
-
-    fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);
-        } else {
-            self.move_to(self.selected_range.start, window, cx)
-        }
-    }
-
-    fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.move_to(self.next_boundary(self.selected_range.end), window, cx);
-        } else {
-            self.move_to(self.selected_range.end, window, cx)
-        }
-    }
-
-    fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
-    }
-
-    fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
-    }
-
-    fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, window, cx);
-        self.select_to(self.txt().len(), window, cx)
-    }
-
-    fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, window, cx);
-    }
-
-    fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.txt().len(), window, cx);
-    }
-
-    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let prev = self.previous_boundary(self.cursor_offset());
-            if self.cursor_offset() == prev {
-                return;
-            }
-            self.select_to(prev, window, cx)
-        }
-        self.replace_text_in_range(None, "", window, cx)
-    }
-
-    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let next = self.next_boundary(self.cursor_offset());
-            if self.cursor_offset() == next {
-                return;
-            }
-            self.select_to(next, window, cx)
-        }
-        self.replace_text_in_range(None, "", window, cx)
     }
 
     fn confirm(&mut self, _: &Confirm, _window: &mut Window, cx: &mut Context<Self>) {
@@ -392,58 +285,14 @@ impl TextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_selecting = true;
         // A click focuses the box itself (a focusable ancestor must not take the focus on the way).
         window.focus(&self.focus_handle, cx);
-        if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
-        } else {
-            self.move_to(self.index_for_mouse_position(event.position), window, cx)
-        }
-    }
-
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
-        self.is_selecting = false;
+        let offset = self.index_for_mouse_position(event.position);
+        editing::pressed(self, offset, event.click_count, event.modifiers.shift, window, cx);
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
-        }
-    }
-
-    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            if self.secret.is_some() {
-                // A pasted secret has no line breaks (a copied token often ends with one); the copy made here is wiped.
-                let line: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
-                self.replace_text_in_range(None, &line, window, cx);
-                wipe_string(line);
-            } else {
-                self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
-            }
-        }
-    }
-
-    /// Copy and Cut do nothing in a secret field: the clipboard is shared with every program.
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if self.secret.is_none() && !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
-        }
-    }
-
-    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if self.secret.is_none() && !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
-            self.replace_text_in_range(None, "", window, cx)
-        }
-    }
-
-    fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
-        self.selected_range = offset..offset;
-        self.selection_reversed = false;
-        window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify()
+        editing::dragged(self, self.index_for_mouse_position(event.position), window, cx);
     }
 
     fn cursor_offset(&self) -> usize {
@@ -458,20 +307,6 @@ impl TextInput {
             return 0;
         };
         self.text_offset(line.closest_index_for_x(position.x - bounds.left() + self.scroll))
-    }
-
-    fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
-        if self.selection_reversed {
-            self.selected_range.start = offset
-        } else {
-            self.selected_range.end = offset
-        };
-        if self.selected_range.end < self.selected_range.start {
-            self.selection_reversed = !self.selection_reversed;
-            self.selected_range = self.selected_range.end..self.selected_range.start;
-        }
-        window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify()
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -507,13 +342,79 @@ impl TextInput {
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
     }
+}
 
-    fn previous_boundary(&self, offset: usize) -> usize {
-        self.txt().grapheme_indices(true).rev().find_map(|(idx, _)| (idx < offset).then_some(idx)).unwrap_or(0)
+impl EditField for TextInput {
+    fn edited_text(&self) -> &str {
+        self.txt()
     }
 
-    fn next_boundary(&self, offset: usize) -> usize {
-        self.txt().grapheme_indices(true).find_map(|(idx, _)| (idx > offset).then_some(idx)).unwrap_or(self.txt().len())
+    fn selected(&self) -> Selected {
+        (self.selected_range.clone(), self.selection_reversed)
+    }
+
+    fn is_secret(&self) -> bool {
+        self.secret.is_some()
+    }
+
+    fn line_edge(&self, end: bool) -> usize {
+        if end { self.txt().len() } else { 0 }
+    }
+
+    fn select(&mut self, (range, reversed): Selected, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_range = range;
+        self.selection_reversed = reversed;
+        self.history.close();
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn press(&mut self) -> &mut Press {
+        &mut self.press
+    }
+
+    fn edit(&mut self, kind: Edit, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
+        let (at, before) = (range.start, self.selected());
+        // What was typed in a secret field is kept nowhere else.
+        let removed = self.secret.is_none().then(|| self.content[range.clone()].to_string());
+        let inserted = self.splice(range, text);
+        if let Some(removed) = removed {
+            self.history.edited(kind, at, &removed, text, before, editing::now(cx));
+        }
+        self.selected_range = at + inserted..at + inserted;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(TextInputEvent::Changed);
+        cx.notify();
+    }
+
+    fn paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let range = self.marked_range.clone().unwrap_or(self.selected_range.clone());
+        if self.secret.is_some() {
+            // A pasted secret has no line breaks (a copied token often ends with one); the copy made here is wiped.
+            let line: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+            self.edit(Edit::Whole, range, &line, window, cx);
+            wipe_string(line);
+        } else {
+            self.edit(Edit::Whole, range, &text.replace('\n', " "), window, cx);
+        }
+    }
+
+    fn history(&mut self) -> Option<&mut History> {
+        (!self.disabled && self.secret.is_none()).then_some(&mut self.history)
+    }
+
+    fn restore(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        self.splice(change.range, &change.text);
+        (self.selected_range, self.selection_reversed) = change.selected;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(TextInputEvent::Changed);
+        cx.notify();
     }
 }
 
@@ -570,21 +471,12 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.disabled {
-            return;
-        }
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        let inserted = self.splice(range.clone(), new_text);
-        self.selected_range = range.start + inserted..range.start + inserted;
-        self.selection_reversed = false;
-        self.marked_range.take();
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.emit(TextInputEvent::Changed);
-        cx.notify();
+        self.edit(if new_text.is_empty() { Edit::Deleted } else { Edit::Typed }, range, new_text, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -603,7 +495,12 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let before = self.selected();
+        let removed = self.secret.is_none().then(|| self.content[range.clone()].to_string());
         let inserted = self.splice(range.clone(), new_text);
+        if let Some(removed) = removed {
+            self.history.edited(Edit::Composed, range.start, &removed, new_text, before, editing::now(cx));
+        }
         // A secret field marks no composition: what an input method composes goes in as typed text, as bullets.
         if inserted > 0 && self.secret.is_none() {
             self.marked_range = Some(range.start..range.start + inserted);
@@ -850,16 +747,15 @@ impl Render for TextInput {
         .help(self.help.clone())
         .disabled(self.disabled);
         let this = cx.entity().downgrade();
-        div()
+        let field = div()
             .id("text-input")
             .a11y(a11y)
-            .on_a11y_action(gpui::AccessibleAction::SetValue, move |data, _window, cx| {
+            .on_a11y_action(gpui::AccessibleAction::SetValue, move |data, window, cx| {
                 if let Some(gpui::accesskit::ActionData::Value(value)) = data {
                     let value = value.to_string();
                     this.update(cx, |input, cx| {
-                        if !input.disabled {
-                            input.set_text(&value, cx);
-                        }
+                        let end = input.txt().len();
+                        input.edit(Edit::Whole, 0..end, &value, window, cx);
                     })
                     .ok();
                 }
@@ -867,28 +763,17 @@ impl Render for TextInput {
             .flex_1()
             .min_w(px(0.))
             .overflow_hidden()
-            .key_context("SgInput")
+            .key_context(if self.secret.is_some() { SECRET_FIELD } else { FIELD })
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Left, cx.listener(|input, _, _, _| input.press = Press::default()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|input, _, _, _| input.press = Press::default()))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .child(TextElement { input: cx.entity() })
+            .child(TextElement { input: cx.entity() });
+        editing::edit_actions(field, cx)
     }
 }
 
@@ -921,7 +806,7 @@ pub fn field_frame(input: &Entity<TextInput>, leading: Option<&'static str>, win
 
 #[cfg(any(test, feature = "selfcheck"))]
 mod secret_tests {
-    use gpui::{Entity, Role, TestAppContext, VisualTestContext};
+    use gpui::{ClipboardItem, Entity, Role, TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::controls::a11y::testing::A11yTree;
@@ -1008,8 +893,8 @@ mod secret_tests {
             let family = "\u{1f468}\u{200d}\u{1f469}";
             assert_eq!(input.displayed().chars().count(), 3, "a, the family sign as one, b");
             let end = input.txt().len();
-            assert_eq!(input.previous_boundary(end), 1 + family.len());
-            assert_eq!(input.previous_boundary(1 + family.len()), 1);
+            assert_eq!(editing::grapheme_left(input.txt(), end), 1 + family.len());
+            assert_eq!(editing::grapheme_left(input.txt(), 1 + family.len()), 1);
             assert_eq!(input.displayed_offset(1 + family.len()), 2 * BULLET.len());
             assert_eq!(input.text_offset(2 * BULLET.len()), 1 + family.len());
         });
@@ -1022,13 +907,33 @@ mod secret_tests {
         let (input, cx) = field(cx, true);
         cx.simulate_input("one two");
         // The field binds no undo, redo, word movement or word deletion, and no double-click selection.
-        for key in ["ctrl-z", "ctrl-y", "ctrl-shift-z", "ctrl-left", "ctrl-right", "ctrl-backspace", "ctrl-delete"] {
-            assert!(
-                bindings(false).iter().all(|b| b.match_keystrokes(&[gpui::Keystroke::parse(key).unwrap()]).is_none()),
-                "{key}"
-            );
+        for (mac, keys) in [
+            (false, "ctrl-z ctrl-y ctrl-shift-z ctrl-left ctrl-right ctrl-shift-left ctrl-backspace ctrl-delete"),
+            (true, "cmd-z shift-cmd-z alt-left alt-right alt-shift-left alt-backspace alt-delete"),
+        ] {
+            for key in keys.split(' ') {
+                let typed = [gpui::Keystroke::parse(key).unwrap()];
+                let bound = |field| {
+                    let keys = editing::bindings(field, field == SECRET_FIELD, mac);
+                    keys.iter().any(|binding| binding.match_keystrokes(&typed).is_some())
+                };
+                assert!(!bound(SECRET_FIELD), "{key} in a secret field");
+                assert!(bound(FIELD), "{key} in another field");
+            }
         }
-        cx.simulate_keystrokes("ctrl-z");
+        for key in ["ctrl-left", "ctrl-shift-left", "alt-left", "alt-shift-left"] {
+            cx.simulate_keystrokes(key);
+            input.read_with(cx, |input, _| assert_eq!(input.selected_range, 7..7, "{key} moved the caret"));
+        }
+        for key in ["ctrl-backspace", "ctrl-delete", "ctrl-z", "alt-backspace", "cmd-z"] {
+            cx.simulate_keystrokes(key);
+        }
+        let place = input.read_with(cx, |input, _| input.last_bounds.unwrap().center());
+        cx.simulate_event(MouseDownEvent { position: place, click_count: 2, ..Default::default() });
+        input.read_with(cx, |input, _| {
+            assert!(input.selected_range.is_empty(), "a double-click tells where a word is");
+            assert!(input.history.is_empty(), "the field keeps what was typed");
+        });
         assert_eq!(input.read_with(cx, |input, _| input.take_secret().expose().to_string()), "one two");
         input.update(cx, |input, cx| input.clear_secret(cx));
         input.read_with(cx, |input, _| {

@@ -219,6 +219,7 @@ impl StatusViewModel {
                     }
                     // (the band says that a merge is in progress; the row has room for this much)
                     MERGE_IN_PROGRESS => "Commit to finish the merge.".to_string(),
+                    _ if session.status.may_have_conflicts() => format!("{}.", operation_line(operation, true)),
                     _ => format!("{operation}. Continue in Terminal."),
                 }
                 .into(),

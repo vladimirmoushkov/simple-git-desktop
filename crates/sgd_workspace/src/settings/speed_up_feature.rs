@@ -117,7 +117,7 @@ impl SpeedUpFeature {
         if session.git.is_native() || session.location.is_bare || silent && !self.default_choice(cx) {
             return Task::ready(false);
         }
-        self.turn_on(session.git.clone(), session.location.clone(), session.repository_name.clone(), silent, cx)
+        self.turn_on(session.git.clone(), session.location.clone(), session.repository_name(), silent, cx)
     }
 
     /// Turns the speed-ups on (Repository settings, or after an add with `offer_undo`).
@@ -246,7 +246,7 @@ impl SpeedUpFeature {
 
     /// A user-visible operation that is not exclusive: commands stay enabled; Core serializes the writes.
     fn tracked() -> OperationOptions {
-        OperationOptions { can_cancel: false, beside: None, exclusive: false, background: false }
+        OperationOptions { can_cancel: false, ..OperationOptions::READ }
     }
 
     // ------------------------------------------------------------------ the repositories already in the list

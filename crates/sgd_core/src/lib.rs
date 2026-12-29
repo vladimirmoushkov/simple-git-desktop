@@ -28,6 +28,7 @@ mod credentials;
 mod errors;
 mod file_mode;
 mod filter_commands;
+mod folded_names;
 mod held_file;
 mod history;
 mod history_search;

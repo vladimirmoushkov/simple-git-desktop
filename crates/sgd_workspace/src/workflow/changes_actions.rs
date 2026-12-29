@@ -445,6 +445,7 @@ impl ChangesActions {
             }
         });
         let write_message = message.clone();
+        let (drafts, draft_key, draft) = (self.composer.read(cx).drafts().clone(), key.clone(), submitted.clone());
         // What was on the screen at the click: a merge or a branch that changed since refuses the commit.
         let seen = session.status.clone();
         // A Git program's commit cannot be stopped once it runs. The built-in engine's can, up to the moment its branch
@@ -460,6 +461,12 @@ impl ChangesActions {
                 let report = handle.signing_progress("Committing…");
                 let notes =
                     git.commit_as_seen(&location, &write_message, identity.as_ref(), &seen, Some(&report), &cancel)?;
+                // The message is used up. Said here too, for when the app quits now: it would come back at the next start
+                // and be committed twice.
+                drafts.remove_if_is(&draft_key, &draft);
+                if handle.app_quits() {
+                    drafts.flush();
+                }
                 Ok((git.resolve_tip(&location)?, notes))
             },
             Some(select),

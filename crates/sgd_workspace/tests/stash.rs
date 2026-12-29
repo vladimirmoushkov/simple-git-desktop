@@ -118,7 +118,7 @@ fn the_row_counts_the_stashes_and_names_those_from_this_branch(cx: &mut TestAppC
             (newest.title.as_str(), newest.branch_text.as_str(), newest.is_current_branch, newest.name()),
             (StashItem::WORK_IN_PROGRESS, "main", true, "stash@{0}".to_string())
         );
-        assert!(newest.accessible_name().starts_with("Work in progress, main, this branch, "));
+        assert!(newest.accessible_name(chrono::Utc::now()).starts_with("Work in progress, main, this branch, "));
         let older = &stashes.items()[1];
         assert_eq!(
             (older.title.as_str(), older.branch_text.as_str(), older.is_current_branch),
@@ -158,16 +158,17 @@ fn a_stash_row_shows_the_relative_time_and_its_tooltip_the_absolute_local_date()
         parents: vec!["b".repeat(40)],
     };
     let now = created + chrono::Duration::hours(2);
-    let item = StashItem::new(entry.clone(), Some("main"), now);
+    let item = StashItem::new(entry.clone(), Some("main"));
     let absolute = item.absolute_date.to_string();
 
-    assert_eq!(item.relative_date.as_ref(), "2 hours ago");
+    assert_eq!(item.age(now), "2 hours ago");
+    assert_eq!(item.age(now + chrono::Duration::hours(1)), "3 hours ago");
     assert!(absolute.contains("2026"), "{absolute}");
     assert_eq!(item.tooltip.as_ref(), format!("Fix the login form\n{absolute}\nOn feature/login · stash@{{0}}"));
     // The screen reader's name keeps the relative time; the absolute date is the row's help text.
-    assert_eq!(item.accessible_name(), "Fix the login form, feature/login, 2 hours ago");
+    assert_eq!(item.accessible_name(now), "Fix the login form, feature/login, 2 hours ago");
 
-    let detached = StashItem::new(StashEntry { branch: None, ..entry }, Some("main"), now);
+    let detached = StashItem::new(StashEntry { branch: None, ..entry }, Some("main"));
     assert_eq!(detached.tooltip.as_ref(), format!("Fix the login form\n{absolute}\nOn a detached HEAD · stash@{{0}}"));
 }
 

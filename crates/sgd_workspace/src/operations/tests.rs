@@ -2,7 +2,6 @@
 //! headline test. GPUI's test executor plays the C# `ManualTime`: `advance_clock` then `run_until_parked`.
 
 use super::*;
-use futures::FutureExt as _;
 use gpui::TestAppContext;
 
 fn new_tracker(cx: &mut TestAppContext) -> Entity<OperationTracker> {

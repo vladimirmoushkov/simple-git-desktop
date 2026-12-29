@@ -6,13 +6,11 @@
 //! replaces it only if they changed. The full files for syntax context are read 250 ms after a document is shown
 //! (`load_syntax_context`), so they never compete with the first frame; the patch-text colours show meanwhile.
 //!
-//! Deviations: documents are read whole (see `ComparisonService`), so there is no partial document, no `Prefetch`
-//! (the open does not overlap the first comparison with the lists yet) and no `Prewarm`; `Tracker` (the status-row
-//! operation for slow reads, which C#'s `HistoryActions` sets on the Changes comparison) is not ported yet;
-//! `ExternalAction` is
-//! `set_external_action`, set by `HistoryActions`. Events
-//! replace the C# `Document`/`Presented`/`DocumentUpdated` notifications; the view keeps the layout, which is a view
-//! setting in C# too.
+//! Deviations: documents are read whole (see `ComparisonService`), so there is no partial document, and no `Prefetch`
+//! or `Prewarm`, which bridged the start of a Git process. A slow read has no operation with a Cancel on the status row
+//! (C#: `Tracker`, which stopped Git): the pane says "Reading changes…" after 150 ms, and another selection takes its
+//! place at once. `ExternalAction` is `set_external_action`, set by `HistoryActions`. Events replace the C#
+//! `Document`/`Presented`/`DocumentUpdated` notifications; the view keeps the layout, which is a view setting in C# too.
 
 use std::rc::Rc;
 use std::sync::Arc;

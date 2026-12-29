@@ -19,16 +19,30 @@ mod git_operation_progress;
 pub use crate::settings::Mirror;
 pub use git_operation_progress::GitOperationProgress;
 
-use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::channel::oneshot;
+use futures::future::{BoxFuture, Shared as SharedFuture, join_all, select};
+use futures::{FutureExt as _, StreamExt as _};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task, Window};
 use sgd_core::{Cancel, Linked, Progress};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Progress becomes visible only after this delay, so short reads do not flash.
 pub const PROGRESS_DELAY: Duration = Duration::from_millis(150);
+
+/// Follows the text of a write that the window waits for before it closes.
+pub const CLOSING_SUFFIX: &str = " · closing when done";
+
+/// The app quits and nobody asked first: how long a change of the person's files has to end by itself, and how long after its
+/// Cancel to take away what it was about to write. Together less than the 200 ms that GPUI gives, which ends the process then.
+pub const QUIT_PATIENCE: Duration = Duration::from_millis(100);
+pub const QUIT_CLEANUP: Duration = Duration::from_millis(60);
+
+/// Done when no write runs any more, or when the time for it is over.
+pub type Settled = SharedFuture<BoxFuture<'static, ()>>;
 
 /// How an operation behaves in the status row and against other operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,16 +54,22 @@ pub struct OperationOptions {
     /// A write (fetch, commit, stage, switch…): only one runs at a time, and commands that would conflict are
     /// disabled while it runs (`is_writing`).
     pub exclusive: bool,
+    /// A write that brings data from a server or sends it there (fetch, pull, push, clone). Closing the window cancels
+    /// it as long as it can be cancelled. Every other write changes the person's own files here, and the window waits
+    /// for it, also when it offers Cancel (`ends_with_the_window`).
+    pub transfer: bool,
     /// Automatic work the user did not start (a refresh, a history page): it does not clear an error that is shown,
     /// and while an error is shown the status row keeps the error instead of this operation's text.
     pub background: bool,
 }
 
 impl OperationOptions {
-    pub const READ: Self = Self { can_cancel: true, beside: None, exclusive: false, background: false };
-    pub const BACKGROUND_READ: Self = Self { can_cancel: true, beside: None, exclusive: false, background: true };
-    pub const WRITE: Self = Self { can_cancel: true, beside: None, exclusive: true, background: false };
-    pub const UNCANCELLABLE_WRITE: Self = Self { can_cancel: false, beside: None, exclusive: true, background: false };
+    pub const READ: Self =
+        Self { can_cancel: true, beside: None, exclusive: false, transfer: false, background: false };
+    pub const BACKGROUND_READ: Self = Self { background: true, ..Self::READ };
+    pub const WRITE: Self = Self { exclusive: true, ..Self::READ };
+    pub const UNCANCELLABLE_WRITE: Self = Self { can_cancel: false, ..Self::WRITE };
+    pub const TRANSFER: Self = Self { transfer: true, ..Self::WRITE };
 }
 
 impl OperationOptions {
@@ -250,6 +270,10 @@ pub struct Operation {
     state: OperationState,
     /// Cancel is offered whatever the options say: it waits for a program of the person's, or a step runs that can stop.
     waits: bool,
+    /// A transfer has come to what it changes here: from then on it is a write as any other.
+    is_local: bool,
+    /// The window closes after this: the text says so.
+    is_last: bool,
     /// Large files come from a server for this now.
     download: Option<Download>,
     cancel: Cancel,
@@ -296,6 +320,29 @@ impl Operation {
         (self.options.can_cancel || self.waits) && self.state == OperationState::Running
     }
 
+    /// Closing the window cancels it: a read, or a transfer that can still be stopped and has changed nothing here.
+    pub fn ends_with_the_window(&self) -> bool {
+        self.can_cancel() && (!self.options.exclusive || self.options.transfer && !self.is_local)
+    }
+
+    /// The text without what the close guard added.
+    fn own_text(&self) -> &str {
+        self.text.strip_suffix(CLOSING_SUFFIX).unwrap_or(&self.text)
+    }
+
+    fn say(&mut self, text: SharedString) {
+        self.text = if self.is_last { format!("{text}{CLOSING_SUFFIX}").into() } else { text };
+    }
+
+    fn set_last(&mut self, is_last: bool) {
+        let own = SharedString::from(self.own_text().to_string());
+        self.is_last = is_last;
+        // ("Cancelling…" stays as it is: whether the window goes then depends on who pressed Cancel)
+        if self.state != OperationState::Cancelling {
+            self.say(own);
+        }
+    }
+
     /// What large files come from a server for now: the write lock is free meanwhile.
     pub fn download(&self) -> Option<Download> {
         self.download.filter(|_| self.is_running())
@@ -318,6 +365,21 @@ impl Operation {
         step.as_ref().unwrap_or(&self.cancel).cancel();
     }
 
+    /// Cancels it from any thread, unless it has come to what must be finished: also when the worker has said so and
+    /// nobody has read it.
+    fn stop_unless_finishing(&self) -> impl FnOnce() + Send + use<> {
+        let (shared, cancel, offered) = (self.shared.clone(), self.cancel.clone(), self.can_cancel());
+        move || {
+            let can_cancel = {
+                let pending = shared.pending.lock().unwrap();
+                pending.finishing.is_none() && (offered || pending.offered || pending.waiting.is_some())
+            };
+            if can_cancel {
+                shared.step.lock().unwrap().as_ref().unwrap_or(&cancel).cancel();
+            }
+        }
+    }
+
     fn apply(&mut self, text: Option<SharedString>, progress: Option<Option<f64>>) {
         if !self.is_running() {
             return;
@@ -325,7 +387,7 @@ impl Operation {
         if let Some(text) = text
             && self.state != OperationState::Cancelling
         {
-            self.text = text;
+            self.say(text);
         }
         if let Some(progress) = progress {
             self.progress = progress.map(|value| value.clamp(0.0, 1.0));
@@ -362,6 +424,10 @@ struct Shared {
     step: Mutex<Option<Cancel>>,
     /// What the work says it downloads large files for, if it may be left alone meanwhile (`OperationHandle::downloads_for`).
     downloads_for: Mutex<Option<Download>>,
+    /// Hears when the job on the worker has ended, on whatever thread and way (`OperationHandle::job`).
+    job: Mutex<Option<oneshot::Receiver<()>>>,
+    /// The app quits: nothing on the UI thread follows this work any more.
+    quits: AtomicBool,
     wake: UnboundedSender<OperationId>,
 }
 
@@ -417,6 +483,22 @@ impl OperationHandle {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    /// The operation's job for a worker. `OperationTracker::settle_at_quit` waits until it has ended.
+    pub(crate) fn job<F: Future>(&self, work: F) -> impl Future<Output = F::Output> + use<F> {
+        let (runs, ended) = oneshot::channel::<()>();
+        *self.shared.job.lock().unwrap() = Some(ended);
+        async move {
+            let result = work.await;
+            drop(runs);
+            result
+        }
+    }
+
+    /// The app quits while this runs: what the UI thread does after the work will not be done.
+    pub fn app_quits(&self) -> bool {
+        self.shared.quits.load(Ordering::SeqCst)
     }
 
     /// Updates text and/or progress. Safe from any thread; reports are coalesced until the UI thread applies them.
@@ -524,6 +606,8 @@ pub enum OperationEvent {
     /// was raised: GPUI delivers events after the update, when a write that started and ended in it is over (C#'s
     /// event is synchronous and reads `IsWriting` then).
     StateChanged { writing: bool },
+    /// A write ended, in this state (`Completed`, `Failed` or `Cancelled`). Comes before the change of the state.
+    WriteEnded { id: OperationId, state: OperationState },
 }
 
 /// One place that owns what is running: the status row shows `current` (after 150 ms), the error that stays until
@@ -549,10 +633,18 @@ pub struct OperationTracker {
     reveal: Task<()>,
     next_id: u64,
     wake: UnboundedSender<OperationId>,
+    settled: Option<Settled>,
     _pump: Task<()>,
+    _quit: gpui::Subscription,
 }
 
 impl EventEmitter<OperationEvent> for OperationTracker {}
+
+/// Runs these on a worker: what a Cancel calls could hang.
+fn stop_all<F: FnOnce() + Send + 'static>(stops: Vec<F>, executor: &gpui::BackgroundExecutor) {
+    let stop = async move { stops.into_iter().for_each(|stop| stop()) };
+    executor.spawn(crate::threading::caught(stop)).detach();
+}
 
 /// Starting a write while another write runs (C#: `InvalidOperationException`).
 pub const ANOTHER_WRITE_RUNS: &str = "Another Git operation is running.";
@@ -588,8 +680,45 @@ impl OperationTracker {
             reveal: Task::ready(()),
             next_id: 1,
             wake,
+            settled: None,
             _pump: pump,
+            _quit: cx.on_app_quit(|tracker, cx| tracker.settle_at_quit(cx)),
         }
+    }
+
+    /// The app quits. Where nobody could ask the person first (the Dock's Quit, logging out, Windows shutting down), a
+    /// write may be running, and the process ends soon whatever it does; its lock files would stay, and stop the next
+    /// write. So what ends with the window is cancelled now, and what changes the person's files gets `QUIT_PATIENCE` to
+    /// end by itself; then it is cancelled too, unless it must finish, and has `QUIT_CLEANUP` to clean up. It is never
+    /// waited for longer, whatever hangs. Nothing new is started.
+    pub(crate) fn settle_at_quit(&mut self, cx: &mut Context<Self>) -> Settled {
+        if let Some(settled) = &self.settled {
+            return settled.clone();
+        }
+        let (mut jobs, mut now, mut later) = (Vec::new(), Vec::new(), Vec::new());
+        for operation in self.running.iter().filter(|operation| operation.options.exclusive) {
+            operation.shared.quits.store(true, Ordering::SeqCst);
+            let Some(ended) = operation.shared.job.lock().unwrap().take() else { continue };
+            jobs.push(ended);
+            let stops = if operation.ends_with_the_window() { &mut now } else { &mut later };
+            stops.push(operation.stop_unless_finishing());
+        }
+        let settled = if jobs.is_empty() {
+            futures::future::ready(()).boxed()
+        } else {
+            let executor = cx.background_executor().clone();
+            stop_all(now, &executor);
+            let patience = executor.timer(QUIT_PATIENCE);
+            async move {
+                let ended = join_all(jobs);
+                if let futures::future::Either::Right((_, ended)) = select(ended, patience).await {
+                    stop_all(later, &executor);
+                    select(ended, executor.timer(QUIT_CLEANUP)).await;
+                }
+            }
+            .boxed()
+        };
+        self.settled.insert(settled.shared()).clone()
     }
 
     /// The operation the status row describes and Cancel acts on: a running write; else the newest operation the
@@ -724,6 +853,8 @@ impl OperationTracker {
             cancelled_notice: Mutex::new(None),
             step: Mutex::new(None),
             downloads_for: Mutex::new(None),
+            job: Mutex::new(None),
+            quits: AtomicBool::new(false),
             wake: self.wake.clone(),
         });
         let operation = Operation {
@@ -734,6 +865,8 @@ impl OperationTracker {
             progress: None,
             state: OperationState::Running,
             waits: false,
+            is_local: false,
+            is_last: false,
             download: None,
             cancel: cancel.clone(),
             shared: shared.clone(),
@@ -774,8 +907,9 @@ impl OperationTracker {
             }
             operation.state = OperationState::Finishing;
             operation.waits = false;
+            operation.is_local = true;
             if let Some(text) = text {
-                operation.text = text;
+                operation.say(text);
             }
         }
     }
@@ -797,7 +931,9 @@ impl OperationTracker {
                 if matches!(operation.state, OperationState::Running | OperationState::Finishing) {
                     operation.state = OperationState::Running;
                     operation.waits = true;
-                    operation.text = text;
+                    // (a program is waited for to sign a commit, which is made here)
+                    operation.is_local = true;
+                    operation.say(text);
                 }
             }
             let operation = &mut self.running[index];
@@ -859,7 +995,7 @@ impl OperationTracker {
 
     /// Ends the operation with `error`'s message; the operation's text becomes the Details dialog's title.
     pub fn fail_with(&mut self, id: OperationId, error: &anyhow::Error, cx: &mut Context<Self>) {
-        let text = self.get(id).map(|operation| operation.text.to_string());
+        let text = self.get(id).map(|operation| operation.own_text().to_string());
         self.fail(id, OperationError::from_error(error, text.as_deref()), cx);
     }
 
@@ -922,7 +1058,7 @@ impl OperationTracker {
         });
         let Ok(handle) = started else { return Task::ready(None) };
         let id = handle.id();
-        let job = cx.background_spawn(crate::threading::guarded(work(handle)));
+        let job = cx.background_spawn(crate::threading::guarded(handle.job(work(handle.clone()))));
         let this = this.downgrade();
         cx.spawn(async move |cx| {
             let result = job.await;
@@ -957,6 +1093,14 @@ impl OperationTracker {
         operation.cancel_now();
         self.raise_state(cx);
         true
+    }
+
+    /// The window closes when the writes that run now have ended, and their texts say so; or it stays after all.
+    pub fn set_closing(&mut self, closing: bool, cx: &mut Context<Self>) {
+        for operation in self.running.iter_mut().filter(|operation| operation.options.exclusive) {
+            operation.set_last(closing);
+        }
+        cx.notify();
     }
 
     pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
@@ -1076,6 +1220,9 @@ impl OperationTracker {
         let Some(index) = self.running.iter().position(|o| o.id == id) else { return };
         let mut operation = self.running.remove(index);
         operation.state = state;
+        if operation.options.exclusive {
+            cx.emit(OperationEvent::WriteEnded { id, state });
+        }
         let said = *operation.shared.downloads_for.lock().unwrap();
         self.ended_downloads_for = said.or(self.ended_downloads_for);
         if let Some(error) = error {

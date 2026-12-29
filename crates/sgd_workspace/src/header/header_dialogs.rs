@@ -20,13 +20,12 @@ use anyhow::anyhow;
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::Shared;
-use gpui::{App, AppContext as _, Context, EventEmitter, SharedString, Task};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 use sgd_core::{
     BranchReference, Cancel, Git, GitAuthentication, HalfMadeWorktree, LostFiles, RemoteRewrite, RepositoryLocation,
     Worktree,
 };
 
-use super::hooks::AuthenticationChoice;
 use super::repository_registry::{RepositoryRegistry, WorktreeRules};
 use super::sync_rules::n0;
 use crate::dialogs::{
@@ -34,6 +33,7 @@ use crate::dialogs::{
     FormField, FormModel, PathField, PathPickMode, TextField,
 };
 use crate::platform::OsFamily;
+use crate::settings::{AuthenticationFields, AuthenticationFieldsChanged};
 use crate::workflow::display;
 
 macro_rules! dialog_events {
@@ -64,8 +64,8 @@ fn short(id: &str) -> &str {
 /// that gives whether the dialog may close. A failure shows in the dialog (`DialogState::error`).
 pub type CloneRun = Rc<dyn Fn(&CloneDialog, Cancel, &mut Context<CloneDialog>) -> Task<anyhow::Result<bool>>>;
 
-/// "Clone repository": URL, destination folder (suggested from the URL), the authentication slot, then the clone
-/// itself runs inside the dialog with its progress and Cancel (Esc or the Cancel button stop Git and remove the partly
+/// "Clone repository": URL, destination folder (suggested from the URL), the authentication (the fields of the
+/// repository settings), then the clone itself runs inside the dialog with its progress and Cancel (Esc or the Cancel button stop Git and remove the partly
 /// cloned folder). `run` is the clone; it reports through the operation tracker as well. Last, "Speed up Git for this
 /// repository", ticked unless the user's last answer was no. C#: `CloneDialog`.
 pub struct CloneDialog {
@@ -76,12 +76,13 @@ pub struct CloneDialog {
     pub url: FieldId,
     pub destination: FieldId,
     pub speed_up: FieldId,
-    authentication: Option<Box<dyn AuthenticationChoice>>,
+    authentication: Option<Entity<AuthenticationFields>>,
     pub run: Option<CloneRun>,
     /// The folder of the finished clone (set by `run`).
     pub cloned_path: Option<String>,
     /// What is said when that folder is opened (set with it).
     pub cloned_notice: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 dialog_events!(CloneDialog);
@@ -91,9 +92,10 @@ impl CloneDialog {
     /// the speed-up turns on (Linux has no file monitor).
     pub fn new(
         default_parent: Option<String>,
-        authentication: Option<Box<dyn AuthenticationChoice>>,
+        authentication: Option<Entity<AuthenticationFields>>,
         speed_up: bool,
         os: OsFamily,
+        cx: &mut Context<Self>,
     ) -> Self {
         let mut state = DialogState::new("Clone repository");
         state.subtitle = Some("Copy a remote repository into a new folder and open it.".into());
@@ -110,10 +112,14 @@ impl CloneDialog {
             FormField::from(PathField::new("Destination folder", PathPickMode::Folder).required())
                 .with_hint("The folder is created. It must not exist yet, or be empty."),
         );
-        let mut authentication = authentication;
-        if let Some(choice) = authentication.as_mut() {
-            let ids: Vec<FieldId> = choice.fields().into_iter().map(|field| form.add(field)).collect();
-            choice.attach(ids);
+        let mut subscriptions = Vec::new();
+        if let Some(fields) = &authentication {
+            form.add(FormField::authentication(fields.clone()));
+            subscriptions.push(cx.observe(fields, |_, _, cx| cx.notify()));
+            // (as a change of the form's other fields: `dialogs::form::edit`)
+            subscriptions.push(cx.subscribe(fields, |this, _, _: &AuthenticationFieldsChanged, _| {
+                this.state.error = None;
+            }));
         }
         let speed_up =
             form.add(FormField::from(CheckField::new(SPEED_UP_CHECK_LABEL, speed_up)).with_hint(speed_up_hint(os)));
@@ -129,6 +135,7 @@ impl CloneDialog {
             run: None,
             cloned_path: None,
             cloned_notice: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -157,8 +164,13 @@ impl CloneDialog {
     }
 
     /// The chosen authentication, `None` for Git's defaults.
-    pub fn authentication(&self) -> Option<GitAuthentication> {
-        self.authentication.as_ref().and_then(|choice| choice.authentication(&self.form))
+    pub fn authentication(&self, cx: &App) -> Option<GitAuthentication> {
+        let chosen = self.authentication.as_ref().and_then(|fields| fields.read(cx).value());
+        chosen.and_then(|value| value.to_core().ok())
+    }
+
+    pub fn authentication_fields(&self) -> Option<&Entity<AuthenticationFields>> {
+        self.authentication.as_ref()
     }
 
     /// Updates the busy text while the clone runs ("Cloning orchard… 12 s").
@@ -211,8 +223,7 @@ impl DialogModel for CloneDialog {
     fn on_accepting(&mut self, cancel: &Cancel, cx: &mut Context<Self>) -> Accepting {
         let destination = self.destination_text();
         self.state.set_busy_text(Some("Checking the destination…".into()));
-        let url = self.url_text();
-        let check = self.authentication.as_ref().map(|choice| choice.check(&url, &self.form));
+        let check = self.authentication.as_ref().map(|fields| fields.update(cx, |fields, cx| fields.check(cancel, cx)));
         let cancel = cancel.clone();
         Accepting::Wait(cx.spawn(async move |this, cx| {
             let problem = cx
@@ -224,7 +235,7 @@ impl DialogModel for CloneDialog {
                 return Err(anyhow!(problem));
             }
             if let Some(check) = check
-                && let Some(problem) = cx.background_spawn(crate::threading::caught(async move { check() })).await?
+                && let Some(problem) = check.await?
             {
                 return Err(anyhow!(problem));
             }
@@ -246,17 +257,20 @@ impl FormModel for CloneDialog {
         &mut self.form
     }
 
-    fn field_changed(&mut self, field: FieldId, _cx: &mut Context<Self>) {
+    /// The authentication does not fit the address, or its key file is missing (the reason stands under its fields).
+    fn validate(&self, cx: &App) -> Option<String> {
+        self.authentication.as_ref().and_then(|fields| fields.read(cx).validation_error())
+    }
+
+    fn field_changed(&mut self, field: FieldId, cx: &mut Context<Self>) {
         if field == self.url {
-            let url = self.form.text(self.url).to_string();
-            if let Some(choice) = self.authentication.as_mut() {
-                choice.url_changed(&url, &mut self.form);
+            let url = self.url_text();
+            if let Some(fields) = &self.authentication {
+                fields.update(cx, |fields, cx| fields.set_url(url, cx));
             }
             self.suggest_destination();
         } else if field == self.destination {
             self.destination_edited = true;
-        } else if let Some(choice) = self.authentication.as_mut() {
-            choice.field_changed(field, &mut self.form);
         }
     }
 }

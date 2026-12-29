@@ -92,9 +92,16 @@ fn rewrite(d: &Path) {
             return;
         }
         // Thousands of files take longer than that on a slow disk. Then all get the time of the last, and the index knows it.
-        // (Not a link: the file that it leads to would get it.)
-        for file in files.iter().filter(|file| !std::fs::symlink_metadata(file).unwrap().is_symlink()) {
+        let is_link = |file: &&PathBuf| std::fs::symlink_metadata(file).unwrap().is_symlink();
+        for file in files.iter().filter(|file| !is_link(file)) {
             set_time(file, last);
+        }
+        // (A link by itself: opened, it would be the file that it leads to.)
+        #[cfg(unix)]
+        for link in files.iter().filter(is_link) {
+            let done =
+                std::process::Command::new("touch").arg("-h").arg("-r").arg(d.join("keep.txt")).arg(link).status();
+            assert!(done.unwrap().success(), "fixture: the time of {}", link.display());
         }
         git_ok(d, &["update-index", "-q", "--refresh"]);
         let (first, last) = first_and_last();

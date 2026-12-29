@@ -122,8 +122,8 @@ impl HeaderActions {
     ) -> gpui::Task<bool> {
         let options = match kind {
             // (a fetch may start while large files come for another operation)
-            Transport::Fetch => OperationOptions::WRITE.beside(Beside::Fetch),
-            Transport::Pull | Transport::Push => OperationOptions::WRITE,
+            Transport::Fetch => OperationOptions::TRANSFER.beside(Beside::Fetch),
+            Transport::Pull | Transport::Push => OperationOptions::TRANSFER,
         };
         let remote = remote.or_else(|| self.default_remote(session));
         let plan = self.plan_transport(session, remote.as_deref(), cx);

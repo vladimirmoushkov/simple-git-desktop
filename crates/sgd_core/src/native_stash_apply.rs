@@ -54,6 +54,7 @@ use crate::native_write::merge_compute::{self, MergedEntry};
 use crate::native_write::merge_state::{self, Labels};
 use crate::native_write::refs::HeadState;
 use crate::native_write::sparse_move::{self, Border, Conflicts};
+use crate::native_write::tree_paths::TreePaths;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_across};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
@@ -61,7 +62,8 @@ use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{IndexEntry, IndexTime, ObjectType, Oid, Repository, Signature, Time, TreeWalkMode, TreeWalkResult};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 const OP: &str = "apply a stash";
@@ -274,9 +276,159 @@ fn in_the_way(paths: &[&String]) -> anyhow::Error {
 }
 
 /// The index has files in the folder `path`.
-fn below(index: &git2::Index, path: &str) -> bool {
-    let folder = format!("{path}/");
-    index.iter().any(|entry| entry.path.starts_with(folder.as_bytes()))
+fn below(index: &git2::Index, path: &str, ignorecase: bool) -> bool {
+    index.iter().any(|entry| is_below(&entry.path, path, ignorecase))
+}
+
+/// (Only the capitals of A to Z are folded, as Git does. A folder that is there under a name with another `É` is taken for
+/// an untracked one: the stash is refused then, and nothing is lost.)
+fn is_below(path: &[u8], folder: &str, ignorecase: bool) -> bool {
+    path.split_at_checked(folder.len()).is_some_and(|(start, rest)| {
+        let same = start == folder.as_bytes() || (ignorecase && start.eq_ignore_ascii_case(folder.as_bytes()));
+        same && rest.first() == Some(&b'/')
+    })
+}
+
+/// A file of the branch and an untracked file of the stash of which one needs a folder where the other is a file.
+struct OneName<'a> {
+    /// The branch's, with its mode.
+    path: &'a str,
+    mode: u32,
+    untracked: &'a str,
+    /// It is the untracked file that needs the folder.
+    in_a_folder: bool,
+}
+
+impl OneName<'_> {
+    fn refusal(&self) -> anyhow::Error {
+        let OneName { path, untracked, .. } = self;
+        let what = if file_mode(self.mode) == git2::FileMode::Link { "link" } else { "file" };
+        let why = if self.in_a_folder {
+            format!("needs a folder where this branch has the {what} '{path}'")
+        } else {
+            format!("needs the place of the folder in which this branch has '{path}'")
+        };
+        unsupported_error(
+            OP,
+            format!(
+                "the untracked file '{untracked}' of the stash {why}. Nothing was changed. Apply the stash on a branch \
+                 without '{path}', or move that out of the way and commit it first"
+            ),
+        )
+    }
+}
+
+/// The untracked files that a stash puts back, by their names and by those of the folders above them. With
+/// `core.ignorecase` every way of writing a name is one.
+struct Names<'a> {
+    files: HashMap<Cow<'a, str>, &'a str>,
+    folders: HashMap<Cow<'a, str>, &'a str>,
+    /// The folders that have one of `folders` in them; the top one is "".
+    parents: HashSet<Cow<'a, str>>,
+    ignorecase: bool,
+}
+
+impl<'a> Names<'a> {
+    fn of(restored: &'a BTreeMap<String, (Oid, u32)>, ignorecase: bool) -> Names<'a> {
+        let mut names = Names { files: HashMap::new(), folders: HashMap::new(), parents: HashSet::new(), ignorecase };
+        for path in restored.keys() {
+            names.files.insert(names.spelled(path), path);
+            for (end, _) in path.match_indices('/') {
+                names.folders.entry(names.spelled(&path[..end])).or_insert(path);
+                names.parents.insert(names.spelled(folder_of(&path[..end])));
+            }
+        }
+        names
+    }
+
+    fn spelled<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        if self.ignorecase { worktree_writer::fold_name(name).into() } else { name.into() }
+    }
+
+    /// Whether [`Names::against`] can have an answer for a path that is in this folder itself. An index has the paths of a
+    /// folder near each other: one question for each folder spares nearly all of the paths.
+    fn is_about(&self, folder: &str) -> bool {
+        let folder = self.spelled(folder);
+        let mut above = folder.match_indices('/').map(|(end, _)| &folder[..end]).chain([&*folder]);
+        self.parents.contains(&folder) || above.any(|above| self.files.contains_key(above))
+    }
+
+    /// The untracked file that cannot be on the disk together with `path` of the branch.
+    fn against<'n>(&self, path: &'n str, mode: u32) -> Option<OneName<'n>>
+    where
+        'a: 'n,
+    {
+        // (a submodule is a folder)
+        let folder = if mode == GITLINK { None } else { self.folders.get(&self.spelled(path)) };
+        if let Some(untracked) = folder {
+            return Some(OneName { path, mode, untracked, in_a_folder: true });
+        }
+        let untracked = path.match_indices('/').find_map(|(end, _)| self.files.get(&self.spelled(&path[..end])))?;
+        Some(OneName { path, mode, untracked, in_a_folder: false })
+    }
+}
+
+/// The folder in which the path is; the top one is "".
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Refuses before the first write what cannot be on the disk together: a file of the branch, as the stash changes it, and an
+/// untracked file of the stash that needs a folder there, or the other way round. Git 2.56.1 writes the first and stops then
+/// ("cannot create directory", "already exists, no checkout").
+///
+/// `moves`: without the untracked files. `set_aside`: files that stay as they are, but whose names the untracked files need;
+/// one that is gone from the disk makes room, as with Git. `stages`: of the files in conflict, and one of those that a sparse
+/// checkout has left out comes to the disk.
+fn refuse_one_name_for_two(
+    txn: &IndexTxn,
+    workdir: &Path,
+    restored: &BTreeMap<String, (Oid, u32)>,
+    moves: &[Change],
+    set_aside: &BTreeMap<String, IndexEntry>,
+    stages: &[&MergedEntry],
+    border: Option<&Border>,
+) -> Result<()> {
+    if restored.is_empty() {
+        return Ok(());
+    }
+    let names = Names::of(restored, txn.settings.ignorecase);
+    // (in a sparse checkout only what comes to the disk)
+    let written = border.map_or(moves, |border| border.changes()).iter();
+    let written = written.filter(|change| !restored.contains_key(&change.path));
+    let mut written = written.filter_map(|change| change.new.map(|(_, mode)| (change.path.as_str(), mode)));
+    if let Some(found) = written.find_map(|(path, mode)| names.against(path, mode)) {
+        return Err(found.refusal());
+    }
+    let stands = |found: &OneName<'_>| sparse_move::is_there(workdir, found.path);
+    let comes =
+        |entry: &IndexEntry| entry.flags_extended & 0x4000 != 0 && stages.iter().any(|stage| stage.path == entry.path);
+    for (path, entry) in set_aside {
+        if let Some(found) = names.against(path, entry.mode).filter(|found| stands(found) || comes(entry)) {
+            return Err(found.refusal());
+        }
+    }
+    if names.ignorecase {
+        // (`set_aside` does not have the ones that are written in another way)
+        let moved: HashSet<&str> = sparse_move::touched(moves, border).collect();
+        let mut last = None;
+        for entry in txn.index.views().map_err(|error| native_write::fatal(&error))?.iter() {
+            let Ok(path) = std::str::from_utf8(entry.path()) else { continue };
+            let folder = folder_of(path);
+            let is_about = match last {
+                Some((known, is_about)) if known == folder => is_about,
+                _ => names.is_about(folder),
+            };
+            last = Some((folder, is_about));
+            if !is_about || moved.contains(path) {
+                continue;
+            }
+            if let Some(found) = names.against(path, entry.mode()).filter(stands) {
+                return Err(found.refusal());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn file_mode(mode: u32) -> git2::FileMode {
@@ -302,19 +454,12 @@ fn in_both_halves(
     index: Oid,
     work: Oid,
 ) -> Result<BTreeMap<String, Side>> {
-    let base = repo.find_tree(base).map_err(|e| native_write::fatal(&e))?;
-    let index = repo.find_tree(index).map_err(|e| native_write::fatal(&e))?;
-    let work = repo.find_tree(work).map_err(|e| native_write::fatal(&e))?;
-    let entry = |tree: &git2::Tree<'_>, path: &str| -> Result<Side> {
-        match tree.get_path(Path::new(path)) {
-            Ok(entry) => Ok(Some((entry.id(), entry.filemode() as u32))),
-            Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
-            Err(e) => Err(native_write::fatal(&e)),
-        }
-    };
+    let tree = |id| TreePaths::of(repo, id).map_err(|e| native_write::fatal(&e));
+    let (mut base, mut index, mut work) = (tree(base)?, tree(index)?, tree(work)?);
+    let entry = |tree: &mut TreePaths<'_>, path: &str| tree.get(path).map_err(|e| native_write::fatal(&e));
     let mut found = BTreeMap::new();
     let mut gone = |path: String, tracked: (Oid, u32)| -> Result<()> {
-        let known = entry(&index, &path)? == Some(tracked) || entry(&base, &path)? == Some(tracked);
+        let known = entry(&mut index, &path)? == Some(tracked) || entry(&mut base, &path)? == Some(tracked);
         if !known || tracked.1 == GITLINK {
             return Err(unsupported_error(
                 OP,
@@ -327,7 +472,7 @@ fn in_both_halves(
     let mut same: Vec<&String> = Vec::new();
     for (path, untracked) in restored {
         for (at, _) in path.match_indices('/') {
-            match entry(&work, &path[..at])? {
+            match entry(&mut work, &path[..at])? {
                 Some((_, 0o040_000)) => {}
                 None => break,
                 Some(tracked) => {
@@ -336,7 +481,7 @@ fn in_both_halves(
                 }
             }
         }
-        match entry(&work, path)? {
+        match entry(&mut work, path)? {
             None => {}
             Some((folder, 0o040_000)) => {
                 for (below, tracked) in flatten(repo, folder)? {
@@ -358,7 +503,7 @@ fn in_both_halves(
         }
     }
     for path in same {
-        found.insert(path.clone(), entry(&base, path)?);
+        found.insert(path.clone(), entry(&mut base, path)?);
     }
     Ok(found)
 }
@@ -669,6 +814,7 @@ pub(crate) fn apply_commit(
         return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));
     }
     let is_sparse = sparse_move::is_on(&txn.repo, OP)?;
+    let ignorecase = txn.settings.ignorecase;
     for entry in txn.index.iter() {
         if entry.flags & 0x8000 != 0
             || (entry.flags_extended & 0x4000 != 0 && !is_sparse)
@@ -704,7 +850,14 @@ pub(crate) fn apply_commit(
                 "an untracked folder of the stash holds another repository; nothing was changed",
             ));
         }
-        let twice = in_both_halves(&txn.repo, &restored, b_tree, i_tree, w_tree)?;
+        let mut twice = in_both_halves(&txn.repo, &restored, b_tree, i_tree, w_tree)?;
+        // (that a file of the base is gone is only concluded from the untracked one, and where the branch has none of that name
+        // any more there is nothing to conclude: the stash says the same of it as Git's)
+        let mut base = TreePaths::of(&txn.repo, b_tree).map_err(|e| native_write::fatal(&e))?;
+        twice.retain(|path, before| {
+            let is_new = !matches!(base.get(path), Ok(Some(_)));
+            before.is_some() || is_new || checkout_guards::exact_entry(&txn.index, path).is_some()
+        });
         stay_left_out.extend(twice.iter().filter(|(_, before)| before.is_none()).map(|(path, _)| path.clone()));
         if !twice.is_empty() {
             let mut update = git2::build::TreeUpdateBuilder::new();
@@ -741,7 +894,7 @@ pub(crate) fn apply_commit(
         let mut present: Vec<&String> = Vec::new();
         for path in restored.keys() {
             match std::fs::symlink_metadata(workdir.join(path.as_str())) {
-                Ok(meta) if meta.is_dir() && below(&txn.index, path) => in_folders.push(path.clone()),
+                Ok(meta) if meta.is_dir() && below(&txn.index, path, ignorecase) => in_folders.push(path.clone()),
                 Ok(_) => present.push(path),
                 Err(_) => {}
             }
@@ -905,13 +1058,19 @@ pub(crate) fn apply_commit(
     // (a folder of tracked files that the merge removes makes room for the file; whatever else is in it, the proof finds)
     let gone: BTreeSet<&[u8]> =
         moves.iter().filter(|change| change.new.is_none()).map(|change| change.path.as_bytes()).collect();
-    let stays = |folder: &&String| {
-        let folder = format!("{folder}/");
-        txn.index.iter().any(|entry| entry.path.starts_with(folder.as_bytes()) && !gone.contains(&entry.path[..]))
-    };
-    let in_folders: Vec<&String> = in_folders.iter().filter(stays).collect();
+    let stays = |folder: &str, path: &[u8]| is_below(path, folder, ignorecase) && !gone.contains(path);
+    in_folders.retain(|folder| txn.index.iter().any(|entry| stays(folder, &entry.path)));
+    for untracked in &in_folders {
+        for entry in txn.index.iter().filter(|entry| stays(untracked, &entry.path)) {
+            if let Ok(path) = std::str::from_utf8(&entry.path)
+                && sparse_move::is_there(&workdir, path)
+            {
+                return Err(OneName { path, mode: entry.mode, untracked, in_a_folder: false }.refusal());
+            }
+        }
+    }
     if !in_folders.is_empty() {
-        return Err(in_the_way(&in_folders));
+        return Err(in_the_way(&in_folders.iter().collect::<Vec<_>>()));
     }
     let kept_folders = settle_submodules(&workdir, &mut moves)?;
     let staged_state = match (conflicting, with_staged_state) {
@@ -950,6 +1109,7 @@ pub(crate) fn apply_commit(
     for path in set_aside.keys() {
         txn.index.remove(Path::new(path), 0).map_err(|e| native_write::fatal(&e))?;
     }
+    let files_of_the_branch = moves.len();
     for (path, target) in &restored {
         moves.push(Change { path: path.clone(), old: None, new: Some(*target) });
     }
@@ -963,6 +1123,8 @@ pub(crate) fn apply_commit(
     if let Some(border) = border.as_mut().filter(|_| is_only_untracked) {
         border.keep_to(&moves);
     }
+    let of_the_branch = &moves[..files_of_the_branch];
+    refuse_one_name_for_two(&txn, &workdir, &restored, of_the_branch, &set_aside, &stages, border.as_ref())?;
     if let Some(border) = border.as_ref().filter(|_| conflicting) {
         border.refuse_conflicts_without_a_file(&txn, OP)?;
     }
@@ -1139,7 +1301,7 @@ pub(crate) fn apply_commit(
                 entry.is_some_and(|entry| entry.flags_extended & 0x4000 != 0)
             };
             let staged_again = staged_paths.keys().filter(|_| with_staged_state).map(String::as_str);
-            sparse_move::remove_empty_folders(&workdir, staged_again.filter(is_left_out));
+            sparse_move::remove_empty_folders(&workdir, staged_again.filter(is_left_out), &[]);
         }
         if !conflicting {
             txn.write_tree().map_err(|e| e.message().to_string())?;
@@ -1195,4 +1357,44 @@ pub(crate) fn apply_commit(
         false
     };
     Ok(StashApplyResult { index_restored: index_restored || !staged, conflicts: Vec::new(), dropped, notices })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder is passed over only if no path in it is against the names of the stash: looked at with every pair of paths
+    /// of up to three of these parts.
+    #[test]
+    fn a_folder_with_a_path_against_the_names_of_a_stash_is_never_passed_over() {
+        let parts = ["f", "F", "g", "ß", "SS", "é", "É"];
+        let longer = |paths: &[String]| -> Vec<String> {
+            paths.iter().flat_map(|path| parts.map(|part| format!("{path}/{part}"))).collect()
+        };
+        let one = parts.map(String::from).to_vec();
+        let two = longer(&one);
+        let paths = [one, longer(&two), two].concat();
+        let file = (Oid::hash_object(ObjectType::Blob, b"").unwrap(), 0o100_644);
+        for ignorecase in [false, true] {
+            let (mut against, mut passed_over) = (0, 0);
+            for untracked in &paths {
+                let restored = BTreeMap::from([(untracked.clone(), file)]);
+                let names = Names::of(&restored, ignorecase);
+                for path in &paths {
+                    let (is_about, found) = (names.is_about(folder_of(path)), names.against(path, 0o100_644));
+                    assert!(is_about || found.is_none(), "{untracked} and {path}, ignorecase {ignorecase}");
+                    against += usize::from(found.is_some());
+                    passed_over += usize::from(!is_about);
+                }
+            }
+            // (how many there are follows from the parts: a path has its beginnings against it, and is against its own)
+            let same = |a: &str, b: &str| {
+                if ignorecase { worktree_writer::fold_name(a) == worktree_writer::fold_name(b) } else { a == b }
+            };
+            let begins = |a: &String, b: &String| b.match_indices('/').any(|(end, _)| same(a, &b[..end]));
+            let pairs = paths.iter().flat_map(|a| paths.iter().map(move |b| (a, b)));
+            assert_eq!(against, pairs.filter(|(a, b)| begins(a, b) || begins(b, a)).count());
+            assert!(passed_over > paths.len() * paths.len() / 2, "{passed_over} of {}", paths.len() * paths.len());
+        }
+    }
 }

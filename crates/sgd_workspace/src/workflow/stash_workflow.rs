@@ -80,7 +80,6 @@ pub struct StashItem {
     pub branch_text: String,
     /// Made on the branch the open checkout is on.
     pub is_current_branch: bool,
-    pub relative_date: SharedString,
     /// The absolute local date and time; also the row's accessible help text.
     pub absolute_date: SharedString,
     /// The row's tooltip, three lines: the message, the absolute local date, "On main · stash@{0}".
@@ -89,8 +88,9 @@ pub struct StashItem {
 
 impl StashItem {
     pub const WORK_IN_PROGRESS: &'static str = "Work in progress";
+    const UNKNOWN_DATE: &'static str = "unknown date";
 
-    pub fn new(entry: StashEntry, current_branch: Option<&str>, now: DateTime<Utc>) -> StashItem {
+    pub fn new(entry: StashEntry, current_branch: Option<&str>) -> StashItem {
         let title = if entry.is_work_in_progress || entry.message.trim().is_empty() {
             Self::WORK_IN_PROGRESS.to_string()
         } else {
@@ -98,11 +98,9 @@ impl StashItem {
         };
         let branch_text = entry.branch.clone().unwrap_or_else(|| "detached HEAD".to_string());
         let is_current_branch = entry.branch.is_some() && entry.branch.as_deref() == current_branch;
-        let (relative_date, absolute_date) = match DateTime::from_timestamp(entry.created, 0) {
-            Some(created) => {
-                (RelativeTimeFormatter::relative_at(&created, &now), RelativeTimeFormatter::absolute(&created))
-            }
-            None => ("unknown date".to_string(), "unknown date".to_string()),
+        let absolute_date = match DateTime::from_timestamp(entry.created, 0) {
+            Some(created) => RelativeTimeFormatter::absolute(&created),
+            None => Self::UNKNOWN_DATE.to_string(),
         };
         // The long date has its own line, like a commit row's: after "On <branch> · " it wrapped inside the tooltip's width.
         let on = match &entry.branch {
@@ -115,7 +113,6 @@ impl StashItem {
             title,
             branch_text,
             is_current_branch,
-            relative_date: relative_date.into(),
             absolute_date: absolute_date.into(),
             tooltip: tooltip.into(),
         }
@@ -126,14 +123,22 @@ impl StashItem {
         self.entry.name()
     }
 
+    /// "2 hours ago". Counted when it is shown: a row stays on the screen for hours.
+    pub fn age(&self, now: DateTime<Utc>) -> String {
+        match DateTime::from_timestamp(self.entry.created, 0) {
+            Some(created) => RelativeTimeFormatter::relative_at(&created, &now),
+            None => Self::UNKNOWN_DATE.to_string(),
+        }
+    }
+
     /// What a screen reader says for the row: "Fix the login form, main, this branch, 2 hours ago".
-    pub fn accessible_name(&self) -> String {
+    pub fn accessible_name(&self, now: DateTime<Utc>) -> String {
         format!(
             "{}, {}{}, {}",
             self.title,
             self.branch_text,
             if self.is_current_branch { ", this branch" } else { "" },
-            self.relative_date
+            self.age(now)
         )
     }
 
@@ -695,12 +700,11 @@ impl StashWorkflow {
 
     fn apply(&mut self, entries: Vec<StashEntry>, session: &WorkspaceSession, cx: &mut Context<Self>) {
         let branch = session.status.branch.as_deref();
-        let now = Utc::now();
         let items: Vec<Arc<StashItem>> = entries
             .into_iter()
             .map(|entry| match self.items.iter().find(|item| item.entry.id == entry.id) {
                 Some(existing) if existing.same_as(&entry, branch) => existing.clone(),
-                _ => Arc::new(StashItem::new(entry, branch, now)),
+                _ => Arc::new(StashItem::new(entry, branch)),
             })
             .collect();
         // Taken first: the highlighted row follows its commit, wherever it moved in the list.

@@ -1344,6 +1344,26 @@ impl Lost {
             _ => std::fs::symlink_metadata(&place).is_ok(),
         }
     }
+
+    /// Why the file `path`, which lost its place so, was not written.
+    fn reason(&self, path: &str) -> String {
+        let Lost { place, taker } = self;
+        if place == taker {
+            // (no tree has both; a stash can, with its untracked files)
+            return if place == path {
+                format!("{path} was not written (a folder is needed there)")
+            } else {
+                format!("{path} was not written ({place} is a file where a folder is needed)")
+            };
+        }
+        let whose = if place == path { path.to_string() } else { format!("{path} is in {place}, which") };
+        let differs = if place.to_lowercase() == taker.to_lowercase() {
+            "differs only in capitals from another path of the branch, and this disk holds only one of them"
+        } else {
+            "has the same name for this disk as another path of the branch"
+        };
+        format!("{whose} {differs}; it was not written")
+    }
 }
 
 /// The size Git records for a file that its clone writes and then replaces with another spelling of the name: that of
@@ -3047,10 +3067,7 @@ fn apply_counting(
             if prepared.first_checkout && job.path < lost.taker {
                 replaced.insert(&job.path);
             }
-            Outcome::Kept(format!(
-                "{} differs only in capitals from another path of the branch, and this disk holds only one of them; it was not written",
-                job.path
-            ))
+            Outcome::Kept(lost.reason(&job.path))
         } else {
             worker.write(job)
         };
@@ -3260,12 +3277,20 @@ mod tests {
     /// What `find_clashes` says of new files (`path`), submodules (`path@`) and links (`path>`): each lost path, its place and who has it,
     /// then the folders to make first.
     fn clashes_of(paths: &[&str], first_checkout: bool) -> (Vec<String>, Vec<String>) {
+        let jobs = jobs_of(paths);
+        let jobs: Vec<&Job> = jobs.iter().collect();
+        let clashes = find_clashes(&jobs, first_checkout);
+        let lost = clashes.lost.iter().map(|(at, l)| format!("{}: {}={}", jobs[*at].path, l.place, l.taker)).collect();
+        (lost, clashes.folders)
+    }
+
+    fn jobs_of(paths: &[&str]) -> Vec<Job> {
         let mode = |path: &str| match path.as_bytes().last() {
             Some(b'@') => GITLINK,
             Some(b'>') => SYMLINK,
             _ => 0o100644,
         };
-        let jobs: Vec<Job> = paths
+        paths
             .iter()
             .map(|path| Job {
                 path: path.trim_end_matches(['@', '>']).to_string(),
@@ -3277,11 +3302,7 @@ mod tests {
                 already: false,
                 lfs: None,
             })
-            .collect();
-        let jobs: Vec<&Job> = jobs.iter().collect();
-        let clashes = find_clashes(&jobs, first_checkout);
-        let lost = clashes.lost.iter().map(|(at, l)| format!("{}: {}={}", jobs[*at].path, l.place, l.taker)).collect();
-        (lost, clashes.folders)
+            .collect()
     }
 
     #[test]
@@ -3311,6 +3332,31 @@ mod tests {
         check(&["S@", "s"], &["S: S=s"], &none);
         check(&["S", "s@"], &["S: S=s"], &none);
         check(&["D/x", "d>"], &["D/x: D=d"], &none);
+    }
+
+    /// Only of two names that differ in nothing else is it said that they differ in capitals.
+    #[test]
+    fn a_file_without_a_place_is_told_what_has_it() {
+        let reason = |paths: &[&str], path: &str| {
+            let jobs = jobs_of(paths);
+            let jobs: Vec<&Job> = jobs.iter().collect();
+            let clashes = find_clashes(&jobs, false);
+            let at = jobs.iter().position(|job| job.path == path).unwrap();
+            clashes.lost[&at].reason(path)
+        };
+        let capitals = "differs only in capitals from another path of the branch, and this disk holds only one of them; \
+                        it was not written";
+        assert_eq!(reason(&["C.TXT", "c.txt"], "C.TXT"), format!("C.TXT {capitals}"));
+        assert_eq!(reason(&["A", "a/x"], "A"), format!("A {capitals}"));
+        assert_eq!(reason(&["B/x", "b"], "B/x"), format!("B/x is in B, which {capitals}"));
+        assert_eq!(reason(&["f", "f/x"], "f"), "f was not written (a folder is needed there)");
+        assert_eq!(reason(&["a/f", "a/f/b/x"], "a/f"), "a/f was not written (a folder is needed there)");
+        // (the file that is written last keeps the place, and that is the one in the folder: here it is the other way round)
+        let lost = Lost { place: "f".into(), taker: "f".into() };
+        assert_eq!(lost.reason("f/x"), "f/x was not written (f is a file where a folder is needed)");
+        let other = "has the same name for this disk as another path of the branch; it was not written";
+        // (`ß` sorts after `ss`, so that one keeps the place)
+        assert_eq!(reason(&["mass", "ma\u{df}"], "mass"), format!("mass {other}"));
     }
 
     #[test]

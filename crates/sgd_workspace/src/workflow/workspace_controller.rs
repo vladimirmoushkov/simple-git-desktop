@@ -19,9 +19,9 @@
 //!   names its superproject. `SubmodulesWorkflow` never reads another entity, so the controller pushes the view and
 //!   the stash pane's state to it (`view_changed`) and handles its `OpenListRequested` and `Closed` events (C#: the
 //!   list called `_owner` directly).
-//! - Not ported yet (seams): reopening a remembered workspace (`ReopenWorkspaceAsync`), the
-//!   Changes comparison's prefetch, the alias follow-up on a settings change, and the stash stamp in the refresh
-//!   baseline (Core has no `ReadStashStamp` yet; a stash made elsewhere shows at the next F5 or watched change).
+//! - `ReopenWorkspaceAsync` has no counterpart: C# spared a remembered checkout a Git process, and the built-in engine
+//!   opens a new and a remembered one alike, without one. Nor has the prefetch of the first comparison, which bridged
+//!   Git's start in the same way: it is read as soon as the lists are applied.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -36,7 +36,7 @@ use sgd_core::{
 use super::submodule_scan::SubmoduleScanEvent;
 use super::{
     ChangesWorkflow, CheckoutWatch, CompareEvent, CompareSide, CompareWorkflow, HistoryEvent, HistoryWorkflow,
-    StartupRead, StashEvent, StashWorkflow, SubmoduleScan, SubmodulesEvent, SubmodulesWorkflow,
+    Remembered, StartupRead, StashEvent, StashWorkflow, SubmoduleScan, SubmodulesEvent, SubmodulesWorkflow,
 };
 use crate::comparison::ComparisonService;
 use crate::operations::{OperationError, OperationEvent, OperationHandle, OperationOptions, OperationTracker};
@@ -58,7 +58,9 @@ pub struct WorkspaceSession {
     pub git: Git,
     pub location: RepositoryLocation,
     pub status: RepositoryStatus,
-    pub repository_name: String,
+    /// The alias, or the main checkout's folder name. It changes in place when the alias does (`follow_alias`): the
+    /// checkout is the same one, so nothing that was read for this session is read again.
+    repository_name: std::cell::RefCell<String>,
     pub worktree_name: String,
     pub branch_name: String,
     pub main_path: String,
@@ -86,7 +88,7 @@ impl WorkspaceSession {
             git,
             location,
             status,
-            repository_name: WorkspaceController::caption_of(alias, &main),
+            repository_name: WorkspaceController::caption_of(alias, &main).into(),
             worktree_name,
             branch_name,
             main_path: main,
@@ -105,6 +107,11 @@ impl WorkspaceSession {
         self.git.write_blocked(&self.location, write).map(str::to_string)
     }
 
+    /// The repository's name in the title bar, the window's title and the messages: its alias, or its folder's name.
+    pub fn repository_name(&self) -> String {
+        self.repository_name.borrow().clone()
+    }
+
     /// The checkout's folder as the user knows it (without Windows' `\\?\` prefix).
     pub fn checkout_path(&self) -> String {
         display(self.location.command_directory())
@@ -116,9 +123,8 @@ impl WorkspaceSession {
 
     /// The same checkout with a newer status (a refresh).
     fn with_status(&self, status: RepositoryStatus) -> WorkspaceSession {
-        let alias = (self.repository_name != WorkspaceController::name(&self.main_path))
-            .then_some(self.repository_name.as_str());
-        WorkspaceSession::new(self.git.clone(), self.location.clone(), status, self.main_path.clone(), alias)
+        let name = self.repository_name();
+        WorkspaceSession::new(self.git.clone(), self.location.clone(), status, self.main_path.clone(), Some(&name))
             .with_superproject(self.superproject.clone())
     }
 }
@@ -303,6 +309,8 @@ pub struct WorkspaceController {
     is_opening: bool,
     generation: u64,
     opening: Option<OperationHandle>,
+    /// The folder that is opening by itself at the start: nobody chose it, so a failure has to name it.
+    opening_remembered: Option<PathBuf>,
     open_ticket: u64,
     open_task: Option<Task<()>>,
     refresh_ticket: u64,
@@ -389,9 +397,9 @@ impl WorkspaceController {
         changes.update(cx, |changes, _| changes.attach_submodules(submodule_list.clone()));
         // Every write the app runs counts as a change, whatever the watcher has delivered yet.
         let subscriptions = vec![
+            cx.observe(&settings, |this, _, cx| this.follow_alias(cx)),
             cx.subscribe(&operations, |this, _, event, _| {
-                let OperationEvent::StateChanged { writing } = event;
-                if *writing {
+                if matches!(event, OperationEvent::StateChanged { writing: true }) {
                     this.watch.mark_changed();
                 }
             }),
@@ -464,6 +472,7 @@ impl WorkspaceController {
             is_opening: false,
             generation: 0,
             opening: None,
+            opening_remembered: None,
             open_ticket: 0,
             open_task: None,
             refresh_ticket: 0,
@@ -756,23 +765,42 @@ impl WorkspaceController {
         self.git.clone()
     }
 
+    /// Opens the remembered checkout that the start-up read looks for (`StartupRead::first_remembered`), if it was given
+    /// one. Until its folder has answered the workspace is opening, and Cancel leads to the welcome state; whatever is
+    /// opened meanwhile wins. None left of the list: the welcome state.
+    pub fn open_remembered(&mut self, cx: &mut Context<Self>) {
+        let Some(startup) = self.startup.clone() else { return };
+        let told = match startup.remembered() {
+            Remembered::Nothing => return,
+            Remembered::Found(path) => return self.open_found(&path, cx),
+            Remembered::Looking(told) => told,
+        };
+        let (ticket, cancel) = self.begin_open("Opening the last repository…".into(), cx);
+        self.open_task = Some(cx.spawn(async move |this, cx| {
+            let found = unless_cancelled(told, cancel).await;
+            this.update(cx, |this, cx| {
+                if ticket != this.open_ticket {
+                    return;
+                }
+                match found {
+                    None => this.open_cancelled(cx),
+                    Some(Ok(Some(path))) => this.open_found(&path, cx),
+                    Some(_) => this.nothing_opened(cx),
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn open_found(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.open(path, cx);
+        self.opening_remembered = Some(path.to_path_buf());
+    }
+
     /// Opens a checkout (latest request wins). Cancel in the status row stops it.
     pub fn open(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.open_ticket += 1;
-        let ticket = self.open_ticket;
-        self.cancel_refresh(cx);
-        self.busy = BusyState::default();
-        self.set_opening(true, cx);
-        if let Some(previous) = self.opening.take() {
-            self.operations.update(cx, |tracker, cx| tracker.complete(previous.id(), None, Vec::new(), cx));
-        }
-        let text = format!("Opening {}…", Self::name(&display(path)));
-        let operation = self.operations.update(cx, |tracker, cx| tracker.start(text, OperationOptions::READ, cx)).ok();
-        let cancel = operation.as_ref().map(|operation| operation.cancel().clone());
-        self.opening = operation;
-        if self.session.is_none() {
-            self.changes.update(cx, |changes, cx| changes.show_opening_state(cx));
-        }
+        let (ticket, cancel) = self.begin_open(operation_text(&display(path)), cx);
         let own = self.git.clone();
         let startup = self.startup.clone();
         let watch = self.watch.clone();
@@ -869,6 +897,38 @@ impl WorkspaceController {
         cx.notify();
     }
 
+    /// What every opening begins with: it replaces the one before it and is shown as `text`. Its ticket and its Cancel.
+    fn begin_open(&mut self, text: String, cx: &mut Context<Self>) -> (u64, Option<sgd_core::Cancel>) {
+        self.open_ticket += 1;
+        self.opening_remembered = None;
+        self.cancel_refresh(cx);
+        self.busy = BusyState::default();
+        self.set_opening(true, cx);
+        if let Some(previous) = self.opening.take() {
+            self.operations.update(cx, |tracker, cx| tracker.complete(previous.id(), None, Vec::new(), cx));
+        }
+        self.opening = self.operations.update(cx, |tracker, cx| tracker.start(text, OperationOptions::READ, cx)).ok();
+        if self.session.is_none() {
+            self.changes.update(cx, |changes, cx| changes.show_opening_state(cx));
+        }
+        (self.open_ticket, self.opening.as_ref().map(|operation| operation.cancel().clone()))
+    }
+
+    /// A changed alias (Repository settings) reaches everything that names the open repository at once, not at the next
+    /// open. C#: `OnSettingsChanged`.
+    fn follow_alias(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let common = session.location.common_directory.to_string_lossy();
+        let name = {
+            let recent = &self.settings.read(cx).current().recent;
+            let entry = recent.iter().find(|entry| PathKeys::same(Some(&entry.common_directory), Some(&common)));
+            Self::caption_of(entry.and_then(|entry| entry.alias.as_deref()), &session.main_path)
+        };
+        if session.repository_name.replace(name.clone()) != name {
+            cx.notify();
+        }
+    }
+
     /// The files the status could not read exactly are named on the status row; the notice goes when there are none.
     fn show_unread_notice(&mut self, status: &RepositoryStatus, cx: &mut Context<Self>) {
         let text = unread_notice(status);
@@ -897,10 +957,27 @@ impl WorkspaceController {
         }
     }
 
+    /// No remembered checkout is left: the welcome state, with nothing said (there was nothing to open).
+    fn nothing_opened(&mut self, cx: &mut Context<Self>) {
+        if let Some(operation) = self.opening.take() {
+            self.operations.update(cx, |tracker, cx| tracker.complete(operation.id(), None, Vec::new(), cx));
+        }
+        self.open_cancelled(cx);
+    }
+
     fn open_failed(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
         self.set_opening(false, cx);
+        let remembered = self.opening_remembered.take().map(|path| display(&path));
         if let Some(operation) = self.opening.take() {
-            self.operations.update(cx, |tracker, cx| tracker.fail_with(operation.id(), error, cx));
+            self.operations.update(cx, |tracker, cx| match remembered {
+                None => tracker.fail_with(operation.id(), error, cx),
+                Some(path) => {
+                    let mut said = OperationError::from_error(error, Some(operation_text(&path).as_str()));
+                    said.summary = format!("{} did not open: {}", Self::name(&path), said.summary);
+                    said.details = format!("{path} did not open.\n\n{}", said.details);
+                    tracker.fail(operation.id(), said, cx);
+                }
+            });
         }
         if self.session.is_none() {
             self.changes.update(cx, |changes, cx| changes.show_welcome_state(cx));
@@ -913,6 +990,8 @@ impl WorkspaceController {
         let session = Rc::new(session);
         self.generation += 1;
         let previous = self.session.replace(session.clone());
+        // (it was named by the list as it was when the opening began)
+        self.follow_alias(cx);
         self.release(previous.as_deref(), Some(&session), cx);
         self.set_opening(false, cx);
         if let Some(operation) = self.opening.take() {
@@ -1380,6 +1459,10 @@ impl WorkspaceController {
         let name = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
         if name.is_empty() { path.to_string() } else { name.to_string() }
     }
+}
+
+fn operation_text(path: &str) -> String {
+    format!("Opening {}…", WorkspaceController::name(path))
 }
 
 impl WorkspaceSession {

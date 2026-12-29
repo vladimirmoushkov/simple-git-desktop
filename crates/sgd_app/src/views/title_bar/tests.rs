@@ -14,7 +14,9 @@
 //! Welcome view), the bare repository's Changes tab (the sidebar's), the Speed up Git steps (settings) and the
 //! slowed-Git dialog timings (`sgd_workspace` tests `new_branch_opens_before_the_branches_are_read…`).
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{Bounds, Modifiers, Pixels, Role, TestAppContext, point, px, size};
@@ -411,7 +413,7 @@ fn choosing_another_repository_opens_it_and_closes_the_flyout(cx: &mut TestAppCo
                 .workspace()
                 .read(cx)
                 .session()
-                .is_some_and(|session| session.repository_name.starts_with("atlas"))
+                .is_some_and(|session| session.repository_name().starts_with("atlas"))
         }),
         "atlas did not open"
     );
@@ -708,7 +710,9 @@ fn the_rows_tooltip_hides_when_the_pointer_reaches_its_button_which_then_shows_i
     };
     mouse_to(&mut view, "selector:branch:row:0");
     wait(&mut view);
-    assert!(view.bounds("tooltip:text").is_some(), "the row shows its tooltip");
+    let text = view.bounds("tooltip:text").expect("the row shows its tooltip");
+    let button = view.bounds("selector:branch:action:0:0").expect("the row under the pointer has its button");
+    assert!(!text.intersects(&button), "the row's tooltip {text:?} covers its button {button:?}");
     mouse_to(&mut view, "selector:branch:action:0:0");
     assert_eq!(view.bounds("tooltip:text"), None, "the row's tooltip hides when the pointer reaches its button");
     wait(&mut view);
@@ -1278,7 +1282,7 @@ fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_w
     let header = Header::new("card_diverged");
     let mut view = header.open(cx, &header.main);
     open_checkout(&mut view, &header.redirects);
-    assert_eq!(sync_state(&mut view).verb, sgd_workspace::header::SyncVerb::Resolve);
+    assert_eq!(sync_state(&mut view).verb, sgd_workspace::header::SyncVerb::Diverged);
     view.cx.simulate_resize(size(px(1040.), px(608.)));
     view.settle();
     mouse_to(&mut view, "sync:primary");
@@ -1366,9 +1370,130 @@ fn closing_waits_for_a_write_that_must_finish_and_the_window_closes_itself_after
     }
     // The write ends: the window closes itself (the guard ran the close action) and nothing waits any more.
     operations.update(&mut view.cx, |tracker, cx| tracker.complete(id, None, Vec::new(), cx));
-    view.cx.run_until_parked();
+    common::drain(&mut view.cx, 150);
     assert!(!guard.read_with(&view.cx, |guard, _| guard.is_close_pending()));
     assert_eq!(view.cx.windows().len(), 0, "the window is still there");
+}
+
+/// A window with a staged file and the message "Made at the end", closed by `ask` when the commit has just begun.
+struct ClosedDuringCommit {
+    view: ViewHarness,
+    checkout: PathBuf,
+    /// What stood in the message box when the window went.
+    message_at_the_end: Rc<RefCell<Option<String>>>,
+    _went: gpui::Subscription,
+    _sandbox: Sandbox,
+}
+
+impl ClosedDuringCommit {
+    fn new(cx: &mut TestAppContext, name: &str, refuse: bool, ask: fn(&mut ViewHarness)) -> ClosedDuringCommit {
+        let sandbox = Sandbox::new(name);
+        let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+        sandbox.write(&checkout, "a.txt", "two\n");
+        run(&checkout, &["add", "a.txt"]);
+        if refuse {
+            // (without `sh` the engine refuses by itself)
+            let hook = sandbox.write(&checkout, ".git/hooks/pre-commit", "#!/bin/sh\necho 'not today' >&2; exit 1\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let _ = hook;
+        }
+        let mut view = ViewHarness::open(cx, &checkout);
+        let composer = view.shell.read_with(&view.cx, |shell, _| shell.composer().clone());
+        let ready = composer.clone();
+        assert!(common::pump(&mut view.cx, move |cx| ready.read_with(cx, |composer, _| composer.has_identity())));
+        composer.update(&mut view.cx, |composer, cx| composer.set_message("Made at the end", cx));
+        view.settle();
+        let message_at_the_end: Rc<RefCell<Option<String>>> = Rc::default();
+        let went = {
+            let seen = message_at_the_end.clone();
+            view.cx.update(|_, cx| {
+                cx.on_window_closed(move |cx, _| *seen.borrow_mut() = Some(composer.read(cx).message().to_string()))
+            })
+        };
+        let actions = view.shell.read_with(&view.cx, |shell, _| shell.changes_actions().clone());
+        view.cx.update(|_, cx| actions.update(cx, |actions, cx| actions.commit(cx)).detach());
+        assert!(view.read(|workspace, cx| workspace.shell().read(cx).operations().read(cx).is_writing()));
+        ask(&mut view);
+        assert_eq!(view.cx.windows().len(), 1, "the window did not wait for the commit");
+        ClosedDuringCommit { view, checkout, message_at_the_end, _went: went, _sandbox: sandbox }
+    }
+
+    fn subject(&self) -> String {
+        run(&self.checkout, &["log", "-1", "--format=%s"]).trim().to_string()
+    }
+
+    /// The commit was not made: the window is still there, with the message and the staged file.
+    fn stays(&mut self) {
+        self.view.settle();
+        common::drain(&mut self.view.cx, 300);
+        assert_eq!(self.view.cx.windows().len(), 1, "the window closed over a commit that was not made");
+        assert_ne!(self.subject(), "Made at the end");
+        let message =
+            self.view.read(|workspace, cx| workspace.shell().read(cx).composer().read(cx).message().to_string());
+        assert_eq!(message, "Made at the end");
+        assert_eq!(run(&self.checkout, &["diff", "--cached", "--name-only"]).trim(), "a.txt");
+    }
+}
+
+/// As the window's own button and the system's Close do.
+fn by_the_button(view: &mut ViewHarness) {
+    let title = view.shell.read_with(&view.cx, |shell, _| shell.title().clone());
+    assert!(!view.cx.update(|window, cx| request_close(&title, window, cx)));
+}
+
+/// Cmd+Q on macOS.
+fn by_quit(view: &mut ViewHarness) {
+    view.cx.update(|_, cx| cx.defer(crate::platform::app_menu::quit));
+}
+
+/// Close right after Commit: the commit is made, then the window goes. By then the message has left the box; it would
+/// come back at the next start and be committed twice.
+#[sgd_selfcheck_macros::view_test]
+fn closing_right_after_commit_makes_the_commit_and_forgets_its_message(cx: &mut TestAppContext) {
+    for (name, ask) in [("close_commit_button", by_the_button as fn(&mut ViewHarness)), ("close_commit_quit", by_quit)]
+    {
+        let mut closed = ClosedDuringCommit::new(cx, name, false, ask);
+        // (asked twice, it is still one close)
+        ask(&mut closed.view);
+        assert!(common::pump(&mut closed.view.cx, |cx| cx.windows().is_empty()), "{name}: the window never went");
+        assert_eq!(closed.subject(), "Made at the end", "{name}");
+        assert_eq!(closed.message_at_the_end.borrow().as_deref(), Some(""), "{name}");
+    }
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_window_stays_when_the_commit_it_waited_for_is_refused(cx: &mut TestAppContext) {
+    let mut closed = ClosedDuringCommit::new(cx, "close_commit_refused", true, by_quit);
+    closed.stays();
+    assert!(closed.view.read(|workspace, cx| workspace.shell().read(cx).operations().read(cx).has_error()));
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_window_stays_when_the_person_cancels_the_commit_it_waited_for(cx: &mut TestAppContext) {
+    let mut closed = ClosedDuringCommit::new(cx, "close_commit_cancelled", false, by_the_button);
+    let operations = closed.view.shell.read_with(&closed.view.cx, |shell, _| shell.operations().clone());
+    let text = operations.read_with(&closed.view.cx, |tracker, _| tracker.running()[0].text().to_string());
+    assert_eq!(text, "Committing… · closing when done");
+    assert!(operations.update(&mut closed.view.cx, |tracker, cx| tracker.cancel(cx)), "Cancel is not offered");
+    closed.stays();
+    let notice = operations.read_with(&closed.view.cx, |tracker, _| tracker.notice().cloned());
+    assert_eq!(notice.as_deref(), Some("Cancelled"));
+}
+
+/// The app quits during a commit and nobody was asked. Nothing in the window follows the commit any more; its message is
+/// forgotten all the same. (`sgd_app/tests/quit_during_a_write.rs` has the real end.)
+#[sgd_selfcheck_macros::view_test]
+fn a_quit_during_a_commit_forgets_the_message_of_the_commit_it_waited_for(cx: &mut TestAppContext) {
+    let closed = ClosedDuringCommit::new(cx, "quit_commit", false, |_| ());
+    let drafts = closed.view.shell.read_with(&closed.view.cx, |shell, cx| shell.composer().read(cx).drafts().clone());
+    closed.view.cx.quit();
+    let file = std::fs::read_to_string(drafts.file().expect("the drafts have a file")).unwrap_or_default();
+    assert_eq!(closed.subject(), "Made at the end", "the quit waits for a commit that needs no longer");
+    assert!(!file.contains("Made at the end"), "it would be committed twice: {file}");
 }
 
 #[sgd_selfcheck_macros::view_test]

@@ -66,9 +66,9 @@ The primary segment has no tooltip. Instead, resting the pointer on it for 350 m
 
 - To push: the up arrow and `2 commits to push to origin/feature/x` (a long upstream wraps to a second line), then up to six 28 px rows, the subject at the left trimmed with an ellipsis and a muted caption at the right, `a1b2c3d · 3 h` with the 7-character ID in the mono font, then a 24 px caption row `and 4 more`. Without an upstream (the Publish verb): `3 commits not on any remote` (`Every commit is on a remote` when there are none).
 - To pull: the down arrow and `3 commits on origin/feature/x`; the captions name the author, `Mira Okafor · a1b2c3d · 2 h`. Captions line up in columns.
-- Diverged: To pull, then To push, and a muted footer `Merge or rebase in a terminal, then push.`: Pull only fast-forwards, so for a diverged branch it is disabled and the verb is Resolve, which opens a terminal.
+- Diverged: To pull, then To push, and a muted footer `Merge or rebase in a terminal, then push.`: Pull only fast-forwards, so for a diverged branch it is disabled and the button says Resolve, which opens a terminal (a command of its own, `sync.resolveDiverged`).
 - Up to date (the verb is then Fetch: Pull appears only when the upstream has commits this branch lacks): `Up to date with origin/main` and under it, muted, `Fetched 12 min ago` from the newest `FETCH_HEAD` of the repository (Git writes it in the Git directory of the worktree that fetched), or `Not fetched yet`. An upstream whose ref is gone reads `origin/main is gone`.
-- Other states, one line in the tooltip's words: `Add a remote to publish this repository`, `Detached HEAD`, `Reading remotes…`, `Bare repository`, `Merge in progress. Resolve, then commit` (no file in conflict: `Merge in progress. Commit to finish the merge`, and the verb is Commit, the Changes view's own command), `This branch has no commits yet`.
+- Other states, one line in the tooltip's words: `Add a remote to publish this repository`, `Detached HEAD`, `Reading remotes…`, `Bare repository`, `Merge in progress. Resolve, then commit` (no file in conflict: `Merge in progress. Commit to finish the merge`, and the verb is Commit, the Changes view's own command; with one, the verb is Resolve, which leaves whatever is shown for the Changes lists and selects the first file in conflict), `This branch has no commits yet`.
 
 The headers count exactly what the button counts. The commits are read when the card opens, off the UI thread (the latest read wins), and cached by HEAD and upstream, so reopening the card over an unchanged branch starts no Git process; a status refresh checks an open card again and a closed card reads nothing. While the commits are read the rows keep their height, blank; after 150 ms the first says `Reading commits…`. A failed read is one muted line, `The commits could not be read`.
 
@@ -99,6 +99,10 @@ When the status row is too narrow for the text of a running operation, what foll
 On Windows, let both the press and release of a caption button reach native hit testing. The app
 handles these clicks itself only on Linux client frames. Close still passes through the write guard.
 On Windows the system Close command and the X follow the same guard.
+
+The guard (`CloseGuard`) goes by the kind of the work. Reads and transfers that can still be stopped (fetch, clone, a pull before it changes a file, a push before it sends anything) are cancelled at once. A change to the person's files here (commit, stage, stash, switch, merge, cherry-pick, worktrees) is waited for, also when it offers Cancel: the row says "Committing… · closing when done", Cancel stays beside it, and the window goes a moment after the last one. It stays, and the close is forgotten, after an error, after a Cancel of the person's own, and when a question comes at the end.
+
+Where the system ends the app without asking (the Dock's Quit, logging out, Windows shutting down), the guard is not asked. Then a change gets 100 ms to end by itself, is cancelled after that unless it is past the point of no return, and has 60 ms to take its lock files away (`OperationTracker::settle_at_quit`). Whatever hangs, the app ends in time.
 
 A normal launch activates the default window for that settings profile. A directory argument opens a
 window keyed by the resolved checkout directory. Repeating that path activates the same window,

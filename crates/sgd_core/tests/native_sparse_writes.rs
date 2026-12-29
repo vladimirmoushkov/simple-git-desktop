@@ -27,7 +27,7 @@ mod support;
 
 use rawindex::RawIndex;
 use sgd_core::{
-    Cancel, Change, CherryPickOptions, ConflictSide, StageDeletes, UndoLeavesOut, stage_deletes, undo_leaves_out,
+    Cancel, Change, CherryPickOptions, ConflictSide, Git, StageDeletes, UndoLeavesOut, stage_deletes, undo_leaves_out,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -2509,6 +2509,196 @@ fn edited_in_conflict(d: &Path) -> Vec<String> {
     unmerged.lines().filter(|name| read(d, name) == MINE).map(str::to_string).collect()
 }
 
+/// How a commit with a submodule comes into the checkout: the name, what is done before it, Git's command and the engine's call.
+type Arrival = (&'static str, fn(&Path), &'static [&'static str], fn(&Git, &Path) -> anyhow::Result<()>);
+
+/// `side` comes from a server, to a branch that has nothing of its own.
+fn from_a_server(d: &Path) {
+    let server = beside(d, "server");
+    git_ok(d, &["clone", "-q", "--bare", ".", server.to_str().unwrap()]);
+    git_ok(&server, &["update-ref", "refs/heads/main", "refs/heads/side"]);
+    git_ok(d, &["remote", "add", "origin", server.to_str().unwrap()]);
+    git_ok(d, &["config", "branch.main.remote", "origin"]);
+    git_ok(d, &["config", "branch.main.merge", "refs/heads/main"]);
+}
+
+fn something_of_its_own(d: &Path) {
+    write(d, "in/a.txt", "a2\n");
+    git_ok(d, &["add", "in/a.txt"]);
+    git_dated_ok(d, T0 + 80, &["commit", "-q", "-m", "ours"]);
+}
+
+/// What `side` does, staged and then stashed, with the edit of a file: a submodule alone is nothing to stash.
+fn stashed_instead(d: &Path) {
+    git_ok(d, &["read-tree", "-m", "-u", "main", "side"]);
+    write(d, "in/a.txt", "a2\n");
+    git_ok(d, &["add", "in/a.txt"]);
+    git_dated_ok(d, T0 + 80, &["stash", "push", "-q"]);
+}
+
+/// The folder of a submodule that comes is there, also when it is empty and files outside had been in a folder of that name:
+/// without it the submodule shows as deleted, and staging everything would take it out. An empty folder that no entry has goes.
+#[test]
+fn a_submodule_that_takes_the_name_of_a_folder_outside_keeps_its_folder() {
+    // the files and the submodules that are there and go, and the submodule that comes
+    type Names<'a> = (&'a str, &'a [&'a str], &'a [&'a str], Option<&'a str>);
+    let names: [Names; 12] = [
+        ("a file", &["f/x"], &[], Some("f")),
+        ("a file further down", &["f/g/x"], &[], Some("f")),
+        ("a submodule", &[], &["f/b"], Some("f")),
+        ("a file and a submodule", &["f/x"], &["f/b"], Some("f")),
+        ("a submodule further up", &[], &["f"], Some("f/b")),
+        ("one in the folder of another", &["f/x"], &["f/b"], Some("f/c")),
+        ("a file in a folder that stays outside", &["out/g/x"], &[], Some("out/g")),
+        ("inside", &["in/g/x"], &[], Some("in/g")),
+        ("a submodule of another name", &["f/x"], &[], Some("g")),
+        ("nothing comes", &["f/x"], &["g/b"], None),
+        // (with `core.ignorecase`: one folder or two, as the disk has it. Much of it is refused by name)
+        ("other capitals", &["F/x"], &[], Some("f")),
+        ("other capitals further up", &["F/g/x"], &[], Some("f/G")),
+    ];
+    let arrivals: [Arrival; 5] = [
+        ("switch", |_| {}, &["switch", "-q", "side"], |git, d| git.switch(&location(d), "side", None, &Cancel::new())),
+        ("merge", something_of_its_own, &["merge", "-q", "--no-edit", "side"], |git, d| {
+            git.merge_branch(&location(d), "main", &head_id(d), "side", None, &Cancel::new())
+        }),
+        ("pick", something_of_its_own, &["cherry-pick", "side"], |git, d| {
+            let id = git_ok(d, &["rev-parse", "side"]).trim().to_string();
+            let options = CherryPickOptions { record_origin: false, ..Default::default() };
+            git.cherry_pick(&location(d), &[id], &options, None, &Cancel::new()).map(drop)
+        }),
+        ("pull", from_a_server, &["pull", "-q", "--ff-only"], |git, d| git.pull(&location(d), None)),
+        ("stash", stashed_instead, &["stash", "pop", "-q", "--index"], |git, d| {
+            let list = git.stashes(&location(d))?;
+            git.apply_stash(&location(d), &list[0], true, &Cancel::new()).map(drop)
+        }),
+    ];
+    allow_folders();
+    let (mut wrong, mut compared, mut refused, mut in_capitals) = (Vec::new(), 0, 0, [0, 0]);
+    for (name, files, modules, comes) in names {
+        let is_in_capitals = name.starts_with("other capitals");
+        for (how, before, by_git, ours) in &arrivals {
+            for (is_sparse, is_there) in [(false, false), (true, false), (true, true)] {
+                let what = format!("{name}, {how}, sparse {is_sparse}, an empty folder {is_there}");
+                let sb = Sandbox::new("sparse-submodule-folder");
+                let pair = empty_pair(&sb);
+                pair.both(|d| {
+                    if is_in_capitals {
+                        git_ok(d, &["config", "core.ignorecase", "true"]);
+                    }
+                    base_files(d);
+                    files.iter().for_each(|file| write(d, file, "x\n"));
+                    commit_all(d, "base", T0);
+                    if !modules.is_empty() {
+                        record(d, &"1".repeat(40), modules);
+                        git_dated_ok(d, T0 + 10, &["commit", "-q", "-m", "submodules"]);
+                    }
+                    git_ok(d, &["switch", "-q", "-c", "side"]);
+                    git_ok(d, &["update-index", "--force-remove", "--", files.first().or(modules.first()).unwrap()]);
+                    files.iter().chain(modules).for_each(|old| {
+                        git_ok(d, &["update-index", "--force-remove", "--", old]);
+                    });
+                    comes.iter().for_each(|new| record(d, &"2".repeat(40), &[new]));
+                    git_dated_ok(d, T0 + 20, &["commit", "-q", "-m", "side"]);
+                    git_ok(d, &["switch", "-q", "-f", "main"]);
+                    before(d);
+                    if is_sparse {
+                        sparse(d);
+                    }
+                    if is_there {
+                        std::fs::create_dir_all(d.join(comes.unwrap_or("f"))).unwrap();
+                    }
+                });
+                let before = state(&pair.native, true);
+                let done = git_dated_try(&pair.git, START, by_git);
+                let said = ours(&native_dated(START), &pair.native);
+                // (a stash that adds a submodule where files are is refused, also when it takes those files away itself)
+                let known: &[&str] = match (is_in_capitals, *how) {
+                    (true, _) => {
+                        &["differs from another path only in capitals", "is spelled differently from the name"]
+                    }
+                    (false, "stash") => &["is a submodule the stash adds, and its folder is there"],
+                    (false, _) => &[],
+                };
+                let is_known = said.as_ref().is_err_and(|error| known.iter().any(|k| error.to_string().contains(k)));
+                // (a pull has brought the commits by then)
+                let but_the_remotes = |state: &str| -> Vec<String> {
+                    state.lines().filter(|line| !line.starts_with("refs/remotes/")).map(str::to_string).collect()
+                };
+                let is_unchanged = || but_the_remotes(&state(&pair.native, true)) == but_the_remotes(&before);
+                if is_known && done.ok() && is_unchanged() {
+                    if is_in_capitals {
+                        in_capitals[0] += 1
+                    } else {
+                        refused += 1
+                    }
+                    continue;
+                }
+                if !done.ok() || said.is_err() {
+                    wrong.push(format!("{what}: Git {} {}, ours {said:?}", done.ok(), done.text()));
+                    continue;
+                }
+                if is_in_capitals {
+                    in_capitals[1] += 1
+                } else {
+                    compared += 1
+                }
+                let (git, native) = (state(&pair.git, true), state(&pair.native, true));
+                if git != native {
+                    wrong.push(format!("{what}\n--- Git\n{git}\n--- ours\n{native}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {compared} are not as Git's:\n{}", wrong.len(), wrong.join("\n\n"));
+    println!("in other capitals {} refused, {} compared", in_capitals[0], in_capitals[1]);
+    assert_eq!((compared, refused, in_capitals[0] + in_capitals[1]), (142, 8, 30));
+    // (how many depends on the disk)
+    assert!(in_capitals[1] > 0 && (in_capitals[1] == 15 || !cfg!(target_os = "linux")), "{in_capitals:?}");
+}
+
+/// A file outside that is there all the same goes with a move, and one that the move turns into a submodule goes too: the
+/// submodule stays outside, and no status shows anything. A known difference: Git tries to take a folder away there ("unable to
+/// rmdir"), leaves the file and shows it as changed. One that is edited refuses the move, with Git too.
+#[test]
+fn a_file_outside_that_becomes_a_submodule_goes_like_any_other() {
+    let acts = [Switch("links"), Merge("links"), Pick("links")];
+    for (act, is_edited) in acts.iter().flat_map(|act| [(act, false), (act, true)]) {
+        let what = format!("{act:?}, edited {is_edited}");
+        let sb = Sandbox::new("sparse-file-to-submodule");
+        let pair = empty_pair(&sb);
+        pair.both(|d| {
+            plain_base(d);
+            git_ok(d, &["switch", "-q", "-c", "links"]);
+            record(d, &"3".repeat(40), &["out/c.txt"]);
+            git_dated_ok(d, T0 + 70, &["commit", "-q", "-m", "links"]);
+            git_ok(d, &["switch", "-q", "-f", "main"]);
+            // (so that the merge has something to merge)
+            write(d, "in/a.txt", "a2\n");
+            commit_all(d, "ours", T0 + 80);
+            sparse(d);
+            write(d, "out/c.txt", if is_edited { MINE } else { "c\n" });
+        });
+        let (git, d) = (git_act(&pair.git, act, START), &pair.native);
+        let before = state(d, true);
+        let ours = engine(d, act, START, None);
+        assert_eq!((git.ok(), ours.is_ok()), (!is_edited, !is_edited), "{what}: {}, {ours:?}", git.text());
+        if is_edited {
+            assert_eq!((read(&pair.git, "out/c.txt"), read(d, "out/c.txt")), (MINE.into(), MINE.into()), "{what}");
+            assert_eq!(state(d, true), before, "{what}: something was changed");
+            continue;
+        }
+        assert_eq!((head_id(d), staged(d)), (head_id(&pair.git), staged(&pair.git)), "{what}");
+        let status = |d: &Path| git_ok(d, &["status", "--porcelain", "-uall"]);
+        assert_eq!(
+            (status(&pair.git).as_str(), read(&pair.git, "out/c.txt").as_str()),
+            (" T out/c.txt\n", "c\n"),
+            "{what}"
+        );
+        assert_eq!((status(d).as_str(), gone(d, "out/c.txt")), ("", true), "{what}");
+    }
+}
+
 /// Git 2.56.1 leaves a change outside in the stash without a word when it stages again what was staged, or when the old text
 /// of the file is there; a pop deletes the stash then. The engine writes the file.
 #[test]
@@ -2701,6 +2891,63 @@ fn a_stash_that_would_delete_an_unseen_file_is_refused() {
         }
     }
     assert_eq!(kept, 12, "in how many the file stays, with patterns");
+}
+
+/// A stash that stages a file outside, and there is a folder at its name on the disk that nobody looks at
+/// (`sparse.expectFilesOutsideOfPatterns`). The folder is not the file: the entry stays marked as left out. Without the mark
+/// the file would show as deleted, and staging everything would take it out of the commit.
+#[test]
+fn a_folder_is_not_taken_for_the_file_of_that_name_which_a_stash_stages() {
+    type Inside = (&'static str, fn(&Path));
+    let inside: [Inside; 5] = [
+        ("nothing", |_| {}),
+        ("the file it had", |d| write(d, "out/m/x", "x\n")),
+        ("an edited one", |d| write(d, "out/m/x", MINE)),
+        ("another file", |d| write(d, "out/m/own.txt", MINE)),
+        ("a repository of its own", |d| {
+            let inner = d.join("out/m");
+            std::fs::create_dir_all(&inner).unwrap();
+            git_ok(&inner, &["init", "-q", "--initial-branch=main"]);
+            write(&inner, "own.txt", MINE);
+            git_ok(&inner, &["add", "own.txt"]);
+            let who = ["-c", "user.name=A", "-c", "user.email=a@example.invalid"];
+            git_dated_ok(&inner, T0, &[&who[..], &["commit", "-q", "-m", "inner"]].concat());
+        }),
+    ];
+    for (name, before) in inside {
+        let sb = Sandbox::new("sparse-stash-folder-there");
+        let pair = empty_pair(&sb);
+        pair.both(|d| {
+            base_files(d);
+            write(d, "out/m/x", "x\n");
+            commit_all(d, "base", T0);
+            remove(d, "out/m/x");
+            let _ = std::fs::remove_dir(d.join("out/m"));
+            write(d, "out/m", "x\n");
+            git_ok(d, &["add", "--all"]);
+            git_dated_ok(d, T0 + 80, &["stash", "push", "-q"]);
+            sparse(d);
+            expect_files(d);
+            before(d);
+        });
+        let files = personal(&pair.native);
+        let status = |d: &Path| git_ok(d, &["status", "--porcelain", "--untracked-files=all"]);
+        let marks = |d: &Path| git_ok(d, &["ls-files", "-v", "--", "out"]);
+        let done = git_dated_try(&pair.git, START, &["stash", "pop", "-q", "--index"]);
+        let (git, at, d) = (native_dated(START), location(&pair.native), &pair.native);
+        let list = git.stashes(&at).unwrap();
+        let ours = git.apply_stash(&at, &list[0], true, &Cancel::new());
+        evidence(
+            "a folder there",
+            format!("{name}: Git {} {}\n{}{}", done.ok(), done.text(), marks(&pair.git), status(&pair.git)),
+        );
+        evidence("a folder there", format!("{name}: ours {ours:?}\n{}{}", marks(d), status(d)));
+        assert!(marks(d).lines().any(|line| line == "S out/m"), "{name}: {}{}", marks(d), status(d));
+        assert!(!status(d).contains("RD "), "{name}: {}", status(d));
+        // (the file of the branch that Git takes away stays there, as an untracked one)
+        let now = personal(d);
+        assert!(files.iter().all(|(path, text)| now.get(path) == Some(text)), "{name}: {files:?}\n{now:?}");
+    }
 }
 
 /// In a partial clone the text of a file outside may not be there. Its deletion does not need it.

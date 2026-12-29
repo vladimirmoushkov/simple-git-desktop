@@ -491,7 +491,7 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 | `Nothing_open_hides_the_button` | `sgd_workspace/tests/header_rules.rs::nothing_open_hides_the_button` |
 | `The_verb_follows_R32` | `sgd_workspace/tests/header_rules.rs::the_verb_follows_r32` |
 | `Level_with_the_upstream_the_verb_is_fetch_and_pull_stays_in_the_menu` | `sgd_workspace/tests/header_rules.rs::level_with_the_upstream_the_verb_is_fetch_and_pull_stays_in_the_menu` |
-| `An_operation_in_progress_resolves_in_a_terminal` | `sgd_workspace/tests/header_rules.rs::an_operation_in_progress_resolves_in_a_terminal` |
+| `An_operation_in_progress_resolves_in_a_terminal` | `sgd_workspace/tests/header_rules.rs::conflicts_are_resolved_in_the_app_and_only_what_it_cannot_continue_goes_to_a_terminal` |
 | `Without_remotes_the_verb_is_add_remote` | `sgd_workspace/tests/header_rules.rs::without_remotes_the_verb_is_add_remote` |
 | `Unknown_remotes_show_a_neutral_pending_state_not_add_remote` | `sgd_workspace/tests/header_rules.rs::unknown_remotes_show_a_neutral_pending_state_not_add_remote` |
 | `A_bare_repository_fetches_and_never_pulls_or_pushes` | `sgd_workspace/tests/header_rules.rs::a_bare_repository_fetches_and_never_pulls_or_pushes` |

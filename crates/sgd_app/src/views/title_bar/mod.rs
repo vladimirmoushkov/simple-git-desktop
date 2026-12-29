@@ -153,6 +153,7 @@ pub struct TitleBar {
 /// The close guard's rule (C#: `MainWindow.Closing` and `CloseGuard`): true when the window may close now. While a
 /// write that must finish runs, the window stays and closes itself afterwards.
 fn request_close(title: &Entity<TitleBarViewModel>, window: &mut Window, cx: &mut App) -> bool {
+    crate::window_place::note(window, cx);
     let Some(actions) = title.read(cx).actions().cloned() else { return true };
     let guard = actions.read(cx).close_guard().clone();
     let handle = window.window_handle();

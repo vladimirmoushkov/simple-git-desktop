@@ -256,9 +256,8 @@ fn history_of_another_branch_marks_what_the_checkout_lacks_and_an_earlier_copy_c
         assert!(history.summary().starts_with("1–5"), "{}", history.summary());
     });
     assert!(row(&h, cx, "Add g.txt").is_present());
-    assert!(
-        row(&h, cx, "Log the sensor that timed out").accessible_name().ends_with(", not on the checked-out branch")
-    );
+    let missing = row(&h, cx, "Log the sensor that timed out");
+    assert!(missing.accessible_name(chrono::Utc::now()).ends_with(", not on the checked-out branch"));
 
     // Undo and squash need this checkout's own history (and leave the menu); going back clears the marks.
     h.history.read_with(cx, |history, _| {

@@ -48,7 +48,7 @@ use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::views::command;
 use crate::views::probe::probe_scope;
-use crate::views::rows::{grow, keyboard_in};
+use crate::views::rows::{Step, grow, keyboard_in};
 use crate::views::{SelectionShown, redraw_on};
 
 /// C#: `MaxLength="240"` of the search box.
@@ -293,30 +293,24 @@ impl HistoryTab {
         }
     }
 
-    /// Up and down: the next or previous commit.
-    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    /// The arrows, Home, End and the page keys: another commit.
+    pub fn move_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         if self.comparing(cx) {
-            self.compare_pane.update(cx, |pane, cx| pane.move_selection(delta, cx));
+            self.compare_pane.update(cx, |pane, cx| pane.move_selection(step, cx));
             return;
         }
         let history = self.history.read(cx);
         let commits = history.commits().clone();
-        if commits.is_empty() {
-            return;
-        }
         let current =
             history.selected_commit().and_then(|selected| commits.iter().position(|item| Arc::ptr_eq(item, selected)));
-        let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, commits.len() as isize - 1) as usize,
-            None => 0,
-        };
+        let Some(next) = step.from(current, commits.len(), &self.commits_scroll) else { return };
         self.click_commit(next, gpui::Modifiers::none(), cx);
         self.commits_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
         cx.notify();
     }
 
-    /// Shift+Up and Shift+Down: the selection grows (or shrinks) by a commit from its anchor.
-    pub fn extend_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    /// The same keys with Shift: the selection grows (or shrinks) from its anchor.
+    pub fn extend_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         if self.comparing(cx) {
             return;
         }
@@ -327,7 +321,7 @@ impl HistoryTab {
         else {
             return;
         };
-        let next = (shown as isize + delta).clamp(0, commits.len() as isize - 1) as usize;
+        let Some(next) = step.from(Some(shown), commits.len(), &self.commits_scroll) else { return };
         self.click_commit(next, gpui::Modifiers::shift(), cx);
         self.commits_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
         cx.notify();

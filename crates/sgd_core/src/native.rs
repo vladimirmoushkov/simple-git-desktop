@@ -3082,17 +3082,12 @@ fn index_exceptions(
         // reads the one working file for both, libgit2 for neither of them alike. (Names that differ in the capital of a
         // letter beyond ASCII are two to Git and to our walk, and each finds the file: `native_rows::Folders`.) A conflict is in
         // the index and no question to the file: it keeps its row, and only the other name is one that cannot be told.
-        let mut folded: HashMap<String, Vec<(&str, bool)>> = HashMap::new();
-        for entry in &index.entries {
-            let names = folded.entry(entry.path.to_ascii_lowercase()).or_default();
-            if !names.iter().any(|(name, _)| *name == entry.path) {
-                names.push((&entry.path, entry.stage != 0));
-            }
-        }
-        for names in folded.values().filter(|names| names.len() > 1) {
-            for (name, _) in names.iter().filter(|(_, is_conflict)| !is_conflict) {
+        let mut names = HashSet::new();
+        for entry in index.in_several_capitals() {
+            // (a name counts by its first entry)
+            if names.insert(entry.path.as_str()) && entry.stage == 0 {
                 found.unread.push(UnreadPath {
-                    path: (*name).to_string(),
+                    path: entry.path.clone(),
                     reason: "another tracked name differs from it only in capitals, which this file system reads as one file"
                         .to_string(),
                 });

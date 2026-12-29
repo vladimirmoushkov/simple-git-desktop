@@ -65,7 +65,7 @@ pub use line_staging::{
     LineAction, LineStaging, LineStagingEvent, StagedLines, action_for, band_rows, hunk_of, hunk_rows, line_id, pick_of,
 };
 pub use merge_actions::{AbortMergeDialog, MergeActions, MergeLoss};
-pub use startup_read::StartupRead;
+pub use startup_read::{Finder, Remembered, StartupRead};
 pub use stash_actions::{StashActions, StashDialog};
 pub use stash_workflow::{StashEvent, StashItem, StashNavigation, StashPage, StashWorkflow};
 pub use stopped_switch::{StoppedSwitchBanner, finish_switch_text, go_back_text, stopped_switch_text};

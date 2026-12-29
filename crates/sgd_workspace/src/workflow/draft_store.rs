@@ -178,6 +178,22 @@ impl DraftStore {
         self.set(key, "");
     }
 
+    /// Removes the draft while it is `text`: what was typed meanwhile stays.
+    pub fn remove_if_is(&self, key: &str, text: &str) {
+        let folded = PathKeys::fold(&PathKeys::normalize(key));
+        let removed = {
+            let mut state = self.inner.state();
+            let is_same = state.drafts.get(&folded).is_some_and(|entry| entry.draft.text == text);
+            if is_same && self.is_saving_blocked() {
+                state.cleared.insert(folded.clone());
+            }
+            is_same && state.drafts.remove(&folded).is_some()
+        };
+        if removed {
+            self.schedule_save();
+        }
+    }
+
     /// Removes the drafts of every checkout of a repository: its main checkout (Git directory = common directory) and
     /// its linked worktrees (`<common>/worktrees/<name>`). Returns how many were removed.
     pub fn remove_repository(&self, common_directory: &str) -> usize {

@@ -20,7 +20,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use futures::FutureExt as _;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
 use sgd_core::{Cancel, CancelOnDrop, ConfiguredAuthor, MERGE_IN_PROGRESS, WriteKind};
@@ -211,7 +210,9 @@ impl ComposerViewModel {
             // GPUI waits for this up to its shutdown time. A store that could not read its file reads it again first.
             cx.on_app_quit({
                 let drafts = drafts.clone();
-                move |_, cx| {
+                move |this, cx| {
+                    // (first: a commit that ends from here on writes the drafts itself, without its message)
+                    drop(this.operations.update(cx, |operations, cx| operations.settle_at_quit(cx)));
                     let drafts = drafts.clone();
                     cx.background_spawn(crate::threading::caught(async move { drafts.flush() }).map(drop))
                 }
@@ -363,9 +364,7 @@ impl ComposerViewModel {
             }
             return;
         }
-        if self.drafts.get(key) == submitted {
-            self.drafts.remove(key);
-        }
+        self.drafts.remove_if_is(key, submitted);
     }
 
     /// A repository was removed from the list: its unsent messages are forgotten (every checkout of it). The open
@@ -907,11 +906,8 @@ impl ComposerViewModel {
     pub fn pending_caption(&self, cx: &App) -> String {
         let Some(pending) = &self.pending else { return String::new() };
         let published = self.session(cx).is_some_and(|session| session.status.upstream.is_some());
-        if published {
-            format!("Not pushed · {}", pending.relative_date)
-        } else {
-            format!("Not published · {}", pending.relative_date)
-        }
+        let age = pending.age(self.workspace.read(cx).clock().now());
+        format!("{} · {age}", if published { "Not pushed" } else { "Not published" })
     }
 
     pub fn pending_tooltip(&self) -> String {
@@ -1076,7 +1072,7 @@ impl ComposerViewModel {
                         if open.as_deref() == Some(directory.as_str()) {
                             let item = commit
                                 .filter(|commit| commit.id == head)
-                                .map(|commit| Arc::new(CommitItem::new(commit, Utc::now())));
+                                .map(|commit| Arc::new(CommitItem::new(commit)));
                             this.set_pending(item, cx);
                         }
                     }

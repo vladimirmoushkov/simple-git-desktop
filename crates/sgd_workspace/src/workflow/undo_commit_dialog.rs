@@ -76,7 +76,11 @@ impl UndoCommitDialog {
     pub fn new(commit: Commit, branch: impl Into<String>, explanation: Option<String>, keeps_draft: bool) -> Self {
         let branch = branch.into();
         let mut state = DialogState::new("Undo the latest commit?");
-        state.subtitle = Some(SharedString::from(format!("{branch} moves back to the commit before it.")));
+        state.subtitle = Some(SharedString::from(if commit.parents.is_empty() {
+            format!("It is the first one: {branch} will have no commits.")
+        } else {
+            format!("{branch} moves back to the commit before it.")
+        }));
         state.primary_text = "Undo commit".into();
         state.destructive = true;
         Self { state, commit, branch, explanation, keeps_draft }

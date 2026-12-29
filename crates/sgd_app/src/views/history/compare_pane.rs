@@ -21,10 +21,10 @@ use crate::controls::{Button, ButtonKind, CommandMenu, DropItem, Dropdown, Dropd
 use crate::kit::{self, hline, ic, icon_button, tip};
 use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent, field_frame};
-use crate::views::rows::{current_row_marks, grow, keyboard_in, selection_bar};
+use crate::views::rows::{Step, current_row_marks, grow, keyboard_in, selection_bar};
 use crate::views::splitter::sidebar_width;
 use crate::views::title_bar::layout::text_width;
-use crate::views::{SelectionShown, redraw_on};
+use crate::views::{SelectionShown, ages, redraw_on};
 
 /// The menu of a commit of the page.
 const COMMIT_MENU: &[MenuEntry] = &[MenuEntry::Command(history_commands::COPY_SHOWN_COMMIT_ID)];
@@ -173,34 +173,22 @@ impl ComparePane {
     }
 
     /// Up and down: the next or previous commit.
-    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub fn move_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         let compare = self.compare.read(cx);
         let commits = compare.commits().clone();
-        if commits.is_empty() {
-            return;
-        }
         let current =
             compare.selected_commit().and_then(|selected| commits.iter().position(|item| Arc::ptr_eq(item, selected)));
-        let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, commits.len() as isize - 1) as usize,
-            None => 0,
-        };
+        let Some(next) = step.from(current, commits.len(), &self.commits_scroll) else { return };
         self.select_commit(next, cx);
         self.commits_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
     }
 
-    pub fn move_file_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub fn move_file_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         let compare = self.compare.read(cx);
         let files = compare.visible_files().clone();
-        if files.is_empty() {
-            return;
-        }
         let current =
             compare.selected_file().and_then(|selected| files.iter().position(|item| Arc::ptr_eq(item, selected)));
-        let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, files.len() as isize - 1) as usize,
-            None => 0,
-        };
+        let Some(next) = step.from(current, files.len(), &self.files_scroll) else { return };
         self.press_file(next, cx);
         self.files_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
     }
@@ -288,11 +276,12 @@ impl ComparePane {
         let palette = *palette;
         let hover = palette.row_hover;
         let tooltips = !self.commit_menu.read(cx).is_open();
+        let now = ages::now(cx);
         let age = div().id(("compare-age", index)).flex_none().tooltip(tip(row.absolute_date.clone()));
         Some(
             div()
                 .id(("compare-commit", index))
-                .a11y(A11y::option(row.accessible_name(), index, count, selected))
+                .a11y(A11y::option(row.accessible_name(now), index, count, selected))
                 .when(selected, |d| d.aria_active_descendant())
                 .w_full()
                 .h(px(46.))
@@ -343,7 +332,7 @@ impl ComparePane {
                                         .whitespace_nowrap()
                                         .child(format!("  ·  {}  ·  ", row.author)),
                                 )
-                                .child(age.child(row.relative_date.clone())),
+                                .child(age.child(row.age(now))),
                         ),
                 ),
         )

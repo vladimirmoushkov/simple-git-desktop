@@ -26,10 +26,12 @@ mod lists;
 #[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, InteractiveElement as _,
+    App, AppContext as _, Context, CursorStyle, DragMoveEvent, Entity, EntityId, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement, Render, StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle,
     Window, div, px,
 };
@@ -43,8 +45,8 @@ use self::composer::ComposerView;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::menu::CommandMenu;
 use crate::palette::Palette;
-use crate::views::probe::{UiBounds, probe_scope};
-use crate::views::rows::{state_message, state_overlay};
+use crate::views::probe::probe_scope;
+use crate::views::rows::{Step, state_message, state_overlay};
 use crate::views::stash::stash_pane::StashPane;
 use crate::views::stash::stash_row::stash_row;
 use crate::views::submodules::submodules_pane::SubmodulesPane;
@@ -55,6 +57,25 @@ use crate::views::{SelectionShown, redraw_on};
 /// block or after other children is not the parent's corner.
 pub(super) fn corner_probe(id: impl Into<gpui::SharedString>) -> impl IntoElement {
     div().absolute().top_0().left_0().size_full().child(crate::kit::probe(id))
+}
+
+/// An invisible child that keeps its parent's height in `height`. When a frame gives another height than the one it was
+/// drawn for, `view` is drawn once more: nothing else may come that would do it.
+fn measure(height: &Rc<Cell<f32>>, view: EntityId) -> impl IntoElement {
+    let height = height.clone();
+    gpui::canvas(
+        move |bounds, window, cx| {
+            let now = f32::from(bounds.size.height);
+            if (now - height.replace(now)).abs() > 0.5 {
+                window.defer(cx, move |_, cx| cx.notify(view));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// The sections' splitter being dragged.
@@ -71,7 +92,7 @@ impl Render for SplitGhost {
 /// What is selected, by name: a reading may make new items for the same files.
 type SelectedPaths = (ChangeSection, Vec<String>);
 
-/// The height the two sections share is measured one frame late (the probe `changes:sections`).
+/// The splitter's part of the height that the two sections share (`measure`).
 const SPLITTER: f32 = 7.;
 /// A section never gets less than this (C#: the rows' `MinHeight` while both show).
 const SECTION_MIN: f32 = 80.;
@@ -98,8 +119,9 @@ pub struct ChangesTab {
     composer: Entity<ComposerView>,
     /// The share of the Unstaged section the user dragged the splitter to (C#: `_userSplit`).
     user_share: Option<f32>,
-    /// The sections' height as of the last frame, to choose their shares (C#: `UpdateSections`).
-    sections_height: f32,
+    /// The heights the last frame gave the sections, to choose their shares (C#: `UpdateSections`), and the pane.
+    sections_height: Rc<Cell<f32>>,
+    pane_height: Rc<Cell<f32>>,
     short_pane: bool,
     focus_watched: bool,
     /// The row under the pointer: its action shows.
@@ -172,7 +194,8 @@ impl ChangesTab {
             menu,
             composer,
             user_share: None,
-            sections_height: 0.,
+            sections_height: Rc::default(),
+            pane_height: Rc::default(),
             short_pane: false,
             focus_watched: false,
             hovered: None,
@@ -219,6 +242,14 @@ impl ChangesTab {
         self.changes.update(cx, |changes, cx| changes.set_selection(ChangeSelection::single(Some(&item)), cx));
     }
 
+    pub fn select_first_conflict(&mut self, cx: &mut Context<Self>) {
+        // (a file in conflict is in the unstaged list, whatever is staged of it)
+        if let Some(index) = self.changes.read(cx).unstaged().iter().position(|item| item.is_conflict()) {
+            self.select_file(ChangeSection::Unstaged, index, cx);
+            self.scroll_into_view(ChangeSection::Unstaged, index, cx);
+        }
+    }
+
     /// Esc, Backspace, Alt+Left and Enter belong to the stash pane or the Submodules list while one is open (the
     /// window's root owns the keyboard focus of the lists, so it forwards the keys; C#: the panes' own handlers).
     /// False when no pane is open or the key is not theirs.
@@ -230,6 +261,11 @@ impl ChangesTab {
             return self.submodules_pane.update(cx, |pane, cx| pane.on_key(event, cx));
         }
         false
+    }
+
+    /// The stash pane or the Submodules list stands in the place of the two lists.
+    pub fn lists_covered(&self, cx: &App) -> bool {
+        self.stash_pane.read(cx).is_shown(cx) || self.submodules_pane.read(cx).is_shown(cx)
     }
 
     /// Where Tab reaches the lists of the shown pane (`Workspace::on_next_tab_stop`): after a button of its header.
@@ -252,38 +288,38 @@ impl ChangesTab {
         }
     }
 
-    /// Up and down: the next or previous row across both lists (in the stash pane or the Submodules list while one is
-    /// open: in that list).
-    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    /// Up and Down go through both lists; Home, End and the page keys keep to the one they are pressed in. (In the stash
+    /// pane or the Submodules list while one is open: in that list.)
+    pub fn move_selection(&mut self, step: Step, cx: &mut Context<Self>) {
         if self.stash_pane.read(cx).is_shown(cx) {
-            self.stash_pane.update(cx, |pane, cx| pane.move_selection(delta, cx));
+            self.stash_pane.update(cx, |pane, cx| pane.move_selection(step, cx));
             return;
         }
         if self.submodules_pane.read(cx).is_shown(cx) {
-            self.submodules_pane.update(cx, |pane, cx| pane.move_selection(delta, cx));
+            self.submodules_pane.update(cx, |pane, cx| pane.move_selection(step, cx));
             return;
         }
         let changes = self.changes.read(cx);
         let (unstaged, staged) = (changes.unstaged().clone(), changes.staged().clone());
-        let total = unstaged.len() + staged.len();
-        if total == 0 {
-            return;
-        }
         let current = changes.selected().and_then(|selected| match changes.selection().section() {
             ChangeSection::Unstaged => unstaged.iter().position(|item| Arc::ptr_eq(item, selected)),
             ChangeSection::Staged => {
                 staged.iter().position(|item| Arc::ptr_eq(item, selected)).map(|i| unstaged.len() + i)
             }
         });
-        let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, total as isize - 1) as usize,
-            None => 0,
+        let row = |at: usize| match at.checked_sub(unstaged.len()) {
+            None => (ChangeSection::Unstaged, at),
+            Some(at) => (ChangeSection::Staged, at),
         };
-        let (section, index) = if next < unstaged.len() {
-            (ChangeSection::Unstaged, next)
-        } else {
-            (ChangeSection::Staged, next - unstaged.len())
+        let next = match (step, current) {
+            (Step::Pages(_) | Step::First | Step::Last, Some(current)) => {
+                let (section, index) = row(current);
+                let count = changes.list_of(section).len();
+                step.from(Some(index), count, self.scroll_handle(section)).map(|index| (section, index))
+            }
+            _ => step.from(current, unstaged.len() + staged.len(), &self.unstaged_scroll).map(row),
         };
+        let Some((section, index)) = next else { return };
         self.select_file(section, index, cx);
         self.scroll_handle(section).scroll_to_item(index, gpui::ScrollStrategy::Nearest);
         cx.notify();
@@ -311,7 +347,7 @@ impl ChangesTab {
         }
         const HEADER: f32 = 32.;
         const ROW: f32 = 26.;
-        let available = self.sections_height - SPLITTER;
+        let available = self.sections_height.get() - SPLITTER;
         let by_count = (unstaged as f32 / (unstaged + staged).max(1) as f32).clamp(0.3, 0.7);
         let unstaged_height = HEADER + unstaged as f32 * ROW;
         let staged_height = HEADER + staged as f32 * ROW;
@@ -409,25 +445,16 @@ impl Render for ChangesTab {
         if let Some(pane) = replaced {
             return probe_scope(cx.entity_id(), div().size_full().child(pane));
         }
-        // The sections' height is measured by a probe of the last frame; another frame follows when it changed.
-        let measured = UiBounds::of(cx).get("changes:sections").map_or(0., |bounds| f32::from(bounds.size.height));
-        if (measured - self.sections_height).abs() > 0.5 {
-            self.sections_height = measured;
-            let this = cx.entity();
-            cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
-        }
-        let short = UiBounds::of(cx).get("changes:pane").map_or(0., |bounds| f32::from(bounds.size.height));
-        let short = short > 0. && short < SHORT_PANE;
+        let pane = self.pane_height.get();
+        let short = pane > 0. && pane < SHORT_PANE;
         if short != self.short_pane {
             self.short_pane = short;
             self.composer.update(cx, |composer, cx| composer.set_short_pane(short, cx));
-            let this = cx.entity();
-            cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
         }
         let both = has_unstaged && has_staged;
         let share = if both { self.shares(unstaged_count, staged_count) } else { 1. };
         // Never more than half the room there is: a section that asks for more would be drawn over what is under it.
-        let min = if both { SECTION_MIN.min(((self.sections_height - SPLITTER) / 2.).max(0.)) } else { 0. };
+        let min = if both { SECTION_MIN.min(((self.sections_height.get() - SPLITTER) / 2.).max(0.)) } else { 0. };
         let unstaged_section =
             has_unstaged.then(|| self.render_section(ChangeSection::Unstaged, share, min, &palette, window, cx));
         let staged_section = has_staged.then(|| {
@@ -458,6 +485,7 @@ impl Render for ChangesTab {
                 .flex()
                 .flex_col()
                 .child(corner_probe("changes:pane"))
+                .child(measure(&self.pane_height, cx.entity_id()))
                 .child(
                     div()
                         .id("changes-sections")
@@ -468,6 +496,7 @@ impl Render for ChangesTab {
                         .flex()
                         .flex_col()
                         .child(corner_probe("changes:sections"))
+                        .child(measure(&self.sections_height, cx.entity_id()))
                         .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SplitDrag>, _, cx| {
                             let bounds = event.bounds;
                             let available = f32::from(bounds.size.height) - SPLITTER;

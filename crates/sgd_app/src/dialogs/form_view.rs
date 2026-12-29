@@ -1,6 +1,6 @@
 //! The generic body of a form dialog: label above, the field, hint or error below. Port of the form
 //! `DataTemplate`s of `Views/Dialogs/DialogHost.axaml` (`TextField`, `PathField`, `ChoiceField`, `CheckField`,
-//! `NoteField`). It works for every `FormModel` dialog (the header's, the stash dialog, the identity form).
+//! `NoteField`, and the authentication, which has a view of its own). It works for every `FormModel` dialog (the header's, the stash dialog, the identity form).
 //!
 //! The model owns the values. A widget tells it about a change through `dialogs::form::edit` (which also clears the
 //! dialog's error); every frame the widgets take the model's text, choice, items and enabled state back, so values the
@@ -21,6 +21,9 @@ use gpui::{
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{DialogModel, FieldId, FieldKind, FormModel, PathPickMode};
 use sgd_workspace::platform::FilePicker;
+use sgd_workspace::settings::AuthenticationFields;
+
+use super::authentication_view::{AuthenticationView, AuthenticationViewEvent};
 
 use crate::controls::a11y;
 use crate::controls::{
@@ -46,6 +49,7 @@ enum Widget {
     Choice(Entity<Dropdown>),
     Check(FocusHandle),
     Note,
+    Authentication { fields: Entity<AuthenticationFields>, view: Entity<AuthenticationView> },
 }
 
 pub struct FormView<D: FormModel> {
@@ -98,6 +102,18 @@ impl<D: FormModel> FormView<D> {
                 }
                 WidgetPlan::Check => Widget::Check(cx.focus_handle().tab_stop(true)),
                 WidgetPlan::Note => Widget::Note,
+                WidgetPlan::Authentication(fields) => {
+                    let view = cx.new(|cx| AuthenticationView::new(fields.clone(), cx));
+                    // (Enter and Esc in the key's box, as in the form's own boxes)
+                    subscriptions.push(cx.subscribe(
+                        &view,
+                        |this, _, event: &AuthenticationViewEvent, cx| match event {
+                            AuthenticationViewEvent::Confirm => this.dialog.activate_default(cx),
+                            AuthenticationViewEvent::Cancel => DialogActions::cancel(&this.dialog, cx),
+                        },
+                    ));
+                    Widget::Authentication { fields, view }
+                }
             };
             widgets.insert(id, widget);
         }
@@ -142,6 +158,7 @@ impl<D: FormModel> FormView<D> {
                 Widget::Choice(dropdown) => Some(gpui::Focusable::focus_handle(dropdown.read(cx), cx)),
                 Widget::Check(handle) => Some(handle.clone()),
                 Widget::Note => None,
+                Widget::Authentication { view, .. } => Some(view.read(cx).first_focus(cx)),
             }
         })
     }
@@ -196,6 +213,7 @@ enum WidgetPlan {
     Choice(SharedString),
     Check,
     Note,
+    Authentication(Entity<AuthenticationFields>),
 }
 
 impl WidgetPlan {
@@ -211,6 +229,7 @@ impl WidgetPlan {
             FieldKind::Choice(_) => Self::Choice(label.clone()),
             FieldKind::Check(_) => Self::Check,
             FieldKind::Note(_) => Self::Note,
+            FieldKind::Authentication(fields) => Self::Authentication(fields.clone()),
         }
     }
 }
@@ -284,6 +303,9 @@ impl<D: FormModel> Render for FormView<D> {
                 Some(Widget::Choice(dropdown)) => {
                     dropdown.update(cx, |dropdown, cx| dropdown.sync(&items, selected.as_ref(), row.enabled, cx))
                 }
+                Some(Widget::Authentication { fields, .. }) => {
+                    fields.update(cx, |fields, cx| fields.set_enabled(row.enabled, cx))
+                }
                 _ => {}
             }
         }
@@ -298,7 +320,6 @@ impl<D: FormModel> Render for FormView<D> {
                 // letters as Repository settings, and the initial of each other form caption.
                 let caption = match row.label.as_ref() {
                     "Repository URL" => "Repository _URL".to_string(),
-                    "Authentication" => "Au_thentication".to_string(),
                     text => format!("_{}", text.replace('_', "__")),
                 };
                 target_label(&caption, focus, row.enabled)
@@ -375,6 +396,14 @@ impl<D: FormModel> Render for FormView<D> {
                     .text_color(palette.text_muted)
                     .child(a11y::text("note", row.note.unwrap_or_default()))
                     .into_any_element(),
+                Widget::Authentication { fields, view } => {
+                    // Why the dialog cannot be accepted: the line under the fields, as in the repository settings.
+                    let problem = fields.read(cx).shown_problem().filter(|_| row.enabled);
+                    div()
+                        .child(view.clone())
+                        .children(problem.map(|problem| hint_line(problem, true, false, &palette)))
+                        .into_any_element()
+                }
             };
             children.push(div().id(("field", id_index(id))).child(element).into_any_element());
         }

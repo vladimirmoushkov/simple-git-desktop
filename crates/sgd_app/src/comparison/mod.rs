@@ -742,7 +742,10 @@ impl ComparisonPane {
             }
         }
 
-        let (current, total, can_previous, can_next) = {
+        // (while a message stands in its place, a comparison has no changes to go to: "Reading changes…")
+        let (current, total, can_previous, can_next) = if matches!(self.body(cx), Body::Message(..)) {
+            (0, 0, false, false)
+        } else {
             let diff = self.diff.read(cx);
             let (current, total) = diff.change_position();
             (current, total, diff.can_go_previous(), diff.can_go_next())

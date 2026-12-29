@@ -26,6 +26,7 @@
 //!   That alone is no reason to write the index (`only_bits_cleared`): a bit saved too early would show the file as
 //!   deleted once it is gone again.
 
+use super::capitals::Capitals;
 use super::marks::{self, mark};
 use super::worktree_writer::{self, Applied, MadeList, Stopped, Token};
 use crate::file_mode;
@@ -33,7 +34,7 @@ use crate::object_id::Format;
 use crate::process::unsupported_error;
 use anyhow::Result;
 use git2::{Error, ErrorClass, ErrorCode, Index, IndexEntry, IndexTime, Oid, Repository};
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -116,41 +117,6 @@ impl Drop for Guard {
     }
 }
 
-/// Case folding the way Git does it on a case-insensitive file system: ASCII only. (`to_lowercase` would also fold
-/// `K` (Kelvin sign) or `İ`, which Git keeps apart.)
-fn fold(bytes: &[u8]) -> Vec<u8> {
-    bytes.to_ascii_lowercase()
-}
-
-/// Lookup tables for `core.ignorecase`, built once on first use: folded path to the spelling in the index, and folded
-/// directory (with its trailing slash) to the spelling the index has for it.
-struct Fold {
-    paths: HashMap<Vec<u8>, Vec<u8>>,
-    dirs: HashMap<Vec<u8>, Vec<u8>>,
-}
-
-impl Fold {
-    fn build(index: &Index) -> Fold {
-        let mut fold = Fold { paths: HashMap::new(), dirs: HashMap::new() };
-        for entry in index.iter() {
-            fold.add(&entry);
-        }
-        fold
-    }
-
-    fn add(&mut self, entry: &IndexEntry) {
-        if (entry.flags >> 12) & 3 == 0 {
-            self.paths.entry(fold(&entry.path)).or_insert_with(|| entry.path.clone());
-        }
-        for (at, byte) in entry.path.iter().enumerate() {
-            if *byte == b'/' {
-                let prefix = &entry.path[..=at];
-                self.dirs.entry(fold(prefix)).or_insert_with(|| prefix.to_vec());
-            }
-        }
-    }
-}
-
 /// The entries that adding a file pushes out of an index without a word, because a file and a folder cannot have one name: a
 /// file at the name of a folder of the new path, and everything below the new path itself.
 #[derive(Default)]
@@ -192,6 +158,13 @@ impl PushedOut {
     }
 }
 
+/// Whether the index has a conflict of the path in just this spelling. Then this is its name, whatever other names there are
+/// that differ in capitals (`native_conflict_side.rs`).
+fn has_conflict_as_spelled(index: &Index, path: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(path) else { return false };
+    (1..=3).any(|stage| index.get_path(Path::new(name), stage).is_some_and(|entry| entry.path == path))
+}
+
 /// Which blob Git would store for the bytes read from a path (see [`IndexTxn::smudge_racy`]).
 pub type BlobIdOf<'a> = dyn FnMut(&Repository, &Index, &[u8], Vec<u8>, &IndexEntry) -> Option<git2::Oid> + 'a;
 
@@ -207,7 +180,8 @@ pub struct IndexTxn {
     pub settings: Settings,
     guard: Guard,
     target: PathBuf,
-    fold: Option<Fold>,
+    /// What was asked about names in other capitals (`core.ignorecase`).
+    capitals: RefCell<Capitals>,
     /// The index file's bytes as they were when the transaction began (for "did anything change").
     before: Option<Vec<u8>>,
     /// The modification time (whole seconds) of the index file that was read: what Git calls the index's timestamp.
@@ -600,7 +574,7 @@ impl IndexTxn {
             settings,
             guard,
             target,
-            fold: None,
+            capitals: Default::default(),
             before,
             index_seconds,
             cleared: None,
@@ -668,16 +642,10 @@ impl IndexTxn {
         self.before.as_deref()
     }
 
-    /// After entries were removed: the case spelling of the folders is read from the index again when it is next needed.
-    pub fn forget_folder_spellings(&mut self) {
-        self.fold = None;
-    }
-
-    fn fold(&mut self) -> &mut Fold {
-        if self.fold.is_none() {
-            self.fold = Some(Fold::build(&self.index));
-        }
-        self.fold.as_mut().unwrap()
+    /// With `core.ignorecase`: whether the index has the file `path` under a name that differs only in capitals (A to Z).
+    pub(crate) fn has_in_other_capitals(&self, path: &str) -> Result<bool, Error> {
+        let has_it = || Ok(self.capitals.borrow_mut().spelled(&self.index, path.as_bytes())?.file.is_some());
+        if self.settings.ignorecase { has_it() } else { Ok(false) }
     }
 
     /// Stage `paths` of the working tree the way `git add` does, after refusing (by name, with nothing staged) any
@@ -727,23 +695,19 @@ impl IndexTxn {
 
     /// Stage a path of the working tree the way `git add` does.
     pub fn stage(&mut self, relative: &str) -> Result<(), Error> {
-        let existing = self.existing(relative);
+        let (existing, path) = self.meant(relative)?;
         // `git add` does not even look at an assume-unchanged file.
         if let Some(entry) = &existing
             && entry.flags & ASSUME_VALID != 0
         {
             return Ok(());
         }
-        let path = match &existing {
-            Some(entry) => String::from_utf8_lossy(&entry.path).into_owned(),
-            None if self.settings.ignorecase => self.adjust_dirname_case(relative),
-            None => relative.to_string(),
-        };
         let special = self.repo.workdir().and_then(|workdir| std::fs::symlink_metadata(workdir.join(&path)).ok());
         if special.is_some_and(|found| crate::native_ignore::is_special(&found.file_type())) {
             // (libgit2 would open it, and a pipe has no end)
             return Err(Error::from_str(&format!("{path} is not a file")));
         }
+        let before = self.index.len();
         self.index.add_path(Path::new(&path))?;
         let Some(mut entry) = self.index.get_path(Path::new(&path), 0) else { return Ok(()) };
         let wanted = file_mode::staged(self.settings, existing.as_ref().map(|e| e.mode), entry.mode);
@@ -756,11 +720,7 @@ impl IndexTxn {
         {
             self.fresh.insert(entry.path.clone());
         }
-        if self.settings.ignorecase
-            && let Some(entry) = self.index.get_path(Path::new(&path), 0)
-        {
-            self.fold().add(&entry);
-        }
+        self.capitals.get_mut().entered(before, &self.index, path.as_bytes());
         Ok(())
     }
 
@@ -770,21 +730,16 @@ impl IndexTxn {
     /// attribute and ignore lookups cost about 4 ms each on Windows, ten times the time of reading and hashing it.
     /// A conflicted path is resolved by it.
     pub fn stage_stored(&mut self, relative: &str, id: git2::Oid, stat: &std::fs::Metadata) -> Result<(), Error> {
-        let existing = self.existing(relative);
+        let (existing, name) = self.meant(relative)?;
         if let Some(entry) = &existing
             && entry.flags & ASSUME_VALID != 0
         {
             return Ok(());
         }
-        let path = match &existing {
-            Some(entry) => entry.path.clone(),
-            None if self.settings.ignorecase => self.adjust_dirname_case(relative).into_bytes(),
-            None => relative.as_bytes().to_vec(),
-        };
+        let before = self.index.len();
         if existing.is_none() {
             // `git add` of a conflicted path resolves it: the stages go to the resolve-undo extension, as libgit2's
             // `add_bypath` (and `remove_bypath`) do.
-            let name = String::from_utf8_lossy(&path).into_owned();
             if (1..=3).any(|stage| self.index.get_path(Path::new(&name), stage).is_some()) {
                 self.index.remove_path(Path::new(&name))?;
             }
@@ -792,42 +747,28 @@ impl IndexTxn {
         let from_stat = if file_is_executable(stat) { MODE_EXEC } else { MODE_FILE };
         let mut entry = stat_entry(stat, id);
         entry.mode = file_mode::staged(self.settings, existing.as_ref().map(|e| e.mode), from_stat);
-        entry.path = path;
+        entry.path = name.into_bytes();
         self.fresh.insert(entry.path.clone());
         self.index.add(&entry)?;
-        if self.settings.ignorecase
-            && let Some(entry) = self.index.get_path(Path::new(&String::from_utf8_lossy(&entry.path).into_owned()), 0)
-        {
-            self.fold().add(&entry);
-        }
+        self.capitals.get_mut().entered(before, &self.index, &entry.path);
         Ok(())
     }
 
     /// Enters `entries` (ids that are known to be in the object store, such as the entries of HEAD's tree) in the index
-    /// as they are. `Index::add` of an index that belongs to a repository looks each id up in the object store
-    /// (libgit2's `git_object__is_valid`), which reads a loose object's header and costs about a millisecond a file,
-    /// and much more when the object was not read before; an index with no repository does not look. So many entries
-    /// are added while no repository owns the index. Under `core.ignorecase` (the default on Windows and macOS) only those
-    /// go this way whose spelling (and whose folders' spelling) the index has already; the others take the ordinary one.
-    /// Not for a handful of entries.
+    /// as they are, each under just the name it has, also with `core.ignorecase` and beside other spellings of it. `Index::add`
+    /// of an index that belongs to a repository looks each id up in the object store (libgit2's `git_object__is_valid`), which
+    /// reads a loose object's header and costs about a millisecond a file, and much more when the object was not read before; an
+    /// index with no repository does not look. So many entries are added while no repository owns the index. Not for a handful of
+    /// entries.
     pub fn add_trusted(&mut self, entries: &[IndexEntry]) -> Result<(), Error> {
-        let mut direct: Vec<&IndexEntry> = Vec::new();
-        let mut asked: Vec<&IndexEntry> = Vec::new();
+        // id-lint: a count of entries
+        if entries.len() >= 64 {
+            return self.without_repository(|index| entries.iter().try_for_each(|entry| index.add(entry)));
+        }
         for entry in entries {
-            let same_spelling = !self.settings.ignorecase || {
-                let name = String::from_utf8_lossy(&entry.path).into_owned();
-                let actual = self.fold().paths.get(&fold(&entry.path)).cloned();
-                self.adjust_dirname_case(&name) == name && actual.is_none_or(|actual| actual == entry.path)
-            };
-            // id-lint: a count of entries
-            if entries.len() >= 64 && same_spelling { direct.push(entry) } else { asked.push(entry) }
-        }
-        if !direct.is_empty() {
-            self.without_repository(|index| direct.iter().try_for_each(|entry| index.add(entry)))?;
-            self.fold = None;
-        }
-        for entry in asked {
+            let before = self.index.len();
             self.index.add(entry)?;
+            self.capitals.get_mut().entered(before, &self.index, &entry.path);
         }
         Ok(())
     }
@@ -846,11 +787,14 @@ impl IndexTxn {
 
     /// Stage the deletion of a path (case-insensitive when `core.ignorecase` says so).
     pub fn stage_delete(&mut self, relative: &str) -> Result<(), Error> {
-        let path = self
-            .existing(relative)
-            .map(|e| String::from_utf8_lossy(&e.path).into_owned())
-            .unwrap_or_else(|| relative.to_string());
-        self.index.remove_path(Path::new(&path))
+        let path = match self.meant(relative)? {
+            (Some(_), name) => name,
+            (None, _) => relative.to_string(),
+        };
+        let before = self.index.len();
+        self.index.remove_path(Path::new(&path))?;
+        self.capitals.get_mut().removed(before, &self.index);
+        Ok(())
     }
 
     /// `update-index --chmod`: the entry keeps its id, only the mode changes.
@@ -863,15 +807,16 @@ impl IndexTxn {
 
     /// Unstage one path: its entry becomes the one in HEAD's tree, or disappears when HEAD has none.
     pub fn unstage(&mut self, relative: &str) -> Result<(), Error> {
-        let path = self
-            .existing(relative)
-            .map(|e| String::from_utf8_lossy(&e.path).into_owned())
-            .unwrap_or_else(|| relative.to_string());
+        let path = match self.meant(relative)? {
+            (Some(_), name) => name,
+            (None, _) => relative.to_string(),
+        };
         let tree = match self.repo.head() {
             Ok(head) => Some(head.peel_to_tree()?),
             Err(e) if e.code() == ErrorCode::UnbornBranch => None,
             Err(e) => return Err(e),
         };
+        let before = self.index.len();
         match tree.as_ref().map(|t| t.get_path(Path::new(&path))) {
             Some(Ok(found)) => {
                 let entry = IndexEntry {
@@ -888,57 +833,42 @@ impl IndexTxn {
                     flags_extended: 0,
                     path: path.as_bytes().to_vec(),
                 };
-                self.index.add(&entry)
+                self.index.add(&entry)?;
+                self.capitals.get_mut().entered(before, &self.index, path.as_bytes());
             }
-            Some(Err(e)) if e.code() != ErrorCode::NotFound => Err(e),
-            _ => self.index.remove_path(Path::new(&path)),
-        }
-    }
-
-    /// The stage-0 entry for `relative`: exact, or (with `core.ignorecase`) the one that differs only in ASCII case.
-    fn existing(&mut self, relative: &str) -> Option<IndexEntry> {
-        let found = self.index.get_path(Path::new(relative), 0);
-        if !self.settings.ignorecase || found.as_ref().is_some_and(|entry| entry.path == relative.as_bytes()) {
-            return found;
-        }
-        if self.has_conflict_as_spelled(relative) {
-            return None;
-        }
-        if found.is_some() {
-            return found;
-        }
-        let wanted = fold(self.adjust_dirname_case(relative).as_bytes());
-        let actual = self.fold().paths.get(&wanted)?.clone();
-        self.index.get_path(Path::new(&String::from_utf8_lossy(&actual).into_owned()), 0)
-    }
-
-    /// Whether the index has a conflict of the path in just this spelling. Then this is its name, whatever other names there are
-    /// that differ in capitals (`native_conflict_side.rs`).
-    fn has_conflict_as_spelled(&self, relative: &str) -> bool {
-        let is_it = |entry: IndexEntry| entry.path == relative.as_bytes();
-        (1..=3).any(|stage| self.index.get_path(Path::new(relative), stage).is_some_and(is_it))
-    }
-
-    /// Where `core.ignorecase` is set, the folders of a path take the spelling the index already has, so that one
-    /// folder is not listed under two spellings.
-    fn adjust_dirname_case(&mut self, relative: &str) -> String {
-        if !self.settings.ignorecase || self.has_conflict_as_spelled(relative) {
-            return relative.to_string();
-        }
-        let bytes = relative.as_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-        let mut start = 0;
-        while let Some(slash) = bytes[start..].iter().position(|b| *b == b'/') {
-            let end = start + slash + 1;
-            let prefix_folded = fold(&[out.as_slice(), &bytes[start..end]].concat());
-            match self.fold().dirs.get(&prefix_folded) {
-                Some(actual) => out = actual.clone(),
-                None => out.extend_from_slice(&bytes[start..end]),
+            Some(Err(e)) if e.code() != ErrorCode::NotFound => return Err(e),
+            _ => {
+                self.index.remove_path(Path::new(&path))?;
+                self.capitals.get_mut().removed(before, &self.index);
             }
-            start = end;
         }
-        out.extend_from_slice(&bytes[start..]);
-        String::from_utf8_lossy(&out).into_owned()
+        Ok(())
+    }
+
+    /// The stage-0 entry for `relative`, and the name under which it goes into the index. That is its own, or with `core.ignorecase`
+    /// the one that differs only in capitals: of the file, else of the folders above it, so that one folder is not listed under
+    /// two spellings.
+    fn meant(&self, relative: &str) -> Result<(Option<IndexEntry>, String), Error> {
+        let text = |name: Vec<u8>| String::from_utf8(name).map_err(|error| Error::from_str(&error.to_string()));
+        if let Some(entry) = self.index.get_path(Path::new(relative), 0) {
+            // (an index that ignores capitals gives the other name; a conflict in just this one counts before it)
+            let is_other = entry.path != relative.as_bytes() && self.settings.ignorecase;
+            if !is_other || !has_conflict_as_spelled(&self.index, relative.as_bytes()) {
+                let name = text(entry.path.clone())?;
+                return Ok((Some(entry), name));
+            }
+            return Ok((None, relative.to_string()));
+        }
+        if !self.settings.ignorecase || has_conflict_as_spelled(&self.index, relative.as_bytes()) {
+            return Ok((None, relative.to_string()));
+        }
+        let spelled = self.capitals.borrow_mut().spelled(&self.index, relative.as_bytes())?;
+        if let Some(name) = spelled.file {
+            let name = text(name)?;
+            let entry = self.index.get_path(Path::new(&name), 0);
+            return Ok((entry, name));
+        }
+        Ok((None, text(spelled.below_known_folders(relative.as_bytes()))?))
     }
 
     /// Run before an index is written: an entry whose file was last
@@ -1098,6 +1028,7 @@ impl IndexTxn {
         &mut self,
         edit: impl FnOnce(&Repository, &mut Index) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.capitals.get_mut().forget();
         let mut detached = self.ids.new_index()?;
         self.repo.set_index(&mut detached)?;
         let done = edit(&self.repo, &mut self.index);

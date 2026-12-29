@@ -47,6 +47,7 @@ use crate::native_write::index_txn::{IndexTxn, PushedOut};
 use crate::native_write::refs::HeadState;
 use crate::native_write::sparse_move::{self, Border, Conflicts};
 use crate::native_write::staging::{StashRules, Storing};
+use crate::native_write::tree_paths::TreePaths;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_across};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
@@ -373,11 +374,9 @@ pub(crate) fn push(
     let on_disk = |path: &str| std::fs::symlink_metadata(workdir.join(path)).is_ok_and(|meta| !meta.is_dir());
     // (a folder of HEAD with the name of a file is not that file)
     let of_head: std::collections::HashSet<&str> = {
-        let tree = txn.repo.find_tree(head_tree).map_err(|e| native_write::fatal(&e))?;
+        let mut tree = TreePaths::of(&txn.repo, head_tree).map_err(|e| native_write::fatal(&e))?;
         let missing = tracked.iter().filter(|c| c.worktree_code == 'D').map(|c| c.path.as_str());
-        let is_file = |path: &&str| {
-            tree.get_path(Path::new(path)).is_ok_and(|entry| entry.kind() != Some(git2::ObjectType::Tree))
-        };
+        let is_file = |path: &&str| matches!(tree.get(path), Ok(Some((_, mode))) if mode != 0o040_000);
         missing.chain(untracked.iter().copied()).filter(is_file).collect()
     };
     // (of a staged move the status names the new path; the old one is a path of HEAD like a removed one)
@@ -588,7 +587,7 @@ pub(crate) fn push(
             let missing = tracked.iter().filter(|c| c.worktree_code == 'D').map(|c| c.path.as_str());
             let is_left_out =
                 |path: &&str| txn.index.get_path(Path::new(path), 0).is_some_and(|entry| left_out(&entry));
-            sparse_move::remove_empty_folders(&workdir, missing.filter(is_left_out));
+            sparse_move::remove_empty_folders(&workdir, missing.filter(is_left_out), &[]);
         }
         txn.write_tree().map_err(|e| e.message().to_string())?;
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
@@ -670,28 +669,26 @@ fn refuse_a_second_stash(
         if stash.parent_id(0)? != head {
             return Ok(false);
         }
-        let head = repo.find_commit(head)?.tree()?;
-        let index = repo.find_tree(index)?;
-        let at = |tree: &git2::Tree<'_>, path: &str| {
-            tree.get_path(Path::new(path)).ok().map(|entry| (entry.id(), entry.filemode()))
-        };
+        let mut of_head = TreePaths::of(repo, repo.find_commit(head)?.tree_id())?;
+        let (mut of_index, index) = (TreePaths::of(repo, index)?, repo.find_tree(index)?);
+        let at = |tree: &mut TreePaths<'_>, path: &str| tree.get(path).ok().flatten();
         for change in checkout_guards::changes(repo, Some(&stash.parent(1)?.tree()?), &index)
             .map_err(|e| git2::Error::from_str(&format!("{e:#}")))?
         {
-            if at(&index, &change.path) != at(&head, &change.path) {
+            if at(&mut of_index, &change.path) != at(&mut of_head, &change.path) {
                 return Ok(false);
             }
         }
-        let work = repo.find_tree(work)?;
+        let (mut of_work, work) = (TreePaths::of(repo, work)?, repo.find_tree(work)?);
         for change in checkout_guards::changes(repo, Some(&stash.tree()?), &work)
             .map_err(|e| git2::Error::from_str(&format!("{e:#}")))?
         {
             // (HEAD's, or only what is staged, which the first comparison has judged)
-            let now = at(&work, &change.path);
+            let (now, before) = (at(&mut of_work, &change.path), at(&mut of_head, &change.path));
             // (a file that could not be made again after its changed version had gone is no deletion of the person's)
             // (nor is one a change of the person's that was cut off with the process while it was made again)
             let is_begun = |now: Oid| -> std::result::Result<bool, git2::Error> {
-                let Some((whole, _)) = at(&head, &change.path) else { return Ok(false) };
+                let Some((whole, _)) = before else { return Ok(false) };
                 let (now, whole) = (repo.find_blob(now)?, repo.find_blob(whole)?);
                 let begin = now.content().strip_suffix(b"\r").unwrap_or(now.content());
                 Ok(now.size() < whole.size() && whole.content().starts_with(begin))
@@ -701,18 +698,18 @@ fn refuse_a_second_stash(
                     None => true,
                     Some((id, mode)) => mode & 0o170000 == 0o100000 && is_begun(id)?,
                 };
-            if !not_made && now != at(&head, &change.path) && now != at(&index, &change.path) {
+            if !not_made && now != before && now != at(&mut of_index, &change.path) {
                 return Ok(false);
             }
         }
         let Some(untracked) = untracked.map(|id| repo.find_tree(id)).transpose()? else { return Ok(true) };
-        let of_stash = stash.parent(2).and_then(|commit| commit.tree()).ok();
+        let mut of_stash = stash.parent(2).and_then(|commit| TreePaths::of(repo, commit.tree_id())).ok();
         let mut all_there = true;
         untracked.walk(git2::TreeWalkMode::PreOrder, |folder, entry| {
             if entry.kind() != Some(git2::ObjectType::Tree) {
                 let path = entry.name().ok().map(|name| format!("{folder}{name}"));
-                let kept = path.and_then(|path| at(of_stash.as_ref()?, &path));
-                all_there &= kept == Some((entry.id(), entry.filemode()));
+                let kept = path.and_then(|path| at(of_stash.as_mut()?, &path));
+                all_there &= kept == Some((entry.id(), entry.filemode().cast_unsigned()));
             }
             git2::TreeWalkResult::Ok
         })?;

@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, IntoElement, ParentElement, Pixels, Render, Role, SharedString,
     Styled, Subscription, TextRun, Window, div, prelude::*, px,
@@ -20,9 +21,8 @@ use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::button::ring_visible;
 use crate::kit::{hline, ic, icon, tip};
 use crate::palette::Palette;
-use crate::views::command;
-use crate::views::redraw_on;
 use crate::views::sidebar_pane::{command_button, probed, text_node};
+use crate::views::{ages, command, redraw_on};
 
 /// An entity the window shows in the comparison column, uncached (C#: `MainWindow`'s `SubmoduleDetail`).
 pub struct SubmoduleDetailView {
@@ -174,6 +174,7 @@ fn body(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let palette = *palette;
+    let now = ages::now(cx);
     div()
         .max_w(px(760.))
         .flex()
@@ -184,15 +185,20 @@ fn body(
             d.child(div().child(text_node("submodule-summary", detail.summary.clone())))
         })
         .when(detail.is_loading(), |d| d.child(secondary(&detail.loading_text, "submodule-loading", &palette)))
-        .when(detail.has_from(), |d| d.child(endpoints(detail, label_width, &palette)))
-        .when(detail.has_distance(), |d| d.child(distance(detail, &palette)))
+        .when(detail.has_from(), |d| d.child(endpoints(detail, label_width, now, &palette)))
+        .when(detail.has_distance(), |d| d.child(distance(detail, now, &palette)))
         .when(detail.has_inside(), |d| d.child(div().child(text_node("submodule-inside", detail.inside_text.clone()))))
         .when(detail.has_warning(), |d| d.child(warning(&detail.warning, &palette)))
         .child(actions(detail, focus, cx))
 }
 
 /// The two commits: label, short ID, subject, then author and age.
-fn endpoints(detail: &SubmoduleDetail, label_width: Pixels, palette: &Palette) -> impl IntoElement + use<> {
+fn endpoints(
+    detail: &SubmoduleDetail,
+    label_width: Pixels,
+    now: DateTime<Utc>,
+    palette: &Palette,
+) -> impl IntoElement + use<> {
     let palette = *palette;
     let line = move |index: usize, line: &SubmoduleCommitLine| {
         div()
@@ -211,7 +217,7 @@ fn endpoints(detail: &SubmoduleDetail, label_width: Pixels, palette: &Palette) -
             .child(
                 div()
                     .id(("submodule-endpoint", index))
-                    .a11y(A11y::group(line.accessible_name()))
+                    .a11y(A11y::group(line.accessible_name(now)))
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
@@ -238,7 +244,7 @@ fn endpoints(detail: &SubmoduleDetail, label_width: Pixels, palette: &Palette) -
                             .text_color(palette.text_muted)
                             .min_w(px(0.))
                             .truncate()
-                            .child(line.meta.clone()),
+                            .child(line.meta(now)),
                     ),
             )
     };
@@ -250,7 +256,7 @@ fn endpoints(detail: &SubmoduleDetail, label_width: Pixels, palette: &Palette) -
 }
 
 /// "3 commits ahead of the recorded commit:", the commits between them and "and 12 more".
-fn distance(detail: &SubmoduleDetail, palette: &Palette) -> impl IntoElement + use<> {
+fn distance(detail: &SubmoduleDetail, now: DateTime<Utc>, palette: &Palette) -> impl IntoElement + use<> {
     let palette = *palette;
     div()
         .flex()
@@ -268,7 +274,9 @@ fn distance(detail: &SubmoduleDetail, palette: &Palette) -> impl IntoElement + u
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .children(detail.commits.iter().enumerate().map(|(ix, commit)| commit_row(ix, commit, &palette))),
+                    .children(
+                        detail.commits.iter().enumerate().map(|(ix, commit)| commit_row(ix, commit, now, &palette)),
+                    ),
             )
         })
         .when(detail.has_more(), |d| {
@@ -283,10 +291,10 @@ fn distance(detail: &SubmoduleDetail, palette: &Palette) -> impl IntoElement + u
 }
 
 /// One commit of the list: the subject and under it the byline; a hairline below.
-fn commit_row(ix: usize, commit: &Arc<CommitItem>, palette: &Palette) -> impl IntoElement + use<> {
+fn commit_row(ix: usize, commit: &Arc<CommitItem>, now: DateTime<Utc>, palette: &Palette) -> impl IntoElement + use<> {
     div()
         .id(("submodule-commit", ix))
-        .a11y(A11y::new(Role::ListItem, commit.accessible_name()))
+        .a11y(A11y::new(Role::ListItem, commit.accessible_name(now)))
         .px(px(12.))
         .py(px(7.))
         .border_b_1()
@@ -296,9 +304,7 @@ fn commit_row(ix: usize, commit: &Arc<CommitItem>, palette: &Palette) -> impl In
         .gap(px(2.))
         .tooltip(tip(commit.tooltip.clone()))
         .child(div().min_w(px(0.)).truncate().child(commit.subject.clone()))
-        .child(
-            div().min_w(px(0.)).truncate().text_size(px(11.)).text_color(palette.text_muted).child(commit.meta.clone()),
-        )
+        .child(div().min_w(px(0.)).truncate().text_size(px(11.)).text_color(palette.text_muted).child(commit.meta(now)))
 }
 
 /// A commit others cannot fetch, or commits a checkout would leave behind: the warning's amber edge.

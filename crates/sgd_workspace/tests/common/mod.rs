@@ -28,8 +28,8 @@ use sgd_workspace::platform::{FileWatcher, OsInfo};
 use sgd_workspace::settings::{AppSettings, SettingsLocation, SettingsStore};
 use sgd_workspace::shell::{ComposerViewModel, ShellOptions, ShellViewModel};
 use sgd_workspace::workflow::{
-    ChangesActions, ChangesWorkflow, FileItem, HistoryWorkflow, StashActions, StashWorkflow, WorkspaceController,
-    WorkspaceView,
+    ChangesActions, ChangesWorkflow, FileItem, HistoryWorkflow, StartupRead, StashActions, StashWorkflow,
+    WorkspaceController, WorkspaceView,
 };
 
 struct Environment {
@@ -422,6 +422,19 @@ impl Harness {
         settings_folder: Rc<Sandbox>,
         configure: impl FnOnce(&mut AppSettings),
     ) -> Harness {
+        Self::start_with(cx, git, checkout, None, watcher, settings_folder, configure)
+    }
+
+    /// `start` with the read that `main` began before the window (the app's own start without a path).
+    pub fn start_with(
+        cx: &mut TestAppContext,
+        git: Git,
+        checkout: Option<&Path>,
+        startup: Option<StartupRead>,
+        watcher: Option<Arc<dyn FileWatcher>>,
+        settings_folder: Rc<Sandbox>,
+        configure: impl FnOnce(&mut AppSettings),
+    ) -> Harness {
         let mut settings = SettingsStore::new(SettingsLocation::new(settings_folder.path(&["settings.json"])));
         settings.load();
         settings.update(configure);
@@ -433,7 +446,12 @@ impl Harness {
                 cx,
             )
         });
-        shell.update(cx, |shell, cx| shell.start(checkout, cx));
+        shell.update(cx, |shell, cx| {
+            if let Some(startup) = startup {
+                shell.use_startup_read(Arc::new(startup), cx);
+            }
+            shell.start(checkout, cx)
+        });
         let (controller, operations) =
             shell.read_with(cx, |shell, _| (shell.workspace().clone(), shell.operations().clone()));
         let (changes, history, stashes) = controller.read_with(cx, |controller, _| {
@@ -463,6 +481,16 @@ impl Harness {
             settings_folder,
             clock,
         }
+    }
+
+    /// Nothing is open, and the window shows the welcome view.
+    pub fn shows_welcome(&self, cx: &mut TestAppContext) -> bool {
+        self.shell.read_with(cx, |shell, cx| shell.show_welcome(cx))
+    }
+
+    /// The folder name of the open checkout.
+    pub fn open_name(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.controller.read_with(cx, |c, _| c.session().map(|session| session.worktree_name.clone()))
     }
 
     /// No operation runs and the reads started after it have settled (C#: `WhenIdleAsync`).

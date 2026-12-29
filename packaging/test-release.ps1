@@ -343,6 +343,22 @@ try {
     Fails 'gh not signed in fails' 'gh is not signed in'
     Set-World $fx
     Fails 'a missing privacy pattern file fails' 'privacy pattern file is missing' @{ PrivacyPattern = (Join-Path $fx.Folder 'none.txt') }
+    $long = Join-Path $fx.Release 'notes.md'
+    Write-Text $long ('x' * 125001)
+    Fails 'a text that GitHub refuses fails' 'has 125001 characters'
+    Write-Text $long ('x' * 125000)
+    $null = Expect $fx 'the longest text that GitHub takes does not fail' 0 'preflight' $only
+    foreach ($left in 'Speed: TO FILL', 'Released on DATE.', 'See blob/<tag>/docs.', '[to be added with this release]') {
+        Write-Text $long "# Notes`n`n$left`n"
+        Fails "a place left to fill in notes.md fails: $left" "notes\.md still has a place to fill: $([regex]::Escape($left))"
+    }
+    Write-Text $long "A disk is hard to fill, the date of an UPDATE and GIT_AUTHOR_DATE are kept, and a <branch> and a tag stay.`n"
+    $null = Expect $fx 'ordinary words that look alike do not fail' 0 'preflight' $only
+    Remove-Item -LiteralPath $long, (Join-Path $fx.Release 'state.json') -ErrorAction Ignore
+    $changes = Join-Path $fx.Repo 'CHANGELOG.md'
+    Write-Text $changes ([IO.File]::ReadAllText($changes).Replace('- One thing.', "- One thing.`n- Speed: TO FILL"))
+    Fails 'a place left to fill in the version''s section fails' 'CHANGELOG\.md still has a place to fill: - Speed: TO FILL'
+    Invoke-FixtureGit $fx.Repo checkout -q -- CHANGELOG.md | Out-Null
 
     Remove-Item -LiteralPath (Join-Path $fx.Records "$($fx.Head).txt")
     Fails 'no suite record fails' 'no record of passed suites'

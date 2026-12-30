@@ -8,7 +8,7 @@
 //! or puts a line between two of them, so every byte that is not part of the change stays. A text that cannot be read to
 //! its end is not edited at all.
 
-use crate::process::git_error;
+use crate::errors::git_error;
 use std::fmt;
 
 /// The mark that some editors put before UTF-8 text.

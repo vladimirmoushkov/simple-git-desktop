@@ -54,7 +54,7 @@ impl Git {
     fn branch_details(&self, location: &RepositoryLocation, cancel: &Cancel) -> Result<BranchDetails> {
         cancel.check()?;
         if let Err(reason) = self.activate_search_paths() {
-            return Err(crate::process::unsupported_error("read the branches", reason.reason().to_string()));
+            return Err(crate::errors::unsupported_error("read the branches", reason.reason().to_string()));
         }
         let Ok(repository) = Repository::open(&location.git_directory) else {
             return crate::held_file::no_branches(location).map_or_else(|| Ok(BranchDetails::default()), Err);

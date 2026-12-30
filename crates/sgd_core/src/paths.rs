@@ -1,4 +1,4 @@
-//! Path helpers shared by the engine (moved out of `process.rs`).
+//! Path helpers shared by the engine.
 
 use std::path::{Path, PathBuf};
 

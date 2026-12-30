@@ -4,10 +4,10 @@
 use super::batch;
 use super::http::{Client, NoBatch, Trouble};
 use super::store::named;
+use crate::errors::git_error;
 use crate::native_patch::attributes::{ReadOrder, Setting};
 use crate::native_write::guards::FilterCheck;
 use crate::native_write::worktree_guard::TreeRules;
-use crate::process::git_error;
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};

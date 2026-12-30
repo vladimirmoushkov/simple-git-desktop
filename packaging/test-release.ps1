@@ -252,7 +252,6 @@ function Set-World($fx, [scriptblock] $Change) {
         smoke = 'success'
         releases = @()
         runs = @(
-            @{ databaseId = 100; workflowName = 'CI'; workflow = 'ci.yml'; event = 'push'; branch = 'main'; headSha = $fx.Head; status = 'completed'; conclusion = 'success'; url = 'https://example.com/100'; createdAt = '2026-12-22T10:00:00Z' }
             @{ databaseId = 101; workflowName = 'Rust'; workflow = 'rust.yml'; event = 'push'; branch = 'main'; headSha = $fx.Head; status = 'completed'; conclusion = 'success'; url = 'https://example.com/101'; createdAt = '2026-12-22T10:00:00Z' }
             @{ databaseId = 200; workflowName = 'Rust packages'; workflow = 'rust-packages.yml'; event = 'push'; branch = $tag; headSha = $fx.Head; status = 'completed'; conclusion = 'success'; url = 'https://example.com/200'; createdAt = '2026-12-22T11:00:00Z' }
         )
@@ -473,11 +472,11 @@ try {
     Invoke-FixtureGit $moved push -q --force origin HEAD~1:main | Out-Null
 
     # ci
-    Set-World $fx { param($w) $w.runs[1].conclusion = 'failure' }
+    Set-World $fx { param($w) $w.runs[0].conclusion = 'failure' }
     $null = Expect $fx 'a failed CI run stops at ci' 1 "CI failed: Rust ended 'failure'" $all
     Check 'the push happened' ((Get-RemoteRefs $fx) -match "refs/heads/main $($fx.Head)")
-    Set-World $fx { param($w) $w.runs = @($w.runs | Where-Object { $_.databaseId -ne 100 }) }
-    $null = Expect $fx 'a CI run that is missing is not success' 1 'CI has not started' $all
+    Set-World $fx { param($w) $w.runs = @($w.runs | Where-Object { $_.databaseId -ne 101 }) }
+    $null = Expect $fx 'a CI run that is missing is not success' 1 'Rust has not started' $all
     $null = Expect $fx '-Restart is refused after the push' 1 '-Restart is refused' (With @{ Restart = $true })
     Set-World $fx
 
@@ -489,7 +488,7 @@ try {
     Invoke-FixtureGit $moved push -q origin ":refs/tags/$tag" | Out-Null
 
     # packages
-    Set-World $fx { param($w) $w.runs[2].conclusion = 'failure' }
+    Set-World $fx { param($w) $w.runs[1].conclusion = 'failure' }
     $null = Expect $fx 'failed packages stop at packages' 1 "the packages failed: rust-packages\.yml ended 'failure'" $all
     Check 'the tag is on the remote' ((Get-RemoteRefs $fx) -match "refs/tags/$tag ")
     Set-World $fx
@@ -618,7 +617,7 @@ try {
     $null = Expect $fx 'a version that is not one: refused' 1 'is not <major>' @{ Version = 'latest' }
 
     # publish-release.ps1 by itself: a run that failed still has artifacts, and no release is made from them
-    Set-World $fx { param($w) $w.runs[2].conclusion = 'failure' }
+    Set-World $fx { param($w) $w.runs[1].conclusion = 'failure' }
     $env:FAKE_GH_WORLD = $fx.World
     $creates = @(Get-Calls $fx '^release create').Count
     $publish = @{ Tag = $tag; NotesFile = (Join-Path $fx.Release 'notes.md'); RunId = '200'; GhPath = (Join-Path $fx.Folder 'gh\gh.ps1'); OutputDirectory = (Join-Path $fx.Folder 'refused'); Create = $true }

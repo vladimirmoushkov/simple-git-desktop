@@ -52,6 +52,6 @@ Content is compared as `git add` would read it, so converted line ends are no di
 
 `AUTO_MERGE` can have been replaced from outside. It is not used when it cannot be read, when it was written more than 10 seconds before or after `MERGE_HEAD`, or when it has no entry for a file in conflict. Then every file in conflict and every staged file that is not HEAD's counts. What stays open: an `AUTO_MERGE` that another program writes within those 10 seconds, with an entry for every file in conflict, is believed. A file that equals it is then not counted.
 
-## The Git edition
+## `git merge --abort`
 
-It refuses both calls by name: `git merge --abort` does not look at what was confirmed.
+It does not look at what was confirmed, so the app never runs it.

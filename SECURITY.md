@@ -12,10 +12,10 @@ Only the latest release receives security fixes.
 
 ## What is in scope
 
-Simple Git Desktop runs your installed Git and the credential helpers you choose (Git Credential Manager, OpenSSH, Pageant). The app stores the sign-in method, the helper path and the key file path in its settings. It never stores passwords, passphrases, PINs or tokens, and the clone dialog refuses an HTTPS URL that contains a password.
+Simple Git Desktop reads and writes repositories and connects to their servers with its own engine. It starts no Git and no credential helper. It does start your repository's hooks, your signing program and, where your settings ask for it, your SSH program. The app stores the sign-in method and the key file path in its settings. It writes no password, passphrase, PIN or token into its own files; a password or token goes into your system's credential store, and only when you ask for that. The clone dialog refuses an address that contains a password. ([docs/PRIVACY.md](docs/PRIVACY.md) lists what is stored where.)
 
 Especially relevant reports:
 
 - content of a repository (file names, branch names, configuration, hooks) that makes the app run an unintended command or write outside the repository;
 - credentials or tokens that appear in the settings file, logs or the user interface;
-- a Git write that leaves a repository in a state the equivalent `git` command would not.
+- a write that leaves a repository in a state the equivalent `git` command would not, other than the differences described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

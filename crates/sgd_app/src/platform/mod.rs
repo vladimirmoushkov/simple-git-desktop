@@ -3,7 +3,7 @@
 //!
 //! | C# | Rust |
 //! | --- | --- |
-//! | `Shell/ProcessLauncher.cs`, `TerminalCommand.cs`, `PlannedShellLauncher.cs`, `ShellLauncher.cs` | `shell/` |
+//! | `Shell/ProcessLauncher.cs`, `PlannedShellLauncher.cs`, `ShellLauncher.cs` | `shell/` |
 //! | `SystemGitDiscovery.cs` | none: the app has its own Git engine and looks for no Git program |
 //! | `HttpFetcher.cs` | `http_fetcher.rs` |
 //! | `ThemeService.cs` | `theme_service.rs` (the logic is `sgd_workspace::platform::ThemeService`) |

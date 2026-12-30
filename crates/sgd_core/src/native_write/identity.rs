@@ -13,8 +13,8 @@
 //! with the update itself: no file is written for it.
 
 use crate::Git;
+use crate::errors::git_error;
 use crate::model::Identity;
-use crate::process::git_error;
 use crate::recorded_text;
 pub(crate) use crate::ref_store::update_ref;
 use anyhow::Result;
@@ -52,7 +52,7 @@ impl Role {
 /// The refusal for a setting or variable that says something Git records as it is and this engine cannot: it is never
 /// passed over for the next one, which would name somebody else.
 fn unreadable(what: &str, why: &str) -> anyhow::Error {
-    crate::process::unsupported_error("record who made the change", format!("{what} {why}; nothing was changed"))
+    crate::errors::unsupported_error("record who made the change", format!("{what} {why}; nothing was changed"))
 }
 
 /// A variable that is set and not empty.
@@ -224,7 +224,7 @@ fn parse_iso(text: &str) -> Option<Moment> {
 pub(crate) fn refuse_unreadable_date(git: &Git, role: Role) -> Result<()> {
     let named = role.variable("DATE");
     match variable(git, &named)?.filter(|v| !v.trim().is_empty()) {
-        Some(text) if parse_date(&text).is_none() => Err(crate::process::unsupported_error(
+        Some(text) if parse_date(&text).is_none() => Err(crate::errors::unsupported_error(
             "commit",
             format!(
                 "{named} is in a form that is not read here ({text:?}); use a raw `seconds +hhmm` date; nothing was changed"
@@ -239,7 +239,7 @@ pub(crate) fn signature(git: &Git, role: Role, ident: &Ident) -> Result<Signatur
     let signature = match variable(git, &named)?.filter(|v| !v.trim().is_empty()) {
         Some(text) => {
             let Some(moment) = parse_date(&text) else {
-                return Err(crate::process::unsupported_error(
+                return Err(crate::errors::unsupported_error(
                     "commit",
                     format!("{named} is in a form that is not read here ({text:?}); use a raw `seconds +hhmm` date"),
                 ));

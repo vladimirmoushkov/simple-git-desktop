@@ -49,6 +49,7 @@ use super::worktree_writer::{
     parallel, parallel_with, print_of, see,
 };
 use crate::Git;
+use crate::errors::{Decline, git_error, unsupported_error};
 use crate::lfs::leaving::State;
 pub use crate::lfs::store::Reading;
 use crate::links::is_link;
@@ -57,13 +58,13 @@ use crate::native_ignore::{IgnoreAnswer, IgnoreSetup};
 use crate::native_patch::attributes::{IndexBlob, IndexBlobs, ReadOrder};
 use crate::native_patch::convert::{Converter, Plan};
 use crate::object_id::Format;
-use crate::process::{Decline, git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Index, IndexEntry, Oid, Repository};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 const SPELLING: &str = "a name on the disk is spelled differently from the name in the repository";
 pub(crate) const RENAME_IT: &str = "Rename it on the disk to the repository's name and try again";
@@ -295,7 +296,24 @@ pub fn untracked_overwritten(paths: &[String], wording: &Wording) -> anyhow::Err
 
 struct Listing {
     names: HashSet<OsString>,
-    folded: Option<HashMap<String, String>>,
+    folded: OnceLock<HashMap<String, String>>,
+}
+
+impl Listing {
+    /// The names by their small letters (ASCII). Of those that differ in nothing else the first in their order counts,
+    /// whichever thread asks.
+    fn folded(&self) -> &HashMap<String, String> {
+        self.folded.get_or_init(|| {
+            let mut folded: HashMap<String, String> = HashMap::with_capacity(self.names.len());
+            for name in self.names.iter().filter_map(|name| name.to_str()) {
+                let known = folded.entry(name.to_ascii_lowercase()).or_insert_with(|| name.to_string());
+                if name < known.as_str() {
+                    *known = name.to_string();
+                }
+            }
+            folded
+        })
+    }
 }
 
 enum Listed {
@@ -304,12 +322,34 @@ enum Listed {
     Folder(Listing),
 }
 
+/// The folders that the threads of one look ahead have listed. Who needs a folder first lists it for all; the others wait
+/// for that folder, and only those that need it.
+///
+/// Nobody waits for ever: a thread that panics while it lists leaves the place empty (`OnceLock`), and one that waited
+/// lists the folder itself. The panic goes on in the calling thread when all are done. (A folder that is missing or cannot
+/// be read is an answer like any other.)
+#[derive(Default)]
+struct SharedListings(Mutex<HashMap<PathBuf, Arc<OnceLock<Arc<Listed>>>>>);
+
+impl SharedListings {
+    fn get(&self, folder: &Path, list: impl FnOnce() -> Listed) -> Arc<Listed> {
+        // (the other folders are free while this one is read)
+        let place = {
+            let mut folders = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(folders.entry(folder.to_path_buf()).or_default())
+        };
+        Arc::clone(place.get_or_init(|| Arc::new(list())))
+    }
+}
+
 struct Disk<'a> {
     workdir: &'a Path,
     ignorecase: bool,
     /// The names of a folder count with every accent in one piece (`same_names::listed`).
     composes: bool,
-    listings: HashMap<PathBuf, Listed>,
+    listings: HashMap<PathBuf, Arc<Listed>>,
+    /// Of a look ahead: the listings that its threads share.
+    shared: Option<&'a SharedListings>,
     /// Parts of paths already judged: a folder (true) or something else.
     parts: HashMap<PathBuf, Part>,
     unreadable: Vec<String>,
@@ -347,50 +387,61 @@ enum Look {
 }
 
 impl<'a> Disk<'a> {
-    fn listing(&mut self, folder: &Path) -> Result<Option<&mut Listing>, String> {
-        if !self.listings.contains_key(folder) {
-            let listed = match std::fs::read_dir(folder) {
-                Ok(entries) => {
-                    let mut names = HashSet::new();
-                    let here = self.relative(folder);
-                    let mut failed = false;
-                    for entry in entries {
-                        match entry {
-                            Ok(entry) => {
-                                let name = entry.file_name();
-                                // a temporary file of an earlier stopped move of ours, by its exact name (the record
-                                // lists it), is not somebody's file
-                                let hidden = !self.stale.is_empty()
-                                    && name.to_str().is_some_and(|n| {
-                                        if here == "." {
-                                            self.stale.contains(n)
-                                        } else {
-                                            self.stale.contains(&format!("{here}/{n}"))
-                                        }
-                                    });
-                                if !hidden {
-                                    let counts = name.to_str().filter(|name| !name.is_ascii()).map(|name| {
-                                        crate::same_names::listed(folder, name, self.composes).into_owned()
-                                    });
-                                    names.insert(counts.map_or(name, OsString::from));
-                                }
+    /// The names in `folder`, as the disk has them now.
+    fn list(&self, folder: &Path) -> Listed {
+        #[cfg(test)]
+        LISTED.lock().unwrap().push(folder.to_path_buf());
+        match std::fs::read_dir(folder) {
+            Ok(entries) => {
+                let mut names = HashSet::new();
+                let here = self.relative(folder);
+                let mut failed = false;
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let name = entry.file_name();
+                            // a temporary file of an earlier stopped move of ours, by its exact name (the record
+                            // lists it), is not somebody's file
+                            let hidden = !self.stale.is_empty()
+                                && name.to_str().is_some_and(|n| {
+                                    if here == "." {
+                                        self.stale.contains(n)
+                                    } else {
+                                        self.stale.contains(&format!("{here}/{n}"))
+                                    }
+                                });
+                            if !hidden {
+                                let counts = name
+                                    .to_str()
+                                    .filter(|name| !name.is_ascii())
+                                    .map(|name| crate::same_names::listed(folder, name, self.composes).into_owned());
+                                names.insert(counts.map_or(name, OsString::from));
                             }
-                            Err(_) => failed = true,
                         }
+                        Err(_) => failed = true,
                     }
-                    if failed { Listed::Unreadable } else { Listed::Folder(Listing { names, folded: None }) }
                 }
-                Err(error) if crate::not_there::is_absent(&error) => Listed::Missing,
-                Err(_) => Listed::Unreadable,
+                if failed { Listed::Unreadable } else { Listed::Folder(Listing { names, folded: OnceLock::new() }) }
+            }
+            Err(error) if crate::not_there::is_absent(&error) => Listed::Missing,
+            Err(_) => Listed::Unreadable,
+        }
+    }
+
+    fn listing(&mut self, folder: &Path) -> Result<Option<&Listing>, String> {
+        if !self.listings.contains_key(folder) {
+            let listed = match self.shared {
+                Some(shared) => shared.get(folder, || self.list(folder)),
+                None => Arc::new(self.list(folder)),
             };
             self.listings.insert(folder.to_path_buf(), listed);
         }
         // (its name in words only for a refusal: this is asked for every part of every path)
-        let name = match self.listings.get(folder) {
+        let name = match self.listings.get(folder).map(Arc::as_ref) {
             Some(Listed::Unreadable) => self.relative(folder),
             _ => String::new(),
         };
-        match self.listings.get_mut(folder).expect("just made") {
+        match self.listings.get(folder).expect("just made").as_ref() {
             Listed::Missing => Ok(None),
             Listed::Unreadable => {
                 if !self.unreadable.contains(&name) {
@@ -428,27 +479,17 @@ impl<'a> Disk<'a> {
                     if listing.names.contains(OsStr::new(part)) {
                         true
                     } else {
-                        if ignorecase {
-                            let folded = listing.folded.get_or_insert_with(|| {
-                                listing
-                                    .names
-                                    .iter()
-                                    .filter_map(|n| n.to_str())
-                                    .map(|n| (n.to_ascii_lowercase(), n.to_string()))
-                                    .collect()
-                            });
-                            if let Some(actual) = folded.get(&part.to_ascii_lowercase()) {
-                                if !last
-                                    && spellings.is_some_and(|known| known.has(&parts[..at], actual))
-                                    && is_one_folder(&current, part, actual)
-                                {
-                                    listed_as = Some(actual.clone());
-                                }
-                                let mut spelled: Vec<&str> = parts[..at].to_vec();
-                                spelled.push(actual);
-                                if listed_as.is_none() {
-                                    return Look::CaseOnly(spelled.join("/"));
-                                }
+                        if ignorecase && let Some(actual) = listing.folded().get(&part.to_ascii_lowercase()) {
+                            if !last
+                                && spellings.is_some_and(|known| known.has(&parts[..at], actual))
+                                && is_one_folder(&current, part, actual)
+                            {
+                                listed_as = Some(actual.clone());
+                            }
+                            let mut spelled: Vec<&str> = parts[..at].to_vec();
+                            spelled.push(actual);
+                            if listed_as.is_none() {
+                                return Look::CaseOnly(spelled.join("/"));
                             }
                         }
                         listed_as.is_some()
@@ -593,9 +634,10 @@ pub fn prelook_runs() -> usize {
 
 /// The disk looked at ahead of the proof's loop: every path the loop will look at (the same answer of `gate`, in the
 /// loop's own order), grouped by the folder it is in (case-folded, so spellings of one folder are together) and taken in
-/// chunks of 64 by the writer's workers, each with a `Disk` of its own. The answers are `Look`s, indexed like `changes`;
-/// the loop records an unreadable folder itself, when it takes the answer, so the order of that list is the serial
-/// one. Nothing is looked at ahead below [`prelook_at`] paths. A path the loop does not reach is not looked at.
+/// chunks of 64 by the writer's workers, each with a `Disk` of its own; a folder is listed once for all of them
+/// ([`SharedListings`]). The answers are `Look`s, indexed like `changes`; the loop records an unreadable folder itself, when
+/// it takes the answer, so the order of that list is the serial one. Nothing is looked at ahead below [`prelook_at`] paths.
+/// A path the loop does not reach is not looked at.
 fn prelook<'a, S>(
     gate: &dyn Fn(&'a Change) -> Gate<S>,
     changes: &'a [Change],
@@ -634,6 +676,7 @@ fn prelook<'a, S>(
     }
     let order: Vec<usize> = groups.into_iter().flat_map(|(_, positions)| positions).collect();
     let stop = AtomicBool::new(false);
+    let shared = SharedListings::default();
     let answers = writer::parallel_chunked(
         &order,
         &stop,
@@ -642,6 +685,7 @@ fn prelook<'a, S>(
             ignorecase,
             composes,
             listings: HashMap::new(),
+            shared: Some(&shared),
             parts: HashMap::new(),
             unreadable: Vec::new(),
             recorded: None,
@@ -1304,6 +1348,7 @@ pub(crate) fn prove_move_with(
         ignorecase: settings.ignorecase,
         composes,
         listings: HashMap::new(),
+        shared: None,
         parts: HashMap::new(),
         unreadable: Vec::new(),
         recorded: None,
@@ -2102,15 +2147,15 @@ pub(crate) fn prove_move_with(
             Some(Ok(Some(size))) => jobs[*at].size = size,
             Some(Ok(None)) => absent.push((jobs[*at].path.clone(), *id)),
             Some(Err(NotLooked)) | None => {
-                return Err(unsupported_error(
-                    operation.to_string(),
+                return Err(crate::errors::unreadable_error(
+                    operation,
                     format!("the object of {} could not be looked at; nothing was changed", jobs[*at].path),
                 ));
             }
         }
     }
     if let Some((why, paths)) = why_absent(repo, absent) {
-        return Err(unsupported_error(operation.to_string(), format!("{why}: {paths}; nothing was changed")));
+        return Err(crate::errors::unreadable_error(operation, format!("{why}: {paths}; nothing was changed")));
     }
     // (only Windows lets another program's open file stand in the way: see `can_replace`)
     let replaceable: Vec<&Job> = jobs
@@ -2739,6 +2784,127 @@ mod change_time_tests {
         assert_eq!((edited.len(), edited.modified().unwrap()), (fresh.len(), old), "fixture");
         assert!(!change_time_vouches(&file, &edited));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+/// The folders that were listed, in every test of this program: a test counts those below its own folder.
+#[cfg(test)]
+static LISTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+mod look_ahead_tests {
+    use super::*;
+
+    const WORKERS: usize = 6;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Folder {
+            let top = std::env::temp_dir().join(format!("sgd-ahead-{}", crate::revisions::unique_name()));
+            std::fs::create_dir_all(&top).unwrap();
+            Folder(top)
+        }
+
+        fn with_files(&self, folder: &str, names: impl Iterator<Item = String>) {
+            std::fs::create_dir_all(self.0.join(folder)).unwrap();
+            names.for_each(|name| std::fs::write(self.0.join(folder).join(name), "x").unwrap());
+        }
+
+        /// What the look ahead answers for `paths`, by several threads, and the folders it listed.
+        fn look(&self, paths: &[String], ignorecase: bool) -> (Vec<(Look, Option<String>)>, Vec<PathBuf>) {
+            let change = |path: &String| Change { path: path.clone(), old: None, new: None };
+            let changes: Vec<Change> = paths.iter().map(change).collect();
+            writer::set_workers(Some(WORKERS));
+            let answers = prelook(&|_| Gate::Reach(()), &changes, &self.0, (ignorecase, false), &HashSet::new());
+            writer::set_workers(None);
+            let mut listed = LISTED.lock().unwrap().clone();
+            listed.retain(|folder| folder.starts_with(&self.0));
+            listed.sort();
+            (answers.into_iter().map(Option::unwrap).collect(), listed)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A folder of 100,000 files was listed by every thread for itself, which was half the time of a stash apply.
+    #[test]
+    fn a_folder_is_listed_once_for_all_threads() {
+        let top = Folder::new();
+        top.with_files("large", (0..3000).map(|n| format!("f{n}.txt")));
+        // (the last 1500 names are not there, nor is the other folder)
+        let mut paths: Vec<String> = (0..4500).map(|n| format!("large/f{n}.txt")).collect();
+        paths.extend((0..500).map(|n| format!("gone/f{n}.txt")));
+        let (answers, listed) = top.look(&paths, false);
+        assert_eq!(listed, [top.0.clone(), top.0.join("large")]);
+        for (n, (look, recorded)) in answers.iter().enumerate() {
+            assert!(recorded.is_none(), "{n}");
+            assert!(if n < 3000 { matches!(look, Look::Exact(_)) } else { matches!(look, Look::Missing) }, "{n}");
+        }
+    }
+
+    /// Every thread has the same answer for it, so the loop names it once, at its own place in the order.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_the_same_answer_for_all_threads() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = Folder::new();
+        top.with_files("closed", ["f0.txt".to_string()].into_iter());
+        let mode = |bits| std::fs::set_permissions(top.0.join("closed"), PermissionsExt::from_mode(bits)).unwrap();
+        mode(0o000);
+        if std::fs::read_dir(top.0.join("closed")).is_ok() {
+            eprintln!("not run: this account can read a folder whatever its permissions say");
+            return;
+        }
+        let paths: Vec<String> = (0..2000).map(|n| format!("closed/f{n}.txt")).collect();
+        let (answers, listed) = top.look(&paths, false);
+        mode(0o755);
+        assert_eq!(listed, [top.0.clone(), top.0.join("closed")]);
+        for (look, recorded) in &answers {
+            assert!(
+                matches!(look, Look::Unreadable(name) if name == "closed") && recorded.as_deref() == Some("closed")
+            );
+        }
+    }
+
+    /// (Which of the two it was hung on the order of a hash set, and each thread had one of its own.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn of_two_names_that_differ_in_capitals_every_thread_takes_the_first() {
+        let top = Folder::new();
+        top.with_files("d", ["a.txt", "A.txt", "b.txt"].map(String::from).into_iter());
+        let (answers, _) = top.look(&vec!["d/a.TXT".to_string(); 2000], true);
+        assert!(answers.iter().all(|(look, _)| matches!(look, Look::CaseOnly(there) if there == "d/A.txt")));
+    }
+
+    #[test]
+    fn a_thread_that_panics_while_it_lists_leaves_the_folder_to_the_next() {
+        let shared = SharedListings::default();
+        let folder = Path::new("large");
+        let (begun, waits) = std::sync::mpsc::channel();
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                shared.get(folder, || {
+                    begun.send(()).unwrap();
+                    // (time for the other one to wait for this answer)
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    panic!("a made-up panic while a folder is listed");
+                })
+            });
+            waits.recv().unwrap();
+            let shared = &shared;
+            scope.spawn(move || answer.send(shared.get(folder, || Listed::Missing)));
+            let got = answered.recv_timeout(std::time::Duration::from_secs(20)).expect("nobody waits for ever");
+            assert!(matches!(*got, Listed::Missing));
+            assert!(first.join().is_err(), "fixture");
+        });
+        // and it is there for all who come later
+        assert!(matches!(*shared.get(folder, || unreachable!("listed again")), Listed::Missing));
     }
 }
 

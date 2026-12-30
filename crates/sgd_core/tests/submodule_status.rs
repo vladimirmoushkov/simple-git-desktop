@@ -178,7 +178,6 @@ fn an_ignore_rule_reads_gits_own_answer(where_: &str) {
     let sup = superproject(&sandbox);
     let git = common::native([]);
     let location = open(&git, &sup);
-    assert!(git.can_leave_submodule_content(&location));
     assert!(!git.status(&location).unwrap().submodule_content);
 
     if where_ == ".gitmodules" {
@@ -190,7 +189,6 @@ fn an_ignore_rule_reads_gits_own_answer(where_: &str) {
     sandbox.write(&sup, "libs/lib-b/untracked.txt", "new inside\n");
 
     // With a rule the content is not left out, for that would override the rule: the status is Git's own answer.
-    assert!(!git.can_leave_submodule_content(&location));
     let status = git.status(&location).unwrap();
     assert!(status.submodule_content);
     assert_eq!(status.changes, common::oracle::recursive_status(&sup).unwrap().changes);
@@ -223,7 +221,6 @@ fn a_checkout_without_submodules_lists_none() {
     let bare = sandbox.path(&["bare.git"]);
     run(&sandbox.root, &["init", "--quiet", "--bare", bare.to_str().unwrap()]);
     let bare = open(&git, &bare);
-    assert!(git.can_leave_submodule_content(&bare));
     assert!(git.status(&bare).unwrap().submodule_content);
 }
 

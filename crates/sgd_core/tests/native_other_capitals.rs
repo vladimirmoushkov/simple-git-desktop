@@ -786,7 +786,7 @@ fn both_halves_of_a_staged_rename_in_capitals_are_shown() {
                                 };
                                 let names_it = small(there).starts_with(&small(report));
                                 let since = shown(git.status_since(&at, &journal).unwrap().changes);
-                                assert_eq!(git.last_route("status"), Some("incremental"), "{what}, {report}");
+                                assert_eq!(git.last_status_route(), Some("incremental"), "{what}, {report}");
                                 if !names_it {
                                     git.status_since(&at, &WatchJournal { paths: None, ..journal }).unwrap();
                                     continue;

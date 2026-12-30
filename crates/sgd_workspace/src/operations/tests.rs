@@ -273,20 +273,20 @@ fn a_notice_button_clears_the_notice_then_runs(cx: &mut TestAppContext) {
 fn notice_buttons_go_with_their_notice_and_run_once(cx: &mut TestAppContext) {
     let tracker = new_tracker(cx);
     let runs = Rc::new(std::cell::Cell::new(0));
-    let undo = || {
+    let show = || {
         let counter = runs.clone();
-        NoticeAction::new("Undo", move |_, _| counter.set(counter.get() + 1))
+        NoticeAction::new("Show", move |_, _| counter.set(counter.get() + 1))
     };
     let labels = |cx: &mut TestAppContext| {
         read(&tracker, cx, |t| t.notice_actions().iter().map(|a| a.label.to_string()).collect::<Vec<_>>())
     };
     let run = |cx: &mut TestAppContext| {
         let window = cx.add_empty_window();
-        window.update(|window, cx| tracker.update(cx, |t, cx| t.run_notice_action("Undo", window, cx)))
+        window.update(|window, cx| tracker.update(cx, |t, cx| t.run_notice_action("Show", window, cx)))
     };
 
-    tracker.update(cx, |t, cx| t.show_notice(Some("Git speed-ups turned on for orchard".into()), vec![undo()], cx));
-    assert_eq!(labels(cx), ["Undo"]);
+    tracker.update(cx, |t, cx| t.show_notice(Some("Cherry-picked 2 commits to feature/x".into()), vec![show()], cx));
+    assert_eq!(labels(cx), ["Show"]);
 
     run(cx);
     run(cx);
@@ -295,10 +295,10 @@ fn notice_buttons_go_with_their_notice_and_run_once(cx: &mut TestAppContext) {
     assert!(labels(cx).is_empty());
 
     // A background read ends without a notice of its own: the notice and its button stay.
-    tracker.update(cx, |t, cx| t.show_notice(Some("Git speed-ups turned on for orchard".into()), vec![undo()], cx));
+    tracker.update(cx, |t, cx| t.show_notice(Some("Cherry-picked 2 commits to feature/x".into()), vec![show()], cx));
     let refresh = start(&tracker, "Refreshing changes…", OperationOptions::BACKGROUND_READ, cx);
     complete(&tracker, &refresh, None, cx);
-    assert_eq!(labels(cx), ["Undo"]);
+    assert_eq!(labels(cx), ["Show"]);
     // A write that ends with a notice replaces both.
     let commit = start(&tracker, "Committing…", OperationOptions::WRITE, cx);
     complete(&tracker, &commit, Some("Committed"), cx);

@@ -376,7 +376,7 @@ fn the_status_is_gits() {
         assert!(first.is_ok(), "{kind:?}: {first:?}");
         sandbox.write(repo, "src/code.txt", "all of it\n");
         let ours = twins.ours.status_since(&at, &journal(0, 1, Some(vec!["src/code.txt".to_string()]))).unwrap();
-        assert_eq!(twins.ours.last_route("status"), Some("incremental"), "{kind:?}");
+        assert_eq!(twins.ours.last_status_route(), Some("incremental"), "{kind:?}");
         let theirs = oracle::workspace_status(repo).unwrap();
         twins.equal("from a journal", format!("{:#?}", ours.changes), format!("{:#?}", theirs.changes));
 
@@ -1005,7 +1005,7 @@ fn the_content_of_submodules_is_left_out_only_without_a_rule() {
             let rules = git_lines(repo, &["config", "--includes", "--list"]).iter().any(has_rule)
                 || git_lines(repo, &["config", "--file", ".gitmodules", "--list"]).iter().any(has_rule);
             assert_eq!(rules, !rule.is_empty(), "{place_of_rule}: Git does not see the rule");
-            let ours = common::native([]).can_leave_submodule_content(&at);
+            let ours = !common::native([]).status(&at).unwrap().submodule_content;
             assert_eq!(ours, !rules, "{kind:?}, {place_of_rule}: {rule}");
         }
     }
@@ -1106,12 +1106,6 @@ fn a_refused_status_and_the_other_ways_to_ask_are_gits() {
             format!("{:#?}", (found.branches.to_vec(), found.worktrees.to_vec(), found.remotes.to_vec())),
             format!("{:#?}", (branches, oracle::worktrees(repo), oracle::remote_names(repo))),
         );
-        // two reads that only a Git program answers: refused, with either format
-        assert!(twins.ours.status_recursive(&at).is_err());
-        let mut text = Vec::new();
-        assert!(twins.ours.export_diff(&request(&at, DiffKind::Index, "notes.txt"), &mut text, None).is_err());
-        assert!(text.is_empty());
-
         run(repo, &["branch", "--quiet", "--set-upstream-to=origin/main", "side"]);
         for checkout in [&fixture.side, &fixture.stopped] {
             run(checkout, &["sparse-checkout", "set", "--cone", "--sparse-index", "src"]);

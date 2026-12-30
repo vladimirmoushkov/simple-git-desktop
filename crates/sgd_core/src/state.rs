@@ -93,9 +93,6 @@ pub(crate) struct State {
     formats: Mutex<HashMap<PathBuf, Formats>>,
     /// What was last found in the place of recorded objects, by common folder (`write_guard`).
     pub(crate) substituted: Mutex<HashMap<PathBuf, crate::write_guard::Substituted>>,
-    /// Where Git's file monitor can run (`GitRepository.SpeedUp.cs`; tests replace it), and the build features of the
-    /// selected Git once they were read.
-    pub(crate) speed_up: crate::speed_up::SpeedUpState,
 }
 
 impl std::fmt::Debug for State {
@@ -130,7 +127,7 @@ fn real(path: &Path) -> PathBuf {
 }
 
 fn still_getting(other: &Getting, place: &str) -> anyhow::Error {
-    crate::process::git_error(
+    crate::errors::git_error(
         format!(
             "Large files (Git LFS) are still being downloaded in {place}, to {}. Wait until that is done or cancel it, and try \
              again. Nothing was changed.",
@@ -194,7 +191,7 @@ fn refuse_another_branch(git_directory: &Path, before: &On, write: WriteKind) ->
     if now == *before {
         return Ok(());
     }
-    Err(crate::process::git_error(
+    Err(crate::errors::git_error(
         format!(
             "You are on {now} now, not on {before} as when Simple Git Desktop began to {}. That changed while large files (Git \
              LFS) were downloaded. Nothing was changed. Go back and try again.",
@@ -247,7 +244,7 @@ impl Git {
     /// Both formats, for a write: not known is an error.
     pub(crate) fn formats_for(&self, location: &RepositoryLocation) -> Result<Formats> {
         self.formats_at(&location.git_directory).ok_or_else(|| {
-            crate::process::git_error(
+            crate::errors::git_error(
                 "fatal: the repository's object format could not be read; nothing was changed",
                 128,
             )

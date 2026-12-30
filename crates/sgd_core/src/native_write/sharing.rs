@@ -120,7 +120,7 @@ pub(crate) fn take(config: &Config, operation: &str, folders: &[&Path]) -> Resul
                 None => None,
                 Some(_) => Some(setting.text().map_err(|e| e.unsupported(operation))?),
             };
-            rule_of(text).map_err(|why| crate::process::git_error(format!("fatal: {why}"), 128))?
+            rule_of(text).map_err(|why| crate::errors::git_error(format!("fatal: {why}"), 128))?
         }
     };
     FOLDERS.with_borrow_mut(|known| {
@@ -329,12 +329,12 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// `git_dir` was just made, by this write and for nobody yet. When the person's settings share new repositories, everything
 /// in it gets its mode, and the repository says so itself, as after `git init`.
 pub(crate) fn new_repository(git_dir: &Path, operation: &str) -> Result<()> {
-    let failed = |error: git2::Error| crate::process::git_error(format!("fatal: {}", error.message()), 128);
+    let failed = |error: git2::Error| crate::errors::git_error(format!("fatal: {}", error.message()), 128);
     let config = Repository::open(git_dir).and_then(|repo| repo.config()).map_err(failed)?;
     take(&config, operation, &[git_dir])?;
     let Some(rule) = rule_at(git_dir) else { return Ok(()) };
     everything(git_dir)
-        .map_err(|error| crate::process::git_error(format!("fatal: cannot share the repository: {error}"), 128))?;
+        .map_err(|error| crate::errors::git_error(format!("fatal: cannot share the repository: {error}"), 128))?;
     let value = match rule {
         GROUP => "1".to_string(),
         EVERYBODY => "2".to_string(),

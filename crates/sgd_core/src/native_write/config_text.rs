@@ -19,7 +19,7 @@
 
 use super::config_syntax::{BadLine, Document, Key, Several};
 use super::new_branch::Follows;
-use crate::process::git_error;
+use crate::errors::git_error;
 use anyhow::Result;
 use std::path::Path;
 use std::time::Duration;
@@ -71,7 +71,7 @@ pub fn read_text(file: &Path) -> Result<Option<String>> {
     match std::fs::read(file) {
         Ok(bytes) => Ok(Some(decode(&bytes))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(crate::process::git_error(format!("fatal: cannot read config: {e}; nothing was changed"), 128)),
+        Err(e) => Err(crate::errors::git_error(format!("fatal: cannot read config: {e}; nothing was changed"), 128)),
     }
 }
 
@@ -250,15 +250,10 @@ fn section_values(text: &str, (section, name): (&str, &str), key: &str) -> Vec<S
     found
 }
 
-/// `text` without the settings `ours` (`key`, `value`) of the `[branch "<name>"]` sections, and without a section that
+/// `text` without the settings `ours` (`key`, `value`) of the `[<section> "<name>"]` sections, and without a section that
 /// has nothing else left in it: what somebody else wrote there since (a description, a value of another key, another
-/// value of the same key) stays. None when nothing matched.
-pub fn remove_branch_settings(text: &str, name: &str, ours: &[(&str, &str)]) -> Option<String> {
-    remove_settings_with(text, ("branch", name), ours, &[])
-}
-
-/// `remove_branch_settings`, where a setting of ours that replaced a value the branch had before (`previous`, one
-/// entry for each of `ours`) puts that value back in its place.
+/// value of the same key) stays. A setting of ours that replaced a value that was there before (`previous`, one entry for
+/// each of `ours`) puts that value back in its place. None when nothing matched.
 fn remove_settings_with(
     text: &str,
     (section, name): (&str, &str),
@@ -349,7 +344,7 @@ impl ConfigEdit {
     pub fn begin_file(file: &Path, operation: &str) -> Result<ConfigEdit> {
         let path = match std::fs::symlink_metadata(file) {
             Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(file)
-                .map_err(|e| crate::process::git_error(format!("fatal: cannot read config: {e}"), 128))?,
+                .map_err(|e| crate::errors::git_error(format!("fatal: cannot read config: {e}"), 128))?,
             _ => file.to_path_buf(),
         };
         let mut lock = path.clone().into_os_string();
@@ -362,23 +357,23 @@ impl ConfigEdit {
                 return Err(super::lock_error(operation, name));
             }
             Err(e) => {
-                return Err(crate::process::git_error(format!("fatal: unable to create {name}: {e}"), 128));
+                return Err(crate::errors::git_error(format!("fatal: unable to create {name}: {e}"), 128));
             }
         }
         let mut edit = ConfigEdit { path, lock, text: None, done: false };
         super::failpoint("config:read")
-            .map_err(|e| crate::process::git_error(format!("fatal: cannot read config: {e}"), 128))?;
+            .map_err(|e| crate::errors::git_error(format!("fatal: cannot read config: {e}"), 128))?;
         match crate::held_file::read(&edit.path) {
             Ok(bytes) => edit.text = Some(decode(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 // (what was changed before, only the caller knows)
-                return Err(crate::process::git_error(format!("fatal: cannot read config: {e}"), 128));
+                return Err(crate::errors::git_error(format!("fatal: cannot read config: {e}"), 128));
             }
         }
         // a file Git would not read is not edited: Git's own commands stop there too
         if Document::read(edit.text()).is_err() {
-            return Err(crate::process::unsupported_error(
+            return Err(crate::errors::unsupported_error(
                 operation.to_string(),
                 format!("bad config file {}, which Git would not read; nothing was changed", edit.path.display()),
             ));
@@ -418,7 +413,7 @@ impl ConfigEdit {
     /// Deletes the file. The lock is released either way.
     pub fn remove(self) -> Result<()> {
         std::fs::remove_file(&self.path)
-            .map_err(|e| crate::process::git_error(format!("fatal: cannot remove {}: {e}", self.path.display()), 128))
+            .map_err(|e| crate::errors::git_error(format!("fatal: cannot remove {}: {e}", self.path.display()), 128))
     }
 
     /// [`ConfigEdit::commit`], for an operation that can still fail and then takes it back.
@@ -431,7 +426,7 @@ impl ConfigEdit {
 
     /// Replaces the config with `text`. The lock is released either way.
     pub fn commit(mut self, text: &str) -> Result<()> {
-        let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128);
+        let io = |e: std::io::Error| crate::errors::git_error(format!("fatal: cannot write config.lock: {e}"), 128);
         let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&self.lock).map_err(io)?;
         // the new file keeps the mode of the old one (a config made private stays private), from before it has any text
         if let Ok(meta) = std::fs::metadata(&self.path)
@@ -555,7 +550,7 @@ pub(crate) fn with_notices(error: anyhow::Error, notices: &[String]) -> anyhow::
 
 fn with_note(error: anyhow::Error, note: &str) -> anyhow::Error {
     match error.downcast_ref::<crate::GitError>() {
-        Some(git) => crate::process::git_error(format!("{}\n\n{note}", git.message), git.exit_code),
+        Some(git) => crate::errors::git_error(format!("{}\n\n{note}", git.message), git.exit_code),
         None => {
             let note = format!("{error}\n\n{note}");
             error.context(note)

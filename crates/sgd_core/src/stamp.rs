@@ -6,7 +6,7 @@ use crate::Git;
 use crate::model::{RepositoryLocation, RepositoryStamp};
 use crate::native::same_path;
 use crate::native_lfs::RACY_MARGIN;
-use crate::process::full_path;
+use crate::paths::full_path;
 use crate::ref_store::files as ref_files;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;

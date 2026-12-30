@@ -280,7 +280,7 @@ pub trait DialogModel: EventEmitter<DialogEvent> + Sized + 'static {
     }
 }
 
-/// Cancelling may stop Git processes; that work runs on a worker, not the UI thread (C#: `OffUiCancellation`).
+/// Cancelling may wait for what it stops; that work runs on a worker, not the UI thread (C#: `OffUiCancellation`).
 pub(crate) fn cancel_off_ui<T>(token: Cancel, cx: &mut Context<T>) {
     // (a panic in it has nobody to tell: the guard only keeps the app)
     cx.background_spawn(crate::threading::caught(async move { token.cancel() })).detach();

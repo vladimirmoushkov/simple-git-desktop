@@ -49,7 +49,7 @@ impl Twins {
         let journal = WatchJournal { since: self.position, now: self.position + 1, paths };
         self.position += 1;
         let ours = self.ours.status_since(&self.location, &journal).expect("our status");
-        let route = self.ours.last_route("status").expect("a route");
+        let route = self.ours.last_status_route().expect("a route");
         let theirs = crate::common::oracle::workspace_status(&self.directory).expect("git status");
         assert_eq!(describe(&ours), describe(&theirs), "{what}: ours (route {route}) against Git's");
         route

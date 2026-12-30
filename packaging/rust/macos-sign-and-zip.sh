@@ -1,7 +1,6 @@
 #!/bin/sh
 # Finishes the macOS package of the Rust edition on a Mac, with the Mac's own tools (run by packaging/build.ps1
-# -Edition rust on macOS; no Docker, no rcodesign). The Rust app is one arm64 Mach-O, so there is nothing to thin or
-# to move, unlike the .NET bundle (packaging/macos/sign-and-zip.sh).
+# on macOS; no Docker, no rcodesign). The app is one arm64 Mach-O, so there is nothing to thin or to move.
 #   1. checks that the bundle holds exactly one Mach-O, the executable, and that it is arm64-only;
 #   2. sets LSMinimumSystemVersion to that executable's minos, sets modes (directories and the executable 0755, other
 #      files 0644);

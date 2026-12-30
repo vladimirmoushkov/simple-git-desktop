@@ -164,7 +164,7 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
             let discovery = Arc::new(ToolDiscovery::current());
             let fields = cx.new(|_| AuthenticationFields::new(discovery, None).for_clone());
             let parent = Some("C:/projects".into());
-            let dialog = cx.new(|cx| CloneDialog::new(parent, Some(fields), true, OsInfo::current(), cx));
+            let dialog = cx.new(|cx| CloneDialog::new(parent, Some(fields), cx));
             service.update(cx, |service, cx| {
                 service.show_over(dialog, cx);
             });

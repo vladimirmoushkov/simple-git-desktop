@@ -1,6 +1,6 @@
 //! G2 recheck N1: which new files are untracked and which are ignored is decided by Git's own rules
 //! (`native_ignore`), not by libgit2's, which drops a `!` rule it believes has no effect. What the built-in status
-//! lists must equal `git status --porcelain=v2 --untracked-files=all`, read through the command Git (the oracle).
+//! lists must equal `git status --porcelain=v2 --untracked-files=all`, read with the installed Git (the oracle).
 
 mod common;
 
@@ -28,7 +28,6 @@ fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     let got =
         built_in.status(&location).unwrap_or_else(|error| panic!("{what}: the built-in status failed: {error:#}"));
     assert_eq!(describe(&want), describe(&got), "{what}");
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     got
 }
 
@@ -83,7 +82,6 @@ fn assert_ignored_same(checkout: &Path, paths: &[String], what: &str) {
             IgnoreAnswer::CannotTell(reason) => panic!("{what}: {path}: cannot tell ({reason})"),
         }
     }
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
 }
 
 fn repo(sandbox: &Sandbox, files: &[(&str, &str)]) -> PathBuf {

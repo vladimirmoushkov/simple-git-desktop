@@ -230,7 +230,6 @@ fn what_is_left_at_each_step_is_found_and_removed() {
 
                 assert!(!admin.exists() && !dir.join(".git/worktrees").exists() && set_aside_in(&dir).is_empty());
                 assert_eq!(folder.exists(), !is_known);
-                assert_eq!(git.processes_started(), 0);
                 // Git works in the repository again, and can make the worktree
                 assert_eq!(git_ok(&dir, &["worktree", "list"]).lines().count(), 1);
                 assert_eq!(git_ok(&dir, &["fsck"]), "");

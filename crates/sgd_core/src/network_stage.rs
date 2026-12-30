@@ -209,8 +209,8 @@ pub(crate) const IN_OWN_PROCESS: &str = "SGD_TEST_IN_OWN_PROCESS";
 
 /// Runs `body` of the test `test` (its path below the crate: `module::tests::name`) in a process of its own with the
 /// private test environment. A clone makes the built-in engine claim libgit2's process-wide search paths from the
-/// environment, and no other test of the library may find them taken by another configuration (the parity tests of the
-/// command route align them to the installed Git): so a test that clones does it in a child process.
+/// environment, and no other test of the library may find them taken by another configuration: so a test that clones
+/// does it in a child process.
 #[cfg(test)]
 pub(crate) fn in_own_process(test: &str, body: impl FnOnce()) {
     if std::env::var_os(IN_OWN_PROCESS).is_some() {

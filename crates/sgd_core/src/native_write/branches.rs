@@ -53,9 +53,9 @@ use super::sparse_move::{self, Border, Conflicts, touched};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
 use crate::ancestry::leads_to;
+use crate::errors::{git_error, unsupported_error};
 use crate::lfs::bring;
 use crate::object_id::{Format, zero_beside};
-use crate::process::{git_error, unsupported_error};
 use crate::ref_store::own_names::OneBranch;
 use crate::ref_store::{
     Batch, Pseudo, StagedLog, files, log_file, log_identity, remove_log, remove_pseudo, stash_log, update,

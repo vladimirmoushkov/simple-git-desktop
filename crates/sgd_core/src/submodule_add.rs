@@ -19,6 +19,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose, shown_address};
+use crate::errors::git_error;
 use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_write::config_text::Written;
@@ -26,7 +27,7 @@ use crate::native_write::hooks::{HookSet, index_changed};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::sharing;
 use crate::native_write::sparse::Rules;
-use crate::process::{full_path, git_error};
+use crate::paths::full_path;
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place, cancel_that_left, checked_git_dir, pointer_to};
 use crate::submodule_config::{

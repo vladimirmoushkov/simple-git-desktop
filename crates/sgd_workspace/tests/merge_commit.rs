@@ -77,14 +77,13 @@ fn blocked(app: &Harness, cx: &mut TestAppContext) -> Option<String> {
 
 fn commit_and_compare(cx: &mut TestAppContext, sandbox: &Sandbox, repo: &Path, offered: &str) {
     let other = twin(sandbox, repo);
-    let (app, git) = Harness::open_native(cx, repo);
+    let app = Harness::open(cx, repo);
     wait_message(&app, cx, offered);
     assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.has_identity())), "no commit identity");
     assert_eq!(blocked(&app, cx), None);
     let task = app.actions.update(cx, |actions, cx| actions.commit(cx));
     assert!(Slot::of(task, cx).wait(cx), "the commit failed");
     app.when_idle(cx);
-    assert_eq!(git.cli_attempts(), Vec::<String>::new());
 
     // `git commit` with an editor that is left as it is.
     run_with(&[("GIT_EDITOR", "true")], &other, &["commit", "-q"]);
@@ -125,7 +124,7 @@ fn the_comment_character_and_the_scissors_part_are_left_out(cx: &mut TestAppCont
 fn conflicts_that_are_left_still_block(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("merge_commit_conflict");
     let repo = stopped(&sandbox, &[], &[]);
-    let (app, _git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     wait_message(&app, cx, "Merge branch 'side'");
     assert_eq!(blocked(&app, cx).as_deref(), Some("Resolve the conflicts before committing"));
 }
@@ -135,7 +134,7 @@ fn conflicts_that_are_left_still_block(cx: &mut TestAppContext) {
 fn the_offered_message_leaves_with_the_merge_unless_it_was_changed(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("merge_commit_abort");
     let repo = stopped(&sandbox, &[], &[]);
-    let (app, _git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     wait_message(&app, cx, "Merge branch 'side'");
     let key = app.composer.read_with(cx, |composer, _| composer.draft_key().unwrap().to_string());
     let saved = |cx: &mut TestAppContext| app.composer.read_with(cx, |composer, _| composer.drafts().get(&key));
@@ -196,7 +195,7 @@ fn with_auto_a_line_of_the_message_that_starts_with_a_hash_stays(cx: &mut TestAp
     let sandbox = Sandbox::new("merge_commit_auto_hash");
     let repo = stopped(&sandbox, &[("core.commentChar", "auto")], &["-m", "#12 joined"]);
     resolve(&repo, "both\n");
-    let (app, _git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     wait_message(&app, cx, "#12 joined");
 }
 
@@ -225,7 +224,7 @@ fn a_message_of_more_than_a_megabyte_is_not_offered(cx: &mut TestAppContext) {
     let repo = stopped(&sandbox, &[], &[]);
     std::fs::write(repo.join(".git/MERGE_MSG"), "x".repeat((1 << 20) + 1)).unwrap();
     resolve(&repo, "both\n");
-    let (app, _git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     app.when_idle(cx);
     wait_message(&app, cx, "");
 }
@@ -248,7 +247,7 @@ fn two_sides(sandbox: &Sandbox) -> PathBuf {
 /// Commit is pressed without a refresh: nothing is committed, the message stays, and the repository is as the terminal
 /// left it.
 fn commit_is_refused_after(cx: &mut TestAppContext, repo: &Path, terminal: impl FnOnce()) {
-    let (app, git) = Harness::open_native(cx, repo);
+    let app = Harness::open(cx, repo);
     assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.has_identity())), "no commit identity");
     app.when_idle(cx);
     app.composer.update(cx, |composer, cx| composer.set_message("My words", cx));
@@ -263,7 +262,6 @@ fn commit_is_refused_after(cx: &mut TestAppContext, repo: &Path, terminal: impl 
     app.when_idle(cx);
     assert_eq!(result(repo), before);
     wait_message(&app, cx, "My words");
-    assert_eq!(git.cli_attempts(), Vec::<String>::new());
 }
 
 /// The merge was quit in a terminal after the person saw it: Commit must not make an ordinary commit.
@@ -321,7 +319,7 @@ fn another_merge_has_its_message_offered_anew(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("merge_commit_anew");
     let repo = two_sides(&sandbox);
     assert!(!succeeds(&repo, &["merge", "-q", "side"]));
-    let (app, _git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     wait_message(&app, cx, "Merge branch 'side'");
     let replace = |cx: &mut TestAppContext, branch: &str| {
         run(&repo, &["merge", "--abort"]);

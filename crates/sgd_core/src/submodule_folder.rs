@@ -6,9 +6,10 @@
 //! The way is looked at again before each write. Between that look and the write a program can still put a link there:
 //! the systems have no call that all the writes here could use to rule it out.
 
+use crate::errors::git_error;
 use crate::links::is_link;
 use crate::native_write::path_rules::{System, cannot_be_held, is_dot_git_anywhere};
-use crate::process::{full_path, git_error};
+use crate::paths::full_path;
 use anyhow::Result;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

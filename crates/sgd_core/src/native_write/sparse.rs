@@ -11,9 +11,9 @@
 
 use super::cone::Cone;
 use super::present::Walk;
+use crate::errors::unsupported_error;
 use crate::index::IndexFile;
 use crate::object_id::Format;
-use crate::process::unsupported_error;
 use anyhow::Result;
 use git2::Repository;
 use std::io::ErrorKind;

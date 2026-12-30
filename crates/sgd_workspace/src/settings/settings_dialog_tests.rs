@@ -1,5 +1,5 @@
-//! Port of `SettingsDialogTests` (tests/SimpleGit.Workspace.Tests/SettingsDialogTests.cs), the Settings-group tests of
-//! `DiagnosticsTests`, and the two Repository settings tests of `SpeedUpGitTests`. GPUI's test executor plays the C#
+//! Port of `SettingsDialogTests` (tests/SimpleGit.Workspace.Tests/SettingsDialogTests.cs), and the Settings-group tests of
+//! `DiagnosticsTests`. GPUI's test executor plays the C#
 //! `WaitFor` loops (`run_until_parked`); a `TestHost` plays `TestShell`.
 //!
 //! The cases that need the shell (`SettingsFeature`: the commands, the open-once rule, the editor launch, the Copy
@@ -7,13 +7,12 @@
 
 use futures::FutureExt as _;
 use gpui::{AppContext as _, Entity, TestAppContext};
-use sgd_core::GitSpeedUpState;
 
-use super::settings_host::{SpeedUpRead, ready_shared};
+use super::settings_host::ready_shared;
 use super::test_host::TestHost;
 use super::*;
 use crate::dialogs::{AnyDialog, ConfirmationDialog, DialogActions as _, DialogDefault, DialogModel};
-use crate::platform::{DetectedTool, OsFamily, OsInfo, ThemePreference, ToolCatalog};
+use crate::platform::{DetectedTool, OsFamily, ThemePreference, ToolCatalog};
 
 pub(super) fn work() -> GitIdentity {
     GitIdentity::new("Alex Morgan", "alex@work.example")
@@ -134,7 +133,6 @@ async fn a_git_path_saved_by_an_earlier_version_is_kept_as_it_was_and_used_for_n
     cx.update(|cx| dialog.accept(cx));
     assert!(shown.await);
     assert_eq!(host.current_settings(cx).git_path.as_deref(), Some(r"C:\Old\Git\cmd\git.exe"));
-    assert_eq!(sgd_core::Git::cli_attempts_total(), 0);
 }
 
 #[gpui::test]
@@ -427,134 +425,7 @@ async fn copy_diagnostics_says_so_in_settings(cx: &mut TestAppContext) {
     assert!(!shown.await);
 }
 
-// ---------------------------------------------------------------------- SpeedUpGitTests (Repository settings)
-
-/// A read that answers as told and records nothing else (C#: `FakeSpeedUpGit.ReadAsync`).
-struct FakeRead(std::sync::Mutex<Result<GitSpeedUpState, String>>);
-
-impl SpeedUpRead for FakeRead {
-    fn read(
-        &self,
-        _git: &sgd_core::Git,
-        _location: &sgd_core::RepositoryLocation,
-        _cancel: &sgd_core::Cancel,
-    ) -> anyhow::Result<GitSpeedUpState> {
-        self.0
-            .lock()
-            .unwrap()
-            .clone()
-            .map_err(|message| anyhow::Error::new(sgd_core::GitError { message, exit_code: -1 }))
-    }
-}
-
-fn off() -> GitSpeedUpState {
-    GitSpeedUpState {
-        file_monitor_supported: true,
-        file_monitor_unavailable: None,
-        file_monitor_on: false,
-        custom_file_monitor: false,
-        untracked_cache_on: false,
-    }
-}
-
 pub(super) fn entry_for(location: &sgd_core::RepositoryLocation, directory: &std::path::Path) -> RecentRepository {
     let main = directory.to_string_lossy().into_owned();
     RecentRepository::new(location.common_directory.to_string_lossy().into_owned(), main.clone(), main, None)
-}
-
-#[gpui::test]
-async fn repository_settings_show_the_state_read_behind_and_apply_a_change_after_save(cx: &mut TestAppContext) {
-    let mut host = TestHost::new(cx);
-    let Some((_, location, directory)) = host.open_command_checkout("tended") else { return };
-    let read = std::sync::Arc::new(FakeRead(std::sync::Mutex::new(Ok(off()))));
-    host.host.speed_up_read = read.clone();
-    let entry = entry_for(&location, &directory);
-    let open = |host: &TestHost, cx: &mut TestAppContext| {
-        let settings_host = host.host.clone();
-        let entry = entry.clone();
-        let dialog = cx.new(|cx| RepositorySettingsDialog::new(settings_host, entry, None, cx));
-        let shown = host.show(&dialog, cx);
-        cx.run_until_parked();
-        (dialog, shown)
-    };
-
-    let (dialog, shown) = open(&host, cx);
-    dialog.read_with(cx, |dialog, _| {
-        assert_eq!(dialog.speed_up_label(), "Speed up Git");
-        assert!(dialog.can_change_speed_up(), "{}", dialog.speed_up_hint());
-        assert!(!dialog.speed_up());
-        assert_eq!(dialog.speed_up_hint(), speed_up_hint(OsInfo::current()));
-    });
-    dialog.update(cx, |dialog, cx| dialog.set_speed_up(true, cx));
-    assert!(!dialog.read_with(cx, |dialog, _| dialog.is_working()));
-    cx.update(|cx| dialog.accept(cx));
-    assert!(shown.await);
-    cx.run_until_parked();
-    assert_eq!(host.notice(cx).as_deref(), Some("Repository settings saved"));
-    assert_eq!(*host.shell.speed_ups.borrow(), [(true, "tended".to_string())]);
-
-    // Shown as on next time; unticking turns them off.
-    *read.0.lock().unwrap() = Ok(GitSpeedUpState { file_monitor_on: true, untracked_cache_on: true, ..off() });
-    let (dialog, shown) = open(&host, cx);
-    assert!(dialog.read_with(cx, |dialog, _| dialog.can_change_speed_up() && dialog.speed_up()));
-    dialog.update(cx, |dialog, cx| dialog.set_speed_up(false, cx));
-    cx.update(|cx| dialog.accept(cx));
-    assert!(shown.await);
-    cx.run_until_parked();
-    assert_eq!(*host.shell.speed_ups.borrow(), [(true, "tended".to_string()), (false, "tended".to_string())]);
-
-    // Unchanged: Save writes nothing.
-    let (dialog, shown) = open(&host, cx);
-    assert!(dialog.read_with(cx, |dialog, _| dialog.can_change_speed_up()));
-    cx.update(|cx| dialog.accept(cx));
-    assert!(shown.await);
-    cx.run_until_parked();
-    assert_eq!(host.shell.speed_ups.borrow().len(), 2);
-}
-
-#[gpui::test]
-async fn repository_settings_explain_why_part_of_the_speed_up_cannot_run_or_could_not_be_read(cx: &mut TestAppContext) {
-    let mut host = TestHost::new(cx);
-    let Some((_, location, directory)) = host.open_command_checkout("remote-drive") else { return };
-    let network = GitSpeedUpState {
-        file_monitor_supported: false,
-        file_monitor_unavailable: Some("Git's file monitor does not run on a network drive.".into()),
-        file_monitor_on: false,
-        custom_file_monitor: false,
-        untracked_cache_on: true,
-    };
-    let read = std::sync::Arc::new(FakeRead(std::sync::Mutex::new(Ok(network))));
-    host.host.speed_up_read = read.clone();
-    let entry = entry_for(&location, &directory);
-
-    let settings_host = host.host.clone();
-    let first = entry.clone();
-    let dialog = cx.new(|cx| RepositorySettingsDialog::new(settings_host, first, None, cx));
-    let shown = host.show(&dialog, cx);
-    cx.run_until_parked();
-    dialog.read_with(cx, |dialog, _| {
-        assert!(dialog.can_change_speed_up());
-        // The untracked cache alone counts as on where no file monitor can run.
-        assert!(dialog.speed_up());
-        if OsInfo::current() != OsFamily::Linux {
-            assert_eq!(
-                dialog.speed_up_hint(),
-                "Git's file monitor does not run on a network drive. The untracked-files cache still speeds up Git here."
-            );
-        }
-    });
-    cx.update(|cx| dialog.cancel(cx));
-    assert!(!shown.await);
-
-    *read.0.lock().unwrap() = Err("A bare repository has no working files to speed up.".into());
-    let settings_host = host.host.clone();
-    let dialog = cx.new(|cx| RepositorySettingsDialog::new(settings_host, entry, None, cx));
-    let shown = host.show(&dialog, cx);
-    cx.run_until_parked();
-    dialog.read_with(cx, |dialog, _| {
-        assert_eq!(dialog.speed_up_hint(), "A bare repository has no working files to speed up.");
-        assert!(!dialog.can_change_speed_up());
-    });
-    cx.update(|cx| dialog.cancel(cx));
-    assert!(!shown.await);
 }

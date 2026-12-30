@@ -675,16 +675,16 @@ async fn a_request_is_given_the_limit_as_its_time_and_a_timeout_is_a_silent_fail
 async fn the_notice_waits_for_another_notice_to_go(cx: &mut TestAppContext) {
     let cx = cx.add_empty_window();
     let test = UpdateFixture::new(cx);
-    let actions = vec![NoticeAction::new("Speed up", |_, _| {}), NoticeAction::new("Not now", |_, _| {})];
+    let actions = vec![NoticeAction::new("Show", |_, _| {})];
     test.operations.update(cx, |tracker, cx| {
-        tracker.show_notice(Some("Speed up Git for 3 repositories in your list?".into()), actions, cx)
+        tracker.show_notice(Some("Cherry-picked 2 commits to feature/x".into()), actions, cx)
     });
 
     assert_eq!(test.check(cx).await, UpdateCheckOutcome::Available);
-    assert_eq!(test.notice(cx).as_deref(), Some("Speed up Git for 3 repositories in your list?"));
+    assert_eq!(test.notice(cx).as_deref(), Some("Cherry-picked 2 commits to feature/x"));
     assert!(test.pending(cx).is_some());
 
-    test.press("Not now", cx);
+    test.press("Show", cx);
     assert_eq!(test.notice(cx).as_deref(), Some("Simple Git Desktop 0.35.0 is available"));
     assert!(test.pending(cx).is_none());
 
@@ -717,20 +717,18 @@ async fn the_notice_waits_for_a_user_operation_but_not_for_a_background_read(cx:
 
 #[gpui::test]
 async fn a_notice_button_that_starts_an_operation_keeps_the_row_for_it(cx: &mut TestAppContext) {
-    // The row's change is handled later, as if posted to the UI thread: "Speed up" clears its notice and starts its
+    // The row's change is handled later, as if posted to the UI thread: the button clears its notice and starts its
     // operation first (its own work is deferred too: a notice action runs inside the tracker's update).
     let cx = cx.add_empty_window();
     let test = UpdateFixture::new(cx);
     let tracker = test.operations.downgrade();
     let started = std::rc::Rc::new(std::cell::RefCell::new(None));
     let slot = started.clone();
-    let speed_up = NoticeAction::new("Speed up", move |_, cx| {
+    let download = NoticeAction::new("Download LFS files", move |_, cx| {
         let (tracker, slot) = (tracker.clone(), slot.clone());
         cx.spawn(async move |cx| {
             let handle = tracker
-                .update(cx, |tracker, cx| {
-                    tracker.start("Speeding up Git for 3 repositories…", OperationOptions::READ, cx)
-                })
+                .update(cx, |tracker, cx| tracker.start("Downloading LFS files…", OperationOptions::READ, cx))
                 .ok()
                 .and_then(Result::ok);
             *slot.borrow_mut() = handle;
@@ -738,21 +736,17 @@ async fn a_notice_button_that_starts_an_operation_keeps_the_row_for_it(cx: &mut 
         .detach();
     });
     test.operations.update(cx, |tracker, cx| {
-        tracker.show_notice(
-            Some("Speed up Git for 3 repositories in your list?".into()),
-            vec![speed_up, NoticeAction::new("Not now", |_, _| {})],
-            cx,
-        )
+        tracker.show_notice(Some("Switched to feature/x, 3 LFS files not downloaded".into()), vec![download], cx)
     });
     assert_eq!(test.check(cx).await, UpdateCheckOutcome::Available);
     cx.run_until_parked();
 
-    test.press("Speed up", cx);
+    test.press("Download LFS files", cx);
     let handle = started.borrow_mut().take().expect("the operation started");
     assert_eq!(test.notice(cx), None);
     assert!(test.pending(cx).is_some());
-    test.complete(&handle, Some("Git speed-ups turned on for 3 repositories"), cx);
-    assert_eq!(test.notice(cx).as_deref(), Some("Git speed-ups turned on for 3 repositories"));
+    test.complete(&handle, Some("Downloaded 3 LFS files"), cx);
+    assert_eq!(test.notice(cx).as_deref(), Some("Downloaded 3 LFS files"));
     test.clear_notice(cx);
     assert_eq!(test.notice(cx).as_deref(), Some("Simple Git Desktop 0.35.0 is available"));
     test.finish(cx);

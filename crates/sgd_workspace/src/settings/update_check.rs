@@ -18,8 +18,8 @@
 //!   channel, like the operation tracker's progress reports; a stale wake-up (an older timer) is ignored;
 //! - `CheckIfDueAsync` returns a GPUI `Task<UpdateCheckOutcome>`; `LastScheduledRun` became `scheduled_runs` and
 //!   `last_scheduled_outcome`;
-//! - `StartAfterStartup(WorkspaceController)` is `start_after_startup(opening)` plus `set_workspace_opening`: the
-//!   workspace controller of this port does not exist yet, so the caller reports its `is_opening` instead;
+//! - `StartAfterStartup(WorkspaceController)` is `start_after_startup(opening)` plus `set_workspace_opening`: this entity
+//!   does not know the workspace controller, and the shell (`ShellViewModel`) reports its `is_opening`;
 //! - there is no `Dispose`: dropping the entity drops the timer, the subscriptions and the pump task;
 //! - the running version and the Store flag are constructor arguments (C# reads the entry assembly and
 //!   `PackagedApp.IsPackaged`; tests replace both).

@@ -23,15 +23,13 @@
   Both: refuse to start if the package is already installed (so a real Store install is never touched) or the
   SimpleGitDesktop.exe alias exists; then run SimpleGitDesktop.exe --selfcheck --area all through the alias and wait
   for its exit code; record which processes had package identity, where the app's writes under %LOCALAPPDATA% went
-  (its own Git-locations cache, and a file written by a child process it started), and whether the real settings
-  changed; then remove the package (Remove-AppxPackage) and the certificate, and check that both are gone. Cleanup
-  runs even when a step fails.
+  (its Git-locations cache), where a child process of the app writes (Test-MsixChildWrite.ps1: needs a person, one
+  commit in the app; -SkipChildWrite leaves it out), and whether the real settings changed; then remove the package (Remove-AppxPackage) and the
+  certificate, and check that both are gone. Cleanup runs even when a step fails.
 
   What it changes while running, and removes at the end: the package registration for the current user, its Start
-  menu entry, the %LOCALAPPDATA%\Microsoft\WindowsApps\SimpleGitDesktop.exe alias, the package's data folder
-  %LOCALAPPDATA%\Packages\VladimirMoushkov.SimpleGitDesktop_07c5drsawp5ha (Windows removes it with the package), the
-  probe folder %LOCALAPPDATA%\simplegit-msix-probe-<id> if a child process wrote it outside the package, and with
-  -Method Signed the certificate. Its own work folder under %TEMP% is removed unless -KeepWork. The results are
+  menu entry, the %LOCALAPPDATA%\Microsoft\WindowsApps\SimpleGitDesktop.exe alias, the package's data folder under
+  %LOCALAPPDATA%\Packages (Windows removes it with the package), and with -Method Signed the certificate. Its own work folder under %TEMP% is removed unless -KeepWork. The results are
   written to <package>.install-test.json.
   The app's Git-locations cache (%LOCALAPPDATA%\SimpleGitDesktop\git-locations-v1.json, a cache every run of the app
   rewrites) may be updated; the settings file is not written by the self-check, and the script checks that.
@@ -45,6 +43,8 @@ param(
     [ValidateSet('Register', 'Signed')] [string] $Method = 'Register',
     [ValidateSet('LocalMachine', 'CurrentUser')] [string] $CertificateStore = 'LocalMachine',
     [int] $TimeoutMinutes = 90,
+    # leaves out the one step that needs a person; the result then says 'not run', not PASS
+    [switch] $SkipChildWrite,
     [switch] $KeepWork
 )
 
@@ -63,14 +63,11 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     throw 'Run this as the user, not elevated: the package is installed and started for the current user.'
 }
 $Package = (Resolve-Path -LiteralPath $Package).Path
-$root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
-$fixtureScript = Join-Path $root 'src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1'
 $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
 $alias = Join-Path $localAppData "Microsoft\WindowsApps\$AliasName"
 $packageData = Join-Path $localAppData "Packages\$FamilyName"
 $appData = Join-Path $localAppData 'SimpleGitDesktop'
 $id = [Guid]::NewGuid().ToString('N').Substring(0, 8)
-$probeName = "simplegit-msix-probe-$id"
 $work = Join-Path ([IO.Path]::GetTempPath()) "simplegit-msix-test-$id"
 
 # ---------------------------------------------------------------- preconditions (nothing changed yet)
@@ -81,9 +78,6 @@ if ($Method -eq 'Register') {
     if ($developerMode -ne 1) {
         throw 'Developer Mode is off. -Method Register needs it, and this script does not turn it on; use -Method Signed.'
     }
-}
-if (-not (Get-Command pwsh -ErrorAction SilentlyContinue) -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
-    throw 'The self-check needs pwsh and git on PATH.'
 }
 New-Item -ItemType Directory $work | Out-Null
 $results = [ordered]@{}
@@ -97,6 +91,7 @@ function Get-FileState([string] $Path) {
 $installed = $null
 $thumbprint = $null
 $failed = $false
+$childWrite = 'not run: -SkipChildWrite'
 try {
     Step 'method' $(if ($Method -eq 'Signed') { "Signed (certificate in $CertificateStore\TrustedPeople)" } else { 'Register (Developer Mode already on; no certificate)' })
     Step 'package' "$Package ($((Get-FileHash -LiteralPath $Package).Hash.ToLowerInvariant()))"
@@ -156,21 +151,6 @@ try {
     if (-not (Test-Path -LiteralPath $alias)) { throw "The $AliasName alias was not created." }
 
     # ------------------------------------------------------------ self-check through the alias
-    # A child process the app starts (the fixture script) writes a new folder under %LOCALAPPDATA%: where it lands
-    # shows whether the app's child processes share its AppData virtualization.
-    $probe = Join-Path $work 'probe-fixture.ps1'
-    [IO.File]::WriteAllText($probe, @'
-param([Parameter(Mandatory)] [string] $Root)
-$ErrorActionPreference = 'Stop'
-$folder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) $env:SG_MSIX_PROBE
-New-Item -ItemType Directory -Force $folder | Out-Null
-Add-Content -LiteralPath (Join-Path $folder 'child.txt') -Value "pid $PID"
-& pwsh -NoProfile -NonInteractive -File $env:SG_MSIX_FIXTURE -Root $Root
-exit $LASTEXITCODE
-'@)
-    $env:SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT = $probe
-    $env:SG_MSIX_PROBE = $probeName
-    $env:SG_MSIX_FIXTURE = $fixtureScript
     $out = Join-Path $work 'selfcheck.out.txt'
     $err = Join-Path $work 'selfcheck.err.txt'
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -181,13 +161,20 @@ exit $LASTEXITCODE
         throw "The self-check did not finish in $TimeoutMinutes minutes (see $out)"
     }
     $process.WaitForExit()
-    Remove-Item Env:SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT, Env:SG_MSIX_PROBE, Env:SG_MSIX_FIXTURE
     $output = @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)
     Step 'self-check exit code' "$($process.ExitCode) after $([int]$clock.Elapsed.TotalSeconds) s"
     foreach ($line in $output | Where-Object { $_ -match '^(PASS|FAIL)  [a-z]+ +exit' }) { Step '  area' $line }
     $identities = @($output | Where-Object { $_ -like 'Package identity:*' } | Sort-Object -Unique)
     Step 'package identity seen' ($identities -join ' | ')
     if ($process.ExitCode -ne 0) { $failed = $true; $output | Where-Object { $_ -like 'FAIL*' } | Select-Object -First 20 | ForEach-Object { Write-Host "  | $_" } }
+
+    # A child process of the app (a commit hook): does it share the app's AppData virtualization?
+    if (-not $SkipChildWrite) {
+        $childWrite = & (Join-Path $PSScriptRoot 'Test-MsixChildWrite.ps1') -Alias $alias `
+            -PackageData $packageData -Settings (Join-Path $work 'probe-settings.json') -Id $id
+        if ($childWrite -like 'not found*') { $failed = $true }
+    }
+    Step 'child process write' $childWrite
 
     # ------------------------------------------------------------ where the writes went
     $cacheAfter = Get-FileState $cacheFile
@@ -197,10 +184,6 @@ exit $LASTEXITCODE
     $settingsAfter = Get-FileState $settingsFile
     Step 'after: settings.json (real)' $(if ($settingsAfter -eq $settingsBefore) { "unchanged ($settingsAfter)" } else { "CHANGED: $settingsAfter" })
     if ($settingsAfter -ne $settingsBefore) { $failed = $true }
-    $probeReal = Join-Path $localAppData "$probeName\child.txt"
-    $probePrivate = Join-Path $packageData "LocalCache\Local\$probeName\child.txt"
-    Step 'child process write' $(if (Test-Path -LiteralPath $probePrivate) { "virtualized: $probePrivate" }
-        elseif (Test-Path -LiteralPath $probeReal) { "not virtualized: $probeReal" } else { 'not found (the fixture script did not run?)' })
     if (Test-Path -LiteralPath $packageData) {
         $files = @(Get-ChildItem -LiteralPath $packageData -Recurse -File -Force -ErrorAction SilentlyContinue)
         Step 'package data folder' "$($files.Count) file(s)"
@@ -212,7 +195,6 @@ exit $LASTEXITCODE
     Write-Host "FAILED: $($_.Exception.Message)" -ForegroundColor Red
 } finally {
     # ------------------------------------------------------------ cleanup: only what this script added
-    Remove-Item Env:SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT, Env:SG_MSIX_PROBE, Env:SG_MSIX_FIXTURE -ErrorAction SilentlyContinue
     $mine = Get-AppxPackage -Name $Name
     if ($mine) {
         try { Remove-AppxPackage -Package $mine.PackageFullName; Step 'uninstalled' $mine.PackageFullName }
@@ -227,8 +209,6 @@ exit $LASTEXITCODE
         }
         Step 'certificate removed' $(if (Test-Path "$store\$thumbprint") { $failed = $true; "NO: $store\$thumbprint is still there" } else { "yes ($store\$thumbprint)" })
     }
-    $probeReal = Join-Path $localAppData $probeName
-    if (Test-Path -LiteralPath $probeReal) { Remove-Item -Recurse -Force -LiteralPath $probeReal }
     Step 'after uninstall: package' $(if (Get-AppxPackage -Name $Name) { $failed = $true; 'STILL INSTALLED' } else { 'gone' })
     Step 'after uninstall: alias' $(if (Test-Path -LiteralPath $alias) { $failed = $true; "STILL THERE: $alias" } else { 'gone' })
     Step 'after uninstall: package data' $(if (Test-Path -LiteralPath $packageData) { "still there: $packageData" } else { 'gone' })
@@ -239,5 +219,7 @@ exit $LASTEXITCODE
 }
 $results | ConvertTo-Json | Set-Content -LiteralPath "$Package.install-test.json"
 Write-Host "results: $Package.install-test.json"
-Write-Host $(if ($failed) { 'RESULT: FAIL' } else { 'RESULT: PASS' })
+Write-Host $(if ($failed) { 'RESULT: FAIL' }
+    elseif ($childWrite -like 'not run*') { "RESULT: not run (child process write: $childWrite); the other steps passed" }
+    else { 'RESULT: PASS' })
 exit $(if ($failed) { 1 } else { 0 })

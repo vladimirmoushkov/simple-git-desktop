@@ -360,7 +360,6 @@ fn a_switch_downloads_what_git_lfs_downloads() {
     let seen = seen.into_inner();
     let large: Vec<&Progress> = seen.iter().filter(|seen| seen.phase == Progress::LARGE_FILES).collect();
     assert!(!large.is_empty() && large.iter().all(|seen| seen.can_cancel && !seen.is_remote), "{seen:?}");
-    assert!(git.cli_attempts().is_empty());
 
     // back and forth again: nothing is asked for a second time
     run(&ours, &["switch", "--quiet", "main"]);
@@ -978,7 +977,6 @@ fn a_pull_downloads_the_large_files_and_fetches_once() {
     let asked = case.server.asked();
     assert_eq!(batches(&asked).len(), 1);
     assert!(batches(&asked)[0].body.contains("refs/heads/main"));
-    assert!(git.cli_attempts().is_empty());
 }
 
 /// The message says that the commits are here and the branch has not moved. The next pull goes on.
@@ -1162,7 +1160,6 @@ fn a_merge_of_the_upstream_asks_the_server_about_the_branch_as_it_has_it() {
     assert_eq!(batches(&asked).len(), 1);
     let body = &batches(&asked)[0].body;
     assert!(body.contains("refs/heads/team/main"), "{body}");
-    assert!(git.cli_attempts().is_empty());
 }
 
 /// The case with a third commit on `side`, which has a large file of its own. Its server has that one too.

@@ -137,16 +137,6 @@ fn more_commits_than_the_cap_are_truncated_like_max_count_and_cached_until_refs_
     assert!(read(&git, &local, 25).ids.is_empty());
 }
 
-#[test]
-fn the_missing_upstream_messages_are_recognised() {
-    assert!(Git::is_missing_upstream("fatal: no upstream configured for branch 'main'\n"));
-    assert!(Git::is_missing_upstream("fatal: HEAD does not point to a branch"));
-    assert!(Git::is_missing_upstream("fatal: no such branch: 'x'"));
-    assert!(Git::is_missing_upstream("fatal: upstream branch 'refs/heads/x' not stored as a remote-tracking branch"));
-    assert!(Git::is_missing_upstream("fatal: bad revision '@{upstream}..HEAD'"));
-    assert!(!Git::is_missing_upstream("fatal: not a git repository"));
-}
-
 /// The same with SHA-256 names.
 #[test]
 fn with_sha256_names() {

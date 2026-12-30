@@ -156,7 +156,7 @@ fn changes() -> Vec<(&'static str, Setup, bool, Option<&'static str>)> {
 }
 
 #[test]
-fn creating_a_stash_matches_the_command_route() {
+fn creating_a_stash_matches_git() {
     for (label, setup, untracked, message) in changes() {
         let s = sides("stash_create", &*setup);
         let (command, native_git) = (oracle(T0 + 600), native_dated(T0 + 600));
@@ -263,7 +263,7 @@ fn with_a_way_out(said: &str) -> String {
 }
 
 #[test]
-fn applying_a_stash_matches_the_command_route() {
+fn applying_a_stash_matches_git() {
     let cases: Vec<(&str, Setup, Setup, bool, Ends)> = vec![
         (
             "clean apply",
@@ -527,11 +527,6 @@ fn applying_a_stash_matches_the_command_route() {
                 oracle(T0 + 700).apply_stash(&location(&s.command), &first(&s.command), drop, &Cancel::new());
             let engine = native_dated(T0 + 700);
             let actual = engine.apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
-            assert!(
-                engine.cli_attempts().is_empty(),
-                "{label}: a Git program was asked for: {:?}",
-                engine.cli_attempts()
-            );
             match (expected, actual, ends) {
                 (Ok(e), Ok(a), Ends::Applied) => assert_eq!(a, e, "{label}: the result"),
                 (Err(e), Err(a), Ends::Refused) => {
@@ -711,7 +706,7 @@ fn conflicting() -> Vec<Case> {
 /// A stash that conflicts leaves what Git leaves: the markers and labels, the stages, what is staged besides, the untracked
 /// files, `AUTO_MERGE` and no merge in progress. It stays in the list, also for a pop.
 #[test]
-fn a_stash_that_conflicts_is_laid_out_as_the_command_route_does() {
+fn a_stash_that_conflicts_is_laid_out_as_git_does() {
     let mut failures: Vec<String> = Vec::new();
     let mut count = 0;
     for style in ["", "diff3", "zdiff3"] {
@@ -836,7 +831,7 @@ fn conflict(dir: &Path, ours: &dyn Fn(&Path), theirs: &dyn Fn(&Path)) {
 }
 
 #[test]
-fn taking_a_side_of_a_conflict_matches_the_command_route() {
+fn taking_a_side_of_a_conflict_matches_git() {
     let cases: Vec<(&str, Setup, Setup, Vec<&str>)> = vec![
         ("both modified", b(|d| write(d, "a.txt", "ours\n")), b(|d| write(d, "a.txt", "theirs\n")), vec!["a.txt"]),
         (

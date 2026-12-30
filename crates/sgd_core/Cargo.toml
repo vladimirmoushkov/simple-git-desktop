@@ -6,15 +6,12 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# Starts a Git program for the reads and writes the built-in engine also does (the command route). OFF in every shipped
-# build: the shipped app has no code that starts Git. The tests that compare the engine with Git turn it on through the
-# dev-dependency below (a dev-dependency feature reaches `cargo test` and examples only, never `cargo build`).
-command-git = []
-# Compiles `pattern_probe`, which lets tests ask what a path pattern matches. OFF in every shipped build, for tests only.
+# Compiles `pattern_probe`, which lets tests ask what a path pattern matches. OFF in every shipped build: the tests turn it
+# on through the dev-dependency below (a dev-dependency feature reaches `cargo test` and examples only, never `cargo build`).
 pattern-probe = []
 
 [dev-dependencies]
-sgd_core = { path = ".", features = ["command-git", "pattern-probe"] }
+sgd_core = { path = ".", features = ["pattern-probe"] }
 
 [dependencies]
 anyhow.workspace = true
@@ -81,10 +78,3 @@ security-framework-sys = "2.17"
 [target.'cfg(target_os = "linux")'.dependencies]
 oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
 smol = "2"
-
-# Slows a Git transport stream for the fetch and push tests (port of tests/SimpleGit.Core.Tests.Throttle).
-[[bin]]
-name = "simplegit-throttle"
-path = "src/throttle/main.rs"
-test = false
-doctest = false

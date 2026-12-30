@@ -76,10 +76,7 @@ fn case(name: &str, on_server: impl Fn(&Sandbox, &Path), on_clone: impl Fn(&Path
     let (worked, said) = git_pull(&oracle);
     let git = native();
     let location = git.open(&ours).unwrap();
-    let attempts = Git::cli_attempts_total();
     let outcome = git.pull_with_progress(&location, None, &Cancel::new(), None);
-    assert_eq!(Git::cli_attempts_total(), attempts, "{name}: the engine tried the command line");
-    assert_eq!(git.processes_started(), 0, "{name}: the engine started a Git program");
     let ours_said = match &outcome {
         Ok(()) => String::new(),
         Err(error) => format!("{error:#}"),
@@ -311,10 +308,7 @@ fn engine_pull(ours: &Path) -> (Git, anyhow::Result<()>) {
 
 fn engine_pull_with(git: Git, ours: &Path) -> (Git, anyhow::Result<()>) {
     let location = git.open(ours).unwrap();
-    let attempts = Git::cli_attempts_total();
     let outcome = git.pull_with_progress(&location, None, &Cancel::new(), None);
-    assert_eq!(Git::cli_attempts_total(), attempts, "the engine tried the command line");
-    assert_eq!(git.processes_started(), 0, "the engine started a Git program");
     (git, outcome)
 }
 

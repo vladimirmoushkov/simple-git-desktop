@@ -8,10 +8,10 @@
 use super::batch::{self, Way};
 use super::endpoint::{self, Endpoint};
 use super::http::Headers;
+use crate::errors::git_error;
 use crate::network_conn::{ForACommand, program_for_a_command};
 use crate::network_error::refused;
 use crate::network_ssh_program::Said;
-use crate::process::git_error;
 use crate::{Cancel, Git, GitAuthentication};
 use anyhow::Result;
 use git2::Repository;

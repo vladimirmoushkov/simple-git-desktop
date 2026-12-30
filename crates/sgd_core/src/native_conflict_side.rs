@@ -23,6 +23,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::errors::{git_error, unsupported_error};
 use crate::file_mode;
 use crate::lfs::bring;
 use crate::model::{ConflictSide, RepositoryLocation};
@@ -38,7 +39,6 @@ use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_with}
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexEntryView, Oid};
 use std::collections::HashMap;
@@ -239,8 +239,7 @@ pub(crate) fn take(
         let error = partial_error(
             OP,
             format!(
-                "{} could not be replaced and was left as it is; the path is still conflicted. Close what holds it \
-                 and choose again.",
+                "The file could not be replaced: {}. The path is still conflicted. Close what holds it and choose again.",
                 applied.notices.join("; ")
             ),
         );

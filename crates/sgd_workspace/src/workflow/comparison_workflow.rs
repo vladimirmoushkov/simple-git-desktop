@@ -392,7 +392,6 @@ impl ComparisonWorkflow {
                 &[
                     ("kind", Field::Word(timings::kind_name(request.kind))),
                     ("applied_ms", Field::Number(requested.elapsed().as_secs_f64() * 1000.0)),
-                    ("children", Field::Count(loaded.children)),
                 ],
             );
         }
@@ -439,7 +438,6 @@ impl ComparisonWorkflow {
         let generation = self.generation;
         let (timing_id, _) = self.request_timing;
         let shown_at = Instant::now();
-        let children_before = Git::comparison_children();
         self.syntax_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(250)).await;
             let parsed = document.clone();
@@ -479,7 +477,6 @@ impl ComparisonWorkflow {
                         timing_id,
                         &[
                             ("colour_ms", Field::Number(shown_at.elapsed().as_secs_f64() * 1000.0)),
-                            ("children", Field::Count(Git::comparison_children().saturating_sub(children_before))),
                             ("superseded", Field::Flag(superseded)),
                         ],
                     );

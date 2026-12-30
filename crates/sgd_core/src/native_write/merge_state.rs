@@ -14,7 +14,7 @@ use super::flush::{self, Own};
 use super::guards;
 use super::merge_compute::Algorithm;
 use crate::config_value::{self, Choose as _};
-use crate::process::{git_error, unsupported_error};
+use crate::errors::{git_error, unsupported_error};
 use crate::ref_store::{Pseudo, set_pseudo};
 use crate::trailer_block::ends_in_trailers;
 use anyhow::Result;
@@ -404,7 +404,7 @@ impl Labels {
     }
 
     /// The labels of a stash that conflicts, as `git stash apply` writes them into the markers (test
-    /// `a_stash_that_conflicts_is_laid_out_as_the_command_route_does`). `unmoved`: the index is what the stash was made
+    /// `a_stash_that_conflicts_is_laid_out_as_git_does`). `unmoved`: the index is what the stash was made
     /// on.
     pub fn for_stash(unmoved: bool) -> Labels {
         let ours = if unmoved { "Version stash was based on" } else { "Updated upstream" };

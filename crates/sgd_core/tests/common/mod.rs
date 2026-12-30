@@ -339,16 +339,6 @@ pub fn require_git_at_least(major: u32, minor: u32) {
     );
 }
 
-/// A Core instance for the test's Git (C#: `TestEnvironment.CoreAsync`). Each call gives a new instance with its own
-/// caches and helpers, like `new GitRepository(..)`.
-pub fn git() -> Git {
-    let git = Git::with_executable(environment().git.clone());
-    // Where this Git reads its configuration is known before the first read, so the in-process routes are allowed at
-    // once on every system (C#: `ConfirmLocationsAsync`).
-    git.locations().confirmed();
-    git
-}
-
 /// An engine with the test's private configuration: the process's variables are the test home's (`HOME`, `USERPROFILE`,
 /// `XDG_CONFIG_HOME`, no `GIT_CONFIG_GLOBAL`), and the system file is off (`GIT_CONFIG_NOSYSTEM=1`), as for every Git the
 /// helpers start. A test that names a system file or a fake install root (`GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
@@ -403,15 +393,6 @@ pub fn make_executable(path: &Path) -> std::io::Result<()> {
     }
     let _ = path;
     Ok(())
-}
-
-/// A command-route instance whose Git processes run without the system file, as the helpers' do: for a test that compares
-/// the command route's own Git (its clone, its untracked cache) with what the helpers prepare or read. The attribute and
-/// configuration reads of the in-process routes decline when `GIT_CONFIG_NOSYSTEM` is set, so this is not for tests of those.
-pub fn git_private() -> Git {
-    let git = Git::with_environment(environment().git.clone(), [("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())]);
-    git.locations().confirmed();
-    git
 }
 
 /// A temporary folder for one test, deleted when dropped (C#: `Sandbox`).

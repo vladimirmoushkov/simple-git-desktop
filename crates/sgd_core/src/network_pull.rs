@@ -14,6 +14,7 @@
 //! a hook that refuses (or a cancel) leaves the files and the branch as they were.
 
 use crate::config_value::{self, Choose};
+use crate::errors::{git_error, unsupported_error};
 use crate::lfs::bring;
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::commit::transaction_line;
@@ -26,7 +27,6 @@ use crate::native_write::sparse_move::{self, Border, Conflicts, touched};
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use crate::ref_store::{self, Batch, Pseudo, pseudo_exists};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;

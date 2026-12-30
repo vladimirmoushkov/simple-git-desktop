@@ -21,8 +21,7 @@ type for dark surfaces, each as SVG and transparent PNG.
 
 | File | Use |
 | --- | --- |
-| `src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico` | 11 PNG frames, 16–256 px, each from its size band: the Windows executable (`ApplicationIcon`), the window icon, the MSI's Add/Remove Programs icon, the Linux packages' hicolor icons (`packaging/build.ps1` writes its 16–256 px frames as `simple-git-desktop.png`), the installer bitmaps and the Microsoft Store package's taskbar and Start images |
-| `src/SimpleGit.Desktop/Assets/SimpleGitDesktop.png` | The 256 px frame as a separate file |
+| `packaging/windows/SimpleGitDesktop.ico` | 11 PNG frames, 16–256 px, each from its size band: the Windows executable, the window icon, the MSI's Add/Remove Programs icon, the Linux packages' hicolor icons (`packaging/build.ps1` writes its 16–256 px frames as `simple-git-desktop.png`), the installer bitmaps and the Microsoft Store package's taskbar and Start images |
 | `packaging/macos/SimpleGitDesktop.icns` | The macOS bundle icon (`Contents/Resources`, `CFBundleIconFile`), which the DMG also uses as its volume icon: 16–256 px and their @2x forms |
 | `packaging/windows/installer/Banner.bmp`, `Dialog.bmp` | The installer wizard art: the banner holds the 40 px frame, the dialog the 96 px frame |
 | `packaging/windows/msix/Assets/` | The Store package's images, drawn by `dotnet run packaging/windows/msix/make-assets.cs` from the `.ico` and the masters |
@@ -31,5 +30,4 @@ type for dark surfaces, each as SVG and transparent PNG.
 The `.ico`, `.icns`, Linux PNGs and installer bitmaps came with the brand kit. The Linux PNGs are the `.ico`'s frames
 byte for byte, and each `.icns` entry equals the `.ico` frame of the same pixel size. `make-bitmaps.ps1` draws the
 `.ico`'s 40 px and 96 px frames 1:1 and rewrites the two bitmaps byte for byte, and `make-assets.cs -- --check` finds
-no difference in the Store images. The SVGs are stored with LF line endings. The R32 reference project
-(`src/SimpleGit.R32`) keeps R32's own icon.
+no difference in the Store images. The SVGs are stored with LF line endings.

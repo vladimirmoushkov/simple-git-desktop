@@ -33,9 +33,9 @@
 use crate::Cancel;
 use crate::Git;
 use crate::config_value::shown;
+use crate::errors::{git_error, unsupported_error};
 use crate::object_id::Format;
 use crate::paths::from_bytes;
-use crate::process::{git_error, unsupported_error};
 use crate::program_arguments;
 use crate::ref_store::{Pseudo, pseudo_is_set, remove_pseudo};
 use anyhow::Result;
@@ -1094,18 +1094,24 @@ pub(super) mod os {
         unsafe { kill(-tree.group, 9) };
     }
 
+    /// `SIGTERM`: a program may put its things in order first.
+    pub fn ask_to_end(tree: &Tree) {
+        // SAFETY: as above.
+        unsafe { kill(-tree.group, 15) };
+    }
+
     pub fn release(_: &Tree) {}
 }
 
 // (the person's ssh program, network_ssh_program.rs, is held and ended the same way)
 #[cfg(windows)]
 pub(crate) use os::kill as kill_it;
-#[cfg(unix)]
-pub(crate) use os::kill_tree as kill_it;
 pub(crate) use os::leave_running;
 #[cfg(windows)]
 pub(crate) use os::prepare;
 pub(crate) use os::{adopt_as, release};
+#[cfg(unix)]
+pub(crate) use os::{ask_to_end, kill_tree as kill_it};
 
 /// The exit code and what was said; or why the program did not start.
 fn spawn_and_wait(

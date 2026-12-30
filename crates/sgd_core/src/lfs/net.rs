@@ -6,11 +6,11 @@
 //! `ureq` follows no redirect here and its error texts are never passed on: they may hold an address.
 
 use super::http::{Body, Headers, Http, Method, Request, Response, Route, Trouble, host_of};
+use crate::errors::git_error;
 use crate::network_auth::origin_of;
 use crate::network_certificates::{Judged, judge};
 use crate::network_error::refused;
 use crate::network_policy::{percent_decode, protections::no_common_tls, proxy::ProxyChoice};
-use crate::process::git_error;
 use crate::{Cancel, Git};
 use base64::Engine as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};

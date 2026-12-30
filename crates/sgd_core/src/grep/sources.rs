@@ -1,10 +1,10 @@
 //! Which files a search looks at, and where each one is read from: in the order of Git, by the bytes of the path.
 
 use crate::cancel::invalid_argument;
+use crate::errors::unsupported_error;
 use crate::index::IndexFile;
 use crate::native::Lease;
 use crate::native_ignore::{Ignore, Tracked};
-use crate::process::unsupported_error;
 use crate::{Git, RepositoryLocation};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -229,7 +229,7 @@ pub(super) fn untracked(
     paths: &Paths,
     threads: usize,
 ) -> Result<Vec<Item>> {
-    let declined = |why: crate::process::Decline| unsupported_error(OPERATION, why.reason().to_string());
+    let declined = |why: crate::errors::Decline| unsupported_error(OPERATION, why.reason().to_string());
     let worktree = location.worktree_path.as_deref().expect("a search of new files has a working folder");
     let xdg = git.standard_ignore_file().map_err(declined)?;
     let ignore = Ignore::new(config, xdg, &location.common_directory, worktree).map_err(declined)?;

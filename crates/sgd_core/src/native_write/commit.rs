@@ -28,18 +28,17 @@
 use super::guards::{self, comment_text};
 use super::head::HeadLock;
 use super::hooks::{HookRun, HookSet, RefTransaction, Strength, end_pseudo};
-use super::identity::{self, Ident, Role};
+use super::identity::{self, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{HeadState, moved, subject};
 use super::signing::{self, NewCommit, Signer, Waiting};
 use crate::ancestry::leads_to;
 use crate::config_value::Choose as _;
-use crate::errors::MATCH_LIMIT;
+use crate::errors::{MATCH_LIMIT, git_error, unsupported_error};
 use crate::message_text::tidied;
 use crate::model::{Identity, RepositoryLocation, RepositoryStatus};
 use crate::object_id::Format;
 use crate::parse::{look_again, refuse_other_operation};
-use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 pub(crate) use crate::ref_store::ref_error;
 use crate::ref_store::{self, Batch, Pseudo, pseudo_bytes, pseudo_is_set};
@@ -739,7 +738,7 @@ pub(super) fn picked_message(commit: &git2::Commit<'_>, operation: &str) -> Resu
 
 fn other_character_set(commit: &git2::Commit<'_>, operation: &str, what: &str) -> anyhow::Error {
     let set = commit.message_encoding().ok().flatten().unwrap_or("UTF-8").to_string();
-    crate::process::unsupported_error(
+    crate::errors::unsupported_error(
         operation.to_string(),
         format!("{} has {what} that cannot be read as {set}; nothing was changed", commit.id()),
     )
@@ -835,7 +834,7 @@ fn merge_heads(repo: &Repository) -> Result<Vec<Oid>> {
             let digits = line.bytes().all(|byte| byte.is_ascii_hexdigit());
             let longer = digits && line.get(..ids.hex_len()).is_some_and(|id| repo.revparse_single(id).is_ok());
             if longer || repo.revparse_single(line).is_ok_and(|object| object.peel_to_commit().is_ok()) {
-                return Err(crate::process::unsupported_error(
+                return Err(crate::errors::unsupported_error(
                     "commit",
                     format!("MERGE_HEAD has '{line}', which is not the full id of a commit; nothing was changed"),
                 ));
@@ -843,11 +842,6 @@ fn merge_heads(repo: &Repository) -> Result<Vec<Oid>> {
             Err(git_error(format!("fatal: Corrupt MERGE_HEAD file ({line})"), 128))
         })
         .collect()
-}
-
-#[allow(dead_code)]
-fn author_for_tests(ident: &Ident) -> String {
-    format!("{} <{}>", ident.name, ident.email)
 }
 
 /// What `git commit` prints below the "On branch" line when nothing is staged: the files that changed or are new, and the

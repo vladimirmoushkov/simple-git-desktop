@@ -83,7 +83,7 @@ pub(crate) fn behind_an_end(
     if !behind.is_empty()
         && let Some(why) = crate::ref_store::why_not_all(here.commondir())
     {
-        return Err(crate::process::git_error(format!("fatal: {why}. Nothing was fetched."), 128));
+        return Err(crate::errors::git_error(format!("fatal: {why}. Nothing was fetched."), 128));
     }
     Ok(behind)
 }

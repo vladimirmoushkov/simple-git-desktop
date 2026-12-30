@@ -23,6 +23,7 @@
 //! Nothing here fails the clone. What cannot be read or written becomes a line of the notice.
 
 use crate::config_value::Choose;
+use crate::errors::git_error;
 use crate::lfs::{self, left_out::By, left_out::LeftOut};
 use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, ReadOrder, Sources};
 use crate::native_patch::convert::{Converter, Plan};
@@ -30,7 +31,6 @@ use crate::native_write::checkout_guards::Change;
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::{self, path_rules, worktree_guard, worktree_writer};
-use crate::process::git_error;
 use crate::{Git, Progress};
 use anyhow::Result;
 use git2::{IndexEntry, Repository};
@@ -207,7 +207,7 @@ fn link_to_make(repo: &Repository, tree: &git2::Tree<'_>) -> Result<Option<Strin
 /// The refusal where the tree has a link and a name that the engine's own writer cannot write. (No name of a file on Windows is
 /// anything but text, so nobody else writes it there either.)
 fn refused_beside_a_link(link: &str, name: &str) -> anyhow::Error {
-    crate::process::unsupported_error(
+    crate::errors::unsupported_error(
         OP,
         format!("the name '{name}' is not UTF-8 text, and '{link}' is a link; no file was written"),
     )

@@ -529,8 +529,6 @@ pub fn writes() -> Vec<Row> {
         after(Scene::with_submodule, "remove_submodule", |git, on| {
             done(git.remove_submodule(&on.repo, "library", &Default::default()))
         }),
-        row("apply_speed_up", |git, on| done(git.apply_speed_up(&on.repo, &Cancel::new()))),
-        row("remove_speed_up", |git, on| git.remove_speed_up(&on.repo, &Cancel::new())),
         after(gits_speed_up, "turn_off_git_speed_ups", |git, on| git.turn_off_git_speed_ups(&on.repo, &Cancel::new())),
     ]
 }

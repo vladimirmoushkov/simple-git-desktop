@@ -28,7 +28,7 @@
 //! could not be taken out.
 
 use crate::Git;
-use crate::errors::Decline;
+use crate::errors::{Decline, git_error, unsupported_error};
 use crate::kept_commits::{KeptCommits, count_kept_commits, repositories_in};
 use crate::lfs::only_here::{self, Folder};
 use crate::links::is_link;
@@ -40,7 +40,6 @@ use crate::native_write::path_removal::remove_untracked_in;
 use crate::native_write::path_rules::is_dot_git_anywhere;
 use crate::native_write::sparse::Rules;
 use crate::native_write::{failpoint, fatal};
-use crate::process::{git_error, unsupported_error};
 use crate::set_aside::{self, LostFile, has_something, put_back};
 use crate::submodule_config::{Modules, Recorded, check_submodule_name, name_is_a_safe_folder, recorded_gitmodules};
 use crate::submodule_folder::{Stands, SubmoduleFolder};

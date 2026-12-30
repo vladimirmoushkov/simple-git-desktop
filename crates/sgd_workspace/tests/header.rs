@@ -132,11 +132,6 @@ impl Header {
         let folder = Sandbox::new("header-settings");
         let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
         settings.load();
-        // Git's speed-ups start file monitor daemons: off.
-        settings.update(|settings| {
-            settings.speed_up_git = Some(false);
-            settings.speed_up_git_offered = true;
-        });
         let shell = cx.new(|cx| {
             ShellViewModel::new(
                 ShellOptions {
@@ -190,20 +185,16 @@ impl Header {
         header
     }
 
-    /// `opened` over the built-in engine (`native`) or over the Git program: the same cases run on both routes.
-    fn opened_on(cx: &mut TestAppContext, checkout: &Path, native: bool) -> (Header, Option<Git>) {
-        let (header, git) = Header::new_on(cx, native);
+    /// `opened`, with the engine handed back.
+    fn opened_with(cx: &mut TestAppContext, checkout: &Path) -> (Header, Git) {
+        let (header, git) = Header::new_with(cx);
         header.open(cx, checkout);
         (header, git)
     }
 
-    fn new_on(cx: &mut TestAppContext, native: bool) -> (Header, Option<Git>) {
-        if native {
-            let git = Git::native(Vec::<(String, String)>::new());
-            (Header::new_over(cx, git.clone()), Some(git))
-        } else {
-            (Header::new(cx), None)
-        }
+    fn new_with(cx: &mut TestAppContext) -> (Header, Git) {
+        let git = Git::native(Vec::<(String, String)>::new());
+        (Header::new_over(cx, git.clone()), git)
     }
 
     /// C#: `Open`.
@@ -1496,7 +1487,7 @@ fn server_that_has_nothing_for_you() -> String {
 fn cancel_after_a_404_leaves_the_clone_dialog_with_the_failure(cx: &mut TestAppContext) {
     let url = server_that_has_nothing_for_you();
     let sandbox = Sandbox::new("clone_dialog_404");
-    let (header, _git) = Header::new_on(cx, true);
+    let header = Header::new(cx);
     // the sign-in dialog of this id, once it is on top (the clone runs on behind it, so nothing settles meanwhile)
     let asking = |cx: &mut TestAppContext, before: Option<gpui::EntityId>| {
         header
@@ -1685,11 +1676,12 @@ fn a_sign_in_is_not_asked_for_a_clone_whose_dialog_was_cancelled(cx: &mut TestAp
     nothing_is_held(cx, &header);
 }
 
-fn initialize_creates_a_repository_or_opens_an_existing_one_on(cx: &mut TestAppContext, native: bool) {
-    let sandbox = Sandbox::new(if native { "init_native" } else { "init" });
+#[gpui::test]
+fn initialize_creates_a_repository_or_opens_an_existing_one(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("init");
     let folder = sandbox.path(&["fresh"]);
     std::fs::create_dir_all(&folder).unwrap();
-    let (header, git) = Header::new_on(cx, native);
+    let header = Header::new(cx);
     header.files.folders.borrow_mut().push_back(Some(text_of(&folder)));
     assert!(header.execute(cx, ids::INITIALIZE));
     header.settle(cx);
@@ -1698,19 +1690,6 @@ fn initialize_creates_a_repository_or_opens_an_existing_one_on(cx: &mut TestAppC
     assert_eq!(header.notice(cx).as_deref(), Some("Repository initialized"));
     assert_eq!(cli(&folder, &["symbolic-ref", "HEAD"]), "refs/heads/main");
     assert_eq!(cli(&folder, &["status", "--porcelain"]), "");
-    if let Some(git) = git {
-        assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
-    }
-}
-
-#[gpui::test]
-fn initialize_creates_a_repository_or_opens_an_existing_one(cx: &mut TestAppContext) {
-    initialize_creates_a_repository_or_opens_an_existing_one_on(cx, false);
-}
-
-#[gpui::test]
-fn initialize_creates_a_repository_in_process(cx: &mut TestAppContext) {
-    initialize_creates_a_repository_or_opens_an_existing_one_on(cx, true);
 }
 
 /// Where the system cannot show a folder dialog, "Add existing…" and "Initialize…" ask for the path, take what the
@@ -1720,7 +1699,7 @@ fn without_a_folder_dialog_the_path_is_typed(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("folder_path");
     let folder = sandbox.path(&["fresh"]);
     std::fs::create_dir_all(&folder).unwrap();
-    let (header, git) = Header::new_on(cx, true);
+    let header = Header::new(cx);
     header.files.unavailable.set(true);
 
     for (command, title, opened) in [
@@ -1756,8 +1735,6 @@ fn without_a_folder_dialog_the_path_is_typed(cx: &mut TestAppContext) {
         }
         assert!(folder.join(".git").is_dir());
     }
-    let git = git.expect("the built-in engine");
-    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
 #[gpui::test]
@@ -2086,7 +2063,6 @@ fn deleting_a_worktree_whose_removal_stopped_halfway_is_offered_and_finishes(cx:
     header.settle(cx);
     assert!(dialog.read_with(cx, |d, _| d.dialog().is_closed()));
     assert!(!linked.exists(), "the removal was finished");
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 /// F3: a removal that stopped after the folder was gone leaves the registration (the worktree reads as prunable). The
@@ -2127,7 +2103,6 @@ fn deleting_a_worktree_whose_removal_stopped_after_its_folder_went_is_offered_an
     assert!(dialog.read_with(cx, |d, _| d.dialog().is_closed()));
     let remaining = git.worktrees(&git.open(&main).unwrap()).unwrap();
     assert!(remaining.iter().all(|tree| name_of(&tree.path) != "folder_gone-linked"), "{remaining:?}");
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 /// F3, the fresh row: the rows are read after a stop at `folder-gone`. The Missing row has Delete (its tooltip says why),
@@ -2178,7 +2153,6 @@ fn a_missing_row_left_by_a_stopped_removal_has_delete_and_another_missing_row_do
     let remaining = git.worktrees(&git.open(&main).unwrap()).unwrap();
     assert!(remaining.iter().all(|tree| name_of(&tree.path) != "missing_rows-stopped"), "{remaining:?}");
     assert!(remaining.iter().any(|tree| name_of(&tree.path) == "missing_rows-lost"));
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 /// The folder of a worktree was moved behind the app's back, or by a move that was stopped halfway: its row is Missing, and
@@ -2221,7 +2195,6 @@ fn a_missing_worktree_is_found_again_with_move(cx: &mut TestAppContext) {
     assert!(cli(&main, &["worktree", "list", "--porcelain"]).contains("missing_moved-now"));
     assert!(!cli(&main, &["worktree", "list", "--porcelain"]).contains("prunable"));
     assert!(cli(&now, &["status", "--porcelain"]).contains("A  staged.txt"));
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 /// Records the folders it is asked to open.
@@ -2258,7 +2231,7 @@ fn a_folder_that_a_removal_did_not_finish_is_named_and_only_opened(cx: &mut Test
     std::fs::create_dir_all(&finished).unwrap();
     std::fs::write(unproven.join("work.txt"), "mine\n").unwrap();
 
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     let opened = Arc::new(OpenedFolders::default());
     let actions = header.title.read_with(cx, |title, _| title.actions().cloned()).expect("attached");
     actions.update(cx, |actions, cx| actions.set_launcher(opened.clone(), cx));
@@ -2290,8 +2263,8 @@ fn removing_what_may_hold_work_is_refused_in_the_engines_words(cx: &mut TestAppC
     let folder = main.join(".git").join(name);
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("work.txt"), "mine\n").unwrap();
-    let (header, git) = Header::opened_on(cx, &main, true);
-    let common = git.expect("native").open(&main).unwrap().common_directory;
+    let (header, git) = Header::opened_with(cx, &main);
+    let common = git.open(&main).unwrap().common_directory;
     let half = HalfMadeWorktree {
         kind: HalfMadeKind::Worktree,
         id: name.to_string(),
@@ -2382,7 +2355,7 @@ fn a_current_branch_that_head_spells_otherwise_can_be_switched_to(cx: &mut TestA
     std::fs::write(main.join(".git").join("HEAD"), "ref: refs/heads/topic\n").unwrap();
     std::fs::write(main.join("staged.txt"), "staged\n").unwrap();
     cli(&main, &["add", "staged.txt"]);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     // (Git itself cannot resolve the HEAD written above: the branch is named by its stored name)
     let at = || cli(&main, &["rev-parse", "refs/heads/Topic"]);
     let tip = at();
@@ -2541,7 +2514,7 @@ fn a_busy_branch_list_keeps_its_rows_and_is_read_again(cx: &mut TestAppContext) 
 fn busy_remotes_leave_the_sync_button_pending_until_they_are_read(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("busy-remotes");
     let (_origin, main) = published(&sandbox, "busy-remotes");
-    let (header, _git) = Header::new_on(cx, true);
+    let header = Header::new(cx);
     header.controller.read_with(cx, |controller, _| controller.find_remotes_busy_next(1));
     header.controller.update(cx, |controller, cx| controller.open(&main, cx));
     assert!(pump(cx, |cx| header.controller.read_with(cx, |c, _| c.has_session())));
@@ -2556,7 +2529,7 @@ fn a_first_open_that_stays_busy_says_why(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("busy-open");
     let main = init(&sandbox, "busy-open");
     std::fs::write(main.join("first.txt"), "1\n").unwrap();
-    let (header, _git) = Header::new_on(cx, true);
+    let header = Header::new(cx);
     header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[RACE, RACE]));
     header.controller.update(cx, |controller, cx| controller.open(&main, cx));
     header.settle(cx);
@@ -2572,7 +2545,7 @@ fn a_first_open_beside_a_held_index_shows_the_branch_and_why(cx: &mut TestAppCon
     let sandbox = Sandbox::new("held-open");
     let main = init(&sandbox, "held-open");
     std::fs::write(main.join("first.txt"), "1\n").unwrap();
-    let (header, _git) = Header::new_on(cx, true);
+    let header = Header::new(cx);
     header.controller.read_with(cx, |controller, _| controller.find_busy_next(&[HELD, HELD]));
     header.controller.update(cx, |controller, cx| controller.open(&main, cx));
     header.settle(cx);
@@ -2608,7 +2581,7 @@ fn a_push_without_a_large_files_content_says_so(cx: &mut TestAppContext) {
     let (port, _asked) = large_file_server(LargeServer::Lacks);
     let (origin, main) = a_push_of_a_large_file(&sandbox, port);
     cli(&main, &["config", "lfs.allowincompletepush", "true"]);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     assert!(header.execute(cx, ids::PUSH));
     header.settle(cx);
     assert_eq!(
@@ -2634,7 +2607,7 @@ fn a_rewrite_without_a_large_files_content_says_so(cx: &mut TestAppContext) {
     commit(&sandbox, &other, "r.txt", "r", "Remote work");
     cli(&other, &["push", "--quiet", "origin", "main"]);
     cli(&main, &["fetch", "--quiet"]);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     assert!(header.execute(cx, ids::REWRITE_REMOTE));
     let dialog = header.dialog::<RewriteRemoteDialog>(cx);
     let confirmation = dialog.read_with(cx, |d, _| d.confirmation);
@@ -2662,7 +2635,7 @@ fn an_upload_before_a_push_can_be_cancelled_and_nothing_is_pushed(cx: &mut TestA
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join(LARGE_ID), LARGE).unwrap();
     let before = cli(&origin, &["rev-parse", "main"]);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     let _cancel = large::cancel_once_asked(&header.operations, cx, asked, "Upload");
     assert!(header.execute(cx, ids::PUSH));
     header.settle(cx);
@@ -2743,7 +2716,7 @@ fn a_half_made_worktree_offers_only_the_removal_of_what_is_left(cx: &mut TestApp
     half_made(&main, &folder, "half", true);
     std::fs::write(folder.join("notes.txt"), "mine\n").unwrap();
 
-    let (header, git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     let row = header.worktree_row(cx, &folder);
     assert_eq!(row.item.tags, ["Unfinished"]);
     assert!(!row.item.is_enabled);
@@ -2780,7 +2753,6 @@ fn a_half_made_worktree_offers_only_the_removal_of_what_is_left(cx: &mut TestApp
     assert!(!cli(&main, &["worktree", "list", "--porcelain"]).contains("half-made"));
     assert!(cli(&main, &["branch", "--list", "half"]).contains("half"), "the branch stays");
     assert_eq!(header.notice(cx).as_deref(), Some("Removed what was left of half-made. The branch 'half' was kept."));
-    assert!(git.expect("native").cli_attempts().is_empty());
 }
 
 /// No way that opens a branch's worktree opens a half-made one.
@@ -2790,7 +2762,7 @@ fn the_branch_of_a_half_made_worktree_is_not_opened(cx: &mut TestAppContext) {
     let main = init(&sandbox, "half-branch");
     let folder = sibling(&main, "half-branch-made");
     half_made(&main, &folder, "half", true);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     let refused = |header: &Header, cx: &mut TestAppContext, way: &str| {
         header.settle(cx);
         let open = header.controller.read_with(cx, |c, _| c.session().map(|session| session.checkout_path()));
@@ -2825,7 +2797,7 @@ fn where_nothing_proves_it_abandoned_the_person_says_that_no_program_is_making_i
     let folder = sibling(&main, "unproven-made");
     half_made(&main, &folder, "unproven", false);
 
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     let answer = |header: &Header, cx: &mut TestAppContext| {
         let dialog = open_remove_left(header, cx, &folder);
         let nobody = dialog.read_with(cx, |d, cx| {
@@ -2857,7 +2829,7 @@ fn a_refusal_says_the_engines_words_and_a_finished_worktree_offers_unlock(cx: &m
     let folder = sibling(&main, "finished-made");
     let admin = half_made(&main, &folder, "finished", true);
 
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     let dialog = open_remove_left(&header, cx, &folder);
     // another program finishes it before the answer
     cli(&folder, &["reset", "--quiet"]);
@@ -3230,12 +3202,13 @@ fn a_failed_switch_after_stashing_brings_the_changes_back(cx: &mut TestAppContex
     assert_eq!(cli(&main, &["stash", "list"]), "");
 }
 
-fn a_new_branch_keeps_the_changes_without_asking_on(cx: &mut TestAppContext, native: bool) {
-    let sandbox = Sandbox::new(if native { "newbranch_native" } else { "newbranch" });
+#[gpui::test]
+fn a_new_branch_keeps_the_changes_without_asking(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("newbranch");
     let main = init(&sandbox, "newbranch");
     sandbox.write(&main, "README.md", "# local edit\n");
     sandbox.write(&main, "new.txt", "untracked\n");
-    let (header, git) = Header::opened_on(cx, &main, native);
+    let header = Header::opened(cx, &main);
     assert!(header.execute(cx, ids::NEW_BRANCH));
     let create = header.dialog::<NewBranchDialog>(cx);
     let name = create.read_with(cx, |d, _| d.name);
@@ -3253,19 +3226,6 @@ fn a_new_branch_keeps_the_changes_without_asking_on(cx: &mut TestAppContext, nat
     );
     assert_eq!(header.notice(cx).as_deref(), Some("Switched to topic"));
     assert_eq!(cli(&main, &["reflog", "-1", "--format=%gs"]), "checkout: moving from main to topic");
-    if let Some(git) = git {
-        assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
-    }
-}
-
-#[gpui::test]
-fn a_new_branch_keeps_the_changes_without_asking(cx: &mut TestAppContext) {
-    a_new_branch_keeps_the_changes_without_asking_on(cx, false);
-}
-
-#[gpui::test]
-fn a_new_branch_keeps_the_changes_without_asking_in_process(cx: &mut TestAppContext) {
-    a_new_branch_keeps_the_changes_without_asking_on(cx, true);
 }
 
 // ------------------------------------------------------------------------------------ the built-in engine (T5a)
@@ -3280,8 +3240,7 @@ fn new_and_delete_branches_run_in_process(cx: &mut TestAppContext) {
     cli(&main, &["switch", "--quiet", "-c", "unmerged"]);
     commit(&sandbox, &main, "u.txt", "u", "Unmerged work");
     cli(&main, &["switch", "--quiet", "main"]);
-    let (header, git) = Header::opened_on(cx, &main, true);
-    let git = git.expect("the built-in engine");
+    let header = Header::opened(cx, &main);
 
     assert!(header.execute(cx, ids::NEW_BRANCH));
     let create = header.dialog::<NewBranchDialog>(cx);
@@ -3312,7 +3271,6 @@ fn new_and_delete_branches_run_in_process(cx: &mut TestAppContext) {
     let branches = cli(&main, &["branch", "--format=%(refname:short)"]);
     assert!(branches.lines().any(|line| line == "unmerged"), "{branches}");
     assert!(header.error_details(cx).contains("not fully merged"), "{}", header.error_details(cx));
-    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
 /// A file a merge removes and cannot (its folder may not be written) stays, as Git leaves it with a warning, and is
@@ -3331,7 +3289,7 @@ fn a_merge_names_the_files_it_left_as_they_are(cx: &mut TestAppContext) {
     commit(&sandbox, &main, "u.txt", "u", "Side work");
     cli(&main, &["switch", "--quiet", "main"]);
     let rights = |mode: u32| std::fs::set_permissions(&held, std::fs::Permissions::from_mode(mode)).unwrap();
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     let row = header.branch_row(cx, "side");
     rights(0o555);
     if std::fs::write(held.join("probe"), "").is_ok() {
@@ -3354,7 +3312,7 @@ fn a_merge_names_the_files_it_left_as_they_are(cx: &mut TestAppContext) {
 fn a_new_branch_in_an_empty_repository_moves_only_head(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("newbranch_unborn");
     let empty = sandbox.repository("empty", &[]);
-    let (header, git) = Header::opened_on(cx, &empty, true);
+    let header = Header::opened(cx, &empty);
     assert!(header.execute(cx, ids::NEW_BRANCH));
     let create = header.dialog::<NewBranchDialog>(cx);
     let name = create.read_with(cx, |d, _| d.name);
@@ -3363,7 +3321,6 @@ fn a_new_branch_in_an_empty_repository_moves_only_head(cx: &mut TestAppContext) 
     header.settle(cx);
     assert_eq!(cli(&empty, &["symbolic-ref", "HEAD"]), "refs/heads/topic");
     assert_eq!(cli(&empty, &["for-each-ref"]), "");
-    assert_eq!(git.expect("native").cli_attempts(), Vec::<String>::new());
 }
 
 // The registry's rules (names from URLs, branch names) are in header_rules.rs.
@@ -3392,13 +3349,11 @@ fn the_built_in_engine_switches_branches_without_a_git_program(cx: &mut TestAppC
     assert_eq!(cli(&main, &["status", "--porcelain"]), "");
     assert_eq!(header.notice(cx).as_deref(), Some("Switched to feature/n"));
     assert_eq!(header.error_summary(cx), "");
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 
     switch_to(&header, cx, "main");
     header.settle(cx);
     assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
     assert!(!main.join("extra.txt").exists());
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 /// Bringing changes along over a file the target changes: the engine refuses as Git does, names the file, and the
@@ -3426,7 +3381,6 @@ fn the_built_in_engine_refuses_an_overwrite_like_git_and_offers_to_stash(cx: &mu
     });
     assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
     assert_eq!(std::fs::read_to_string(main.join("README.md")).unwrap(), "# local edit\n");
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 // ---- A switch with changes: what a person is told, and what "Stash and switch" stashes. The cases marked "waits for"
@@ -3453,7 +3407,7 @@ fn a_file_the_switch_left_is_named(cx: &mut TestAppContext, bring: bool) {
     use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new(if bring { "unwritable_bring" } else { "unwritable_stash" });
     let (main, folder) = a_file_that_cannot_be_written(&sandbox);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     switch_to(&header, cx, "side");
     let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
     if bring {
@@ -3494,7 +3448,7 @@ fn stash_and_switch_stashes_nothing_when_the_switch_cannot_go(cx: &mut TestAppCo
     cli(&main, &["switch", "--quiet", "main"]);
     sandbox.write(&main, "my.local", "mine\n");
     sandbox.write(&main, "README.md", "# mine\n");
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     switch_to(&header, cx, "side");
     let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
     header.accept(cx, &dialog);
@@ -3519,7 +3473,7 @@ fn stopped_halfway(cx: &mut TestAppContext, sandbox: &Sandbox, name: &str) -> (P
     commit(sandbox, &main, "second.txt", "side\n", "Another one");
     cli(&main, &["switch", "--quiet", "main"]);
     sandbox.write(&main, "README.md", "# mine\n");
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     switch_to(&header, cx, "side");
     let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
     fail_at("index:install", || {
@@ -3606,7 +3560,7 @@ fn stashing_again_after_a_stop_keeps_all_changes_in_one_stash(cx: &mut TestAppCo
     cli(&main, &["branch", "side"]);
     sandbox.write(&main, "README.md", "# mine\n");
     sandbox.write(&main, "new.txt", "mine\n");
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     for (step, said) in [("worktree:writes", "nothing has to be stashed again"), ("", "already holds everything")] {
         switch_to(&header, cx, "side");
         let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
@@ -3634,7 +3588,7 @@ fn a_cancel_after_the_stash_brings_the_changes_back_or_names_the_stash(cx: &mut 
         let main = init(&sandbox, "cancel_stashed");
         cli(&main, &["branch", "side"]);
         sandbox.write(&main, "README.md", "# mine\n");
-        let (header, _git) = Header::opened_on(cx, &main, true);
+        let header = Header::opened(cx, &main);
         switch_to(&header, cx, "side");
         let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
         let token = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -3699,7 +3653,7 @@ fn a_failed_switch_offers_to_bring_the_changes_back(cx: &mut TestAppContext) {
     let main = init(&sandbox, "offer_back");
     cli(&main, &["branch", "side"]);
     sandbox.write(&main, "README.md", "# mine\n");
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     switch_to(&header, cx, "side");
     let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
     let (stash, lock) = (main.join(".git/refs/stash"), main.join(".git/HEAD.lock"));
@@ -3784,7 +3738,7 @@ fn a_large_file_that_cannot_be_downloaded_leaves_the_changes_in_place(cx: &mut T
         let sandbox = Sandbox::new(&format!("largegone{way}"));
         let main = a_branch_with_a_large_file(&sandbox, large_file_server(LargeServer::Gone).0, changes);
         let before = as_left(&main);
-        let (header, _git) = Header::opened_on(cx, &main, true);
+        let header = Header::opened(cx, &main);
         switch_needing_large(&header, cx, changes, bring);
         header.settle(cx);
         let kind = if changes && !bring { Download::Stashed } else { Download::Checkout };
@@ -3803,7 +3757,7 @@ fn a_cancelled_download_of_a_large_file_leaves_the_changes_in_place(cx: &mut Tes
         let (port, asked) = large_file_server(LargeServer::Stalls);
         let main = a_branch_with_a_large_file(&sandbox, port, changes);
         let before = as_left(&main);
-        let (header, _git) = Header::opened_on(cx, &main, true);
+        let header = Header::opened(cx, &main);
         // The download runs on the test thread: the token the Cancel button cancels is cancelled from another one.
         let done = Rc::new(std::cell::Cell::new(false));
         let _cancel = cx.update(|cx| {
@@ -3836,7 +3790,7 @@ fn a_sign_in_for_a_large_file_is_asked_before_anything_is_stashed(cx: &mut TestA
             let sandbox = Sandbox::new(&format!("largesign{way}{sign_in}"));
             let main = a_branch_with_a_large_file(&sandbox, large_file_server(LargeServer::SignIn).0, changes);
             let before = as_left(&main);
-            let (header, _git) = Header::opened_on(cx, &main, true);
+            let header = Header::opened(cx, &main);
             switch_needing_large(&header, cx, changes, bring);
             let dialog = header.dialog::<sgd_workspace::signin::CredentialsDialog>(cx);
             assert_eq!(as_left(&main), before, "{what}: while the question is open");
@@ -3900,7 +3854,7 @@ fn a_pull_downloads_large_files_and_leaves_everything_when_it_cannot(cx: &mut Te
         }
         let before = (cli(&main, &["rev-parse", "HEAD"]), as_left(&main));
         let left = || (cli(&main, &["rev-parse", "HEAD"]), as_left(&main));
-        let (header, _git) = Header::opened_on(cx, &main, true);
+        let header = Header::opened(cx, &main);
         let done = Rc::new(std::cell::Cell::new(false));
         let _cancel = (case == Case::Cancelled).then(|| {
             cx.update(|cx| {
@@ -3987,7 +3941,7 @@ fn a_switch_that_fails_after_the_stash_brings_the_changes_back(cx: &mut TestAppC
     sandbox.write(&main, "README.md", "# unstaged\n");
     sandbox.write(&main, "new.txt", "new\n");
     let before = as_left(&main);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     switch_needing_large(&header, cx, true, false);
     header.settle(cx);
     assert!(header.has_error(cx));
@@ -4042,7 +3996,7 @@ fn download_lfs_files_has_a_button_while_there_is_something_to_get(cx: &mut Test
         let main = a_checkout_with_a_pointer(&sandbox, port);
         let held = || std::fs::read_to_string(main.join("big.bin")).unwrap();
         let pointer = held();
-        let (header, _git) = Header::opened_on(cx, &main, true);
+        let header = Header::opened(cx, &main);
         assert!(pump(cx, |cx| buttons(&header, cx) == ["Download LFS files"]), "{what}: no button");
         assert_eq!(header.notice(cx), None, "{what}: the path stays");
         let _cancel =
@@ -4097,7 +4051,7 @@ fn download_lfs_files_has_a_button_while_there_is_something_to_get(cx: &mut Test
 fn download_lfs_files_with_nothing_to_get_says_so(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lfsnothing");
     let checkout = sandbox.repository("plain", &[("a.txt", "one\n")]);
-    let (header, _git) = Header::opened_on(cx, &checkout, true);
+    let header = Header::opened(cx, &checkout);
     drain(cx, 20);
     assert_eq!(buttons(&header, cx), Vec::<String>::new());
     assert!(header.execute(cx, ids::DOWNLOAD_LFS));
@@ -4110,7 +4064,7 @@ fn download_lfs_files_with_nothing_to_get_says_so(cx: &mut TestAppContext) {
 fn closing_the_repository_takes_the_download_button_away(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lfsclose");
     let main = a_checkout_with_a_pointer(&sandbox, 9);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     assert!(pump(cx, |cx| buttons(&header, cx) == ["Download LFS files"]), "no button");
     header.controller.update(cx, |controller, cx| controller.close(cx));
     drain(cx, 20);
@@ -4172,7 +4126,7 @@ fn write_ends(header: &Header, cx: &mut TestAppContext, write: OperationHandle) 
 fn a_look_for_large_files_is_cancelled_when_a_write_begins(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lfslookwrite");
     let main = a_checkout_with_a_pointer(&sandbox, 9);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     let looks = HeldLooks::default();
     looks.set_on(&header, cx);
     let write = write_begins(&header, cx);
@@ -4193,7 +4147,7 @@ fn what_a_look_found_never_shows_in_another_checkout(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lfslookother");
     let first = a_checkout_with_a_pointer(&sandbox, 9);
     let second = sandbox.repository("second", &[("a.txt", "one\n")]);
-    let (header, _git) = Header::opened_on(cx, &first, true);
+    let header = Header::opened(cx, &first);
     let looks = HeldLooks::default();
     looks.set_on(&header, cx);
     let write = write_begins(&header, cx);
@@ -4216,8 +4170,7 @@ fn no_download_button_where_the_repository_is_only_read(cx: &mut TestAppContext)
     let sandbox = Sandbox::new("lfsreadonly");
     let main = a_checkout_with_a_pointer(&sandbox, 9);
     cli(&main, &["refs", "migrate", "--ref-format=reftable"]);
-    let (header, git) = Header::opened_on(cx, &main, true);
-    let git = git.expect("the built-in engine");
+    let (header, git) = Header::opened_with(cx, &main);
     let location = git.open(&main).unwrap();
     assert_eq!(git.large_files_not_here(&location, &Cancel::new()).unwrap(), ["big.bin"]);
     header.settle(cx);
@@ -4238,7 +4191,7 @@ fn while_large_files_come_the_controls_that_cannot_stop_the_operation_work(cx: &
     let sandbox = Sandbox::new("besidedownload");
     let (_origin, main) = published(&sandbox, "besidedownload");
     cli(&main, &["branch", "other"]);
-    let (header, _git) = Header::opened_on(cx, &main, true);
+    let header = Header::opened(cx, &main);
     let composer = header.shell.read_with(cx, |shell, _| shell.composer().clone());
     composer.update(cx, |composer, cx| composer.set_message("Meanwhile", cx));
     let watched = [
@@ -4382,7 +4335,7 @@ fn a_new_worktree_and_a_merge_ask_what_the_server_of_large_files_asks(cx: &mut T
             let (port, _asked) = large_file_server(server);
             let main = a_large_file_on_another_branch(&sandbox, port);
             let before = (cli(&main, &["rev-parse", "HEAD"]), cli(&main, &["worktree", "list", "--porcelain"]));
-            let (header, _git) = Header::opened_on(cx, &main, true);
+            let header = Header::opened(cx, &main);
             if question == Question::HostKey {
                 large::ask_about_the_host_key(&header.title, cx);
             }

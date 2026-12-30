@@ -1218,7 +1218,7 @@ impl Git {
         self.network()
             .store()
             .save(&target, &StoredCredential { username: username.to_string(), secret: secret.to_string() })
-            .map_err(|reason| crate::process::git_error(format!("The sign-in could not be saved: {reason}."), -1))?;
+            .map_err(|reason| crate::errors::git_error(format!("The sign-in could not be saved: {reason}."), -1))?;
         self.forget_rejection(url, username);
         Ok(())
     }
@@ -1233,7 +1233,7 @@ impl Git {
         targets.push(service);
         for target in targets {
             store.erase(&target, username).map_err(|reason| {
-                crate::process::git_error(format!("The sign-in could not be removed: {reason}."), -1)
+                crate::errors::git_error(format!("The sign-in could not be removed: {reason}."), -1)
             })?;
         }
         self.forget_rejection(url, username);
@@ -1295,7 +1295,7 @@ impl Git {
     pub fn saved_github_accounts(&self) -> Result<Vec<String>> {
         self.network()
             .accounts("https://github.com")
-            .map_err(|reason| crate::process::git_error(format!("Saved sign-ins could not be read: {reason}."), -1))
+            .map_err(|reason| crate::errors::git_error(format!("Saved sign-ins could not be read: {reason}."), -1))
     }
 }
 

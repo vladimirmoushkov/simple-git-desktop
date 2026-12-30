@@ -1,10 +1,12 @@
 # Rust test parity
 
+History: the two C# test projects are no longer in this tree; they are on the branch `c_sharp/main`.
+
 Every C# test of `tests/SimpleGit.Core.Tests` and `tests/SimpleGit.Workspace.Tests` and the Rust test that answers it, or the reason there is none. Rust tests keep the C# name in snake_case; where the name differs, the table says which tests cover it. Paths are relative to `crates/`; `file::name` is an integration test under `tests/` or a unit test in `src/`.
 
 Both test projects use the same Git discipline as the Rust ones: real Git in disposable repositories, a private Git configuration, no network. The C# `Theory` cases are Rust loops over the same cases inside one test (the literal arguments of every C# theory case were checked against the Rust source).
 
-Totals: 524 C# tests. Not ported: 4 (listed below, each with its reason). Gone with what they tested: 5, marked **gone** in their row, and `AuthenticationSimulationTests`. Everything else has at least one Rust counterpart. That each Rust test named here is in the file given is checked by `sgd_core/tests/shell_git_lint.rs::every_test_that_the_list_names_is_there`.
+Totals: 524 C# tests. Not ported: 4 (listed below, each with its reason). Gone with what they tested: 5, marked **gone** in their row; `AuthenticationSimulationTests`; and 32 with the route through the Git program, which have no row any more: `GitLocationsCacheTests` and `RouteSelectorTests` whole, 12 of `SpeedUpTests`, 13 of `SpeedUpGitTests`, and `SyncCommitsTests.Older_Git_missing_upstream_answers_mean_no_upstream`. The 4 `LegalNoticesTests` have no row either. Everything else has at least one Rust counterpart, or says in its row what took its place. That each Rust test named here is in the file given is checked by `sgd_core/tests/shell_git_lint.rs::every_test_that_the_list_names_is_there`.
 
 Not ported:
 - `HelperTests.Cancelled_requests_never_leave_bytes_for_the_next_request`
@@ -43,14 +45,6 @@ Not ported:
 | `File_lists_match_git_for_every_commit_and_parent` | `sgd_core/tests/commit_read_equivalence.rs::file_lists_match_git_for_every_commit_and_parent` |
 | `Porcelain_only_settings_send_parent_comparisons_to_the_command_line` | `sgd_core/tests/commit_read_equivalence.rs::diff_relative_changes_no_file_list_and_needs_no_command_line` |
 | `Syntax_sources_match_cat_file_for_every_kind_and_side` | `sgd_core/tests/commit_read_equivalence.rs::syntax_sources_match_cat_file_for_every_kind_and_side` |
-
-## GitLocationsCacheTests (Core tests, `GitLocationsCacheTests.cs`)
-
-| C# test | Rust test |
-| --- | --- |
-| `The_settings_variable_moves_the_cache_next_to_the_settings_file` | `sgd_core/tests/locations_cache.rs::the_settings_variable_moves_the_cache_next_to_the_settings_file` |
-| `An_isolated_run_writes_and_reads_the_cache_next_to_its_settings_file` | `sgd_core/tests/locations_cache.rs::an_isolated_run_writes_and_reads_the_cache_next_to_its_settings_file` |
-| `Core_takes_the_variable_from_its_environment` | `sgd_core/tests/locations_cache.rs::git_confirms_its_locations_into_the_cache_next_to_the_settings_file` |
 
 ## HelperTests (Core tests, `HelperTests.cs`)
 
@@ -123,32 +117,12 @@ Not ported:
 | `The_configured_author_is_read_once_while_the_configuration_is_unchanged` | `sgd_core/tests/refresh_read.rs::the_configured_author_is_read_once_while_the_configuration_is_unchanged` |
 | `An_onbranch_include_is_read_again_after_a_branch_switch` | `sgd_core/tests/refresh_read.rs::an_onbranch_include_is_read_again_after_a_branch_switch` |
 
-## RouteSelectorTests (Core tests, `RouteSelectorTests.cs`)
-
-| C# test | Rust test |
-| --- | --- |
-| `A_slow_first_native_read_is_a_warm_up_and_the_next_read_measures_native_again` | `sgd_core/src/route_selector_tests.rs::a_slow_first_native_read_is_a_warm_up_and_the_next_read_measures_native_again` |
-| `A_native_route_that_stays_slow_is_compared_with_git_after_the_warm_up` | `sgd_core/src/route_selector_tests.rs::a_native_route_that_stays_slow_is_compared_with_git_after_the_warm_up` |
-| `A_declined_native_read_is_not_retried_as_a_warm_up` | `sgd_core/src/route_selector_tests.rs::a_declined_native_read_is_not_retried_as_a_warm_up` |
-
 ## SpeedUpTests (Core tests, `SpeedUpTests.cs`)
 
 | C# test | Rust test |
 | --- | --- |
-| `The_Git_build_line_gives_the_version_and_the_daemon_feature` | `sgd_core/src/speed_up.rs::the_git_build_line_gives_the_version_and_the_daemon_feature` |
-| `The_version_line_is_the_first_line_git_version_prints` | `sgd_core/tests/speed_up.rs::the_version_line_is_the_first_line_git_version_prints` |
-| `Read_reports_support_and_the_local_values_without_writing` | `sgd_core/tests/speed_up.rs::read_reports_support_and_the_local_values_without_writing` |
-| `Apply_sets_the_local_keys_and_writes_the_caches_and_remove_takes_them_out` | `sgd_core/tests/speed_up.rs::apply_sets_the_local_keys_and_writes_the_caches_and_remove_takes_them_out` |
-| `Initialized_submodules_get_the_settings_in_their_own_configuration` | `sgd_core/tests/speed_up.rs::initialized_submodules_get_the_settings_in_their_own_configuration` |
-| `After_the_warm_up_the_refresh_and_the_submodule_read_use_the_untracked_cache` | `sgd_core/tests/speed_up.rs::after_the_warm_up_the_refresh_and_the_submodule_read_use_the_untracked_cache` |
-| `A_folder_that_is_not_a_checkout_top_or_a_bare_repository_is_refused_without_writing` | `sgd_core/tests/speed_up.rs::a_folder_that_is_not_a_checkout_top_or_a_bare_repository_is_refused_without_writing` |
-| `Without_a_file_monitor_only_the_untracked_cache_is_turned_on` | `sgd_core/tests/speed_up.rs::without_a_file_monitor_on_linux_only_the_untracked_cache_is_turned_on`<br>`sgd_core/tests/speed_up.rs::without_a_file_monitor_on_old_git_only_the_untracked_cache_is_turned_on`<br>`sgd_core/tests/speed_up.rs::without_a_file_monitor_in_a_build_without_the_daemon_only_the_untracked_cache_is_turned_on` |
-| `On_a_network_drive_the_file_monitor_is_skipped_and_the_untracked_cache_follows_Gits_test` | `sgd_core/tests/speed_up.rs::on_a_network_drive_the_file_monitor_is_skipped_and_the_untracked_cache_follows_gits_test` |
-| `A_file_monitor_hook_the_user_configured_is_kept` | `sgd_core/tests/speed_up.rs::a_file_monitor_hook_the_user_configured_is_kept` |
 | `A_worktree_whose_file_monitor_runs_can_be_deleted` | `sgd_core/tests/native_file_monitor.rs::a_worktree_that_gits_file_monitor_watches_is_deleted_whole` |
 | `A_worktree_whose_file_monitor_runs_can_be_moved_and_its_daemon_is_stopped_first` | `sgd_core/tests/native_file_monitor.rs::a_worktree_that_gits_file_monitor_watches_is_moved_whole_and_git_sees_the_next_edit` |
-| `A_commit_that_waits_behind_a_speed_up_is_counted_until_the_speed_up_ends` | `sgd_core/tests/speed_up.rs::a_commit_that_waits_behind_a_speed_up_is_counted_until_the_speed_up_ends` |
-| `Stopping_a_file_monitor_that_does_not_run_is_quiet` | `sgd_core/tests/speed_up.rs::stopping_a_file_monitor_that_does_not_run_is_quiet` |
 
 ## StashTests (Core tests, `StashTests.cs`)
 
@@ -204,14 +178,13 @@ Not ported:
 | `Dirt_inside_a_submodule_is_read_separately_and_together_matches_git` | `sgd_core/tests/submodule_status.rs::dirt_inside_a_submodule_is_read_separately_and_together_matches_git` |
 | `A_clean_submodule_has_no_changes_inside_and_its_stamp_follows_commits_not_edits` | `sgd_core/tests/submodule_status.rs::a_clean_submodule_has_no_changes_inside_and_its_stamp_follows_commits_not_edits` |
 | `An_ignore_rule_reads_gits_own_answer` | `sgd_core/tests/submodule_status.rs::an_ignore_rule_in_gitmodules_reads_gits_own_answer`<br>`sgd_core/tests/submodule_status.rs::an_ignore_rule_in_the_configuration_reads_gits_own_answer` |
-| `A_private_global_configuration_is_the_one_checked_for_ignore_rules` | `sgd_core/tests/native_submodule_content_global.rs::a_global_ignore_rule_makes_the_built_in_status_report_the_whole_status_as_the_command_route_does` |
+| `A_private_global_configuration_is_the_one_checked_for_ignore_rules` | `sgd_core/tests/native_submodule_content_global.rs::with_a_global_ignore_rule_the_status_looks_into_the_submodules` |
 | `A_checkout_without_submodules_lists_none` | `sgd_core/tests/submodule_status.rs::a_checkout_without_submodules_lists_none` |
 
 ## SyncCommitsTests (Core tests, `SyncCommitsTests.cs`)
 
 | C# test | Rust test |
 | --- | --- |
-| `Older_Git_missing_upstream_answers_mean_no_upstream` | `sgd_core/src/sync_commits.rs::older_git_missing_upstream_answers_mean_no_upstream` |
 | `Ahead_lists_what_a_push_sends` | `sgd_core/tests/sync_commits.rs::ahead_lists_what_a_push_sends` |
 | `Behind_lists_what_a_pull_brings_with_the_authors` | `sgd_core/tests/sync_commits.rs::behind_lists_what_a_pull_brings_with_the_authors` |
 | `A_diverged_branch_lists_both_sides` | `sgd_core/tests/sync_commits.rs::a_diverged_branch_lists_both_sides` |
@@ -449,7 +422,7 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 
 | C# test | Rust test |
 | --- | --- |
-| `No_git_marks_the_workspace_and_another_look_finds_a_git_installed_meanwhile` | none: the app has no Git program to find. Replaced by `sgd_workspace/tests/git_missing.rs` (checkouts open with `Git::native`; unsupported reads say so; no attempt outside the allow-list) |
+| `No_git_marks_the_workspace_and_another_look_finds_a_git_installed_meanwhile` | none: the app has no Git program to find. Replaced by `sgd_workspace/tests/git_missing.rs` (checkouts open with `Git::native`; unsupported reads say so) |
 | `The_messages_name_the_git_to_install_and_where_to_get_it` | none: the app never asks for Git to be installed, so there is no such message (`git_requirement.rs` is deleted). `sgd_workspace/tests/git_missing.rs` asserts that no error says "Git was not found" or "install Git" |
 
 ## GitOperationProgressTests (Workspace tests, `GitOperationProgressTests.cs`)
@@ -707,7 +680,7 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 | `Identity_edits_inside_settings_are_kept_until_settings_is_saved` | `sgd_workspace/src/settings/settings_dialog_tests.rs::identity_edits_inside_settings_are_kept_until_settings_is_saved` |
 | `The_identities_command_is_its_own_save_and_cancel_unit` | `sgd_workspace/src/settings/settings_dialog_tests.rs::the_identities_command_is_its_own_save_and_cancel_unit` |
 | `Removing_an_identity_asks_naming_it_and_defaults_to_keep` | `sgd_workspace/src/settings/settings_dialog_tests.rs::removing_an_identity_asks_naming_it_and_defaults_to_keep` |
-| `Repository_settings_open_once_and_save_alias_and_app_default` | `sgd_workspace/src/settings/settings_dialog_tests.rs::repository_settings_save_alias_and_app_default_without_git`<br>`sgd_workspace/tests/settings_shell.rs::repository_settings_open_once_apply_the_speed_up_and_remotes_need_a_checkout` |
+| `Repository_settings_open_once_and_save_alias_and_app_default` | `sgd_workspace/src/settings/settings_dialog_tests.rs::repository_settings_save_alias_and_app_default_without_git`<br>`sgd_workspace/tests/settings_shell.rs::repository_settings_open_once_and_remotes_need_a_checkout` |
 | `Nested_dialogs_return_to_the_covered_one_and_queued_ones_wait` | `sgd_workspace/src/dialogs/tests.rs::nested_dialogs_return_to_the_covered_one_and_queued_ones_wait` |
 
 ## SettingsStoreTests (Workspace tests, `SettingsStoreTests.cs`)
@@ -782,19 +755,6 @@ Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a
 
 | C# test | Rust test |
 | --- | --- |
-| `Labels_and_hints_name_what_each_platform_turns_on` | `sgd_workspace/tests/settings_shell.rs::labels_and_hints_name_what_each_platform_turns_on` |
-| `The_clone_checkbox_is_ticked_by_default_and_follows_the_last_answer` | `sgd_workspace/tests/settings_shell.rs::the_clone_checkbox_is_ticked_by_default_and_follows_the_last_answer` |
-| `Add_existing_speeds_up_a_new_repository_with_Undo_and_Undo_turns_it_off_with_real_Git` | `sgd_workspace/tests/settings_shell.rs::add_existing_speeds_up_a_new_repository_with_undo_and_undo_turns_it_off_with_real_git` |
-| `Add_existing_leaves_a_listed_repository_alone_and_follows_a_no` | `sgd_workspace/tests/settings_shell.rs::add_existing_leaves_a_listed_repository_alone_and_follows_a_no` |
-| `Initialize_speeds_up_the_new_repository_silently_with_Undo` | `sgd_workspace/tests/settings_shell.rs::initialize_speeds_up_the_new_repository_silently_with_undo` |
-| `Clone_speeds_up_when_ticked_without_Undo_and_unticked_remembers_no` | `sgd_workspace/tests/settings_shell.rs::clone_speeds_up_when_ticked_without_undo_and_unticked_remembers_no` |
-| `Repository_settings_show_the_state_read_behind_and_apply_a_change_after_Save` | `sgd_workspace/src/settings/settings_dialog_tests.rs::repository_settings_show_the_state_read_behind_and_apply_a_change_after_save` |
-| `Repository_settings_explain_why_part_of_the_speed_up_cannot_run_or_could_not_be_read` | `sgd_workspace/src/settings/settings_dialog_tests.rs::repository_settings_explain_why_part_of_the_speed_up_cannot_run_or_could_not_be_read` |
-| `The_offer_asks_once_after_the_startup_open_and_counts_folders_that_exist` | `sgd_workspace/tests/settings_shell.rs::the_offer_asks_once_after_the_startup_open_and_counts_folders_that_exist` |
-| `An_empty_list_is_never_asked_about` | `sgd_workspace/tests/settings_shell.rs::an_empty_list_is_never_asked_about` |
-| `Speed_up_goes_through_the_list_one_at_a_time_and_skips_missing_folders_and_bare_repositories` | `sgd_workspace/tests/settings_shell.rs::speed_up_goes_through_the_list_one_at_a_time_and_skips_missing_folders_and_bare_repositories` |
-| `A_failed_repository_is_reported_with_details_and_the_others_still_run` | `sgd_workspace/tests/settings_shell.rs::a_failed_repository_is_reported_with_details_and_the_others_still_run` |
-| `A_write_waiting_behind_a_speed_up_names_it_after_300_ms_and_gets_its_text_back` | `sgd_workspace/tests/settings_shell.rs::a_write_waiting_behind_a_speed_up_names_it_after_300_ms_and_gets_its_text_back` |
 | `Notice_buttons_go_with_their_notice_and_run_once` | `sgd_workspace/src/operations/tests.rs::notice_buttons_go_with_their_notice_and_run_once`<br>`sgd_workspace/src/operations/tests.rs::a_notice_with_three_buttons_is_refused` |
 
 ## StashGitTests (Workspace tests, `StashGitTests.cs`)

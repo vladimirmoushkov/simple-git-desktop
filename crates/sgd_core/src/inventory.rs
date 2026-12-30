@@ -1,14 +1,14 @@
-//! Branches, worktrees and remotes in one read, in-process when the answer can be reproduced exactly. Port of
+//! Branches, worktrees and remotes in one read, when the answer can be reproduced exactly. Port of
 //! `GitRepository.Inventory.cs`.
 
 use crate::Git;
 use crate::branch_details::{BranchDetails, details_of};
 use crate::cancel::Cancel;
+use crate::errors::unsupported_error;
 use crate::model::*;
-use crate::native::{Lease, ReadRoute, config_has, same_path};
+use crate::native::{Lease, config_has, same_path};
 use crate::object_id::Format;
-use crate::parse::lines;
-use crate::process::full_path;
+use crate::paths::full_path;
 use crate::ref_store::{BRANCHES, Found, branches_to_show};
 use anyhow::Result;
 use git2::{Config, ReferenceType, Repository};
@@ -166,10 +166,7 @@ impl Git {
         // (first, as in `inventory`)
         let stamp = self.read_repository_stamp(location);
         crate::ref_store::packed_order::check(&location.common_directory)?;
-        if self.read_options().inventory != ReadRoute::Command
-            && (self.is_native() || !parts.tips)
-            && let Ok(read) = self.try_read_branches(location, &stamp, parts, cancel)
-        {
+        if let Ok(read) = self.try_read_branches(location, &stamp, parts, cancel) {
             return read;
         }
         // (what is not read exactly in-process: each part answers for itself)
@@ -179,9 +176,9 @@ impl Git {
         Ok(BranchesRead { inventory, details, tips })
     }
 
-    /// Branches, worktrees and remotes, equal to `branches`, `worktrees` and the remote names. Read in-process (no Git
-    /// process) when the repository's layout and configuration are ones whose answer this library reproduces
-    /// exactly; otherwise with the three Git commands in parallel. C#: `ReadInventoryAsync`.
+    /// Branches, worktrees and remotes, equal to `branches`, `worktrees` and the remote names. Refused by
+    /// name when the repository's layout or configuration is not one whose answer this library reproduces exactly.
+    /// C#: `ReadInventoryAsync`.
     ///
     /// With `previous`, returns it (with the new stamp, the same shared lists) when nothing that affects the
     /// inventory changed since it was read.
@@ -207,50 +204,22 @@ impl Git {
             return Ok(RepositoryInventory { stamp, ..previous.clone() });
         }
         crate::ref_store::packed_order::check(&location.common_directory)?;
-        let mut unread = NOT_EXACT;
-        if self.read_options().inventory != ReadRoute::Command {
-            match self.inventory_in_process(location, &stamp) {
-                Ok(native) => return Ok(native),
-                Err(why) => unread = why,
-            }
-        }
+        let unread = match self.inventory_in_process(location, &stamp) {
+            Ok(native) => return Ok(native),
+            Err(why) => why,
+        };
 
-        self.no_command_route("read the branches, worktrees and remotes", || {
+        Err(unsupported_error(
+            "read the branches, worktrees and remotes",
             unread.why.or_else(|| crate::ref_store::why_not_all(&location.common_directory)).unwrap_or_else(|| {
                 "the repository's layout or configuration (an included configuration file, a remotes folder, a \
                  symbolic branch or a link in its path) is not one that is read exactly yet"
                     .to_string()
-            })
-        })?;
-        let (branches, worktrees, remotes) = std::thread::scope(|scope| {
-            let branches = scope.spawn(|| self.branches(location));
-            let worktrees = scope.spawn(|| self.worktrees(location));
-            let remotes = scope.spawn(|| self.remote_names(location));
-            (branches.join(), worktrees.join(), remotes.join())
-        });
-        let branches = joined(branches)?;
-        let is_own = |branch: &&BranchReference| match (&branch.worktree_path, &location.worktree_path) {
-            (Some(path), Some(own)) => same_path(path, own),
-            _ => false,
-        };
-        Ok(RepositoryInventory {
-            current: branches.iter().find(is_own).map(|branch| branch.name.clone()),
-            branches: Arc::new(branches),
-            worktrees: Arc::new(joined(worktrees)?),
-            remotes: Arc::new(joined(remotes)?),
-            stamp,
-        })
+            }),
+        ))
     }
 
-    /// `git remote`: the names of the remotes (C#: `ListRemotesAsync`, which the transport module ports; this is the
-    /// read the inventory's command route needs).
-    fn remote_names(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
-        let result = self.run(location.command_directory(), &["remote"])?;
-        result.ensure_success(&[])?;
-        Ok(lines(&result.output).into_iter().map(str::to_string).collect())
-    }
-
-    /// The in-process inventory, or None when a guard fails (then Git's commands answer). Public for the tests that
+    /// The in-process inventory, or None when a guard fails. Public for the tests that
     /// compare it with Git's own answer. C#: `TryReadInventory`.
     #[doc(hidden)]
     pub fn try_read_inventory(
@@ -370,11 +339,6 @@ impl Unread {
     fn of_head(self) -> Unread {
         Unread { why: self.why.map(|why| format!("HEAD cannot be read ({why})")), ..self }
     }
-}
-
-/// The result of a read thread; a panic in it is an error of the read.
-fn joined<T>(result: std::thread::Result<Result<T>>) -> Result<T> {
-    result.unwrap_or_else(|_| Err(anyhow::anyhow!("A read failed.")))
 }
 
 struct NativeWorktree {

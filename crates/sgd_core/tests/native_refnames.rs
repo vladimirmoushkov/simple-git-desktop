@@ -39,10 +39,8 @@ fn engine_with_hooks() -> Git {
 }
 
 fn no_launch<T>(body: impl FnOnce() -> T) -> T {
-    let attempts = Git::cli_attempts_total();
     let (value, launched) = count_launches(body);
     assert_eq!(launched, 0, "the engine started a process");
-    assert_eq!(Git::cli_attempts_total(), attempts, "the engine tried the command line");
     value
 }
 

@@ -57,12 +57,10 @@ fn only_object_id_rs_knows_the_lengths_of_an_id() {
     assert!(waiting.is_empty(), "nothing left to move in these files, take them off the list: {waiting:?}");
 }
 
-/// libgit2's search paths are one set for the process: only `config_context.rs` sets them, and only the alignment with a
-/// command Git and its own test ask it to. (`ConfigContext::activate`, the engine's own way there, stops a unit test itself;
-/// a program below `tests` has a process of its own.)
+/// libgit2's search paths are one set for the process: only `config_context.rs` sets them. (`ConfigContext::activate`, the
+/// way there, stops a unit test itself; a program below `tests` has a process of its own.)
 #[test]
 fn only_config_context_sets_the_search_paths_of_libgit2() {
-    const ASKING: &[&str] = &["sgd_core/src/native.rs", "sgd_core/src/native_mode_tests.rs"];
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates).unwrap() {
@@ -82,8 +80,7 @@ fn only_config_context_sets_the_search_paths_of_libgit2() {
                 continue;
             }
             setting += 1;
-            let asks = code.contains("config_context::set_search_paths(") && ASKING.contains(&name.as_str());
-            if name != "sgd_core/src/config_context.rs" && !asks {
+            if name != "sgd_core/src/config_context.rs" {
                 wrong.push(format!("{name}:{}: {}", index + 1, line.trim()));
             }
         }

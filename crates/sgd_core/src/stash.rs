@@ -4,13 +4,13 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::errors::{git_error, unsupported_error};
 use crate::ignored_submodules::Hidden;
 use crate::model::*;
-use crate::native::{ReadRoute, file_stamp};
+use crate::native::file_stamp;
 use crate::native_write::declined;
 use crate::object_id::Format;
-use crate::parse::{ensure_object_id, lines, operation};
-use crate::process::{GitResult, git_error};
+use crate::parse::{ensure_object_id, operation};
 use crate::progress::Progress;
 use crate::repository::require_worktree;
 use crate::write_guard::WriteKind;
@@ -20,9 +20,6 @@ use std::path::Path;
 
 /// What every stash write says when `stash@{n}` is no longer the stash the caller saw.
 pub const STASH_LIST_CHANGED: &str = "The stash list changed. Try again.";
-
-/// The log format of the stash list: id, reflog subject, committer time and parents, NUL separated (`-z`).
-const STASH_FORMAT: &str = "--format=%H%x00%gs%x00%ct%x00%P";
 
 impl Git {
     /// A cheap fingerprint of the stash list (the stash reference, its reflog and packed references: sizes and write
@@ -40,7 +37,9 @@ impl Git {
     pub fn stashes(&self, location: &RepositoryLocation) -> Result<Vec<StashEntry>> {
         // a named step where a test makes the read fail or panic (`native_write::set_failpoint`)
         crate::native_write::failpoint("read:stashes")?;
-        let Some(directory) = &location.worktree_path else { return Ok(vec![]) };
+        if location.worktree_path.is_none() {
+            return Ok(vec![]);
+        }
         // Git lists the stash from its reflog. With the files backend and no reflog there is nothing to list (Git prints
         // nothing even when refs/stash itself exists), so no process is needed: the common case of a repository that
         // never stashed.
@@ -49,28 +48,21 @@ impl Git {
         {
             return Ok(vec![]);
         }
-        if self.is_native() && crate::ref_store::uses_tables(&location.common_directory)? {
-            self.used("stash", true);
-            return crate::held_file::one_answer(self, location, "the stash list", || self.stashes_in_table(location));
+        if crate::ref_store::uses_tables(&location.common_directory)? {
+            return crate::held_file::one_answer(location, "the stash list", || self.stashes_in_table(location));
         }
-        if self.read_options().stash != ReadRoute::Command
-            && let Some(native) = self.try_read_stash_list(location)
-        {
-            self.used("stash", true);
+        if let Some(native) = self.try_read_stash_list(location) {
             return Ok(parse_stash_list(&native));
         }
-        self.used("stash", false);
-        self.no_command_route("read the stash list", || {
-            match crate::held_file::read(location.common_directory.join("packed-refs")) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    format!("packed-refs cannot be read ({error})")
-                }
-                _ => "the repository uses a feature that is not followed yet (replaced or grafted commits, or an unusual reflog)".to_string(),
+        let why = match crate::held_file::read(location.common_directory.join("packed-refs")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                format!("packed-refs cannot be read ({error})")
             }
-        })?;
-        let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", STASH_FORMAT])?;
-        result.ensure_success(&[])?;
-        Ok(parse_stash_list(&result.output))
+            _ => "the repository uses a feature that is not followed yet (replaced or grafted commits, or an unusual \
+                  reflog)"
+                .to_string(),
+        };
+        Err(unsupported_error("read the stash list", why))
     }
 
     /// The stashes of a repository with its references in a table: the log of `refs/stash` there. What cannot be read, or
@@ -195,36 +187,12 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<StashPushResult> {
         self.in_write_lock(location, WriteKind::Stash, cancel, None, || {
-            let directory = require_worktree(location)?;
+            require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory)? {
                 return Err(git_error(format!("{operation}. Finish it before stashing."), 1));
             }
-            if self.is_native() {
-                let message = message.map(str::trim).filter(|m| !m.is_empty());
-                return crate::native_stash_push::push(self, location, message, include_untracked, progress, cancel);
-            }
-            let before = self.stash_tip(&directory)?;
-            let mut args: Vec<String> = vec!["stash".into(), "push".into()];
-            if include_untracked {
-                args.push("--include-untracked".into());
-            }
-            if let Some(message) = message.filter(|m| !m.trim().is_empty()) {
-                args.push("--message".into());
-                args.push(message.trim().to_string());
-            }
-            let result = self.run_with(&directory, &args, &writes())?;
-            result.ensure_success(&[])?;
-            let said = format!("{}\n{}", result.output, result.error);
-            let left =
-                said.lines().filter_map(|line| line.strip_prefix("Ignoring path ")).map(str::to_string).collect();
-            let after = self.stash_tip(&directory)?;
-            let with_a_git = Vec::new();
-            Ok(match after {
-                Some(id) if Some(&id) != before.as_ref() => {
-                    StashPushResult { created: true, id: Some(id), left, with_a_git }
-                }
-                _ => StashPushResult { created: false, id: None, left, with_a_git },
-            })
+            let message = message.map(str::trim).filter(|m| !m.is_empty());
+            crate::native_stash_push::push(self, location, message, include_untracked, progress, cancel)
         })
     }
 
@@ -261,56 +229,11 @@ impl Git {
                 None => Ok(directory),
             }
         };
-        if self.is_native() {
-            return self
-                .in_write_lock_with_large_files(location, WriteKind::ApplyStash, cancel, progress, |round| {
-                    checkout()?;
-                    crate::native_stash_apply::apply(self, location, stash, drop, cancel, round)
-                })
-                .map_err(|error| declined::in_words(error, declined::APPLY));
-        }
-        self.in_write_lock(location, WriteKind::ApplyStash, cancel, None, || {
-            let directory = checkout()?;
-            self.verify_stash(&directory, stash)?;
-            if !self.unmerged_paths(&directory)?.is_empty() {
-                return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));
-            }
-            let staged = self.has_staged_changes(&directory, stash)?;
-
-            // Apply by commit ID: exactly the stash that was checked, whatever happens to the list meanwhile.
-            let apply = |args: &[&str]| {
-                let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-                self.run_with(&directory, &args, &writes())
-            };
-            let mut result = apply(&["stash", "apply", "--index", &stash.id])?;
-            let mut index_restored = true;
-            if result.exit_code != 0 && is_index_conflict(&result) {
-                // The staged state cannot be restored on this index: apply the changes unstaged (Git left the checkout
-                // as it was).
-                index_restored = false;
-                result = apply(&["stash", "apply", &stash.id])?;
-            }
-            if result.exit_code != 0 {
-                let conflicts = self.unmerged_paths(&directory)?;
-                if conflicts.is_empty() {
-                    result.ensure_success(&[])?;
-                }
-                // With conflicts Git does not restore the index ("Index was not unstashed").
-                return Ok(StashApplyResult {
-                    index_restored: !staged,
-                    conflicts,
-                    dropped: false,
-                    notices: Vec::new(),
-                });
-            }
-            let dropped = drop && self.drop_if_current(&directory, stash, cancel)?;
-            Ok(StashApplyResult {
-                index_restored: index_restored || !staged,
-                conflicts: Vec::new(),
-                dropped,
-                notices: Vec::new(),
-            })
+        self.in_write_lock_with_large_files(location, WriteKind::ApplyStash, cancel, progress, |round| {
+            checkout()?;
+            crate::native_stash_apply::apply(self, location, stash, drop, cancel, round)
         })
+        .map_err(|error| declined::in_words(error, declined::APPLY))
     }
 
     /// Drops `stash` (`git stash drop stash@{n}`) after checking that it is still that commit (C#: `DropStashAsync`).
@@ -327,26 +250,8 @@ impl Git {
 
     /// Check the exact snapshot used for verification. A separate earlier lookup can already be stale.
     fn drop_if_current(&self, directory: &Path, stash: &StashEntry, cancel: &Cancel) -> Result<bool> {
-        if self.is_native() {
-            let location = self.open(directory)?;
-            return crate::ref_store::stash_log::drop_entry(self, &location, stash.index, &stash.id, cancel);
-        }
-        let Some(expected) = remaining_stashes(self.stash_id_list(directory)?, stash.index, &stash.id) else {
-            return Ok(false);
-        };
-        self.run_plain_mutation(directory, &["stash", "drop", "--quiet", &stash.name()])?;
-        // Git addresses a drop by position. Another process can still change the list during this command.
-        if self.stash_id_list(directory)? != expected {
-            anyhow::bail!("The stash list changed during deletion. Check the remaining entries before continuing.");
-        }
-        Ok(true)
-    }
-
-    /// The commit ids of the stash list, newest first (`git stash list --format=%H`).
-    fn stash_id_list(&self, directory: &Path) -> Result<Vec<String>> {
-        let list = self.run(directory, &["stash", "list", "--format=%H"])?;
-        list.ensure_success(&[])?;
-        Ok(lines(&list.output).into_iter().map(str::to_string).collect())
+        let location = self.open(directory)?;
+        crate::ref_store::stash_log::drop_entry(self, &location, stash.index, &stash.id, cancel)
     }
 
     /// The files of `stash`: its tracked changes (`stash^1` to `stash`, with renames) followed by its untracked files
@@ -416,67 +321,6 @@ impl Git {
     }
 
     // ------------------------------------------------------------------ helpers
-
-    fn verify_stash(&self, directory: &Path, stash: &StashEntry) -> Result<()> {
-        match self.stash_at(directory, stash.index)? {
-            Some(id) if id.eq_ignore_ascii_case(&stash.id) => Ok(()),
-            _ => Err(git_error(STASH_LIST_CHANGED, 1)),
-        }
-    }
-
-    /// The commit of `stash@{n}`, or None when there is no such entry.
-    fn stash_at(&self, directory: &Path, index: usize) -> Result<Option<String>> {
-        let spec = format!("refs/stash@{{{index}}}^{{commit}}");
-        let result = self.run(directory, &["rev-parse", "--verify", "--quiet", &spec])?;
-        result.ensure_success(&[1, 128])?;
-        Ok((result.exit_code == 0).then(|| result.output.trim().to_string()))
-    }
-
-    fn stash_tip(&self, directory: &Path) -> Result<Option<String>> {
-        let result = self.run(directory, &["rev-parse", "--verify", "--quiet", "refs/stash^{commit}"])?;
-        result.ensure_success(&[1, 128])?;
-        Ok((result.exit_code == 0).then(|| result.output.trim().to_string()))
-    }
-
-    /// The stash's index commit differs from its base: it holds staged changes.
-    fn has_staged_changes(&self, directory: &Path, stash: &StashEntry) -> Result<bool> {
-        if stash.parents.len() < 2 {
-            return Ok(false);
-        }
-        let base = format!("{}^{{tree}}", stash.base_id());
-        let index = format!("{}^{{tree}}", stash.parents[1]);
-        let result = self.run(directory, &["rev-parse", &base, &index])?;
-        result.ensure_success(&[])?;
-        let trees = lines(&result.output);
-        Ok(trees.len() == 2 && trees[0] != trees[1])
-    }
-
-    /// Paths with unmerged index entries (`git ls-files --unmerged`), each once.
-    pub(crate) fn unmerged_paths(&self, directory: &Path) -> Result<Vec<String>> {
-        let result = self.run(directory, &["ls-files", "--unmerged", "-z"])?;
-        result.ensure_success(&[])?;
-        let mut paths: Vec<String> = Vec::new();
-        for entry in result.output.split('\0').filter(|entry| !entry.is_empty()) {
-            if let Some(tab) = entry.find('\t')
-                && !entry[tab + 1..].is_empty()
-                && !paths.iter().any(|path| path == &entry[tab + 1..])
-            {
-                paths.push(entry[tab + 1..].to_string());
-            }
-        }
-        Ok(paths)
-    }
-}
-
-/// A write: options for `run_with`.
-fn writes() -> crate::process::RunOptions {
-    crate::process::RunOptions { write: true, ..Default::default() }
-}
-
-/// Git refused `--index` because the staged changes do not apply to the current index.
-fn is_index_conflict(result: &GitResult) -> bool {
-    let text = format!("{}\n{}", result.error, result.output).to_ascii_lowercase();
-    text.contains("conflicts in index") || text.contains("try without --index")
 }
 
 /// Splits Git's stash subject: "On <branch>: <message>" (a message was given), "WIP on <branch>: <commit> <subject>"
@@ -539,25 +383,9 @@ pub(crate) fn parse_stash_list(output: &str) -> Vec<StashEntry> {
     stashes
 }
 
-fn remaining_stashes(mut ids: Vec<String>, index: usize, selected: &str) -> Option<Vec<String>> {
-    if !ids.get(index)?.eq_ignore_ascii_case(selected) {
-        return None;
-    }
-    ids.remove(index);
-    Some(ids)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_snapshot_before_drop_must_still_contain_the_selected_commit_at_that_position() {
-        let ids = vec![String::from("new"), String::from("selected"), String::from("old")];
-        assert_eq!(remaining_stashes(ids.clone(), 0, "selected"), None);
-        assert_eq!(remaining_stashes(ids.clone(), 3, "selected"), None);
-        assert_eq!(remaining_stashes(ids, 1, "selected").unwrap(), ["new", "old"]);
-    }
 
     #[test]
     fn stash_subjects_are_split() {

@@ -1,13 +1,11 @@
-//! The in-process status must equal `git status --porcelain=v2` whenever it answers. Port of
-//! `StatusEquivalenceTests.cs`.
+//! The status must equal `git status --porcelain=v2`. Port of `StatusEquivalenceTests.cs`.
 //!
-//! C# calls the native route directly (`TryReadWorkspaceStatus`); here the built-in engine's public read is compared
-//! with Git's own answer (`common/oracle.rs`).
+//! The engine's public read is compared with Git's own answer (`common/oracle.rs`).
 
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Git, ReadOptions, ReadRoute, RepositoryStatus};
+use sgd_core::{Git, RepositoryStatus};
 use std::path::Path;
 
 fn describe(status: &RepositoryStatus) -> String {
@@ -22,19 +20,15 @@ fn describe(status: &RepositoryStatus) -> String {
 }
 
 fn native_git() -> Git {
-    let git = common::native([]);
-    git.set_read_options(ReadOptions { status: ReadRoute::Native, ..ReadOptions::default() });
-    git
+    common::native([])
 }
 
-/// Reads the status both ways and compares; returns whether the in-process route answered.
-fn assert_equivalent(git: &Git, checkout: &Path) -> bool {
+/// Reads the status here and with Git, and compares.
+fn assert_equivalent(git: &Git, checkout: &Path) {
     let location = git.open(checkout).expect("open");
     let read = git.status(&location).expect("status");
-    let native = git.last_route("status") == Some("native");
     let command = common::oracle::workspace_status(checkout).expect("git status");
-    assert_eq!(describe(&command), describe(&read), "the public read must agree with Git whichever route it takes");
-    native
+    assert_eq!(describe(&command), describe(&read), "the read must agree with Git");
 }
 
 fn ordinary_changes_match_git(autocrlf: bool) {
@@ -63,7 +57,7 @@ fn ordinary_changes_match_git(autocrlf: bool) {
     sandbox.write(&repo, "unicode/Ünïcødé ファイル.txt", "u2\n");
 
     let git = native_git();
-    assert!(assert_equivalent(&git, &repo), "the fast path really ran");
+    assert_equivalent(&git, &repo);
 }
 
 #[test]
@@ -92,7 +86,7 @@ fn upstream_tracking_and_detached_head_match_git() {
     sandbox.commit(&repo, "three");
 
     let git = native_git();
-    assert!(assert_equivalent(&git, &repo)); // ahead 2
+    assert_equivalent(&git, &repo); // ahead 2
 
     run(&repo, &["reset", "--quiet", "--hard", "HEAD~2"]);
     run(&repo, &["fetch", "--quiet", "origin"]);
@@ -102,9 +96,7 @@ fn upstream_tracking_and_detached_head_match_git() {
     assert_equivalent(&git, &repo);
 }
 
-/// C# asserts that the in-process route declines here (libgit2 0.32 did not load a linked worktree's repository
-/// configuration). The Rust pool checks that the configuration is loaded and may answer; what must hold either way
-/// is that the answer equals Git's, autocrlf and the upstream included.
+/// A linked worktree has the repository's configuration: the answer equals Git's, autocrlf and the upstream included.
 #[test]
 fn linked_worktrees_match_git() {
     let sandbox = Sandbox::new("linked_worktrees_match_git");

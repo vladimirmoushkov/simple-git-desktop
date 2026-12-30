@@ -2,8 +2,8 @@
 
 use super::OPERATION;
 use crate::config_value;
+use crate::errors::{git_error, unsupported_error};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Config, ObjectType, Oid, Repository};

@@ -11,12 +11,12 @@ mod sources;
 pub use pattern::{BadPattern, PATTERN_REFUSED};
 
 use crate::cancel::{Cancel, invalid_argument};
+use crate::errors::{Decline, git_error, unsupported_error};
 use crate::index::{IndexFile, expand_sparse_dirs};
 use crate::native::{self, Lease, ParsedIndex};
 use crate::native_diff_drivers::{ContentRule, DiffDrivers};
 use crate::native_patch::attributes::{Attributes, IndexFallback, NoIndex, ReadOrder, Sources};
 use crate::object_id::Format;
-use crate::process::{Decline, git_error, unsupported_error};
 use crate::{Git, RepositoryLocation};
 use anyhow::Result;
 use git2::{ObjectType, Oid, Repository};

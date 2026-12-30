@@ -4,9 +4,9 @@
 //! "the branch moved", so a competing writer that won is never overwritten.
 
 use super::own_names::OwnNames;
+use crate::errors::git_error;
 use crate::native_write::flush;
 use crate::object_id::Format;
-use crate::process::git_error;
 use crate::same_names::same_file;
 use anyhow::Result;
 use git2::{ErrorCode, Oid, Repository};
@@ -464,7 +464,7 @@ pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str)
         Ok(text) => {
             let text = text.trim();
             if text.starts_with("ref:") {
-                return Err(crate::process::unsupported_error(
+                return Err(crate::errors::unsupported_error(
                     operation.to_string(),
                     format!("{full} is a symbolic reference, which is not deleted here"),
                 ));

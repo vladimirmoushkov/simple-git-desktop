@@ -1,9 +1,9 @@
-# Rust edition: known gaps against the C# app
+# Known gaps against the .NET edition
 
 Physical macOS and Linux testing, including live assistive technology and real authentication, is still pending. See [the checklist](RUST-REAL-MACHINES.md). The automated tests cover GPUI focus and the accessibility tree.
 
 Remaining differences and measurements follow. Each has an owner area; remove an entry in the commit that
-closes it. `docs/RUST.md` has the porting rules.
+closes it.
 
 | Gap | Where | Owner area |
 | --- | --- | --- |
@@ -23,7 +23,6 @@ closes it. `docs/RUST.md` has the porting rules.
 | `--shots` cannot read a Linux window back as an image (GPUI's real Linux windows have no `render_to_image`), so it exits with 2 there; its renders are at the machine's display scale, not at 1.0, 1.5 and 2.0 as in C#. | `selfcheck/shots` | upstream GPUI, or a headless wgpu renderer on Linux |
 | The C# self-checks' timed budgets (a dialog visible within 150 ms of its command while `SlowGit` slows the read) are not in `--selfcheck`: the test platform's clock is virtual. `dialogs::host` checks that a dialog is in the window in the update that opens it. | `selfcheck/` | bench |
 | `--selfcheck --repo` and `--large` (a checkout or a large read-only checkout you supply) are refused. | `selfcheck/mod.rs` | bench |
-| The Windows smoke test (release-smoke.yml, smoke-windows.ps1) starts the app on a private desktop with `src/SimpleGit.Desktop/Bench/Run-PrivateDesktop.ps1`: move that script out of the C# tree (for example to `tools/` or `packaging/`) before the C# projects are removed. | `packaging`, `.github/workflows/release-smoke.yml` | C# removal |
 
 ## For the rename command: a rename that a crash left half-way
 

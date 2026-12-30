@@ -7,8 +7,8 @@
 
 use super::identity::Ident;
 use super::refs::{HeadState, moved};
+use crate::errors::git_error;
 use crate::native_write::flush;
-use crate::process::git_error;
 use anyhow::Result;
 use git2::{Oid, Repository};
 use std::path::{Path, PathBuf};

@@ -1928,25 +1928,32 @@ fn a_cancelled_search_ends() {
     }
 }
 
-/// Asks `request` in a thread of its own, cancels it after `after` and says how long it then took to end.
+/// Asks `request` in a thread of its own and cancels it while it works: the first time after 300 ms, and where it was at its
+/// end by then, on a fast computer, once more after half the time, and so on. The search ends with the cancel.
 #[track_caller]
-fn ends_after_cancel(folder: &Path, request: GrepRequest, after: std::time::Duration) -> std::time::Duration {
-    let folder = folder.to_path_buf();
-    let cancel = Cancel::new();
-    let token = cancel.clone();
-    let (ended, wait) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let (git, location) = open(&folder);
-        ended.send(git.grep(&location, &request, &token, &mut |_| {}).map(|_| ())).ok();
-    });
-    if let Ok(answer) = wait.recv_timeout(after) {
-        panic!("it ended before it was cancelled: {answer:?}");
+fn ends_after_cancel(folder: &Path, request: GrepRequest) {
+    let mut after = std::time::Duration::from_millis(300);
+    let mut early = Vec::new();
+    while !after.is_zero() && early.len() < 6 {
+        let (folder, request) = (folder.to_path_buf(), request.clone());
+        let cancel = Cancel::new();
+        let token = cancel.clone();
+        let (ended, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (git, location) = open(&folder);
+            ended.send(git.grep(&location, &request, &token, &mut |_| {}).map(|_| ())).ok();
+        });
+        let answer = wait.recv_timeout(after).or_else(|_| {
+            cancel.cancel();
+            wait.recv_timeout(std::time::Duration::from_secs(20))
+        });
+        match answer.expect("the cancelled search ends") {
+            Ok(()) => early.push(after),
+            Err(error) => return assert!(is_cancelled(&error), "{error:#}"),
+        }
+        after /= 2;
     }
-    cancel.cancel();
-    let began = std::time::Instant::now();
-    let answer = wait.recv_timeout(std::time::Duration::from_secs(20)).expect("the cancelled search ends");
-    assert!(is_cancelled(&answer.unwrap_err()));
-    began.elapsed()
+    panic!("the search went to its end each time, cancelled after {early:?}");
 }
 
 /// A commit of a few objects whose folders are the same ones again and again, and hold no file: nobody gets through it, and
@@ -1975,7 +1982,7 @@ fn a_cancelled_search_of_folders_without_end_ends() {
         id = tree(&entries);
     }
     let request = fixed("foo").at(GrepPlace::Commit(id)).request();
-    ends_after_cancel(&repo, request, std::time::Duration::from_millis(300));
+    ends_after_cancel(&repo, request);
 }
 
 /// Letters a and b in no order that repeats soon.
@@ -2005,7 +2012,7 @@ fn a_cancelled_search_with_a_hard_pattern_ends() {
     for folder in ["one", "many"] {
         for ask in [regex(hard), regex(hard).w(), regex(hard).at(GrepPlace::Commit(head.clone()))] {
             let request = ask.only(&[folder]).request();
-            ends_after_cancel(&repo, request, std::time::Duration::from_millis(300));
+            ends_after_cancel(&repo, request);
         }
     }
 }

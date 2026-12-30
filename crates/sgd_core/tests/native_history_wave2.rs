@@ -1,7 +1,6 @@
 //! Wave 2 of the built-in History: pages past the first 256 commits, the message search, the files of a commit (root,
 //! merge, explicit parent, renames, type changes, submodule pointers, bare and shallow repositories) and the names a
-//! tip can have must equal what `git log`, `git diff` and `git rev-parse` answer (the oracle, with its in-process routes
-//! switched off), and the built-in engine starts no program.
+//! tip can have must equal what `git log`, `git diff` and `git rev-parse` answer (the oracle).
 
 mod common;
 
@@ -131,7 +130,6 @@ fn pages_past_256_commits_match_git_including_merges_and_equal_dates() {
     let got = pages(&built_in, &path, &tip, None, 200);
     assert!(want.len() >= 4, "{}", want.len());
     assert_eq!(want, got);
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
     // Another page size, so the boundaries fall elsewhere.
     assert_eq!(gits_pages(&path, &tip, None, 77), pages(&built_in, &path, &tip, None, 77));
     // From the side branch's tip as well.
@@ -178,7 +176,6 @@ fn the_message_search_matches_what_git_log_grep_finds() {
     for query in [id.clone(), id[..10].to_string()] {
         assert_eq!(gits_pages(&path, &tip, Some(&query), 50), pages(&built_in, &path, &tip, Some(&query), 50));
     }
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 fn files(git: &Git, checkout: &Path, commit: &str, parent: Option<&str>) -> String {
@@ -197,7 +194,6 @@ fn assert_files_same(checkout: &Path, commit: &str, parent: Option<&str>, what: 
     let got = files(&built_in, checkout, commit, parent);
     assert_eq!(want, got, "{what}");
     assert!(!got.starts_with("error"), "{what}: {got}");
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
 }
 
 const TEXT: &str = "line one of the file\nline two of the file\nline three of the file\nline four of the file\n";
@@ -288,7 +284,6 @@ fn tip_names_resolve_like_rev_parse_and_unknown_names_fail() {
     let location = built_in.open(&path).unwrap();
     let error = built_in.history_page(&location, "no-such-branch", 0, 10).unwrap_err();
     assert!(sgd_core::unsupported(&error).is_none(), "{error:#}");
-    assert!(built_in.cli_attempts().is_empty());
     // HEAD of a linked worktree is its own.
     let linked = sandbox.path(&["linked"]);
     run(&path, &["worktree", "add", "--quiet", "-b", "other", linked.to_str().unwrap(), "HEAD~10"]);

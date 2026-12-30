@@ -1,5 +1,5 @@
 # nFPM configuration for the Linux installer packages (.deb, .rpm, Arch .pkg.tar.zst) of the Rust edition, one for all
-# three formats. It is packaging/linux/nfpm.yaml with the Rust edition's dependencies (the C# edition needs .NET's).
+# three formats.
 # packaging/installers/linux.ps1 fills in the tokens in double braces once per format and runs nFPM in the simplegit-nfpm
 # image (packaging/linux/build-packages.sh). Paths under /work are inside that container:
 #   /work/payload      the portable package (SimpleGitDesktop-<version>-linux-x64.tar.gz) unpacked, root folder removed
@@ -94,7 +94,10 @@ overrides:
       - libxkbcommon-x11
       - libxcb
       - wayland
-      - "openssl>=3"
+      # OpenSSL 3 by its libraries: since December 2026 Arch's `openssl` is version 4, which "openssl>=3" accepts and
+      # which has no libssl.so.3; version 3 is the package openssl-3. Both `openssl` 3.x and openssl-3 provide these.
+      - "libssl.so=3-64"
+      - "libcrypto.so=3-64"
       - vulkan-icd-loader
       # Owns the hicolor icon directories (namcap).
       - hicolor-icon-theme

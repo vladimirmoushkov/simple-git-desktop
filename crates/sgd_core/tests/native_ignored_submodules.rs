@@ -162,7 +162,6 @@ fn check(what: &str, dir: &Path, commits: &[(&'static str, String)], wanted: &[&
     let ends = said(&git_try(dir, &["diff", "--name-status", "-M", first, last, "--"]));
     compare("two commits", git.list_changed_files(&location, first, last, &Cancel::new()), &ends);
     compare("against a chosen parent", git.commit_files(&location, last, Some(first)), &ends);
-    assert!(git.cli_attempts().is_empty(), "{what}: started a Git program: {:?}", git.cli_attempts());
     rows
 }
 

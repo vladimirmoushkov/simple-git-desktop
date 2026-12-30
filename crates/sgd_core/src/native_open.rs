@@ -9,10 +9,10 @@
 //! runs it.
 
 use crate::Git;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
 use crate::native::same_path;
-use crate::paths::trim_separators;
-use crate::process::{full_path, git_error, unsupported_error};
+use crate::paths::{full_path, trim_separators};
 use anyhow::Result;
 use git2::{ErrorCode, Repository, RepositoryOpenFlags};
 use std::path::{Path, PathBuf};

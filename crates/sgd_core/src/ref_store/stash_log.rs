@@ -16,11 +16,11 @@
 use super::refs::{lock_packed, read_if_there};
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
 use crate::native_write::flush;
 use crate::native_write::hooks::{HookSet, RefTransaction};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 

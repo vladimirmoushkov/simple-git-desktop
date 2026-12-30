@@ -599,13 +599,9 @@ fn with_whitespace_ignored_the_gutter_picks_nothing_and_the_menu_says_why(cx: &m
 fn open_native(cx: &mut TestAppContext, name: &str) -> (Sandbox, PathBuf, String, ViewHarness) {
     let sandbox = Sandbox::new(name);
     let (checkout, base) = fixture(&sandbox);
-    let mut view = ViewHarness::open_native(cx, &checkout);
+    let mut view = ViewHarness::open(cx, &checkout);
     wait_rows(&mut view);
     (sandbox, checkout, base, view)
-}
-
-fn no_program_was_asked(view: &ViewHarness) {
-    assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -659,7 +655,6 @@ fn native_both_gutters_the_staged_marks_and_the_menu_write_the_lines_they_name(c
     let changed = base.replace("line 3\n", "line three\n").replace("line 50\n", "line fifty\nline fifty-one\n");
     assert_eq!(std::fs::read_to_string(checkout.join(FILE)).unwrap(), changed);
     assert_eq!(common::run(&checkout, &["status", "--porcelain=v1"]).trim(), format!("MM {FILE}"));
-    no_program_was_asked(&view);
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -669,7 +664,7 @@ fn native_a_file_with_staged_and_unstaged_edits_marks_each_part_and_a_pick_is_in
     sandbox.write(&checkout, FILE, "first\nstaged\nlast\n");
     common::run(&checkout, &["add", "--", FILE]);
     sandbox.write(&checkout, FILE, "first\nstaged\nchanged\n");
-    let mut view = ViewHarness::open_native(cx, &checkout);
+    let mut view = ViewHarness::open(cx, &checkout);
     wait_rows(&mut view);
     let lines = lines(&mut view);
     view.advance(std::time::Duration::from_millis(150));
@@ -699,5 +694,4 @@ fn native_a_file_with_staged_and_unstaged_edits_marks_each_part_and_a_pick_is_in
     click(&mut view, at, Modifiers::none());
     wait_written(&mut view);
     assert_eq!(index(&checkout), "first\nstaged\nlast\nchanged\n");
-    no_program_was_asked(&view);
 }

@@ -211,7 +211,6 @@ fn compared(what: &str, at: &Path, gits: &Path, steps: &[Step]) -> (usize, Vec<S
             }
         }
     }
-    assert!(ours.cli_attempts().is_empty(), "{:?}", ours.cli_attempts());
     (count, refused)
 }
 

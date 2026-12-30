@@ -73,5 +73,4 @@ fn a_file_inside_a_submodule_that_cannot_be_read_counts_as_a_change() {
     let submodule = find();
     assert!(git.has_changes_inside(&submodule, &cancel).unwrap(), "an unreadable file is not a clean one");
     assert_eq!(git.count_changes_inside(&submodule, 100, &cancel).unwrap(), 1);
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }

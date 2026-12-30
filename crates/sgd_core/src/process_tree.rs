@@ -1,19 +1,5 @@
-//! Stopping a Git process and what it started. Port of `ProcessTree.cs`.
-//!
-//! A graceful stop ends the Git process alone first, so its children (upload-pack, receive-pack, index-pack, ssh,
-//! remote helpers) see their input close and clean up like after a lost connection; whatever is still running after a
-//! grace period is ended by process ID (with its start time checked, so a reused ID is never touched). Only
-//! descendants of the process this library started are affected.
-//!
-//! Windows lists the descendants from a process snapshot, as the C# code does. Unix starts every Git process as the
-//! leader of its own process group (`GitProcess::start`), so the descendants are the group: after the grace period
-//! the group gets SIGKILL when something still holds the output pipes (deviation from the C#: the Linux listing of
-//! `/proc` and the macOS tree kill are replaced by the group, which works the same on both).
-
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
-
-pub(crate) const GRACE: Duration = Duration::from_secs(3);
+//! The processes that a program of ours started, on Windows: to end a hook with everything it started, and to know what asks
+//! for a passphrase.
 
 /// A process the library started: its ID and its start time (an operating system value; 0 where unknown), so that a
 /// reused ID is never mistaken for it.
@@ -23,80 +9,6 @@ pub(crate) struct Member {
     pub started: u64,
 }
 
-/// Becomes set once, from any thread (here: the output pipes of Git have closed).
-#[derive(Clone, Default)]
-pub(crate) struct Latch {
-    inner: Arc<(Mutex<bool>, Condvar)>,
-}
-
-impl Latch {
-    pub fn set(&self) {
-        *self.inner.0.lock().unwrap() = true;
-        self.inner.1.notify_all();
-    }
-
-    pub fn is_set(&self) -> bool {
-        *self.inner.0.lock().unwrap()
-    }
-
-    /// Waits until set or `timeout` passed; returns whether it is set.
-    pub fn wait(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut set = self.inner.0.lock().unwrap();
-        while !*set {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            set = self.inner.1.wait_timeout(set, left).unwrap().0;
-        }
-        *set
-    }
-}
-
-/// A stop that has begun: the Git process is ended, the rest is waiting (C#: `ProcessTree.StopAsync`).
-pub(crate) struct Stopping {
-    root: Member,
-    descendants: Option<Vec<Member>>,
-}
-
-impl Stopping {
-    /// Lists the descendants and ends the Git process itself. Fast: it runs under the progress lock of a tracked run.
-    pub fn begin(root: Member) -> Stopping {
-        let descendants = os::descendants(root);
-        os::kill(root);
-        Stopping { root, descendants }
-    }
-
-    /// Waits for the output pipes to close (children inherit the diagnostic pipe: it closes when the last of them has
-    /// exited), at most [`GRACE`], then ends whatever is left.
-    pub fn finish(self, outputs_closed: &Latch) {
-        let closed = outputs_closed.wait(GRACE);
-        match self.descendants {
-            None => {
-                if !closed {
-                    os::kill_group(self.root);
-                }
-            }
-            Some(members) => {
-                for member in members {
-                    os::kill_verified(member);
-                }
-            }
-        }
-    }
-}
-
-/// Ends the process and everything it started at once (C#: `Process.Kill(entireProcessTree: true)`).
-pub(crate) fn kill_tree(root: Member) {
-    let descendants = os::descendants(root);
-    os::kill(root);
-    os::kill_group(root);
-    for member in descendants.unwrap_or_default() {
-        os::kill_verified(member);
-    }
-}
-
 /// The start time of a process that was just started (see [`Member`]).
 pub(crate) fn member(id: u32) -> Member {
     Member { id, started: os::start_time(id).unwrap_or(0) }
@@ -104,24 +16,20 @@ pub(crate) fn member(id: u32) -> Member {
 
 /// The processes that `root` started, and those they started, without the programs named in `spared` (lower case) and
 /// what these started. None when `root` has ended.
-#[cfg(windows)]
 pub(crate) fn descendants_except(root: Member, spared: &[&str]) -> Vec<Member> {
     os::descendants_except(root, spared).unwrap_or_default()
 }
 
 /// The process that started this one. (It may have ended: its number is known all the same.)
-#[cfg(windows)]
 pub(crate) fn parent(id: u32) -> Option<u32> {
     os::parent(id)
 }
 
 /// Ends one process, if it is still the one that was seen.
-#[cfg(windows)]
 pub(crate) fn kill_one(member: Member) {
     os::kill(member);
 }
 
-#[cfg(windows)]
 mod os {
     use super::Member;
     use std::collections::{HashMap, VecDeque};
@@ -214,11 +122,6 @@ mod os {
         }
     }
 
-    /// All descendants with their start times (C#: `Descendants`); empty when the root is gone.
-    pub fn descendants(root: Member) -> Option<Vec<Member>> {
-        descendants_except(root, &[])
-    }
-
     pub fn descendants_except(root: Member, spared: &[&str]) -> Option<Vec<Member>> {
         let children = children(spared)?;
         let Some(root_start) = start_time(root.id) else { return Some(Vec::new()) };
@@ -260,7 +163,7 @@ mod os {
         }
     }
 
-    /// Ends the Git process this library started. Its start time is checked like any member's; when it could not be
+    /// Ends the program this library started. Its start time is checked like any member's; when it could not be
     /// read at start (`started` 0), the process is ended by ID all the same: it is our own child, whose handle the
     /// runner still holds, so Windows cannot have given its ID to another process.
     pub fn kill(member: Member) {
@@ -276,49 +179,5 @@ mod os {
                 CloseHandle(handle);
             }
         }
-    }
-
-    /// Windows has no process groups here: the descendant listing does the work.
-    pub fn kill_group(_root: Member) {}
-}
-
-#[cfg(unix)]
-mod os {
-    use super::Member;
-
-    unsafe extern "C" {
-        /// The C library's `kill(2)` (named apart from this module's `kill`).
-        #[link_name = "kill"]
-        fn sys_kill(pid: i32, signal: i32) -> i32;
-    }
-
-    const SIGKILL: i32 = 9;
-
-    pub fn start_time(_id: u32) -> Option<u64> {
-        None
-    }
-
-    /// Unix keeps the group instead of listing descendants (see the module comment).
-    pub fn descendants(_root: Member) -> Option<Vec<Member>> {
-        None
-    }
-
-    pub fn kill_verified(_member: Member) {}
-
-    fn send(pid: i32) {
-        // SAFETY: `kill(2)` takes plain integers; a process or group that is gone only makes it fail.
-        unsafe {
-            sys_kill(pid, SIGKILL);
-        }
-    }
-
-    /// Ends the Git process alone.
-    pub fn kill(member: Member) {
-        send(member.id as i32);
-    }
-
-    /// Ends the process group the Git process leads (every Git process is started as a group leader).
-    pub fn kill_group(root: Member) {
-        send(-(root.id as i32));
     }
 }

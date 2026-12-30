@@ -14,9 +14,9 @@
 //! [`PROVEN_WITH_GRAFTS`] is longer.
 
 use crate::Git;
+use crate::errors::unsupported_error;
 use crate::model::RepositoryLocation;
 use crate::object_id::Format;
-use crate::process::unsupported_error;
 use crate::state::Formats;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -61,8 +61,6 @@ pub enum WriteKind {
     SyncSubmoduleUrl,
     AddSubmodule,
     RemoveSubmodule,
-    ApplySpeedUp,
-    RemoveSpeedUp,
     TurnOffGitSpeedUps,
     DownloadLargeFiles,
 }
@@ -313,8 +311,6 @@ impl WriteKind {
             WriteKind::SyncSubmoduleUrl => "sync the address of a submodule",
             WriteKind::AddSubmodule => "add a submodule",
             WriteKind::RemoveSubmodule => "remove a submodule",
-            WriteKind::ApplySpeedUp => "speed up Git",
-            WriteKind::RemoveSpeedUp => "undo the speed-up of Git",
             WriteKind::TurnOffGitSpeedUps => "turn off Git's speed-ups",
             WriteKind::DownloadLargeFiles => "download LFS files",
         }
@@ -384,7 +380,7 @@ impl Git {
     /// file: it answers from what `Git::open` and the last status found, and None when that is not known. The
     /// write itself is checked again when it runs.
     pub fn write_blocked(&self, location: &RepositoryLocation, write: WriteKind) -> Option<&'static str> {
-        let kept = self.known_formats(&location.git_directory).filter(|_| self.is_native())?;
+        let kept = self.known_formats(&location.git_directory)?;
         let substituted = self.inner.state.substituted.lock().unwrap().get(&location.common_directory).copied();
         Some(match write.missing(kept, substituted.unwrap_or_default())? {
             Unproven::Sha256 => NOT_YET_WITH_SHA256,
@@ -399,9 +395,6 @@ impl Git {
     /// The check before the wait for the write lock, by the format `Git::open` found and what is read in place of
     /// recorded objects now.
     pub(crate) fn check_write(&self, location: &RepositoryLocation, write: WriteKind) -> Result<()> {
-        if !self.is_native() {
-            return Ok(());
-        }
         let common = &location.common_directory;
         write.check(self.formats_for(location)?, self.look_for_substituted(common, None), common)
     }
@@ -409,7 +402,7 @@ impl Git {
     /// What is read in place of the objects of the repository with this common folder. It is kept for
     /// [`Git::write_blocked`] only: a write looks again. `opened`: see [`unfollowed_condition`].
     pub(crate) fn look_for_substituted(&self, common: &Path, opened: Option<&git2::Repository>) -> Substituted {
-        let is_known = self.is_native() && self.config_context().is_active();
+        let is_known = self.config_context().is_active();
         let outside = is_known.then(|| self.shared_config_files());
         let found = Substituted::look(common, opened, outside.as_deref());
         let mut kept = self.inner.state.substituted.lock().unwrap();
@@ -423,9 +416,6 @@ impl Git {
     /// The check that counts, once the lock is held: another repository can be in the folder by now, or an object can have
     /// been replaced, so everything is read again.
     pub(crate) fn check_write_again(&self, location: &RepositoryLocation, write: WriteKind) -> Result<()> {
-        if !self.is_native() {
-            return Ok(());
-        }
         self.forget_format(&location.git_directory);
         let common = &location.common_directory;
         write.check(self.formats_for(location)?, self.look_for_substituted(common, None), common)

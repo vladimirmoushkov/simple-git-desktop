@@ -477,7 +477,7 @@ impl HeaderActions {
     /// "Delete…": confirms naming the folder. The confirmation opens at once and checks behind it that the worktree
     /// is still a clean, unlocked linked worktree (a dirty one gets an explanation instead of a Git error) and, for
     /// the open worktree, that another checkout is present; Delete waits for that check and is disabled when it
-    /// fails. Deleting the open worktree runs Git from the main checkout (or another present one) and opens it
+    /// fails. Deleting the open worktree runs from the main checkout (or another present one) and opens it
     /// afterwards (R32).
     pub fn delete_worktree(&mut self, item: Option<Arc<WorktreeItem>>, cx: &mut Context<Self>) {
         self.close_flyouts(cx);

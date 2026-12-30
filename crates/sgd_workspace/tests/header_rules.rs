@@ -724,7 +724,7 @@ fn a_question_at_the_end_of_the_write_keeps_the_window(cx: &mut TestAppContext) 
 #[gpui::test]
 fn the_clone_dialog_suggests_the_destination_from_the_url(cx: &mut TestAppContext) {
     let parent = rooted(r"C:\dev");
-    let dialog = cx.new(|cx| CloneDialog::new(Some(parent.clone()), None, false, OsFamily::Windows, cx));
+    let dialog = cx.new(|cx| CloneDialog::new(Some(parent.clone()), None, cx));
     dialog.update(cx, |dialog, cx| {
         let url = dialog.url;
         edit(dialog, cx, |form| form.set_text(url, "https://github.com/team/orchard.git"));

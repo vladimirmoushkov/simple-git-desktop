@@ -1,6 +1,6 @@
-//! G2 fix round, part 2: the reads that only had a command route (commit messages, the cherry-pick in progress, the
+//! The reads around a rewrite (commit messages, the cherry-pick in progress, the
 //! commits a branch lacks, a remote's URL, the upstream and push URL of a rewrite, the attribute check of line
-//! staging) must equal what the command Git answers, with no program started by the built-in engine.
+//! staging) must equal what Git answers.
 
 mod common;
 
@@ -63,7 +63,6 @@ fn commit_messages_equal_gits() {
     let missing = vec!["0123456789012345678901234567890123456789".to_string()];
     assert!(common::oracle::messages(&path, &missing).is_none());
     assert!(built_in.read_messages(&location, &missing, &Cancel::new()).is_err());
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 fn conflicting_sequence(sandbox: &Sandbox, name: &str, commits: usize) -> PathBuf {
@@ -114,7 +113,6 @@ fn a_cherry_pick_in_progress_is_read_as_git_reads_it() {
             .expect("in progress");
         assert_as_git(&got, &want, &path, name);
         assert!(got.current.is_some(), "{name}: {got:?}");
-        assert!(built_in.cli_attempts().is_empty(), "{name}: {:?}", built_in.cli_attempts());
     }
     // A sequence that applied its first commits (applied is not empty) and then stopped.
     let sandbox2 = Sandbox::new("picks_state_applied");
@@ -143,7 +141,6 @@ fn a_cherry_pick_in_progress_is_read_as_git_reads_it() {
     assert_as_git(&got, &want, &path, "applied");
     assert_eq!(got.applied.len(), 2, "{got:?}");
     assert_eq!(got.remaining.len(), 1, "{got:?}");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// A small generator that prints its seed, so a failure can be repeated (`SGD_PICKS_SEED=<n>`).
@@ -259,7 +256,6 @@ fn the_commits_a_branch_lacks_equal_gits_cherry_marks() {
         assert!(!want.is_empty(), "case {case}, seed {seed}: main has commits");
         let got = missing_of(&built_in, &path, None, &main);
         assert_eq!(want, got, "case {case}, seed {seed}: no head");
-        assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
     }
     assert!(excluded > 0, "seed {seed}: no case had a commit Git marks as already there, so nothing was proved");
 }
@@ -322,7 +318,6 @@ fn a_remote_and_the_remote_rewrite_equal_gits() {
     }
     let far = head(&path);
     refused("main", &far, "up to 5 commits");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// `url.<base>.insteadOf` and `pushInsteadOf` rules, matching this remote or not (another host's, or one a test home
@@ -368,7 +363,6 @@ fn url_rules_give_the_remote_rewrite_gits_push_url() {
     assert!(got.as_ref().is_err_and(|error| error.contains("missing value")), "{got:?}");
     let page = built_in.get_remote_page_for(&built_in.open(&path).unwrap(), "origin");
     assert!(page.as_ref().is_err_and(|error| format!("{error:#}").contains("missing value")), "{page:?}");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 #[test]
@@ -400,7 +394,6 @@ fn the_attribute_check_of_line_staging_equals_gits() {
         blocked += usize::from(want.is_some());
     }
     assert_eq!(blocked, 3, "the quoted pattern, the textconv driver and the subfolder rule block");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// G2 recheck N2: two branches change one binary file differently. libgit2 gives both commits one patch ID (their
@@ -430,7 +423,6 @@ fn n2_two_changes_of_one_binary_file_are_not_the_same_change() {
         Ok(found) => assert_eq!(found.missing.into_iter().collect::<BTreeSet<_>>(), want, "a wrong list"),
         Err(error) => assert!(format!("{error:#}").contains("binary"), "{error:#}"),
     }
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// G2 recheck N5: with several `branch.<name>.merge` values Git tracks the first it reads, libgit2 answers with the
@@ -459,7 +451,6 @@ fn n5_the_first_merge_value_names_the_upstream() {
     let built_in = native();
     let got = describe(&built_in.status(&built_in.open(&path).unwrap()).unwrap());
     assert_eq!(want, got);
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
     // The value of the global file comes before the local one (Git reads the global file first).
     let global = sandbox.path(&["global-config"]);
     std::fs::write(&global, "[branch \"main\"]\n\tmerge = refs/heads/dev\n").unwrap();

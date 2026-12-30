@@ -104,6 +104,58 @@ jobs:
       - name: The parts of the matrix
         run: python3 tools/ci/test-parts.py check .github/workflows/rust.yml
 
+  # The scripts that make a release, and the C# tools: nothing of the app is built.
+  release-scripts:
+    name: Release scripts
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: The stages of a release, with a made-up gh and a local remote
+        shell: pwsh
+        run: pwsh -NoProfile -File packaging/test-release.ps1
+
+      - name: The Store images are what the script draws
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: dotnet run packaging/windows/msix/make-assets.cs -- --check
+
+      - name: The installer's pictures are what the script draws
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File packaging/windows/installer/make-bitmaps.ps1
+          $changed = git status --porcelain
+          $changed
+          exit [int][bool]$changed
+
+      - name: The speed harness builds
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: dotnet build tools/Tools.slnx -c Release --artifacts-path artifacts/build/bench
+
+      - name: Every PowerShell script parses
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $bad = 0
+          Get-ChildItem packaging, tools -Recurse -Include *.ps1, *.psm1 | ForEach-Object {
+            $errors = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref] $null, [ref] $errors)
+            if ($errors) { $bad++; "$($_.FullName): $($errors[0].Message)" }
+          }
+          "$bad scripts do not parse"
+          exit [int]($bad -gt 0)
+
   # Windows and macOS are split: one job took about its whole 120 minutes. Each part builds what it runs. The parts of a
   # system that run tests must hold every program once; a `lint` part runs clippy only.
   build-test:

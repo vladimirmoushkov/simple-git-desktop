@@ -1,6 +1,6 @@
 # Simple Git Desktop interface design
 
-This is the design for the portable frontend. It keeps the R32 layout: a dark title and status area, medium-tone repository, worktree and branch selectors, and lighter working surfaces, with the file list on the left and the comparison on the right. The comparison is the reason the app exists, so every other element is quieter than the code.
+This is the design of the app. It keeps the layout of R32, the first client (WPF): a dark title and status area, medium-tone repository, worktree and branch selectors, and lighter working surfaces, with the file list on the left and the comparison on the right. The comparison is the reason the app exists, so every other element is quieter than the code.
 
 ## Flaws in R32 this design fixes
 
@@ -24,7 +24,7 @@ This is the design for the portable frontend. It keeps the R32 layout: a dark ti
 
 ## Tokens
 
-Colors live in `design/palette.json` and are generated into `src/SimpleGit.Desktop/Theme/Palette.axaml` by `design/generate_palette.py`. `design/check_contrast.py` checks 112 pairs per theme: body text at 7:1, secondary text and status letters at 4.5:1, control borders and focus rings at 3:1. A palette change that fails the check does not ship.
+Colors live in `design/palette.json` and are generated into `crates/sgd_app/src/palette.rs` by `design/generate_palette.py`. `design/check_contrast.py` checks 112 pairs per theme: body text at 7:1, secondary text and status letters at 4.5:1, control borders and focus rings at 3:1. A palette change that fails the check does not ship.
 
 | Level | Role | Light | Dark |
 | --- | --- | --- | --- |
@@ -332,6 +332,4 @@ A name too long for the box or its row is cut in the middle, so that its start a
 more than 24 characters has the whole of it in a tooltip.
 
 ## Reference renders
-
-`design/lab` renders a static mock of the main window with the real theme files, in light and dark, for Changes, History, an open selector flyout, the busy and error status rows with the sync menu, the welcome state, a dialog and the expanded commit editor. `MainMock.axaml` is the reference for spacing and for which style class each element uses. Run `dotnet run --project design/lab -c Release -- design/lab/shots`.
 

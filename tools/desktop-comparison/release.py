@@ -1,4 +1,7 @@
-"""Run the six Windows release comparisons, keeping the trace files on the disposable VM."""
+"""Run the six Windows comparisons of the candidate with one baseline, keeping the trace files on the disposable VM.
+
+BASELINE is "stable" (0.34.3) or "rc1"; A is the baseline, B the candidate.
+"""
 
 import json
 import os
@@ -66,9 +69,16 @@ def main():
     home = root / "home"
     home.mkdir()
     shutil.copyfile(root / "changes/gitconfig", home / ".gitconfig")
-    a, b = [(root / f"{name}.txt").read_text(encoding="utf-8-sig") for name in ("stable", "rc1")]
+    baseline = os.environ["BASELINE"]
+    labels = {
+        "stable": "0.34.3",
+        "rc1": "1.0 RC1",
+        "candidate": (root / "candidate-label.txt").read_text(encoding="utf-8-sig"),
+    }
+    a, b = [(root / f"{name}.txt").read_text(encoding="utf-8-sig") for name in (baseline, "candidate")]
 
-    report = {}
+    source = (root / "candidate-source.txt").read_text(encoding="utf-8-sig")
+    report = {"builds": {"A": labels[baseline], "B": labels["candidate"], "candidate": source}}
     for series, scenario, tier, pairs in SERIES:
         folder = root / series
         logs = root / f"{series}-logs"
@@ -82,13 +92,13 @@ def main():
             "--hook",
             "none",
             "--label",
-            "0.34.3",
+            labels[baseline],
             "--target-b",
             b,
             "--hook-b",
             "none",
             "--label-b",
-            "1.0 RC1",
+            labels["candidate"],
             "--abba",
             "--scenario",
             scenario,

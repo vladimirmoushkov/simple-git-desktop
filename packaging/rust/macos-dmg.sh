@@ -3,8 +3,7 @@
 # -Edition rust on macOS): an HFS+ volume holding "Simple Git Desktop.app" exactly as in the signed zip, an
 # Applications link and the app icon as the volume icon, compressed into a read-only image (UDZO, zlib level 9).
 # Then attaches the image read-only, verifies the bundle inside and starts it with --version.
-# (The C# edition's image is built without mounting, on Linux, with a window layout: packaging/macos/make-dmg.sh. A
-# window layout needs Finder's scripting, which a build should not depend on, so this image opens as a plain list.)
+# (A window layout needs Finder's scripting, which a build should not depend on, so the image opens as a plain list.)
 #
 #   macos-dmg.sh <signed-zip> <out-dmg> <epoch> <volume-name> <report-file>
 set -eu

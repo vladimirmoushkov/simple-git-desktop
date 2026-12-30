@@ -1,5 +1,7 @@
-# Packages the Linux package of the Rust edition needs at run time, per tested distribution (the README lists them).
-# Verified by packaging/rust/linux-package-test.sh in a container of each package format (ldd finds no missing library).
+# Packages the tar.gz needs at run time, per distribution. packaging/build.ps1 prints the lines into its README, and the
+# workflows install the ubuntu-24.04 line. The .deb, .rpm and Arch package ask for the same libraries (nfpm.yaml).
+# Fedora 45: openssl-libs is OpenSSL 4 there, and the app needs OpenSSL 3, which is openssl3-libs.
 ubuntu-24.04: libfontconfig1 libfreetype6 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libx11-xcb1 libwayland-client0 libssl3 libvulkan1 mesa-vulkan-drivers
 debian-12: libfontconfig1 libfreetype6 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libx11-xcb1 libwayland-client0 libssl3 libvulkan1 mesa-vulkan-drivers
 fedora-42: fontconfig freetype libxkbcommon libxkbcommon-x11 libxcb libX11-xcb libwayland-client openssl-libs vulkan-loader mesa-vulkan-drivers
+fedora-45: fontconfig freetype libxkbcommon libxkbcommon-x11 libxcb libX11-xcb libwayland-client openssl3-libs vulkan-loader mesa-vulkan-drivers

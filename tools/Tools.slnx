@@ -1,7 +1,3 @@
 <Solution>
   <Project Path="SimpleGit.Bench/SimpleGit.Bench.csproj" />
-  <Project Path="SimpleGit.WpfProbe/SimpleGit.WpfProbe.csproj" />
-  <Project Path="SimpleGit.ProfileDigest/SimpleGit.ProfileDigest.csproj" />
-  <Project Path="SimpleGit.CoreBench/SimpleGit.CoreBench.csproj" />
-  <Project Path="SimpleGit.CoreBench/Baseline/SimpleGit.Core.Baseline.csproj" />
 </Solution>

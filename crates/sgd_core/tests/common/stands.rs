@@ -98,24 +98,11 @@ pub fn belongings(repo: &Path, checkouts: &[PathBuf]) -> BTreeSet<String> {
 }
 
 /// Git's status of a checkout by what its files hold, never by the clock.
-///
-/// A file whose times and size are those in the index is unchanged for Git, but one that is as new as the index is read. The two
-/// answers differ for the content of a Git LFS file, because this Git has no filter `lfs`: it is a change when it is read. So the
-/// end of a second between the file and the index made another answer. Git gets a copy of the index here that is older than
-/// every file: it reads them all. (And the look leaves the index as it was.)
 fn status(checkout: &Path) -> String {
-    let index = ask(checkout, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
-    let copy = checkout.with_extension("index");
-    if let Ok(bytes) = std::fs::read(index.trim_end()) {
-        std::fs::write(&copy, bytes).unwrap();
-        let file = std::fs::File::options().write(true).open(&copy).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
-    }
+    let index = common::OldIndex::of(checkout);
     let mut git = common::command();
-    git.env("GIT_INDEX_FILE", &copy).env("GIT_OPTIONAL_LOCKS", "0");
-    let text = ask_with(git.args(["status", "--porcelain=v2", "--branch", "--untracked-files=all"]), checkout);
-    let _ = std::fs::remove_file(&copy);
-    text
+    git.envs(index.variables()).args(["status", "--porcelain=v2", "--branch", "--untracked-files=all"]);
+    ask_with(&mut git, checkout)
 }
 
 /// Which content each file of Git LFS holds. (The status says the same of a pointer and of a content when the entry is the other's.)

@@ -69,3 +69,19 @@ pull
 # reads
 reopen
 largefile
+
+# blame, find in files, the history of one file, discard
+speed blame files=1000 case=usual
+speed blame files=1000 case=long
+speed blame files=10000 case=usual
+speed blame files=10000 case=long
+speed find-in-files files=1000 place=checkout
+speed find-in-files files=1000 place=old-commit
+speed find-in-files files=10000 place=checkout
+speed find-in-files files=10000 place=old-commit
+speed file-history files=1000 commits=500 renames=2
+speed file-history files=10000 commits=500 renames=2
+speed discard files=1000 changed=1
+speed discard files=1000 changed=1000
+speed discard files=10000 changed=1
+speed discard files=10000 changed=1000

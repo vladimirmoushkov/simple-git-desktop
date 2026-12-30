@@ -62,10 +62,10 @@ internal static class RunCommand
             var target = Path.GetFullPath(targetArg);
             if (!File.Exists(target))
                 throw new ArgumentException("Target not found: " + target);
-            // --hook none: the target writes trace contract v1 itself (reads SIMPLE_GIT_DESKTOP_BENCH_TRACE).
-            string? hook = hookArg is "none" ? null : Path.GetFullPath(hookArg ?? DefaultHook());
+            // Without --hook (or with none) the target writes trace contract v1 itself (reads SIMPLE_GIT_DESKTOP_BENCH_TRACE).
+            string? hook = hookArg is null or "none" ? null : Path.GetFullPath(hookArg);
             if (hook != null && !File.Exists(hook))
-                throw new ArgumentException("Probe (startup hook) not found: " + hook + ". Build tools/SimpleGit.WpfProbe, pass --hook, or --hook none.");
+                throw new ArgumentException("Startup hook not found: " + hook + ". Pass an existing one, or none.");
             var dir = paired ? Path.Combine(outDir, key) : outDir;
             Directory.CreateDirectory(dir);
             var meta = new JsonObject
@@ -354,13 +354,6 @@ internal static class RunCommand
             w.WriteEndObject();
         }
         return Encoding.UTF8.GetString(buffer.ToArray()) + "\n";
-    }
-
-    private static string DefaultHook()
-    {
-        var bin = AppContext.BaseDirectory;
-        var candidate = Path.GetFullPath(Path.Combine(bin, "..", "..", "SimpleGit.WpfProbe", "release", "SimpleGit.WpfProbe.dll"));
-        return candidate;
     }
 
     internal static string Sha256(string file)

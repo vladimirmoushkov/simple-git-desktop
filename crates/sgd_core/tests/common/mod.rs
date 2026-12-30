@@ -156,6 +156,43 @@ pub fn command() -> Command {
     command_of(&environment().git)
 }
 
+/// A copy of a checkout's index that is older than every file there. A Git that gets [`OldIndex::variables`] answers by what the
+/// files hold, never by the clock.
+///
+/// A file whose times and size are those in the index is unchanged for Git, but one that is as new as the index is read. The two
+/// answers differ where what Git makes of the content is not what the entry names: a Git LFS file (this Git has no filter
+/// `lfs`), a content with line ends that the attributes don't allow. There the end of a second between the file and the index
+/// makes another answer. (And Git leaves the index as it was.)
+pub struct OldIndex(PathBuf);
+
+impl OldIndex {
+    pub fn of(checkout: &Path) -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let copy = environment().root.join(format!("old-index-{}", COUNT.fetch_add(1, Ordering::Relaxed)));
+        let mut git = command();
+        git.current_dir(checkout).args(["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        let place = git.output().map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_string());
+        // (without an index there is none for Git either)
+        if let Ok(bytes) = place.and_then(std::fs::read) {
+            std::fs::write(&copy, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&copy).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)).unwrap();
+        }
+        Self(copy)
+    }
+
+    pub fn variables(&self) -> [(String, String); 2] {
+        let copy = self.0.to_str().expect("a folder of the tests").to_string();
+        [("GIT_INDEX_FILE".to_string(), copy), ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string())]
+    }
+}
+
+impl Drop for OldIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// As [`command`], with the Git 2.98.0 that the variable `SGD_GIT_NEWER` names, for what that version does otherwise. None
 /// without the variable.
 pub fn newer_command() -> Option<Command> {

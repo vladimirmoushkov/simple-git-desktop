@@ -14,7 +14,8 @@ REQUIREMENTS
   vulkan-intel) or the proprietary NVIDIA driver; the Vulkan loader
   (libvulkan1) is a requirement of the packages.
 - No Git installation: the app reads and writes repositories itself. HTTPS and SSH use the system's OpenSSL 3
-  (libssl3, in the list below).
+  (libssl3, in the list below). Where the usual OpenSSL is version 4, install version 3 beside it: openssl-3 on
+  Arch Linux, openssl3-libs on Fedora 45.
 - These packages (names as on the tested distributions):
 {{RUNTIME_PACKAGES}}
   Fonts for CJK and emoji text (otherwise shown as boxes): fonts-noto-cjk

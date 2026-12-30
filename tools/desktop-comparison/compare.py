@@ -35,6 +35,10 @@ if not cfg.exists():
     )
 
 
+# 0.34.3, RC1 and the build that is measured: they write their own frame events.
+NATIVE = ("stable", "rc1", "candidate")
+
+
 def now():
     return time.time_ns() / 1e6
 
@@ -84,7 +88,7 @@ class Host:
         self.start = int(utc)
         self.results["launch"] = self.start
         self.proc = psutil.Process(int(pid))
-        if self.mode not in ("stable", "rc1"):
+        if self.mode not in NATIVE:
             try:
                 self.attach()
             except Exception:
@@ -169,7 +173,7 @@ class Host:
                 self.js("setTimeout(()=>window.close(),0);true")
                 time.sleep(0.2)
                 self.ws.close()
-        if self.mode not in ("stable", "rc1"):
+        if self.mode not in NATIVE:
             with contextlib.suppress(Exception):
                 self.p.stdin.write("done\n")
                 self.p.stdin.flush()
@@ -478,17 +482,14 @@ def measure(tier, app, run):
 
 
 def series(tier, samples):
-    # Rotate first position equally among three apps and reverse the order
-    # every other block. Refresh has no equivalent action on the third app.
-    apps = ["stable", "rc1"] if tier == "refresh" else ["stable", "rc1", "gh"]
+    # Rotate the first position equally among the apps and reverse the order
+    # every other block. Refresh has no equivalent action on GitHub Desktop.
+    apps = [*NATIVE] if tier == "refresh" else [*NATIVE, "gh"]
     for i in range(13):
-        if len(apps) == 2:
-            order = apps if i % 2 else apps[::-1]
-        else:
-            rot = (i - 1) % 3
-            order = apps[rot:] + apps[:rot]
-            if ((i - 1) // 3) % 2:
-                order = order[::-1]
+        rot = (i - 1) % len(apps)
+        order = apps[rot:] + apps[:rot]
+        if ((i - 1) // len(apps)) % 2:
+            order = order[::-1]
         for app in order:
             sample = measure(tier, app, i)
             if i:

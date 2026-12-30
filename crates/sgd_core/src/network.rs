@@ -126,9 +126,13 @@ impl Git {
             Flavour::Tracked(progress) => progress,
             Flavour::Plain => None,
         };
-        self.in_write_lock_with_progress(location, WriteKind::Fetch, cancel, progress, None, || {
-            self.native_fetch(location, cancel, progress, authentication)
-        })
+        let answer = self.in_write_lock_with_progress(location, WriteKind::Fetch, cancel, progress, None, || {
+            let answer = self.native_fetch(location, cancel, progress, authentication);
+            crate::probe_marks::mark("fetch: the repository is closed");
+            answer
+        });
+        crate::probe_marks::mark("fetch: the write lock is free");
+        answer
     }
 
     /// Fast-forward pull (C#: `PullAsync(repository, authentication)`; it has no token).
@@ -546,8 +550,19 @@ pub(crate) fn remove_clone(path: &Path) {
         }
         // `remove_dir_all` removes a read-only file by itself (Windows 10 and later, as `remove_file` does), and never
         // changes the attribute of another name of a file that has several: no attribute is touched here.
-        if fs::remove_dir_all(path).is_ok() {
-            return;
+        crate::probe_marks::mark("clone's folder: its removal begins");
+        let watched = crate::probe_marks::watch_removal(path);
+        let removed = fs::remove_dir_all(path);
+        drop(watched);
+        match removed {
+            Ok(()) => {
+                crate::probe_marks::mark("clone's folder: removed");
+                return;
+            }
+            Err(error) => crate::probe_marks::mark(format!(
+                "clone's folder: REMOVAL FAILED, error {:?}, 200 ms of sleep follow",
+                error.raw_os_error()
+            )),
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }

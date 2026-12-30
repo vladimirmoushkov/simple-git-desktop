@@ -104,6 +104,8 @@ mod paths;
 #[doc(hidden)]
 pub mod pattern_probe;
 mod plain_file;
+#[doc(hidden)]
+pub mod probe_marks;
 #[cfg(windows)]
 mod process_tree;
 mod program_arguments;

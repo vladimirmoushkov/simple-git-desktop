@@ -2246,6 +2246,7 @@ void git_remote_free(git_remote *remote)
 	if (remote == NULL)
 		return;
 
+	git_sgd_mark("remote: its end begins", remote->transport != NULL);
 	if (remote->transport != NULL) {
 		git_remote_disconnect(remote);
 

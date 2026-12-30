@@ -843,7 +843,9 @@ fn start(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
     let log = root.join("requests.log");
     let mut command = Command::new(python);
     command.arg(script).args(extra).arg("--root").arg(root).arg("--log").arg(&log);
+    let begun = std::time::Instant::now();
     let (process, line) = launch(&mut command);
+    beside(begun, format!("test: start a server for {}", in_the_root(root)));
     let port: u16 = line.strip_prefix("READY ").and_then(|rest| rest.trim().parse().ok()).unwrap_or_else(|| {
         panic!("{} did not start: {line:?} (needs Python 3 and, for SSH, paramiko)", script.display())
     });
@@ -1010,7 +1012,9 @@ pub fn oracle_command(dir: &Path) -> Command {
 
 /// Runs the harness's Git (the oracle) and returns its output; panics on failure.
 pub fn run_git(dir: &Path, args: &[&str]) -> String {
+    let begun = std::time::Instant::now();
     let output = oracle_command(dir).args(args).output().expect("run git");
+    beside(begun, format!("git {} in {}", args.first().unwrap_or(&""), in_the_root(dir)));
     assert!(
         output.status.success(),
         "git {args:?} failed ({}) in {}: stderr {:?} stdout {:?}",
@@ -1066,6 +1070,19 @@ impl Drop for Scratch {
 
 /// Removes a folder, clearing the read-only flags Git sets on object files on Windows.
 pub fn remove_all(path: &Path) {
+    let begun = std::time::Instant::now();
+    remove_all_of(path);
+    beside(begun, format!("test: remove {}", in_the_root(path)));
+}
+
+use sgd_core::probe_marks::beside;
+
+fn in_the_root(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().rev().take(3).map(|part| part.to_string_lossy()).collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join("/")
+}
+
+fn remove_all_of(path: &Path) {
     for _ in 0..5 {
         if fs::remove_dir_all(path).is_ok() || !path.exists() {
             return;
@@ -1095,11 +1112,17 @@ fn clear_read_only(path: &Path) {
 /// Copies a folder. A repository that many rows of a table begin with is made once and copied: on Windows each start of Git
 /// costs more than such a copy.
 pub fn copy_all(from: &Path, to: &Path) {
+    let begun = std::time::Instant::now();
+    copy_all_of(from, to);
+    beside(begun, format!("test: copy to {}", in_the_root(to)));
+}
+
+fn copy_all_of(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
         let (from, to) = (entry.path(), to.join(entry.file_name()));
         if entry.file_type().unwrap().is_dir() {
-            copy_all(&from, &to);
+            copy_all_of(&from, &to);
         } else {
             fs::copy(&from, &to).unwrap();
         }
@@ -1141,6 +1164,47 @@ pub fn side_by_side<T: Sync>(rows: &[T], row: impl Fn(&T) + Sync) {
     });
     if let Some(why) = failed.into_inner().unwrap() {
         std::panic::resume_unwind(why);
+    }
+}
+
+/// When a wait of libgit2 hears of a cancel. The answer of a fetch or a clone comes later: it removes its half pack or its folder
+/// first, and that takes as long as the system's disk does.
+pub mod heard {
+    use std::cell::Cell;
+    use std::ffi::c_int;
+    use std::time::Instant;
+
+    // `streams/socket.h`
+    const STOP: c_int = 0;
+
+    unsafe extern "C" {
+        fn git_server_wait_set_callback(callback: Option<extern "C" fn(c_int, c_int) -> c_int>);
+    }
+
+    thread_local! {
+        static HEARD: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// Between libgit2 and the engine, which gives the answers.
+    extern "C" fn between(what: c_int, value: c_int) -> c_int {
+        let answer = sgd_core::server_wait_answer_for_tests(what, value);
+        if what == STOP && answer != 0 && HEARD.get().is_none() {
+            HEARD.set(Some(Instant::now()));
+        }
+        answer
+    }
+
+    /// Listens to the waits of every thread from now on. To be called when an operation waits, just before its cancel: the
+    /// program's first connection sets the engine's own function.
+    pub fn listen() {
+        static LISTENS: std::sync::Once = std::sync::Once::new();
+        // SAFETY: a plain function that lives as long as the process, and gives the engine's answers
+        LISTENS.call_once(|| unsafe { git_server_wait_set_callback(Some(between)) });
+    }
+
+    /// When a wait of this thread was first told to stop, since the last time this was asked.
+    pub fn take() -> Option<Instant> {
+        HEARD.take()
     }
 }
 

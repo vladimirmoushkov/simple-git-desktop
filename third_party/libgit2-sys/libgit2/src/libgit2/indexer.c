@@ -1886,6 +1886,7 @@ void git_indexer_free(git_indexer *idx)
 	if (idx == NULL)
 		return;
 
+	git_sgd_mark("indexer: its end begins", 0);
 	if (idx->have_stream)
 		git_packfile_stream_dispose(&idx->stream);
 
@@ -1913,4 +1914,5 @@ void git_indexer_free(git_indexer *idx)
 	git_str_dispose(&idx->entry_data);
 	git_indexer_oidmap_dispose(&idx->expected_oids);
 	git__free(idx);
+	git_sgd_mark("indexer: gone", 0);
 }

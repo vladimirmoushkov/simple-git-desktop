@@ -8,7 +8,7 @@
 #[path = "native_transport/harness.rs"]
 mod harness;
 
-use harness::{Scratch, commit, copy_all, init, made_once, run_git, serial, side_by_side};
+use harness::{Scratch, commit, copy_all, heard, init, made_once, run_git, serial, side_by_side};
 use sgd_core::{
     Cancel, GitAuthentication, GitAuthenticationKind, Progress, PushEnd, is_cancelled, push_unsure, timed_out,
 };
@@ -150,16 +150,176 @@ fn repositories() -> PathBuf {
     })
 }
 
+/// Probe, not for joining.
+mod probe {
+    use sgd_core::probe_marks::{Mark, beside};
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{JoinHandle, sleep, spawn};
+    use std::time::{Duration, Instant, SystemTime};
+
+    pub struct Seen {
+        pub row: String,
+        pub took: Duration,
+        pub steps: Vec<Mark>,
+        pub cancelled: (Instant, Instant, SystemTime),
+        pub ended: Instant,
+    }
+
+    /// How long each round of a canary took.
+    type Rounds = (String, Vec<Duration>);
+
+    pub struct Canaries {
+        stop: Arc<AtomicBool>,
+        threads: Vec<JoinHandle<Rounds>>,
+    }
+
+    impl Canaries {
+        pub fn begin(root: &Path) -> Canaries {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut threads = Vec::new();
+            let until = stop.clone();
+            threads.push(spawn(move || {
+                let mut rounds = Vec::new();
+                while !until.load(Ordering::Relaxed) {
+                    let begun = Instant::now();
+                    sleep(Duration::from_millis(5));
+                    let took = begun.elapsed();
+                    if took > Duration::from_millis(30) {
+                        beside(begun, format!("CANARY processor: 5 ms of sleep took {took:?}"));
+                    }
+                    rounds.push(took);
+                }
+                ("processor (5 ms of sleep)".to_string(), rounds)
+            }));
+            // (the disk of the tests, and the job's other one)
+            let other = std::env::var_os("RUNNER_TEMP").map(std::path::PathBuf::from);
+            for (name, root) in [("the tests' disk", Some(root.to_path_buf())), ("the job's temp disk", other)] {
+                let Some(root) = root else { continue };
+                let until = stop.clone();
+                threads.push(spawn(move || {
+                    let folder = root.join(format!("sgd-canary-{}", std::process::id()));
+                    std::fs::create_dir_all(&folder).unwrap();
+                    let file = folder.join("file");
+                    let mut rounds = Vec::new();
+                    while !until.load(Ordering::Relaxed) {
+                        let begun = Instant::now();
+                        let (mut made, mut written, mut closed) = Default::default();
+                        let answer = std::fs::File::create(&file).and_then(|mut opened| {
+                            made = begun.elapsed();
+                            opened.write_all(&[7; 4096])?;
+                            written = begun.elapsed();
+                            drop(opened);
+                            closed = begun.elapsed();
+                            std::fs::remove_file(&file)
+                        });
+                        let took: Duration = begun.elapsed();
+                        if took > Duration::from_millis(30) || answer.is_err() {
+                            let (made, written, closed): (Duration, Duration, Duration) = (made, written, closed);
+                            beside(
+                                begun,
+                                format!(
+                                    "CANARY {name}: made {made:?}, written {written:?}, closed {closed:?}, removed \
+                                     {took:?} {answer:?}"
+                                ),
+                            );
+                        }
+                        rounds.push(took);
+                        sleep(Duration::from_millis(20));
+                    }
+                    let _ = std::fs::remove_dir_all(&folder);
+                    (format!("{name}, {}", folder.display()), rounds)
+                }));
+            }
+            Canaries { stop, threads }
+        }
+
+        pub fn end(self) -> Vec<Rounds> {
+            self.stop.store(true, Ordering::Relaxed);
+            self.threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        }
+    }
+
+    fn millis(at: Instant, zero: Instant) -> f64 {
+        match at.checked_duration_since(zero) {
+            Some(after) => after.as_secs_f64() * 1e3,
+            None => -(zero.duration_since(at).as_secs_f64() * 1e3),
+        }
+    }
+
+    fn clock(at: SystemTime) -> String {
+        let seconds = at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs_f64() % 86400.0;
+        let (hours, rest) = ((seconds / 3600.0) as u32, seconds % 3600.0);
+        format!("{hours:02}:{:02}:{:06.3}", (rest / 60.0) as u32, rest % 60.0)
+    }
+
+    pub fn report(canaries: Vec<Rounds>, mut rows: Vec<Seen>) {
+        let mut beside = sgd_core::probe_marks::all_beside();
+        beside.sort_by_key(|span| span.0);
+        let mut said = format!("MARKS| a run of {} rows ended at {} UTC\n", rows.len(), clock(SystemTime::now()));
+        for (name, mut rounds) in canaries {
+            rounds.sort_unstable();
+            let slow = rounds.iter().filter(|took| **took > Duration::from_millis(30)).count();
+            let (middle, last) = (rounds.get(rounds.len() / 2), rounds.last());
+            said += &format!(
+                "MARKS| canary {name}: {} rounds, median {middle:?}, longest {last:?}, {slow} over 30 ms\n",
+                rounds.len()
+            );
+        }
+        rows.sort_by_key(|row| row.cancelled.0);
+        for Seen { row, took, steps, cancelled: (before, after, at), ended } in rows {
+            let zero = before;
+            let noticed = steps.iter().find(|(_, what)| what.contains("THERE IS ONE")).map(|(at, _)| millis(*at, zero));
+            let is_slow = took > Duration::from_millis(90);
+            said += &format!(
+                "MARKS| {}{row}: {took:?} after the cancel at {} UTC; cancel() itself {:.1} ms, noticed after {noticed:.1?} ms\n",
+                if is_slow { "SLOW " } else { "" },
+                clock(at),
+                millis(after, before)
+            );
+            if !is_slow {
+                continue;
+            }
+            for (at, what) in steps.iter().filter(|(at, _)| millis(*at, zero) > -60.0) {
+                said += &format!("MARKS|     {:9.1} ms  {what}\n", millis(*at, zero));
+            }
+            said += &format!("MARKS|     {:9.1} ms  the operation has returned\n", millis(ended, zero));
+            for (begun, done, what) in beside.iter().filter(|(begun, done, _)| *done >= zero && *begun <= ended) {
+                said += &format!(
+                    "MARKS|       beside {:9.1} to {:9.1} ms  {what}\n",
+                    millis(*begun, zero),
+                    millis(*done, zero)
+                );
+            }
+        }
+        print!("{said}");
+        if let Some(file) = std::env::var_os("SGD_PROBE_MARKS") {
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+            file.write_all(said.as_bytes()).unwrap();
+        }
+    }
+}
+
 struct Ended {
     error: anyhow::Error,
     /// From the server stopping, or from the cancel, to the operation's end. Of a push the time begins with the last bytes that
     /// went, when that is later: what a server doesn't read any more still fills the buffers on the way to it, and the limit is
     /// for the time in which nothing goes.
     took: Duration,
+    /// The same to the moment at which the wait heard of the cancel (`None`: it ended without).
+    heard: Option<Duration>,
     /// How much later that was.
     later: Duration,
+    /// What it left behind.
+    left: Vec<String>,
     /// Where the server stopped, in its words.
     stopped: String,
+    /// The operation's steps; before and after `cancel()`; its end.
+    steps: Vec<sgd_core::probe_marks::Mark>,
+    cancelled: Option<(Instant, Instant, std::time::SystemTime)>,
+    ended: Instant,
 }
 
 /// Runs a row; with `cancel_after`, cancels that long after the server has stopped. An operation that does not
@@ -212,9 +372,11 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     };
 
     let made = repositories();
-    let (work, reader) = (scratch.path("work"), scratch.path("reader"));
-    copy_all(&made.join("work"), &work);
-    copy_all(&made.join("reader"), &reader);
+    // (only what the row uses: with a copy of `work` for each row the table wrote a GB)
+    let folder = scratch.path(if operation == "push" { "work" } else { "reader" });
+    if operation != "clone" {
+        copy_all(&made.join(folder.file_name().unwrap()), &folder);
+    }
     let served = if is_large { "large.git" } else { "a.git" };
     copy_all(&made.join(served), &server.root.join("a.git"));
     let scheme = match via {
@@ -238,11 +400,12 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
         }
     });
     let profiles = profile.clone().map(|profile| HashMap::from([("origin".to_string(), profile)]));
-    run_git(&work, &["remote", "add", "origin", &url]);
-    run_git(&reader, &["remote", "add", "origin", &url]);
+    if operation != "clone" {
+        run_git(&folder, &["remote", "add", "origin", &url]);
+    }
     let proxy = (via == Via::Proxy).then(|| harness::proxy(&format!("stall-{name}"), &["--silent-after-an-end"]));
     if let Some(proxy) = &proxy {
-        run_git(&reader, &["config", "http.proxy", &format!("http://127.0.0.1:{}", proxy.port)]);
+        run_git(&folder, &["config", "http.proxy", &format!("http://127.0.0.1:{}", proxy.port)]);
     }
     let silent = proxy.as_ref().unwrap_or(&server);
 
@@ -260,6 +423,7 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
             went.set(Some(Instant::now()));
         }
     };
+    let at_cancel = Mutex::new(None);
     let (result, ended, stopped) = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -268,8 +432,11 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
                     let wait = cancel_after.unwrap_or(NO_END);
                     while !done.load(std::sync::atomic::Ordering::Relaxed) {
                         if stopped.elapsed() > wait {
+                            heard::listen();
                             let cancelled = Instant::now();
                             cancel.cancel();
+                            *at_cancel.lock().unwrap() =
+                                Some((cancelled, Instant::now(), std::time::SystemTime::now()));
                             return Some(if cancel_after.is_some() { cancelled } else { stopped });
                         }
                         std::thread::sleep(Duration::from_millis(10));
@@ -280,13 +447,15 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
             }
             None
         });
+        heard::take();
+        sgd_core::probe_marks::begin();
         let result = match operation {
-            "fetch" => git.open(&reader).and_then(|at| git.fetch(&at, &cancel, profiles.as_ref())),
+            "fetch" => git.open(&folder).and_then(|at| git.fetch(&at, &cancel, profiles.as_ref())),
             "clone" => git.clone_repository(&url, &scratch.path("copy"), &cancel, profile.as_ref()).map(drop),
-            "push" => git.open(&work).and_then(|at| {
+            "push" => git.open(&folder).and_then(|at| {
                 git.push_with_progress(&at, "main", Some("origin"), Some(&progress), &cancel, profiles.as_ref())
             }),
-            _ => git.open(&reader).and_then(|at| git.check_remote(&at, "origin", &cancel, profile.as_ref())),
+            _ => git.open(&folder).and_then(|at| git.check_remote(&at, "origin", &cancel, profile.as_ref())),
         };
         let ended = Instant::now();
         done.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -299,9 +468,26 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     Ended {
         error,
         took: ended.saturating_duration_since(begins),
+        heard: heard::take().map(|heard| heard.saturating_duration_since(begins)),
         later: begins - stopped,
+        left: left_behind(&scratch),
         stopped: log.into_iter().find(|line| line.starts_with("STALL")).unwrap_or_default(),
+        steps: sgd_core::probe_marks::take(),
+        cancelled: at_cancel.into_inner().unwrap(),
+        ended,
     }
+}
+
+/// What a fetch or a clone that didn't finish has left: the folder of the clone, its private one, and half packs.
+fn left_behind(scratch: &Scratch) -> Vec<String> {
+    let names = |folder: PathBuf| -> Vec<String> {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().map(Result::unwrap);
+        entries.map(|entry| entry.file_name().into_string().unwrap()).collect()
+    };
+    let mut left = names(scratch.dir.clone());
+    left.retain(|name| name != "work" && name != "reader");
+    left.extend(names(scratch.path("reader/.git/objects/pack")).into_iter().filter(|name| !name.starts_with("pack-")));
+    left
 }
 
 /// Ends the program as a failure when one operation takes longer than any time limit in it can explain and doesn't hear a cancel
@@ -337,6 +523,7 @@ fn table(cancel_it: bool) {
     }
     let _serial = serial();
     let (wrong, ended) = (Mutex::new(Vec::new()), Arc::new(Mutex::new(Vec::new())));
+    let seen = Mutex::new(Vec::new());
     let rows = Row::all();
     // (before the first row's two minutes begin)
     repositories();
@@ -349,31 +536,47 @@ fn table(cancel_it: bool) {
         };
         let whole = Instant::now();
         let guard = EndsIn2Minutes::begin(format!("{row}, with Cancel: {cancel_it}"), ended.clone());
-        let Ended { error, took, later, stopped } = run(*row, limit, cancel_after);
+        let Ended { error, took, heard, later, left, stopped, steps, cancelled, ended: at } =
+            run(*row, limit, cancel_after);
+        if cancel_it && let Some(cancelled) = cancelled {
+            seen.lock().unwrap().push(probe::Seen { row: row.to_string(), took, steps, cancelled, ended: at });
+        }
         drop(guard);
         // (a push that is cut off while it sends may have reached the server: a type of its own)
         let end = push_unsure(&error).map(|unsure| &unsure.end);
+        // (A fetch and a clone answer when their half pack or their folder is gone. On GitHub's Windows machines the disk stood still
+        // for up to 1.8 s, whoever used it, and closing or removing a file took that long. The other operations write nothing, and close
+        // the connection in the same way, so that a wait there shows in them.)
+        let tidies = matches!(row.operation, "fetch" | "clone");
         let right = if cancel_after.is_some() {
-            // (a clone says so when its folder is gone: 3 ms, but in 12 of 260 on Windows the system took 0.1 to 0.5 s to remove it)
-            let at_once = Duration::from_secs(if row.operation == "clone" { 3 } else { 1 });
-            (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < at_once
+            (is_cancelled(&error) || end == Some(&PushEnd::Cancelled))
+                && heard.unwrap_or(took) < Duration::from_secs(1)
+                && took < Duration::from_secs(if tidies { 5 } else { 1 })
         } else {
-            // (one limit, not one for each step that waits)
-            (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..))))
-                && took < limit + if row.sends() { limit } else { limit / 2 }
+            // (one limit, not one for each step that waits: less than twice as long, but where the row sends)
+            let more = match row.sends() {
+                true => limit,
+                false if tidies => limit * 5 / 6,
+                false => limit / 2,
+            };
+            (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..)))) && took < limit + more
         };
         let said = format!(
-            "{row}: {took:?} (bytes went for {later:?} before that; with its preparation {:?}) {stopped}: {error:#}",
+            "{row}: {took:?}, heard after {heard:?} (bytes went for {later:?} before that; with its preparation {:?}) {stopped}: \
+             {error:#}",
             whole.elapsed()
         );
         println!("{said}");
         ended.lock().unwrap().push(said);
-        if !right {
-            wrong.lock().unwrap().push(format!("{row}: {took:?}: {stopped}: {error:#}"));
+        if !right || !left.is_empty() {
+            let said = format!("{row}: {took:?}, heard after {heard:?}, left behind {left:?}: {stopped}: {error:#}");
+            wrong.lock().unwrap().push(said);
         }
     };
     if cancel_it {
+        let canaries = probe::Canaries::begin(&init().root);
         side_by_side(&rows, |row| check(row, Duration::from_secs(8)));
+        probe::report(canaries.end(), seen.into_inner().unwrap());
     } else {
         // (the limit is one for the whole process, as libgit2 has it: a row with another one doesn't run beside these)
         let (alone, together): (Vec<_>, Vec<_>) = rows.iter().copied().partition(|row| row.sends());
@@ -392,7 +595,7 @@ fn a_silent_server_ends_every_operation_at_the_time_limit() {
 
 #[test]
 fn cancel_ends_a_wait_on_a_silent_server_at_once() {
-    // (100 ms is the promise, the second in `table` is for a busy machine; it was the read limit, 120 s in the app)
+    // (100 ms is the promise, the limits in `table` are for a busy machine; it was the read limit, 120 s in the app)
     table(true);
 }
 

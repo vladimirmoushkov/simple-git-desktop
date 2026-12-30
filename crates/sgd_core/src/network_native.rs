@@ -1414,6 +1414,7 @@ the two.\n\n"
         options.download_tags(tags);
         options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
         let mut answer = remote.download(specs, Some(&mut options));
+        crate::probe_marks::mark("libgit2's download has returned");
         // libgit2 finds the other object format before it asks for anything, and the connection is still open: a clone goes
         // on with it, in the server's format. (On a closed connection the format is not known, and reads as SHA-1.)
         if answer.is_err()
@@ -2380,7 +2381,9 @@ impl Git {
         cancel.check()?;
         let mut engine = Engine::new(self, location, cancel, progress)?;
         engine.from_user = from_user;
-        engine.fetch(None, profiles)?;
+        let answer = engine.fetch(None, profiles);
+        crate::probe_marks::mark("fetch: the engine has answered");
+        answer?;
         Ok(engine.notices.take())
     }
 
@@ -2688,6 +2691,7 @@ impl Git {
             Ok(())
         })()
         .map_err(|error| crate::held_file::told_new(&stage.join(".git"), error));
+        crate::probe_marks::mark("clone: the engine has answered and is closed");
         if outcome.is_err() && stage.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
             crate::network::remove_clone(&stage.join(".git"));
         }
@@ -2700,7 +2704,9 @@ impl Git {
             );
             return Err(git_error(format!("{reason} Could not remove {}. {error}", stage.display()), -1));
         }
+        crate::probe_marks::mark("clone: its private folder is removed");
         drop(guard);
+        crate::probe_marks::mark("clone: the marker is removed");
         outcome?;
         if let Err(error) = crate::native_write::first_hooks::after_fetch(self, path, parent, cancel) {
             crate::network::remove_clone(&path.join(".git"));

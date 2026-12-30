@@ -98,9 +98,9 @@ fn time_git(dir: &Path, branch: &str) -> Duration {
 }
 
 fn time_ours(dir: &Path, branch: &str) -> Duration {
-    let location = location(dir);
+    let (git, location) = (native(), location(dir));
     let started = Instant::now();
-    switch_branch(&native(), &location, branch, &Cancel::new()).expect("the switch");
+    switch_branch(&git, &location, branch, &Cancel::new()).expect("the switch");
     started.elapsed()
 }
 

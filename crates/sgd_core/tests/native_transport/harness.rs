@@ -1144,6 +1144,47 @@ pub fn side_by_side<T: Sync>(rows: &[T], row: impl Fn(&T) + Sync) {
     }
 }
 
+/// When a wait of libgit2 hears of a cancel. The answer of a fetch or a clone comes later: it removes its half pack or its folder
+/// first, and that takes as long as the system's disk does.
+pub mod heard {
+    use std::cell::Cell;
+    use std::ffi::c_int;
+    use std::time::Instant;
+
+    // `streams/socket.h`
+    const STOP: c_int = 0;
+
+    unsafe extern "C" {
+        fn git_server_wait_set_callback(callback: Option<extern "C" fn(c_int, c_int) -> c_int>);
+    }
+
+    thread_local! {
+        static HEARD: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// Between libgit2 and the engine, which gives the answers.
+    extern "C" fn between(what: c_int, value: c_int) -> c_int {
+        let answer = sgd_core::server_wait_answer_for_tests(what, value);
+        if what == STOP && answer != 0 && HEARD.get().is_none() {
+            HEARD.set(Some(Instant::now()));
+        }
+        answer
+    }
+
+    /// Listens to the waits of every thread from now on. To be called when an operation waits, just before its cancel: the
+    /// program's first connection sets the engine's own function.
+    pub fn listen() {
+        static LISTENS: std::sync::Once = std::sync::Once::new();
+        // SAFETY: a plain function that lives as long as the process, and gives the engine's answers
+        LISTENS.call_once(|| unsafe { git_server_wait_set_callback(Some(between)) });
+    }
+
+    /// When a wait of this thread was first told to stop, since the last time this was asked.
+    pub fn take() -> Option<Instant> {
+        HEARD.take()
+    }
+}
+
 /// Writes `file`, commits it and returns the new commit ID.
 pub fn commit(dir: &Path, file: &str, content: &str, message: &str) -> String {
     fs::write(dir.join(file), content).unwrap();

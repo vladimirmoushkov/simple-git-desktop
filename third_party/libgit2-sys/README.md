@@ -32146,3 +32146,242 @@ index a38a3ea5..e4b5c198 100644
    `transports/ssh_exec.c`, which is compiled only with `GIT_SSH_EXEC` (this build defines `GIT_SSH` and
    `GIT_SSH_LIBSSH2`, never `GIT_SSH_EXEC`); `RegOpenKeyExW` is used only in `sysdir.c`; `git_fs_path_find_executable` only by the process code.
    `build.rs` of `libgit2-sys` runs `git submodule update` only when the vendored sources are missing.
+
+### 145. pack.c and mwindow.c (a window stays open while one object is read)
+
+A pack is read through windows into its file. For an object that is stored as a difference (a delta), the entries on the way to
+a whole object are read, up to 50 of them. libgit2 opened a window three times for each entry (its head, the place of its base,
+its bytes) and closed it again. Each time took three locks: that of the pack, that of its file, and one for all windows
+of the program. All handles of a repository share the pack, so threads that read objects waited for each other: with four
+threads, more than half of their time.
+
+- **The window stays open for the whole read** of an object or of its header, and is closed when the read ends, also
+  when it fails.
+- **Who has a window open looks into it again without a lock** (`pack_window_again`). A window that is in use is not unmapped:
+  neither for the limit on mapped memory, nor for the one on open files, nor with its pack, which a handle keeps as long as it
+  reads. Its place and length never change.
+- Where the next entry is in another window, that one is opened as before, and the one before it is given back.
+- **A window is given back once when no other can be opened** (`git_mwindow_open`). It was given back there and left with the
+  caller, who gave it back again. But when the system has no room for the new window, all that are not in use are unmapped and
+  freed first, and so was this one: the second time wrote into memory that was free. The fault is libgit2's own. Its
+  callers closed each window before they asked for the next one, so it could not show there; since patch 31 a pack that is
+  copied into another keeps its window, and here every read does.
+- **A window that could not be mapped does not count as mapped** (`new_window_locked`). Its length stayed in the count that the
+  limit applies to, so after a failure windows were closed before the limit was reached. That is libgit2's own fault, too.
+- `git_packfile_unpack_header` still closes the window, for the indexer, whose pack grows. It uses the function without that.
+
+A file on Windows can't be replaced or deleted while it is mapped. This is as before: a window that is closed stays mapped, until
+the pack is closed or its place is needed.
+
+Milliseconds, the best of 7 to 15 runs on a busy server. The trees: 10,194 of one commit and of the one before it, 27 entries
+for each on average. The headers: 36,256 objects, up to 50 entries for each. Each thread has a handle of its own:
+
+| | before | after |
+|---|---|---|
+| the trees, one thread | 326 | 303 |
+| the trees, two threads | 392 | 231 |
+| the trees, four threads | 383 | 173 |
+| the headers, one thread | 50 | 25 |
+| the headers, three threads | 92 | 30 |
+
+Tests: `cargo test -p sgd_core --test native_pack_windows`. `one_read_takes_its_window_once` counts how often a window is
+taken: it was 152 times for one object. The others read with windows so small that one object goes through several of them, and
+with room for one window and one open file: alone, on several threads with a handle each, while Git replaces the packs, with an
+entry that is damaged, and with a second window that can't be mapped. The content is Git's, and when the handles are closed no
+window is left or counted. (The memory that was written after it was free shows in no test, but AddressSanitizer names it
+in the last of these. Both checkers, for threads and for memory, are silent now.)
+
+```diff
+--- a/libgit2/src/libgit2/mwindow.c
++++ b/libgit2/src/libgit2/mwindow.c
+@@ -369,2 +369,4 @@ static git_mwindow *new_window_locked(
+ 		if (git_futils_mmap_ro(&w->window_map, fd, w->offset, (size_t)len) < 0) {
++			/* Simple Git Desktop: it is not mapped (README.md, patch 145) */
++			ctl->mapped -= (size_t)len;
+ 			git__free(w);
+@@ -408,2 +410,4 @@ unsigned char *git_mwindow_open(
+ 			w->inuse_cnt--;
++			/* Simple Git Desktop: it can be freed before there is another (README.md, patch 145) */
++			*cursor = NULL;
+ 		}
+--- a/libgit2/src/libgit2/pack.c
++++ b/libgit2/src/libgit2/pack.c
+@@ -446,2 +446,26 @@ cleanup:
+ 
++/*
++ * Simple Git Desktop: a window that is in use stays mapped where it is. Who has
++ * one looks into it again without a lock: the locks are those of all who read
++ * the pack. NULL: `offset` is not in it (README.md, patch 145).
++ */
++static unsigned char *pack_window_again(
++		struct git_pack_file *p,
++		git_mwindow *w,
++		off64_t offset,
++		unsigned int *left)
++{
++	size_t at;
++
++	if (!w || offset < w->offset || w->window_map.len < p->oid_size)
++		return NULL;
++
++	at = (size_t)(offset - w->offset);
++	if (at > w->window_map.len - p->oid_size)
++		return NULL;
++
++	*left = (unsigned int)(w->window_map.len - at);
++	return (unsigned char *)w->window_map.data + at;
++}
++
+ static unsigned char *pack_window_open(
+@@ -454,2 +478,5 @@ static unsigned char *pack_window_open(
+ 
++	if ((pack_data = pack_window_again(p, *w_cursor, offset, left)) != NULL)
++		return pack_data;
++
+ 	if (git_mutex_lock(&p->lock) < 0) {
+@@ -558,3 +585,4 @@ static int packfile_unpack_header1(
+ 
+-int git_packfile_unpack_header(
++/* (the window stays open for the caller) */
++static int unpack_header(
+ 		size_t *size_p,
+@@ -570,2 +598,5 @@ int git_packfile_unpack_header(
+ 
++	if ((base = pack_window_again(p, *w_curs, *curpos, &left)) != NULL)
++		goto opened;
++
+ 	if ((error = git_mutex_lock(&p->lock)) < 0)
+@@ -595,4 +626,4 @@ int git_packfile_unpack_header(
+ 
++opened:
+ 	error = packfile_unpack_header1(&used, size_p, type_p, base, left);
+-	git_mwindow_close(w_curs);
+ 	if (error == GIT_EBUFS)
+@@ -606,3 +637,17 @@ int git_packfile_unpack_header(
+ 
+-int git_packfile_resolve_header(
++int git_packfile_unpack_header(
++		size_t *size_p,
++		git_object_t *type_p,
++		struct git_pack_file *p,
++		git_mwindow **w_curs,
++		off64_t *curpos)
++{
++	int error = unpack_header(size_p, type_p, p, w_curs, curpos);
++
++	git_mwindow_close(w_curs);
++	return error;
++}
++
++/* (the caller closes the window) */
++static int resolve_header(
+ 		size_t *size_p,
+@@ -610,5 +655,5 @@ int git_packfile_resolve_header(
+ 		struct git_pack_file *p,
++		git_mwindow **window,
+ 		off64_t offset)
+ {
+-	git_mwindow *w_curs = NULL;
+ 	off64_t curpos = offset;
+@@ -639,3 +684,3 @@ int git_packfile_resolve_header(
+ 
+-	error = git_packfile_unpack_header(&size, &type, p, &w_curs, &curpos);
++	error = unpack_header(&size, &type, p, window, &curpos);
+ 	if (error < 0)
+@@ -647,5 +692,3 @@ int git_packfile_resolve_header(
+ 
+-		error = get_delta_base(&base_offset, p, &w_curs, &curpos, type, offset);
+-		git_mwindow_close(&w_curs);
+-
++		error = get_delta_base(&base_offset, p, window, &curpos, type, offset);
+ 		if (error < 0)
+@@ -666,3 +709,3 @@ int git_packfile_resolve_header(
+ 		curpos = base_offset;
+-		error = git_packfile_unpack_header(&size, &type, p, &w_curs, &curpos);
++		error = unpack_header(&size, &type, p, window, &curpos);
+ 		if (error < 0)
+@@ -672,5 +715,3 @@ int git_packfile_resolve_header(
+ 
+-		error = get_delta_base(&base_offset, p, &w_curs, &curpos, type, base_offset);
+-		git_mwindow_close(&w_curs);
+-
++		error = get_delta_base(&base_offset, p, window, &curpos, type, base_offset);
+ 		if (error < 0)
+@@ -683,2 +724,15 @@ int git_packfile_resolve_header(
+ 
++int git_packfile_resolve_header(
++		size_t *size_p,
++		git_object_t *type_p,
++		struct git_pack_file *p,
++		off64_t offset)
++{
++	git_mwindow *w_curs = NULL;
++	int error = resolve_header(size_p, type_p, p, &w_curs, offset);
++
++	git_mwindow_close(&w_curs);
++	return error;
++}
++
+ #define SMALL_STACK_SIZE 64
+@@ -690,2 +744,4 @@ int git_packfile_resolve_header(
+  * cache, we stop calculating there.
++ *
++ * Simple Git Desktop: the last window stays open for the caller (README.md, patch 145).
+  */
+@@ -694,3 +750,3 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
+ 				 struct pack_chain_elem *small_stack, size_t *stack_sz,
+-				 struct git_pack_file *p, off64_t obj_offset)
++				 struct git_pack_file *p, git_mwindow **window, off64_t obj_offset)
+ {
+@@ -718,3 +774,6 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
+ 			git_array_init_to_size(chain, elem_pos);
+-			GIT_ERROR_CHECK_ARRAY(chain);
++			if (!chain.ptr) {
++				error = -1;
++				goto on_error;
++			}
+ 			memcpy(chain.ptr, small_stack, elem_pos * sizeof(struct pack_chain_elem));
+@@ -737,3 +796,3 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
+ 
+-		error = git_packfile_unpack_header(&size, &type, p, &w_curs, &curpos);
++		error = unpack_header(&size, &type, p, &w_curs, &curpos);
+ 		if (error < 0)
+@@ -751,3 +810,1 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
+-		git_mwindow_close(&w_curs);
+-
+ 		if (error < 0)
+@@ -766,2 +823,3 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
+ 	*chain_out = chain;
++	*window = w_curs;
+ 	return error;
+@@ -769,2 +827,3 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
+ on_error:
++	git_mwindow_close(&w_curs);
+ 	git_array_clear(chain);
+@@ -811,3 +870,3 @@ int git_packfile_unpack(
+ 
+-	error = pack_dependency_chain(&chain, &cached, obj_offset, small_stack, &stack_size, p, *obj_offset);
++	error = pack_dependency_chain(&chain, &cached, obj_offset, small_stack, &stack_size, p, &w_curs, *obj_offset);
+ 	if (error < 0)
+@@ -840,3 +899,2 @@ int git_packfile_unpack(
+ 			error = packfile_unpack_compressed(obj, p, &w_curs, &curpos, elem->size, elem->type);
+-			git_mwindow_close(&w_curs);
+ 			base_type = elem->type;
+@@ -887,3 +945,2 @@ int git_packfile_unpack(
+ 		error = packfile_unpack_compressed(&delta, p, &w_curs, &curpos, elem->size, elem->type);
+-		git_mwindow_close(&w_curs);
+ 
+@@ -930,2 +987,3 @@ int git_packfile_unpack(
+ cleanup:
++	git_mwindow_close(&w_curs);
+ 	if (error < 0) {
+@@ -1035,3 +1093,2 @@ static int packfile_unpack_compressed(
+ 		    (error = git_zstream_get_output_chunk(data + total, &bytes, &zstream)) < 0) {
+-			git_mwindow_close(mwindow);
+ 			goto out;
+@@ -1039,4 +1096,2 @@ static int packfile_unpack_compressed(
+ 
+-		git_mwindow_close(mwindow);
+-
+ 		consumed = window_len - (unsigned int)zstream.in_len;
+```

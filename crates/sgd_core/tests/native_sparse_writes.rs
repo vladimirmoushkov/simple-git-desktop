@@ -2864,6 +2864,10 @@ fn a_stash_that_would_delete_an_unseen_file_is_refused() {
                 }
                 git_ok(d, &["update-index", "--skip-worktree", name]);
                 write(d, name, if of_the_person { MINE } else { &old });
+                // (Never the file that the index knows, which goes, as with Git: written in the second in which the stash
+                // brought it back, it can have the number of that one too, on most disks.)
+                let file = std::fs::File::options().write(true).open(d.join(name)).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)).unwrap();
             });
             let popped = git_dated_try(&pair.git, START, &["stash", "pop", "-q", "--index"]);
             if *scene == "outside" {

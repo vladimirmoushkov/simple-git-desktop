@@ -29,10 +29,10 @@ Part 1: components that are not crates, and source code
     src/libgit2: attr.c, attr_file.c, attr_file.h, cache.c, checkout.c, config.c, config.h, config_file.c,
       config_list.c, config_list.h, config_snapshot.c, delta.c, diff_file.c, diff_generate.c, diff_xdiff.c,
       fetch.c, grafts.c, ignore.c, ignore.h, index.c, index.h, indexer.c, indexer.h, iterator.c, iterator.h,
-      merge.c, merge_file.c, odb.c, odb.h, odb_loose.c, odb_pack.c, pack-objects.c, pack-objects.h, pack.c,
-      pack.h, patch_generate.c, pathspec.c, push.c, refdb.c, refdb.h, refdb_fs.c, refdb_reftable.c, refs.c,
-      refs.h, remote.c, remote.h, repository.c, repository.h, revwalk.c, revwalk.h, status.c, stream.h,
-      submodule.c, sysdir.c, transaction.c, tree-cache.c, tree.c, tree.h
+      merge.c, merge_file.c, mwindow.c, odb.c, odb.h, odb_loose.c, odb_pack.c, pack-objects.c,
+      pack-objects.h, pack.c, pack.h, patch_generate.c, pathspec.c, push.c, refdb.c, refdb.h, refdb_fs.c,
+      refdb_reftable.c, refs.c, refs.h, remote.c, remote.h, repository.c, repository.h, revwalk.c,
+      revwalk.h, status.c, stream.h, submodule.c, sysdir.c, transaction.c, tree-cache.c, tree.c, tree.h
     src/libgit2/streams: openssl.c, socket.c, socket.h
     src/libgit2/transports: credential.c, http.c, httpclient.c, httpclient.h, httpparser.h, local.c,
       smart.c, smart.h, smart_pkt.c, smart_protocol.c, ssh_libssh2.c, winhttp.c

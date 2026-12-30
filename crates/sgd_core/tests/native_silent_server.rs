@@ -8,7 +8,7 @@
 #[path = "native_transport/harness.rs"]
 mod harness;
 
-use harness::{Scratch, commit, copy_all, init, made_once, run_git, serial, side_by_side};
+use harness::{Scratch, commit, copy_all, heard, init, made_once, run_git, serial, side_by_side};
 use sgd_core::{
     Cancel, GitAuthentication, GitAuthenticationKind, Progress, PushEnd, is_cancelled, push_unsure, timed_out,
 };
@@ -156,8 +156,12 @@ struct Ended {
     /// went, when that is later: what a server doesn't read any more still fills the buffers on the way to it, and the limit is
     /// for the time in which nothing goes.
     took: Duration,
+    /// The same to the moment at which the wait heard of the cancel (`None`: it ended without).
+    heard: Option<Duration>,
     /// How much later that was.
     later: Duration,
+    /// What it left behind.
+    left: Vec<String>,
     /// Where the server stopped, in its words.
     stopped: String,
 }
@@ -212,9 +216,11 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     };
 
     let made = repositories();
-    let (work, reader) = (scratch.path("work"), scratch.path("reader"));
-    copy_all(&made.join("work"), &work);
-    copy_all(&made.join("reader"), &reader);
+    // (only what the row uses: with a copy of `work` for each row the table wrote a GB)
+    let folder = scratch.path(if operation == "push" { "work" } else { "reader" });
+    if operation != "clone" {
+        copy_all(&made.join(folder.file_name().unwrap()), &folder);
+    }
     let served = if is_large { "large.git" } else { "a.git" };
     copy_all(&made.join(served), &server.root.join("a.git"));
     let scheme = match via {
@@ -238,11 +244,12 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
         }
     });
     let profiles = profile.clone().map(|profile| HashMap::from([("origin".to_string(), profile)]));
-    run_git(&work, &["remote", "add", "origin", &url]);
-    run_git(&reader, &["remote", "add", "origin", &url]);
+    if operation != "clone" {
+        run_git(&folder, &["remote", "add", "origin", &url]);
+    }
     let proxy = (via == Via::Proxy).then(|| harness::proxy(&format!("stall-{name}"), &["--silent-after-an-end"]));
     if let Some(proxy) = &proxy {
-        run_git(&reader, &["config", "http.proxy", &format!("http://127.0.0.1:{}", proxy.port)]);
+        run_git(&folder, &["config", "http.proxy", &format!("http://127.0.0.1:{}", proxy.port)]);
     }
     let silent = proxy.as_ref().unwrap_or(&server);
 
@@ -268,6 +275,7 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
                     let wait = cancel_after.unwrap_or(NO_END);
                     while !done.load(std::sync::atomic::Ordering::Relaxed) {
                         if stopped.elapsed() > wait {
+                            heard::listen();
                             let cancelled = Instant::now();
                             cancel.cancel();
                             return Some(if cancel_after.is_some() { cancelled } else { stopped });
@@ -280,13 +288,14 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
             }
             None
         });
+        heard::take();
         let result = match operation {
-            "fetch" => git.open(&reader).and_then(|at| git.fetch(&at, &cancel, profiles.as_ref())),
+            "fetch" => git.open(&folder).and_then(|at| git.fetch(&at, &cancel, profiles.as_ref())),
             "clone" => git.clone_repository(&url, &scratch.path("copy"), &cancel, profile.as_ref()).map(drop),
-            "push" => git.open(&work).and_then(|at| {
+            "push" => git.open(&folder).and_then(|at| {
                 git.push_with_progress(&at, "main", Some("origin"), Some(&progress), &cancel, profiles.as_ref())
             }),
-            _ => git.open(&reader).and_then(|at| git.check_remote(&at, "origin", &cancel, profile.as_ref())),
+            _ => git.open(&folder).and_then(|at| git.check_remote(&at, "origin", &cancel, profile.as_ref())),
         };
         let ended = Instant::now();
         done.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -299,9 +308,23 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
     Ended {
         error,
         took: ended.saturating_duration_since(begins),
+        heard: heard::take().map(|heard| heard.saturating_duration_since(begins)),
         later: begins - stopped,
+        left: left_behind(&scratch),
         stopped: log.into_iter().find(|line| line.starts_with("STALL")).unwrap_or_default(),
     }
+}
+
+/// What a fetch or a clone that didn't finish has left: the folder of the clone, its private one, and half packs.
+fn left_behind(scratch: &Scratch) -> Vec<String> {
+    let names = |folder: PathBuf| -> Vec<String> {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().map(Result::unwrap);
+        entries.map(|entry| entry.file_name().into_string().unwrap()).collect()
+    };
+    let mut left = names(scratch.dir.clone());
+    left.retain(|name| name != "work" && name != "reader");
+    left.extend(names(scratch.path("reader/.git/objects/pack")).into_iter().filter(|name| !name.starts_with("pack-")));
+    left
 }
 
 /// Ends the program as a failure when one operation takes longer than any time limit in it can explain and doesn't hear a cancel
@@ -349,27 +372,37 @@ fn table(cancel_it: bool) {
         };
         let whole = Instant::now();
         let guard = EndsIn2Minutes::begin(format!("{row}, with Cancel: {cancel_it}"), ended.clone());
-        let Ended { error, took, later, stopped } = run(*row, limit, cancel_after);
+        let Ended { error, took, heard, later, left, stopped } = run(*row, limit, cancel_after);
         drop(guard);
         // (a push that is cut off while it sends may have reached the server: a type of its own)
         let end = push_unsure(&error).map(|unsure| &unsure.end);
+        // (A fetch and a clone answer when their half pack or their folder is gone. On GitHub's Windows machines the disk stood still
+        // for up to 1.8 s, whoever used it, and closing or removing a file took that long. The other operations write nothing, and close
+        // the connection in the same way, so that a wait there shows in them.)
+        let tidies = matches!(row.operation, "fetch" | "clone");
         let right = if cancel_after.is_some() {
-            // (a clone says so when its folder is gone: 3 ms, but in 12 of 260 on Windows the system took 0.1 to 0.5 s to remove it)
-            let at_once = Duration::from_secs(if row.operation == "clone" { 3 } else { 1 });
-            (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < at_once
+            (is_cancelled(&error) || end == Some(&PushEnd::Cancelled))
+                && heard.unwrap_or(took) < Duration::from_secs(1)
+                && took < Duration::from_secs(if tidies { 5 } else { 1 })
         } else {
-            // (one limit, not one for each step that waits)
-            (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..))))
-                && took < limit + if row.sends() { limit } else { limit / 2 }
+            // (one limit, not one for each step that waits: less than twice as long, but where the row sends)
+            let more = match row.sends() {
+                true => limit,
+                false if tidies => limit * 5 / 6,
+                false => limit / 2,
+            };
+            (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..)))) && took < limit + more
         };
         let said = format!(
-            "{row}: {took:?} (bytes went for {later:?} before that; with its preparation {:?}) {stopped}: {error:#}",
+            "{row}: {took:?}, heard after {heard:?} (bytes went for {later:?} before that; with its preparation {:?}) {stopped}: \
+             {error:#}",
             whole.elapsed()
         );
         println!("{said}");
         ended.lock().unwrap().push(said);
-        if !right {
-            wrong.lock().unwrap().push(format!("{row}: {took:?}: {stopped}: {error:#}"));
+        if !right || !left.is_empty() {
+            let said = format!("{row}: {took:?}, heard after {heard:?}, left behind {left:?}: {stopped}: {error:#}");
+            wrong.lock().unwrap().push(said);
         }
     };
     if cancel_it {
@@ -392,7 +425,7 @@ fn a_silent_server_ends_every_operation_at_the_time_limit() {
 
 #[test]
 fn cancel_ends_a_wait_on_a_silent_server_at_once() {
-    // (100 ms is the promise, the second in `table` is for a busy machine; it was the read limit, 120 s in the app)
+    // (100 ms is the promise, the limits in `table` are for a busy machine; it was the read limit, 120 s in the app)
     table(true);
 }
 

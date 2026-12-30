@@ -66,12 +66,12 @@ struct State {
     status: String,
 }
 
+/// (the status by what the files hold: a second that ends between a file and the index is no difference)
 fn state(dir: &Path) -> State {
-    State {
-        files: files(dir),
-        index: git_ok(dir, &["ls-files", "-s"]),
-        status: git_ok(dir, &["status", "--porcelain=v2", "--untracked-files=all"]),
-    }
+    let old = common::OldIndex::of(dir);
+    let status = git_try_env(dir, &old.variables(), &["status", "--porcelain=v2", "--untracked-files=all"]);
+    assert!(status.ok(), "{}", status.text());
+    State { files: files(dir), index: git_ok(dir, &["ls-files", "-s"]), status: status.stdout }
 }
 
 fn stash_list(dir: &Path) -> String {

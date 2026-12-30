@@ -115,6 +115,11 @@ pub fn git_program() -> PathBuf {
 /// One Git process as the app started it for a write: the isolated configuration, the dates of `time`, its output
 /// drained. Panics with Git's words when it fails.
 pub fn git_op(dir: &Path, time: i64, args: &[&str], input: Option<&[u8]>) {
+    git_read(dir, time, args, input);
+}
+
+/// As [`git_op`], and what Git printed.
+pub fn git_read(dir: &Path, time: i64, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
     assert!(dir.is_absolute() && dir.starts_with(std::env::temp_dir()), "not a temporary folder: {dir:?}");
     let mut command = Command::new(git_program());
     command.arg("-C").arg(dir).args(args).current_dir(dir).env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
@@ -138,6 +143,7 @@ pub fn git_op(dir: &Path, time: i64, args: &[&str], input: Option<&[u8]>) {
     }
     let output = child.wait_with_output().expect("wait for git");
     assert!(output.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&output.stderr));
+    output.stdout
 }
 
 pub fn path_of(file: usize) -> String {
@@ -187,6 +193,45 @@ pub fn import_commit(stream: &mut Vec<u8>, time: i64, parent: Option<&str>, chan
         stream
             .extend_from_slice(format!("M 100644 inline {}\ndata {}\n{text}\n", path_of(file), text.len()).as_bytes());
     }
+}
+
+/// As [`fast_import`] for a history too large to hold at once: `write_stream` writes the records, `done` follows.
+pub fn fast_import_stream(dir: &Path, write_stream: impl FnOnce(&mut dyn Write)) {
+    let mut command = common::command();
+    command.current_dir(dir).args(["fast-import", "--quiet", "--done"]).stdin(Stdio::piped());
+    for (name, value) in base_variables() {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().expect("start fast-import");
+    let mut input = std::io::BufWriter::new(child.stdin.take().expect("stdin"));
+    write_stream(&mut input);
+    input.write_all(b"done\n").and_then(|()| input.flush()).expect("write to fast-import");
+    drop(input);
+    assert!(child.wait().expect("wait for fast-import").success());
+}
+
+/// One `commit` record on `main` for [`fast_import_stream`]; `changes` are its file lines ([`inline`], `R a b`).
+pub fn record(stream: &mut dyn Write, time: i64, changes: &str) {
+    write!(
+        stream,
+        "commit refs/heads/main\ncommitter Fixture Committer <committer@example.com> {time} +0000\ndata 1\nc\n{changes}\n"
+    )
+    .expect("write to fast-import");
+}
+
+/// The line of a [`record`] that gives `path` the content `text`.
+pub fn inline(path: &str, text: &str) -> String {
+    format!("M 100644 inline {path}\ndata {}\n{text}\n", text.len())
+}
+
+/// A repository whose history `write_stream` gives, `main` checked out.
+pub fn build_history(dir: &Path, write_stream: impl FnOnce(&mut dyn Write)) {
+    std::fs::create_dir_all(dir).unwrap();
+    git_ok(dir, &["init", "-q", "--initial-branch=main"]);
+    configure(dir);
+    fast_import_stream(dir, write_stream);
+    git_ok(dir, &["checkout", "-q", "-f", "main"]);
+    settle(dir);
 }
 
 fn configure(dir: &Path) {

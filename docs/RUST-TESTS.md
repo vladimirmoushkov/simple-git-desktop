@@ -1,5 +1,7 @@
 # Rust test parity
 
+History: the two C# test projects are no longer in this tree; they are on the branch `c_sharp/main`.
+
 Every C# test of `tests/SimpleGit.Core.Tests` and `tests/SimpleGit.Workspace.Tests` and the Rust test that answers it, or the reason there is none. Rust tests keep the C# name in snake_case; where the name differs, the table says which tests cover it. Paths are relative to `crates/`; `file::name` is an integration test under `tests/` or a unit test in `src/`.
 
 Both test projects use the same Git discipline as the Rust ones: real Git in disposable repositories, a private Git configuration, no network. The C# `Theory` cases are Rust loops over the same cases inside one test (the literal arguments of every C# theory case were checked against the Rust source).

@@ -241,8 +241,8 @@ The difference is easiest to see when you switch between a terminal and a graphi
 | Windows 10 or 11, x64 | `.msi`, per user | `.zip` |
 | macOS 14 or newer, Apple silicon | `.dmg` | `.zip` |
 | Debian 12+ or Ubuntu 24.04+, x64 | `.deb` | `.tar.gz` |
-| Fedora, x64 | `.rpm` | `.tar.gz` |
-| Arch Linux, x64 | `.pkg.tar.zst` | `.tar.gz` |
+| Fedora, x64 | `.rpm` | `.tar.gz`; on Fedora 45 install `openssl3-libs` first |
+| Arch Linux, x64 | `.pkg.tar.zst` | `.tar.gz`; install `openssl-3` first |
 
 Pre-release downloads lack trusted publisher signatures. See the [installation guide](docs/INSTALL.md) for Windows
 SmartScreen and macOS Gatekeeper instructions.
@@ -268,7 +268,7 @@ or **Initialize** for a new project.
 ### Build and test
 
 Use the [pinned Rust toolchain](rust-toolchain.toml), Git (for the sources and the tests) and the
-[native build prerequisites](docs/RUST.md#commands). The default branch contains the Rust edition.
+[native build prerequisites](docs/RUST.md#commands).
 
 ```sh
 git clone https://github.com/vladimirmoushkov/simple-git-desktop.git

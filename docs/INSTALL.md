@@ -48,7 +48,7 @@ To remove it, delete the folder.
 
 **Requires** a Mac with Apple silicon (M1 or later) and macOS 14 or later. Intel Macs are not supported.
 
-The Rust packages are built and smoke-tested on Apple silicon in CI. The
+The packages are built and smoke-tested on Apple silicon in CI. The
 [physical desktop checklist](RUST-REAL-MACHINES.md) covers the remaining hands-on checks.
 
 ### Disk image (`.dmg`)
@@ -71,7 +71,7 @@ To uninstall, move the app to the Trash.
 
 ## Linux
 
-The Rust build targets x86-64 Linux with glibc 2.36 or newer, Vulkan and either X11 or Wayland.
+**Requires** x86-64 Linux with glibc 2.36 or newer, Vulkan and either X11 or Wayland.
 
 The top bar doubles as the window title bar when the desktop allows the app to draw its own controls.
 Drag the title or status row to move the window. Double-click a free part of either row to maximize or restore.
@@ -92,7 +92,7 @@ packages.
 | openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./simple-git-desktop-<version>-1.x86_64.rpm` | `sudo zypper remove simple-git-desktop` |
 | Arch Linux | `sudo pacman -U simple-git-desktop-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -R simple-git-desktop` |
 
-The Rust package checks cover Ubuntu 24.04, Debian 12, Fedora 45 and Arch Linux in clean containers.
+The package checks cover Ubuntu 24.04, Debian 12, Fedora 45 and Arch Linux in clean containers.
 Other distributions may need newer system libraries. The [desktop checks](RUST-REAL-MACHINES.md) cover native window behavior.
 
 The packages install the app to `/opt/simple-git-desktop`, the `simple-git-desktop` command to `/usr/bin`, and a menu entry with icons. Start it from the application menu, or from a terminal with `simple-git-desktop [path/to/checkout]`.
@@ -106,7 +106,7 @@ cd SimpleGitDesktop-<version>-linux-x64
 ./install.sh                     # or install for your user into ~/.local (no root)
 ```
 
-`install.sh` adds a menu entry and the `simple-git-desktop` command in `~/.local/bin`. Remove it with `~/.local/share/simple-git-desktop/uninstall.sh`. The archive's `README.txt` lists the libraries to install on each distribution.
+`install.sh` adds a menu entry and the `simple-git-desktop` command in `~/.local/bin`. Remove it with `~/.local/share/simple-git-desktop/uninstall.sh`. The archive's `README.txt` lists the libraries to install on each distribution. The app needs OpenSSL 3. Where the usual OpenSSL is version 4, install version 3 beside it: `openssl-3` on Arch Linux, `openssl3-libs` on Fedora 45.
 
 Optional: install Noto CJK and Noto Color Emoji fonts if you see boxes instead of CJK text or emoji.
 
@@ -177,4 +177,4 @@ what you change then holds until the app closes.
 When that file does not exist yet, the first start imports older settings once, read-only, and never changes the older file:
 
 - the settings of the pre-release builds, from the `GitWorktreeClient` folder next to `SimpleGitDesktop` (`desktop-settings.json` on Windows, `settings.json` on macOS and Linux);
-- otherwise, on Windows, the settings of R32, the previous WPF release (`%LOCALAPPDATA%\GitWorktreeClient\settings.json`). Both versions can be installed side by side.
+- otherwise, on Windows, the settings of R32, the earlier Windows-only release (`%LOCALAPPDATA%\GitWorktreeClient\settings.json`). Both versions can be installed side by side.

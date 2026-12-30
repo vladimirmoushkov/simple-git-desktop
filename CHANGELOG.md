@@ -63,6 +63,7 @@
 
 ### Changed
 
+- Push now asks first where the branch follows a branch of another name (such as `origin/main`), or where `branch.<name>.pushRemote` or `remote.pushDefault` names another remote: you choose between the upstream and a branch of the same name. Before, the app pushed to the upstream at once, where `git push` would have refused or gone to the other remote.
 - The status of a repository with very many files is read faster with the built-in engine.
 - With the built-in engine, the status sees a submodule's `ignore` setting in `.gitmodules` also when that file is outside a sparse checkout or was deleted: a submodule outside is listed only where Git lists it, and one inside has the note that Git may leave parts of it out.
 - The built-in engine no longer compares folders with the last commit that the index already knows to be unchanged, so a refresh of a large checkout does less work, most of all in a sparse checkout.
@@ -163,6 +164,8 @@
 
 ### Fixed
 
+- A deleted file whose folder is now a file (`d/f.txt` where `d` is a file) is shown as deleted, as Git shows it, instead of "could not be read (Not a directory)".
+- Publishing a branch goes to the remote you choose, also where the branch's settings already name a web address or a folder as its upstream. Before, the push went to that address.
 - Started without a path, the app opens the repository you had open last, as 0.34.3 did; RC1 showed the welcome page. A repository on a drive that answers late does not hold the window: you can cancel, or open another one meanwhile. When it can't be opened, the status row says why.
 - An alias given in Repository settings names the repository at once, in the title bar and wherever its name stands; before, only when it was opened again. The window's title names the open repository too, so that the taskbar and the list of windows show it.
 - A settings file that was damaged or can't be read is said on the status row at the start, with the place where the damaged file was kept, and so is a save that failed. Before, the list of repositories was gone without a word.
@@ -345,6 +348,7 @@
 - With the built-in engine, the other `receive` settings of a folder no longer stop a push that they don't concern. One that Git would follow and the app does not is named, with the file that it is in. `transfer.fsckObjects` and `transfer.hideRefs` count too: they were passed over.
 - Pushing to a shallow repository over HTTP or SSH works.
 - On macOS and Linux, a push with the built-in engine arrives when a server or a proxy closes its connections after each answer without saying so. It could end with "it may have arrived" before. When the connection ends without an answer, the engine looks at the server's branches: a push that is there is reported as done, and one that is not there is sent once more.
+- Windows: when the connection broke at the very end of a large push over http or https, the message could leave out that the push may have arrived. Now it says so.
 - With the built-in engine, clone, fetch, pull and push go on when a server or a proxy says "not yet" (HTTP 100 or 103) before its answer, and read an answer that ends with its connection. A large push that had arrived could end with "it may have arrived" before. When the answer to a large push is an error (HTTP 403, 413, 502), the message now says which.
 - With the built-in engine, a push that the server refuses (HTTP 403, 404, 413 or another 4xx) is always reported as refused, and the message says that the remote was not changed. It could say that the push may have arrived, and the push could be sent a second time. After a server error (HTTP 500, 502) the message names the error and still asks you to fetch, because the push may have arrived.
 - Windows: discarding a new folder also removes a file that another program turns into a folder at the same moment. Before, the folder stayed, with a message.

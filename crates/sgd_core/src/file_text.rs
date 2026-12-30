@@ -93,7 +93,7 @@ fn working(worktree: &Path, path: &str) -> Result<FileText> {
     let cannot = |error: std::io::Error| git_error(format!("fatal: could not read {path}: {error}"), 128);
     let found = match std::fs::symlink_metadata(&file) {
         Ok(found) => found,
-        Err(error) if crate::not_there::is_missing(&error) => return Ok(FileText::Missing),
+        Err(error) if crate::not_there::is_absent(&error) => return Ok(FileText::Missing),
         Err(error) => return Err(cannot(error)),
     };
     if crate::native_write::leading_link::leading_link(worktree, path).is_some() {

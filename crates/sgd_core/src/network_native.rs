@@ -20,7 +20,7 @@ use crate::ancestry::{Forward, leads_to};
 use crate::cancel::{Cancel, invalid_argument};
 use crate::config_value::{self, Choose, Read, Setting, Unusable, Why};
 use crate::connectivity::Lost;
-use crate::model::{RemoteRewrite, RepositoryLocation};
+use crate::model::{PushPlan, PushQuestion, PushTarget, RemoteRewrite, RepositoryLocation};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::config_text::ConfigEdit;
 use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
@@ -270,6 +270,39 @@ fn upstream_of(config: &Config, branch: &str) -> Read<Option<(String, String)>> 
     let Some(merge) = merges.first() else { return Ok(None) };
     let (remote, merge) = (remote.text()?, merge.text()?);
     Ok((remote != "." && merge.starts_with("refs/heads/")).then(|| (remote.to_string(), merge.to_string())))
+}
+
+/// Whether a push of `branch` to its upstream has to be asked about first, `configured` being the remotes there are.
+/// Git's `push.default` as it is by default (`simple`) refuses a push to a branch of another name; `upstream` (or its
+/// old word `tracking`) is the person saying they want that. A word Git does not know counts as not saying so.
+fn push_plan(config: &Config, branch: &str, configured: &[String]) -> Read<PushPlan> {
+    let mut push_remote = branch_settings(config, branch.as_bytes(), "pushremote")?.pop();
+    if push_remote.is_none() {
+        push_remote = config_value::all(config, "remote.pushdefault")?.pop();
+    }
+    let push_remote = push_remote.map(|setting| setting.text().map(String::from)).transpose()?;
+    let preferred_remote = push_remote.clone().filter(|name| configured.contains(name));
+    let merges = branch_settings(config, branch.as_bytes(), "merge")?;
+    let (Some(remote), Some(merge)) = (remote_of(config, branch.as_bytes())?, merges.first()) else {
+        return Ok(PushPlan { ask: None, preferred_remote });
+    };
+    let (remote, reference) = (remote.text()?.to_string(), merge.text()?.to_string());
+    let settings_remote =
+        push_remote.filter(|name| *name != remote).map(|name| (name.clone(), configured.contains(&name)));
+    let other_name = remote == "." || reference != format!("refs/heads/{branch}");
+    let mut to_the_upstream = false;
+    for value in config_value::all(config, "push.default")? {
+        let word = value.text().ok();
+        let known = ["nothing", "matching", "simple", "upstream", "tracking", "current"];
+        if !word.is_some_and(|word| known.contains(&word)) {
+            to_the_upstream = false;
+            break;
+        }
+        to_the_upstream = matches!(word, Some("upstream" | "tracking"));
+    }
+    let ask = settings_remote.is_some() || (other_name && !to_the_upstream);
+    let ask = ask.then_some(PushQuestion { remote, reference, settings_remote });
+    Ok(PushPlan { ask, preferred_remote })
 }
 
 /// Every `branch.<name>.merge` value in the order the files give them. Git follows all of them (`git fetch` marks each
@@ -2424,7 +2457,7 @@ impl Git {
         &self,
         location: &RepositoryLocation,
         branch: &str,
-        first_remote: Option<&str>,
+        target: PushTarget<'_>,
         cancel: &Cancel,
         progress: Option<&dyn Fn(Progress)>,
         profiles: Option<&AuthenticationProfiles>,
@@ -2440,16 +2473,34 @@ impl Git {
                 1,
             ));
         }
-        if let Some((remote, merge)) = upstream_of(&engine.config, branch).refused()? {
-            let profile = authentication_for(profiles, Some(&remote));
-            let refused = engine.push(&remote, &format!("{reference}:{merge}"), None, None, profile, notes)?;
-            return refused.map_or(Ok(()), Err);
-        }
-        let Some(remote) = first_remote.map(str::trim).filter(|name| !name.is_empty()) else {
-            return Err(git_error("Choose a remote to publish this branch.", -1));
+        let (remote, follow) = match target {
+            PushTarget::Named { remote, follow } => (remote, follow),
+            PushTarget::Usual { first_remote } => {
+                if let Some((remote, merge)) = upstream_of(&engine.config, branch).refused()? {
+                    let profile = authentication_for(profiles, Some(&remote));
+                    let refused = engine.push(&remote, &format!("{reference}:{merge}"), None, None, profile, notes)?;
+                    return refused.map_or(Ok(()), Err);
+                }
+                let Some(remote) = first_remote.map(str::trim).filter(|name| !name.is_empty()) else {
+                    return Err(git_error("Choose a remote to publish this branch.", -1));
+                };
+                (remote, true)
+            }
+            PushTarget::Shown { remote, reference: there } => {
+                let now = upstream_of(&engine.config, branch).refused()?;
+                if now.is_none_or(|(now, merge)| now != remote || merge != there) {
+                    return Err(crate::network::upstream_changed(branch));
+                }
+                let profile = authentication_for(profiles, Some(remote));
+                let refused = engine.push(remote, &format!("{reference}:{there}"), None, None, profile, notes)?;
+                return refused.map_or(Ok(()), Err);
+            }
         };
         let profile = authentication_for(profiles, Some(remote));
         let refused = engine.push(remote, &format!("{reference}:{reference}"), None, None, profile, notes)?;
+        if !follow {
+            return refused.map_or(Ok(()), Err);
+        }
         // --set-upstream (also when a hook refused the remote-tracking branch, as Git): both settings or none, and the file
         // keeps its mode, as Git's does
         let settings = [
@@ -2465,6 +2516,21 @@ impl Git {
             notes.upstream_not_saved(branch, crate::native_write::why(&error));
         }
         refused.map_or(Ok(()), Err)
+    }
+
+    /// See `Git::push_plan`.
+    pub(crate) fn native_push_plan(&self, location: &RepositoryLocation, branch: &str) -> Result<PushPlan> {
+        let repo = open_repository(self, location)?;
+        let config = config_value::as_they_are(&repo)
+            .map_err(|error| git_error(format!("fatal: {}", config_value::said(&error)), 128))?;
+        let configured: Vec<String> = repo
+            .remotes()
+            .map_err(|error| git_error(format!("fatal: {}", config_value::said(&error)), 128))?
+            .iter()
+            .flatten()
+            .map(String::from)
+            .collect();
+        push_plan(&config, branch, &configured).refused()
     }
 
     /// Native `git push --force-with-lease=<ref>:<id> -- <remote> <commit>:<ref>` with the checks of

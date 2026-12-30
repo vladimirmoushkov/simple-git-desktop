@@ -479,6 +479,10 @@ pub fn writes() -> Vec<Row> {
         after(absolute_remote, "push_noticing", |git, on| {
             all_done(git.push_noticing(&on.repo, "main", None, None, &Cancel::new(), None))
         }),
+        after(absolute_remote, "push_to_noticing", |git, on| {
+            let under_its_own_name = PushTarget::Named { remote: "origin", follow: true };
+            all_done(git.push_to_noticing(&on.repo, "main", under_its_own_name, None, &Cancel::new(), None))
+        }),
         after(one_behind, "rewrite_remote", |git, on| {
             git.rewrite_remote(&on.repo, &rewrite(on), None, &Cancel::new(), None)
         }),

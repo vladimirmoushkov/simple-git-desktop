@@ -6,12 +6,16 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use gpui::{AppContext as _, Context, SharedString};
-use sgd_core::{AuthenticationProfiles, Cancel, Git, GitAuthentication, Progress, RemoteRewrite, RepositoryLocation};
+use sgd_core::{
+    AuthenticationProfiles, Cancel, Git, GitAuthentication, Progress, PushQuestion, PushTarget, RemoteRewrite,
+    RepositoryLocation,
+};
 
 use super::header_actions::{CHECKOUT_CHANGED, HeaderActions, parts};
 use super::header_actions_branches::noted;
 use super::header_dialogs::{PublishDialog, RewriteRemoteDialog};
-use super::sync_rules::longest_remote;
+use super::sync_rules::{longest_remote, n0};
+use crate::dialogs::{ConfirmationDialog, DialogModel};
 use crate::operations::{Beside, Download, OperationError, OperationOptions};
 use crate::settings::PathKeys;
 use crate::workflow::WorkspaceSession;
@@ -45,6 +49,157 @@ enum Transport {
     Fetch,
     Pull,
     Push,
+}
+
+/// A `PushTarget` that owns what it names.
+#[derive(Debug, Clone)]
+enum To {
+    /// To the upstream the branch has.
+    Usual,
+    Shown {
+        remote: String,
+        reference: String,
+    },
+    Named {
+        remote: String,
+        follow: bool,
+    },
+}
+
+impl To {
+    fn target(&self) -> PushTarget<'_> {
+        match self {
+            To::Usual => PushTarget::Usual { first_remote: None },
+            To::Shown { remote, reference } => PushTarget::Shown { remote, reference },
+            To::Named { remote, follow } => PushTarget::Named { remote, follow: *follow },
+        }
+    }
+
+    fn remote(&self) -> &str {
+        match self {
+            To::Usual => "",
+            To::Shown { remote, .. } | To::Named { remote, .. } => remote,
+        }
+    }
+
+    /// What the status row says while it runs and after it.
+    fn said(&self, branch: &str) -> (String, String) {
+        match self {
+            To::Named { remote, follow: true } => {
+                (format!("Publishing {branch} to {remote}…"), format!("Published {branch} to {remote}"))
+            }
+            To::Named { remote, follow: false } => {
+                (format!("Pushing {branch} to {remote}…"), format!("Pushed {branch} to {remote}/{branch}"))
+            }
+            To::Usual | To::Shown { .. } => (format!("Pushing {branch}…"), "Push completed".into()),
+        }
+    }
+}
+
+/// The upstream of a question as a person reads it: `origin/main`, or the full reference where it is no branch.
+fn short(question: &PushQuestion) -> String {
+    let branch = question.reference.strip_prefix("refs/heads/");
+    match (question.remote.as_str(), branch) {
+        (".", Some(branch)) => branch.to_string(),
+        (".", None) => question.reference.clone(),
+        (remote, Some(branch)) => format!("{remote}/{branch}"),
+        (remote, None) => format!("{} on {remote}", question.reference),
+    }
+}
+
+const QUESTION_WIDTH: f32 = 560.0;
+
+/// How many characters the two buttons beside Cancel hold in a dialog of `QUESTION_WIDTH`. Longer names are left to the
+/// message, which wraps.
+const BUTTON_CHARACTERS: usize = 44;
+
+/// The words of the question and what its two buttons do.
+struct PushAsked {
+    title: String,
+    message: String,
+    primary: (String, To),
+    secondary: Option<(String, To)>,
+}
+
+impl PushAsked {
+    /// The question, with buttons that fit it.
+    fn of(branch: &str, question: &PushQuestion, offered: Option<&str>, ahead: u32) -> Option<PushAsked> {
+        let mut asked = PushAsked::named(branch, question, offered, ahead)?;
+        let buttons = [Some(&asked.primary), asked.secondary.as_ref()];
+        if buttons.iter().flatten().map(|(text, _)| text.chars().count()).sum::<usize>() > BUTTON_CHARACTERS {
+            for (text, to) in [Some(&mut asked.primary), asked.secondary.as_mut()].into_iter().flatten() {
+                match to {
+                    To::Named { remote, follow: true } => {
+                        asked.message.push_str(&format!(" Publishing makes {remote}/{branch} and follows it."));
+                        *text = "Publish under its own name".to_string();
+                    }
+                    To::Named { remote, follow: false } => *text = format!("Push to {remote}"),
+                    To::Usual | To::Shown { .. } => *text = "Push to the upstream".to_string(),
+                }
+            }
+        }
+        Some(asked)
+    }
+
+    /// `offered`: the remote that publishing offers. `None` where there is nowhere to push.
+    fn named(branch: &str, question: &PushQuestion, offered: Option<&str>, ahead: u32) -> Option<PushAsked> {
+        let upstream = short(question);
+        let there = &question.remote;
+        let on_a_branch = question.reference.starts_with("refs/heads/");
+        let own = |remote: &str, follow: bool| {
+            let text = match follow {
+                true => format!("Publish as {remote}/{branch}"),
+                false => format!("Push to {remote}/{branch}"),
+            };
+            (text, To::Named { remote: remote.to_string(), follow })
+        };
+        let shown =
+            (format!("Push to {upstream}"), To::Shown { remote: there.clone(), reference: question.reference.clone() });
+        if there == "." {
+            let offered = offered?;
+            return Some(PushAsked {
+                title: format!("Publish \"{branch}\" to {offered}?"),
+                message: format!("This branch follows {upstream} in this repository, not a server."),
+                primary: own(offered, true),
+                secondary: None,
+            });
+        }
+        let title = format!("Push \"{branch}\" to {upstream}?");
+        if let Some((settings, configured)) = &question.settings_remote {
+            let message = match configured {
+                true => format!("Your Git settings send pushes to {settings}, but this branch follows {upstream}."),
+                false => format!("Your Git settings send pushes to another place, but this branch follows {upstream}."),
+            };
+            let fork = configured.then(|| own(settings, false));
+            // (a reference that is no branch cannot be pushed to)
+            return match (on_a_branch, fork) {
+                (true, secondary) => Some(PushAsked { title, message, primary: shown, secondary }),
+                (false, fork) => {
+                    let primary = fork.unwrap_or_else(|| own(there, true));
+                    Some(PushAsked { title, message, primary, secondary: None })
+                }
+            };
+        }
+        if !on_a_branch {
+            return Some(PushAsked {
+                title: format!("Publish \"{branch}\" to {there}?"),
+                message: format!("This branch follows {} on {there}, which is not a branch.", question.reference),
+                primary: own(there, true),
+                secondary: None,
+            });
+        }
+        let commits = match ahead {
+            0 => String::new(),
+            1 => format!(" Your commit goes to {upstream}."),
+            count => format!(" Your {} commits go to {upstream}.", n0(count)),
+        };
+        Some(PushAsked {
+            title,
+            message: format!("This branch follows {upstream}, which has another name.{commits}"),
+            primary: shown,
+            secondary: Some(own(there, true)),
+        })
+    }
 }
 
 impl HeaderActions {
@@ -240,47 +395,147 @@ impl HeaderActions {
     }
 
     /// Push, or Publish for a branch without an upstream: choose the remote (origin or the first one), push and track
-    /// it. Cancellable to the end: once a part was sent the message says that it may have arrived. With no remote it goes to
+    /// it. A branch whose upstream has another name, or whose push settings name another remote, is asked about first.
+    /// Cancellable to the end: once a part was sent the message says that it may have arrived. With no remote it goes to
     /// "Add remote…" instead of pointing to a terminal (inconsistency 21).
     pub fn push(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session(cx) else { return };
         let Some(branch) = session.status.branch.clone() else { return };
-        if let Some(upstream) = session.status.upstream.clone() {
-            let remote = self.remote_of(&session, &upstream);
-            let pushed = branch.clone();
-            let notes: PushNotes = Arc::default();
-            let sink = notes.clone();
-            let task = self.run_transport(
-                &session,
-                remote,
-                format!("Pushing {branch}…"),
-                format!("Pushing {branch}"),
-                Arc::new(move |git, location, transport, progress, cancel| {
-                    let profiles = Some(&transport.profiles);
-                    *sink.lock().expect("the notes are not poisoned") =
-                        git.push_noticing(location, &pushed, None, Some(progress), cancel, profiles)?;
-                    Ok(())
-                }),
-                "Push completed".into(),
-                Transport::Push,
-                cx,
-            );
-            Self::say_push_notes(task, notes, "Push completed".into(), cx);
-            return;
-        }
-        let common = session.location.common_directory.to_string_lossy().into_owned();
-        if let Some(remotes) = self.cache.remotes(&common) {
-            self.publish(session, branch, remotes.to_vec(), cx);
+        // A branch that follows nothing is published; the dialog opens in the same frame.
+        if session.status.upstream.is_none() {
+            let common = session.location.common_directory.to_string_lossy().into_owned();
+            if let Some(remotes) = self.cache.remotes(&common) {
+                self.publish(session, branch, remotes.to_vec(), cx);
+                return;
+            }
+            let (git, location) = parts(&session);
+            let read = self.read_async("Reading remotes…", move |_| git.list_remotes(&location), cx);
+            cx.spawn(async move |this, cx| {
+                let Some(remotes) = read.await else { return };
+                this.update(cx, |this, cx| {
+                    if this.same_checkout(&session, cx) {
+                        this.publish(session, branch, remotes, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
             return;
         }
         let (git, location) = parts(&session);
-        let read = self.read_async("Reading remotes…", move |_| git.list_remotes(&location), cx);
+        let asked = branch.clone();
+        let read = self.read_async(
+            "Reading where to push…",
+            move |_| Ok((git.push_plan(&location, &asked)?, git.list_remotes(&location)?)),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
-            let Some(remotes) = read.await else { return };
+            let Some((plan, remotes)) = read.await else { return };
             this.update(cx, |this, cx| {
-                if this.same_checkout(&session, cx) {
-                    this.publish(session, branch, remotes, cx);
+                if !this.same_checkout(&session, cx) {
+                    return;
                 }
+                if this.session(cx).is_none_or(|now| now.status.branch.as_deref() != Some(branch.as_str())) {
+                    this.show_notice(CHECKOUT_CHANGED, cx);
+                    return;
+                }
+                match plan.ask {
+                    Some(question) => this.ask_push(session, branch, question, plan.preferred_remote, remotes, cx),
+                    None => this.push_upstream(session, branch, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn push_upstream(&mut self, session: Rc<WorkspaceSession>, branch: String, cx: &mut Context<Self>) {
+        let remote = session.status.upstream.as_deref().and_then(|upstream| self.remote_of(&session, upstream));
+        let text = format!("Pushing {branch}…");
+        self.send(&session, branch, remote, To::Usual, text, "Push completed".into(), cx);
+    }
+
+    /// The push of a branch as chosen, with what it has to say after `done`.
+    #[allow(clippy::too_many_arguments)]
+    fn send(
+        &mut self,
+        session: &WorkspaceSession,
+        branch: String,
+        remote: Option<String>,
+        to: To,
+        text: String,
+        done: String,
+        cx: &mut Context<Self>,
+    ) {
+        let subject = text.trim_end_matches('…').to_string();
+        let notes: PushNotes = Arc::default();
+        let sink = notes.clone();
+        let task = self.run_transport(
+            session,
+            remote,
+            text,
+            subject,
+            Arc::new(move |git, location, transport, progress, cancel| {
+                let profiles = Some(&transport.profiles);
+                *sink.lock().expect("the notes are not poisoned") =
+                    git.push_to_noticing(location, &branch, to.target(), Some(progress), cancel, profiles)?;
+                Ok(())
+            }),
+            done.clone(),
+            Transport::Push,
+            cx,
+        );
+        Self::say_push_notes(task, notes, done, cx);
+    }
+
+    /// The question before a push that the branch's name would not let a person expect (see `Git::push_plan`).
+    fn ask_push(
+        &mut self,
+        session: Rc<WorkspaceSession>,
+        branch: String,
+        question: PushQuestion,
+        preferred: Option<String>,
+        remotes: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // (the remote that publishing offers, for a branch that follows one in this repository)
+        let offered = preferred
+            .or_else(|| remotes.iter().find(|name| *name == "origin").cloned())
+            .or_else(|| remotes.first().cloned());
+        let Some(asked) = PushAsked::of(&branch, &question, offered.as_deref(), session.status.ahead) else {
+            // (no remote is left: as publishing does, offer to add one)
+            self.publish(session, branch, remotes, cx);
+            return;
+        };
+        let PushAsked { title, message, primary, secondary } = asked;
+        let dialog = cx.new(|_| {
+            let mut dialog = ConfirmationDialog::new(title, message, None, primary.0, false);
+            let state = DialogModel::dialog_mut(&mut dialog);
+            state.width = QUESTION_WIDTH;
+            state.secondary_text = secondary.as_ref().map(|(text, _)| text.clone().into());
+            state.initial_focus_cancel = true;
+            dialog
+        });
+        let shown = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
+        cx.spawn(async move |this, cx| {
+            if !shown.await {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                let chose_secondary = dialog.read(cx).dialog().chose_secondary();
+                let choice = match secondary {
+                    Some((_, choice)) if chose_secondary => choice,
+                    _ => primary.1,
+                };
+                if !this.can_still_write(&session, cx) {
+                    return;
+                }
+                if this.session(cx).is_none_or(|now| now.status.branch.as_deref() != Some(branch.as_str())) {
+                    this.show_notice(CHECKOUT_CHANGED, cx);
+                    return;
+                }
+                let (text, done) = choice.said(&branch);
+                this.send(&session, branch, Some(choice.remote().to_string()), choice, text, done, cx);
             })
             .ok();
         })
@@ -294,16 +549,29 @@ impl HeaderActions {
             }
             return;
         }
-        // The dialog opens with the cached remotes; they are read again behind it.
+        // The dialog opens with the cached remotes; they are read again behind it, with the one that the push settings
+        // name, which is then the one offered.
         let dialog = cx.new(|_| PublishDialog::new(&branch, &remotes));
+        let offered = dialog.read(cx).selected_remote();
         let shown = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
         let (git, location, cache) = (session.git.clone(), session.location.clone(), self.cache.clone());
+        let asked = branch.clone();
         self.load_behind(
             &dialog,
             &session,
             "Reading remotes…",
-            move |_| async move { cache.read_inventory(&git, &location) },
-            |dialog: &mut PublishDialog, inventory, cx| dialog.set_remotes(&inventory.remotes, cx),
+            move |_| async move {
+                let preferred = git.push_plan(&location, &asked).ok().and_then(|plan| plan.preferred_remote);
+                Ok((cache.read_inventory(&git, &location)?, preferred))
+            },
+            move |dialog: &mut PublishDialog, (inventory, preferred), cx| {
+                // (not over a choice the person has made meanwhile)
+                let untouched = dialog.selected_remote() == offered;
+                dialog.set_remotes(&inventory.remotes, cx);
+                if let Some(preferred) = preferred.filter(|_| untouched) {
+                    dialog.prefer(&preferred);
+                }
+            },
             None,
             cx,
         );
@@ -317,27 +585,9 @@ impl HeaderActions {
                 if !this.can_still_write(&session, cx) {
                     return;
                 }
-                let pushed = branch.clone();
-                let target = remote.clone();
-                let notes: PushNotes = Arc::default();
-                let sink = notes.clone();
+                let text = format!("Publishing {branch} to {remote}…");
                 let done = format!("Published {branch} to {remote}");
-                let task = this.run_transport(
-                    &session,
-                    Some(remote.clone()),
-                    format!("Publishing {branch} to {remote}…"),
-                    format!("Publishing {branch}"),
-                    Arc::new(move |git, location, transport, progress, cancel| {
-                        let (target, profiles) = (Some(target.as_str()), Some(&transport.profiles));
-                        *sink.lock().expect("the notes are not poisoned") =
-                            git.push_noticing(location, &pushed, target, Some(progress), cancel, profiles)?;
-                        Ok(())
-                    }),
-                    done.clone(),
-                    Transport::Push,
-                    cx,
-                );
-                Self::say_push_notes(task, notes, done, cx);
+                this.send(&session, branch, Some(remote.clone()), To::Named { remote, follow: true }, text, done, cx);
             })
             .ok();
         })

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Entity};
 use sgd_core::{BranchReference, Commit, Worktree};
-use sgd_workspace::dialogs::{ConfirmationDialog, DialogService, MessageDialog};
+use sgd_workspace::dialogs::{ConfirmationDialog, DialogModel, DialogService, MessageDialog};
 use sgd_workspace::header::{
     CloneDialog, DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
     PublishDialog, RemoveLeftDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
@@ -44,6 +44,7 @@ pub const NAMES: &[&str] = &[
     "stash",
     "confirm",
     "confirm-destructive",
+    "push-elsewhere",
     "message",
     "error",
     "commit-editor",
@@ -208,6 +209,26 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                     "Discard all",
                     true,
                 )
+            });
+            service.update(cx, |service, cx| service.show_over(dialog, cx));
+        }
+        "push-elsewhere" => {
+            let dialog = cx.new(|_| {
+                let mut dialog = ConfirmationDialog::new(
+                    format!("Push \"{long_branch}\" to origin/main?"),
+                    format!(
+                        "This branch follows origin/main, which has another name. Your 2 commits go to origin/main. \
+                         Publishing makes origin/{long_branch} and follows it."
+                    ),
+                    None,
+                    "Push to the upstream",
+                    false,
+                );
+                let state = DialogModel::dialog_mut(&mut dialog);
+                state.width = 560.0;
+                state.secondary_text = Some("Publish under its own name".into());
+                state.initial_focus_cancel = true;
+                dialog
             });
             service.update(cx, |service, cx| service.show_over(dialog, cx));
         }

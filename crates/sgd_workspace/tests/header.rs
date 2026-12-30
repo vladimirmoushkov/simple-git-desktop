@@ -904,6 +904,223 @@ fn pull_fast_forwards_and_a_diverged_pull_is_rejected_leaving_head_unchanged(cx:
     assert!(!header.can_execute(cx, ids::PULL));
 }
 
+/// A clone whose `feature` follows `origin/main` and has one commit of its own.
+fn follows_main(sandbox: &Sandbox, name: &str) -> (PathBuf, PathBuf) {
+    let (origin, clone) = published(sandbox, name);
+    cli(&clone, &["switch", "--quiet", "-c", "feature", "--track", "origin/main"]);
+    commit(sandbox, &clone, "f.txt", "f", "Feature");
+    (origin, clone)
+}
+
+/// Every reference of a repository with what it names.
+fn refs_of(directory: &Path) -> String {
+    cli(directory, &["for-each-ref", "--format=%(refname) %(objectname)"])
+}
+
+/// The question, with its title, its message and its two buttons; Cancel is the one that Enter runs.
+fn asked(header: &Header, cx: &mut TestAppContext) -> (Entity<ConfirmationDialog>, [String; 4]) {
+    let dialog = header.dialog::<ConfirmationDialog>(cx);
+    let words = dialog.read_with(cx, |d, _| {
+        let state = d.dialog();
+        assert_eq!(state.default_button(), sgd_workspace::dialogs::DialogDefault::Cancel);
+        [
+            state.title.to_string(),
+            d.message.to_string(),
+            state.primary_text.to_string(),
+            state.secondary_text.as_ref().map(ToString::to_string).unwrap_or_default(),
+        ]
+    });
+    (dialog, words)
+}
+
+#[gpui::test]
+fn a_branch_that_follows_another_name_is_asked_about_before_anything_is_sent(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("othername");
+    let (origin, clone) = follows_main(&sandbox, "othername");
+    let before = refs_of(&origin);
+    let header = Header::opened(cx, &clone);
+
+    assert!(header.execute(cx, ids::PUSH));
+    let (dialog, words) = asked(&header, cx);
+    assert_eq!(
+        words,
+        [
+            "Push \"feature\" to origin/main?",
+            "This branch follows origin/main, which has another name. Your commit goes to origin/main.",
+            "Push to origin/main",
+            "Publish as origin/feature",
+        ]
+    );
+    header.cancel(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(refs_of(&origin), before);
+
+    assert!(header.execute(cx, ids::PUSH));
+    let (dialog, _) = asked(&header, cx);
+    accept_secondary(&header, cx, &dialog);
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("Published feature to origin"));
+    assert_eq!(cli(&clone, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]), "origin/feature");
+    assert_eq!(cli(&origin, &["rev-parse", "feature"]), cli(&clone, &["rev-parse", "HEAD"]));
+    assert_eq!(cli(&origin, &["rev-parse", "main"]), cli(&clone, &["rev-parse", "origin/main"]));
+}
+
+#[gpui::test]
+fn the_question_pushes_to_the_upstream_and_refuses_one_that_changed_behind_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("toupstream");
+    let (origin, clone) = follows_main(&sandbox, "toupstream");
+    let header = Header::opened(cx, &clone);
+    let before = refs_of(&origin);
+
+    assert!(header.execute(cx, ids::PUSH));
+    let (dialog, _) = asked(&header, cx);
+    cli(&clone, &["config", "branch.feature.merge", "refs/heads/elsewhere"]);
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert!(header.has_error(cx));
+    assert!(header.error_details(cx).contains("changed meanwhile; nothing was sent"), "{}", header.error_details(cx));
+    assert_eq!(refs_of(&origin), before);
+
+    cli(&clone, &["config", "branch.feature.merge", "refs/heads/main"]);
+    let header = Header::opened(cx, &clone);
+    assert!(header.execute(cx, ids::PUSH));
+    let (dialog, _) = asked(&header, cx);
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("Push completed"));
+    assert_eq!(cli(&origin, &["rev-parse", "main"]), cli(&clone, &["rev-parse", "HEAD"]));
+    assert_eq!(cli(&clone, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]), "origin/main");
+}
+
+#[gpui::test]
+fn with_push_default_upstream_nothing_is_asked(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("noquestion");
+    let (origin, clone) = follows_main(&sandbox, "noquestion");
+    cli(&clone, &["config", "push.default", "upstream"]);
+    let header = Header::opened(cx, &clone);
+    assert!(header.execute(cx, ids::PUSH));
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("Push completed"));
+    assert_eq!(cli(&origin, &["rev-parse", "main"]), cli(&clone, &["rev-parse", "HEAD"]));
+}
+
+#[gpui::test]
+fn push_settings_that_name_another_remote_are_asked_about(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("forkpush");
+    let (origin, clone) = follows_main(&sandbox, "forkpush");
+    let fork = sandbox.path(&["forkpush-fork.git"]);
+    run(&sandbox.root, &["init", "--bare", "--quiet", "--initial-branch=main", &text_of(&fork)]);
+    cli(&clone, &["remote", "add", "fork", &text_of(&fork)]);
+    cli(&clone, &["config", "remote.pushDefault", "fork"]);
+    let before = refs_of(&origin);
+    let header = Header::opened(cx, &clone);
+
+    assert!(header.execute(cx, ids::PUSH));
+    let (dialog, words) = asked(&header, cx);
+    assert_eq!(
+        words,
+        [
+            "Push \"feature\" to origin/main?",
+            "Your Git settings send pushes to fork, but this branch follows origin/main.",
+            "Push to origin/main",
+            "Push to fork/feature",
+        ]
+    );
+    accept_secondary(&header, cx, &dialog);
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("Pushed feature to fork/feature"));
+    assert_eq!(cli(&fork, &["rev-parse", "feature"]), cli(&clone, &["rev-parse", "HEAD"]));
+    assert_eq!(cli(&clone, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]), "origin/main");
+    assert_eq!(refs_of(&origin), before);
+
+    // A place that is no remote of this repository is not named and not offered.
+    cli(&clone, &["config", "remote.pushDefault", &text_of(&fork)]);
+    assert!(header.execute(cx, ids::PUSH));
+    let (dialog, words) = asked(&header, cx);
+    assert_eq!(words[1], "Your Git settings send pushes to another place, but this branch follows origin/main.");
+    assert_eq!(words[3], "");
+    header.cancel(cx, &dialog);
+    header.settle(cx);
+
+    // A branch that follows nothing is published there.
+    cli(&clone, &["config", "remote.pushDefault", "fork"]);
+    cli(&clone, &["switch", "--quiet", "-c", "new"]);
+    let header = Header::opened(cx, &clone);
+    assert!(header.execute(cx, ids::PUSH));
+    let dialog = header.shown_at_once::<PublishDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.selected_remote().as_deref() == Some("fork"))));
+    header.cancel(cx, &dialog);
+    header.settle(cx);
+}
+
+/// `branch.<name>.remote` can be an address with a name and a password in it. The status then has no upstream, so Push
+/// publishes; nothing a person reads names the address.
+#[gpui::test]
+fn publishing_beside_an_address_as_the_upstream_shows_neither_it_nor_its_password(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("addressupstream");
+    let (origin, clone) = published(&sandbox, "addressupstream");
+    cli(&clone, &["switch", "--quiet", "-c", "feature"]);
+    cli(&clone, &["config", "branch.feature.remote", "https://ann:secret@example.invalid/a.git"]);
+    cli(&clone, &["config", "branch.feature.merge", "refs/heads/main"]);
+    commit(&sandbox, &clone, "f.txt", "f", "Feature");
+    let header = Header::opened(cx, &clone);
+    let clean = |what: &str, text: String| {
+        for hidden in ["secret", "ann:", "example.invalid"] {
+            assert!(!text.contains(hidden), "{what}: {text}");
+        }
+    };
+
+    assert_eq!(header.verb(cx), SyncVerb::Publish);
+    clean("the button", header.label(cx, ids::PUSH));
+    assert!(header.execute(cx, ids::PUSH));
+    let dialog = header.shown_at_once::<PublishDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| !d.dialog().is_loading())));
+    let words = dialog.read_with(cx, |d, _| {
+        let state = d.dialog();
+        format!("{} {:?} {:?} {:?}", state.title, state.subtitle, state.error, d.remotes())
+    });
+    clean("the dialog", words);
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    let said = [header.notice(cx).unwrap_or_default(), header.error_summary(cx), header.error_details(cx)].join("\n");
+    clean("after it", said);
+    // It goes to the remote the person chose, under the branch's own name.
+    assert_eq!(header.notice(cx).as_deref(), Some("Published feature to origin"), "{}", header.error_details(cx));
+    assert_eq!(cli(&origin, &["rev-parse", "feature"]), cli(&clone, &["rev-parse", "HEAD"]));
+    assert_eq!(cli(&clone, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]), "origin/feature");
+}
+
+#[gpui::test]
+fn a_branch_that_follows_one_in_this_repository_is_published(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("localupstream");
+    let (origin, clone) = published(&sandbox, "localupstream");
+    cli(&clone, &["switch", "--quiet", "-c", "feature", "--track", "main"]);
+    commit(&sandbox, &clone, "f.txt", "f", "Feature");
+    let header = Header::opened(cx, &clone);
+    assert!(header.execute(cx, ids::PUSH));
+    let (dialog, words) = asked(&header, cx);
+    assert_eq!(
+        words,
+        [
+            "Publish \"feature\" to origin?",
+            "This branch follows main in this repository, not a server.",
+            "Publish as origin/feature",
+            "",
+        ]
+    );
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(cli(&origin, &["rev-parse", "feature"]), cli(&clone, &["rev-parse", "HEAD"]));
+    assert_eq!(cli(&clone, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]), "origin/feature");
+
+    // Without a remote there is nowhere to push to: the button offers to add one, as for every branch.
+    cli(&clone, &["remote", "remove", "origin"]);
+    cli(&clone, &["branch", "--quiet", "--set-upstream-to=main"]);
+    let header = Header::opened(cx, &clone);
+    assert_eq!(header.verb(cx), SyncVerb::Configure);
+    assert!(!header.can_execute(cx, ids::PUSH));
+}
+
 /// A clone with one commit of its own and one, fetched, that only origin/main has.
 fn diverged(sandbox: &Sandbox, name: &str) -> (PathBuf, PathBuf, String, String) {
     let (origin, clone) = published(sandbox, name);

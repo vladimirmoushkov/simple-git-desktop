@@ -107,6 +107,7 @@ fn rows() -> Vec<Row> {
         row!(GitHubAccountsDialog, Sample("github-accounts-two"), "", "enter", &["Sign in…"]),
         row!(ConfirmationDialog, Sample("confirm")),
         row!(ConfirmationDialog, Sample("confirm-destructive")),
+        row!(ConfirmationDialog, Sample("push-elsewhere")),
         row!(MessageDialog, Sample("error")),
         row!(CloneDialog, Sample("clone"), "https://example.invalid/a.git", "enter", &["Clone"]),
         row!(NewWorktreeDialog, Sample("new-worktree"), "topic", "enter", &["Create worktree"]),

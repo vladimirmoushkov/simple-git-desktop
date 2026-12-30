@@ -263,3 +263,27 @@ fn refresh_with_nothing_changed_keeps_lists_selection_and_comparison(cx: &mut Te
     app.refresh(cx);
     assert!(app.changes.read_with(cx, |changes, _| changes.selection().is_empty()));
 }
+
+#[gpui::test]
+fn a_file_below_a_folder_that_is_a_file_now_is_shown_as_deleted(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("file_for_folder");
+    let repo = sandbox.repository("file_for_folder", &[]);
+    std::fs::create_dir(repo.join("d")).unwrap();
+    sandbox.write(&repo, "d/f.txt", "one\n");
+    sandbox.commit(&repo, "Initial import");
+    std::fs::remove_dir_all(repo.join("d")).unwrap();
+    sandbox.write(&repo, "d", "a file now\n");
+    let app = Harness::open(cx, &repo);
+    let comparison = app.changes.read_with(cx, |changes, _| changes.comparison().clone());
+    let deleted = app.unstaged(cx, "d/f.txt");
+    app.changes.update(cx, |changes, cx| {
+        changes.set_selection(ChangeSelection::single(Some(&deleted)), cx);
+    });
+    assert!(pump(cx, |cx| {
+        comparison.read_with(cx, |comparison, _| {
+            comparison.document().is_some_and(|shown| {
+                shown.document.status() == sgd_model::Status::Complete && shown.request.path == "d/f.txt"
+            })
+        })
+    }));
+}

@@ -239,6 +239,8 @@ pub use network_error::{
 pub use network_sign_in_scope::{RepositorySignIn, repository_key};
 #[doc(hidden)]
 pub use network_ssh_address::arguments_for_ssh;
+#[doc(hidden)]
+pub use network_wait::server_wait_answer_for_tests;
 pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
 pub use progress::Progress;
 pub use reads::status_arguments;

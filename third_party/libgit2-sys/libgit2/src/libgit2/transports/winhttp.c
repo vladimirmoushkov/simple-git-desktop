@@ -2476,11 +2476,19 @@ static int winhttp_stream_write_chunked(
 			s->chunk_buffer_len = 0;
 		}
 
-		/* Write chunk directly */
-		if ((error = write_chunk(s, buffer, len)) < 0)
+		/*
+		 * Write chunk directly. Simple Git Desktop: all but its last byte
+		 * (README.md, patch 143), so what is written here is never the end
+		 * of a push, either.
+		 */
+		if ((error = write_chunk(s, buffer, len - 1)) < 0)
 			return error;
+
+		buffer += len - 1;
+		len = 1;
 	}
-	else {
+
+	if (len > 0) {
 		/* Append as much to the buffer as we can */
 		int count = (int)min(CACHED_POST_BODY_BUF_SIZE - s->chunk_buffer_len, len);
 
@@ -2599,9 +2607,11 @@ static int push_ask(winhttp_stream *s)
 }
 
 /*
- * Simple Git Desktop: a pack ends with its checksum, which is written by itself
- * and goes out in winhttp_stream_read. So whatever fails here, the server has no
- * whole pack. (A deletion has none, and is so short that it goes out there, too.)
+ * Simple Git Desktop: the last byte of a push goes out in winhttp_stream_read. A
+ * short write is collected, and goes out here only when more follows; a long one
+ * keeps its last byte (README.md, patch 143). So whatever fails here, the server
+ * lacks a byte of the checksum that a pack ends with (which comes in one write
+ * with up to 64 KB before it), or of a list without a pack, and takes nothing.
  */
 static int push_write_chunked(
 	git_smart_subtransport_stream *stream,

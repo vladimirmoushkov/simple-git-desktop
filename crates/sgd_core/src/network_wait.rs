@@ -108,6 +108,12 @@ extern "C" fn answer(what: c_int, value: c_int) -> c_int {
         .unwrap_or(if matches!(what, LIMIT | PUSH_KEEP | LEAST_TLS) { value } else { 0 })
 }
 
+/// The answer of the engine, for a test that stands between libgit2 and it.
+#[doc(hidden)]
+pub fn server_wait_answer_for_tests(what: c_int, value: c_int) -> c_int {
+    answer(what, value)
+}
+
 /// How long the server may be silent now, for a wait that is not libgit2's (the pipes of the person's own ssh program): the
 /// usual limit, or None while it works for as long as that takes.
 pub(crate) fn silence_allowed(usual: std::time::Duration) -> Option<std::time::Duration> {

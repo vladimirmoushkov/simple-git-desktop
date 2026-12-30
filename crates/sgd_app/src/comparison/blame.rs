@@ -133,23 +133,24 @@ impl ComparisonPane {
         let over = Over { document: workflow.current_document().cloned(), head: head.clone() };
         let top = over.document.as_ref().and_then(|_| self.diff.read(cx).top_new_line());
         let source = BlameSource { git, location, head, operations: opening.operations };
-        self.show_blame_of(source, target, opening.back, opening.links, window, cx);
+        let head = FileHead { back: opening.back, as_of: SharedString::default(), keyboard: None };
+        self.show_blame_of(source, target, head, opening.links, window, cx);
         if let Some(ui) = self.file_mode.as_mut().and_then(|mode| mode.blame.as_mut()) {
             (ui.top, ui.over) = (top, over);
         }
     }
 
-    /// Blame of a file that need not be the comparison's, at a line of it. `back`: the name of the button that closes it.
+    /// Blame of a file that need not be the comparison's, at a line of it. (`head` needs no "as of": a blame says it.)
     pub fn show_blame_of(
         &mut self,
         source: BlameSource,
         target: BlameTarget,
-        back: &'static str,
+        head: FileHead,
         links: BlameLinks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_file_mode(FileHead { back, as_of: SharedString::default() }, window, cx);
+        self.open_file_mode(head, window, cx);
         if let Some(mode) = &mut self.file_mode {
             mode.blame = Some(BlameUi {
                 links,

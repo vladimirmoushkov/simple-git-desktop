@@ -969,7 +969,7 @@ fn read_working_of(prepared: &Prepared<'_>, request: &DiffRequest) -> Route<Work
 fn read_working(file: &Path, limit: u64) -> Route<Working> {
     let metadata = match std::fs::symlink_metadata(file) {
         Ok(metadata) => metadata,
-        Err(error) if crate::not_there::is_missing(&error) => return Ok(Working::Missing),
+        Err(error) if crate::not_there::is_absent(&error) => return Ok(Working::Missing),
         Err(error) => return Err(io_stop(file, &error)),
     };
     if crate::native_write::leading_link::is_folder(file, &metadata) {

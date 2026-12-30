@@ -10,7 +10,7 @@
 mod common;
 
 use common::{Sandbox, oracle, run, run_input};
-use sgd_core::{Cancel, DiffKind, DiffRequest, Git, PatchLine, ReadOptions, RepositoryLocation, unsupported};
+use sgd_core::{Cancel, DiffKind, DiffRequest, FileText, Git, PatchLine, ReadOptions, RepositoryLocation, unsupported};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -661,4 +661,22 @@ fn a_sparse_index_is_read_like_git() {
         .expect_err("a skip-worktree file");
     assert!(unsupported(&error).is_some(), "{error:#}");
     assert!(world.native.cli_attempts().is_empty());
+}
+
+#[test]
+fn a_file_below_a_folder_that_is_a_file_now_is_shown_as_deleted() {
+    for (name, deleted, in_the_way) in
+        [("native_file_for_folder", "d/f.txt", "d"), ("native_file_for_folders", "a/b/f.txt", "a")]
+    {
+        let world = world(name, |sandbox, path| {
+            sandbox.write(path, deleted, &text(3));
+            sandbox.commit(path, "base");
+            std::fs::remove_dir_all(path.join(in_the_way)).unwrap();
+            sandbox.write(path, in_the_way, "a file now\n");
+        });
+        same(&world, "deleted below a file", &request(&world, deleted, DiffKind::Worktree));
+        same(&world, "the file in the way", &request(&world, in_the_way, DiffKind::Untracked));
+        let shown = world.native.file_text(&world.location, deleted, None, &Cancel::new()).expect("the whole file");
+        assert_eq!(shown, FileText::Missing, "{deleted}");
+    }
 }

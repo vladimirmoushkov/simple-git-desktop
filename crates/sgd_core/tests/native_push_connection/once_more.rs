@@ -227,8 +227,8 @@ fn a_cancel_after_the_connection_ended_sends_nothing_again() {
     panic!("five pushes, and each opened a connection of its own");
 }
 
-/// The end comes at any moment after the answer: the push arrives, as with Git, which is asked the same. (With an end after 50 ms
-/// by a proxy one of Git's 20 failed once: a connection that is reset is not always seen as one that was closed.)
+/// The end comes at any moment after the answer: the push arrives, as with Git, which is asked the same. (Of a push of most of a
+/// megabyte Git's own fails now and then, when the end comes while it is sent: "Send failure: Broken pipe".)
 #[test]
 fn a_small_push_arrives_whenever_the_connection_ends() {
     gated!();
@@ -254,7 +254,8 @@ fn a_small_push_arrives_whenever_the_connection_ends() {
                     continue;
                 }
             } else {
-                place.push().unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                let asked = || (place.served(), proxy.as_ref().map(Server::log_lines));
+                place.push().unwrap_or_else(|error| panic!("{what}: {error:#}\n{:?}", asked()));
             }
             assert!(place.arrived(), "{what}");
             assert_eq!(place.sent().len(), 1, "{what}: the server got it once");

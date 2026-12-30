@@ -1107,6 +1107,13 @@ impl PublishDialog {
         Self { state, form, remote }
     }
 
+    /// Offers `remote` first, where it is listed (`branch.<name>.pushRemote`, `remote.pushDefault`).
+    pub fn prefer(&mut self, remote: &str) {
+        if self.remotes().iter().any(|listed| listed == remote) {
+            self.form.select(self.remote, Some(remote));
+        }
+    }
+
     /// The chosen remote.
     pub fn selected_remote(&self) -> Option<String> {
         self.form.selected(self.remote).map(|item| item.key.to_string())

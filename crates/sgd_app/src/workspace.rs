@@ -616,7 +616,7 @@ impl Workspace {
                 line.marks.iter().map(move |mark| (number, before + mark.start..before + mark.end))
             })
             .collect();
-        let head = FileHead { back: BACK_TO_RESULTS, as_of: as_of.into() };
+        let head = FileHead { back: BACK_TO_RESULTS, as_of: as_of.into(), keyboard: Some(self.focus.clone()) };
         self.history_comparison.update(cx, |pane, cx| {
             pane.show_file(git, location, request, head, window, cx);
             pane.mark_in_file(marks, cx);
@@ -645,9 +645,8 @@ impl Workspace {
             }),
             no_file_history: Rc::new(move |cx| refused.read(cx).found_history_blocked(&refused_path, on_disk, cx)),
         };
-        self.history_comparison.update(cx, |pane, cx| {
-            pane.show_blame_of(source, target, BACK_TO_RESULTS, links, window, cx);
-        });
+        let view = FileHead { back: BACK_TO_RESULTS, as_of: Default::default(), keyboard: Some(self.focus.clone()) };
+        self.history_comparison.update(cx, |pane, cx| pane.show_blame_of(source, target, view, links, window, cx));
     }
 
     /// The column beside "Find in files" while no file is shown there.

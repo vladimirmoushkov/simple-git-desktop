@@ -102,6 +102,7 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "push",
     "push_with_progress",
     "push_noticing",
+    "push_to_noticing",
     "rewrite_remote",
     "rewrite_remote_noticing",
     "squash_commits",
@@ -289,6 +290,7 @@ fn reads() -> Vec<Row> {
             Ok(())
         }),
         row("list_remotes", |git, on| done(git.list_remotes(&on.repo))),
+        row("push_plan", |git, on| done(git.push_plan(&on.repo, "main"))),
         row("unusable_remotes", |git, on| done(git.unusable_remotes(&on.repo))),
         row("get_remote_page", |git, on| done(git.get_remote_page(&on.repo, Some("main")))),
         row("get_remote_page_for", |git, on| done(git.get_remote_page_for(&on.repo, "origin"))),
@@ -1055,6 +1057,7 @@ const GIT_REFUSES: &[&str] = &[
     "push",
     "push_with_progress",
     "push_noticing",
+    "push_to_noticing",
     "squash_commits",
     "squash_commits_with",
 ];
@@ -1124,7 +1127,7 @@ fn typed(name: &str) -> Option<fn(&Plain, &Scene) -> anyhow::Result<()>> {
         "pull" | "pull_with_progress" | "pull_noticing" => {
             |plain, on| git(plain, &on.fixture.repo, &["pull", "--ff-only"])
         }
-        "push" | "push_with_progress" | "push_noticing" => {
+        "push" | "push_with_progress" | "push_noticing" | "push_to_noticing" => {
             |plain, on| git(plain, &on.fixture.repo, &["push", "origin", "main"])
         }
         "rewrite_remote" | "rewrite_remote_noticing" => |plain, on| {

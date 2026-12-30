@@ -405,12 +405,24 @@ fn a_found_line_leads_to_its_blame_and_that_to_history(cx: &mut TestAppContext) 
     page::settle(&mut view);
     assert!(pane.read_with(&view.cx, |pane, _| pane.shows_file() && !pane.shows_blame()));
 
-    // Back leads to the results.
-    blame_what_is_selected(&mut view, &pane);
-    view.press("escape");
-    page::settle(&mut view);
-    assert!(!pane.read_with(&view.cx, |pane, _| pane.shows_file()));
-    assert!(page::is_open(&mut view), "Esc closes the blame alone");
+    // Esc in the file and in a blame closes that alone, and the list has the keyboard again.
+    for blamed in [false, true] {
+        if blamed {
+            blame_what_is_selected(&mut view, &pane);
+        } else {
+            let file = pane.clone();
+            view.cx.update(|window, cx| file.update(cx, |pane, cx| pane.focus(window, cx)));
+            view.settle();
+        }
+        view.press("escape");
+        page::settle(&mut view);
+        assert!(!pane.read_with(&view.cx, |pane, _| pane.shows_file()));
+        assert!(page::is_open(&mut view), "Esc closed the page too, blamed: {blamed}");
+        assert_eq!(view.focused_name().as_deref(), Some("Line 42: needle"), "blamed: {blamed}");
+        view.press("enter");
+        page::settle(&mut view);
+        assert!(pane.read_with(&view.cx, |pane, _| pane.shows_file() && !pane.shows_blame()));
+    }
 
     // The line's commit, in the file's own history.
     view.click("find-row:4");

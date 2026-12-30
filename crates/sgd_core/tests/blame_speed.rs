@@ -17,7 +17,7 @@ mod common;
 mod support;
 
 use cells::*;
-use sgd_core::{BlameAt, BlameIgnored, BlameRequest, Cancel, Git, RepositoryLocation};
+use sgd_core::{Blame, BlameAt, BlameIgnored, BlameRequest, Cancel, Git, RepositoryLocation};
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -44,7 +44,11 @@ fn build(dir: &Path, files: usize, lines: usize, commits: usize) {
 struct Blamed {
     repo: PathBuf,
     engine: Option<(Git, RepositoryLocation)>,
+    /// What Git printed, read only when the two are compared (that reading is not Git's time).
+    printed: Vec<u8>,
     git: Vec<String>,
+    /// What the engine answered, made into `ours` when the two are compared.
+    answer: Option<Blame>,
     ours: Vec<String>,
 }
 
@@ -56,13 +60,7 @@ impl Case for Blamed {
     }
 
     fn git(&mut self, _pair: usize) {
-        let printed = git_read(&self.repo, T0, &["blame", "--porcelain", "--no-textconv", "--", TARGET], None);
-        // (the head of a line's part: `<commit> <line there> <line here>[ <lines of the group>]`)
-        self.git = String::from_utf8_lossy(&printed)
-            .lines()
-            .filter_map(|line| line.split_once(' ').filter(|(id, _)| id.len() == 40))
-            .map(|(id, _)| id.to_string())
-            .collect();
+        self.printed = git_read(&self.repo, T0, &["blame", "--porcelain", "--no-textconv", "--", TARGET], None);
     }
 
     fn ours(&mut self, _pair: usize) {
@@ -74,15 +72,22 @@ impl Case for Blamed {
             lines: None,
             ignored: BlameIgnored::AsGit,
         };
-        let blame = git.blame(location, &request, &mut |_| {}, &Cancel::new()).expect("blame");
+        self.answer = Some(git.blame(location, &request, &mut |_| {}, &Cancel::new()).expect("blame"));
+    }
+
+    fn check(&mut self, _pair: usize) {
+        // (the head of a line's part: `<commit> <line there> <line here>[ <lines of the group>]`)
+        self.git = String::from_utf8_lossy(&self.printed)
+            .lines()
+            .filter_map(|line| line.split_once(' ').filter(|(id, _)| id.len() == 40))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        let blame = self.answer.take().expect("an answer");
         self.ours = blame
             .groups
             .iter()
             .flat_map(|group| std::iter::repeat_n(blame.commits[group.commit].id.clone(), group.lines as usize))
             .collect();
-    }
-
-    fn check(&mut self, _pair: usize) {
         assert!(!self.git.is_empty());
         assert!(self.git == self.ours, "the commits of the lines differ from Git's");
     }
@@ -97,7 +102,8 @@ fn blaming_a_file_against_git() {
             let sandbox = Sandbox::new("cell_blame");
             let repo = sandbox.path("repo");
             build(&repo, files, lines, commits);
-            let mut blamed = Blamed { repo, engine: None, git: Vec::new(), ours: Vec::new() };
+            let mut blamed =
+                Blamed { repo, engine: None, printed: Vec::new(), git: Vec::new(), answer: None, ours: Vec::new() };
             ratios.push(measure("blame", &format!("files={files} case={case}"), &mut blamed));
         }
     }

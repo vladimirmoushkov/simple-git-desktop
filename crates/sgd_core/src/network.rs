@@ -546,7 +546,27 @@ pub(crate) fn remove_clone(path: &Path) {
         }
         // `remove_dir_all` removes a read-only file by itself (Windows 10 and later, as `remove_file` does), and never
         // changes the attribute of another name of a file that has several: no attribute is touched here.
-        if fs::remove_dir_all(path).is_ok() {
+        let begun = std::time::Instant::now();
+        let removed = fs::remove_dir_all(path);
+        let took = begun.elapsed();
+        if let Err(error) = &removed {
+            let mut left = Vec::new();
+            let mut folders = vec![path.to_path_buf()];
+            while let Some(folder) = folders.pop() {
+                for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                    let at = entry.path();
+                    if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                        folders.push(at.clone());
+                    }
+                    let opened = fs::File::open(&at).err().map(|error| error.raw_os_error());
+                    left.push(format!("{} (open: {opened:?})", at.strip_prefix(path).unwrap_or(&at).display()));
+                }
+            }
+            eprintln!("REMOVE failed after {took:?}: {:?} {error}; left {left:?}", error.raw_os_error());
+        } else {
+            eprintln!("REMOVE done in {took:?}");
+        }
+        if removed.is_ok() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));

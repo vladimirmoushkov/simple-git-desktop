@@ -66,6 +66,9 @@ pub(crate) struct Ignore {
     /// A digest of the files outside the checkout that were read (`info/exclude`, `core.excludesFile`): an incremental
     /// status is valid only while it is the same.
     inputs: u64,
+    /// The folders whose `.git` the disk was asked for.
+    #[cfg(test)]
+    asked_for_git: Mutex<Vec<String>>,
 }
 
 /// A `.gitignore` that only the index has, with the skip-worktree bit.
@@ -144,6 +147,8 @@ impl Ignore {
             left_out: HashMap::new(),
             left_out_not_text: false,
             inputs: digest.finish(),
+            #[cfg(test)]
+            asked_for_git: Mutex::default(),
         })
     }
 
@@ -355,11 +360,22 @@ impl Ignore {
                 only_tracked = true;
                 continue;
             }
-            if other_repository::is_at(&full) && !tracked.holds_files_below(path) {
+            if self.is_nested(tracked, path, || full) {
                 return Ok(Reach::Not);
             }
         }
         Ok(Reach::Listed(only_tracked))
+    }
+
+    /// Whether the folder is another repository, so one row. With a tracked file below it, it never is, and then the disk is
+    /// not asked for its `.git`: most folders of a checkout are such ones.
+    fn is_nested(&self, tracked: &Tracked<'_>, path: &str, full: impl FnOnce() -> PathBuf) -> bool {
+        if tracked.holds_files_below(path) {
+            return false;
+        }
+        #[cfg(test)]
+        self.asked_for_git.lock().unwrap().push(path.to_string());
+        other_repository::is_at(&full())
     }
 
     fn walk_from(&self, tracked: &Tracked<'_>, threads: usize, start: Vec<WorkItem>) -> Result<Walked, Decline> {
@@ -567,7 +583,7 @@ impl Ignore {
                     }
                     continue;
                 }
-                if other_repository::is_at(&entry.path()) && !tracked.holds_files_below(&path) {
+                if self.is_nested(tracked, &path, || entry.path()) {
                     found.nested.push(format!("{path}/"));
                     continue;
                 }
@@ -1281,5 +1297,58 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(first.is_err(), "a panic in a folder is a refusal, never a list of files");
         assert_eq!(second.unwrap(), 4 + 5 * ENTRIES_FOR_A_PIECE, "the next walk works");
+    }
+
+    /// The index answers first: the disk is asked for a `.git` only in a folder without a tracked file.
+    #[test]
+    fn a_folder_with_a_tracked_file_is_not_asked_for_a_git() {
+        let work = std::env::temp_dir().join(format!("sgd-walk-asks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let write = |file: &str| {
+            std::fs::create_dir_all(work.join(file).parent().unwrap()).unwrap();
+            std::fs::write(work.join(file), "x").unwrap();
+        };
+        write("a.txt");
+        let repository = git2::Repository::init(&work).unwrap();
+        let mut index = repository.index().unwrap();
+        for file in ["Capital/f", "old/deep/f", "old/has-a-git/f"] {
+            write(file);
+            index.add_path(Path::new(file)).unwrap();
+        }
+        index.write().unwrap();
+        std::fs::rename(work.join("Capital"), work.join("capital")).unwrap();
+        write("new/deep/f");
+        write("old/has-a-git/new");
+        for other in ["old/has-a-git", "old/nested"] {
+            git2::Repository::init(work.join(other)).unwrap();
+        }
+        let read = crate::index::read_index(&work.join(".git/index"), crate::object_id::Format::Sha1).unwrap();
+        let config = git2::Config::new().unwrap();
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        for fold in [false, true] {
+            let ignore = Ignore { fold, ..Ignore::new(&config, None, &work.join(".git"), &work).unwrap() };
+            let asked = || sorted(std::mem::take(&mut *ignore.asked_for_git.lock().unwrap()));
+            let tracked = Tracked::new(Some(&read), fold);
+            let found = ignore.walk(&tracked, 4).unwrap();
+            // (without `core.ignorecase` the folder `capital` is not that of the tracked file)
+            let new = |names: &[&str]| -> Vec<String> {
+                names
+                    .iter()
+                    .filter(|name| !(fold && name.starts_with("capital")))
+                    .map(|name| name.to_string())
+                    .collect()
+            };
+            assert_eq!(asked(), new(&["capital", "new", "new/deep", "old/nested"]), "core.ignorecase {fold}");
+            assert_eq!(sorted(found.files), new(&["a.txt", "capital/f", "new/deep/f", "old/has-a-git/new"]));
+            assert_eq!(found.nested, ["old/nested/"]);
+            // (the way to the folders where a change was told)
+            let roots = ["old/deep/f", "old/has-a-git/new", "new/deep/f"].map(String::from);
+            assert!(ignore.walk_scoped(&tracked, 4, &roots).unwrap().is_some());
+            assert_eq!(asked(), ["new", "new/deep"], "core.ignorecase {fold}");
+        }
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

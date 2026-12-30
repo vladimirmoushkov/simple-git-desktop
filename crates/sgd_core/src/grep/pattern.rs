@@ -13,10 +13,9 @@
 use crate::process::unsupported_error;
 use anyhow::Result;
 use regex::bytes::{Regex, RegexBuilder};
-use regex_syntax::hir::{Class, HirKind};
+use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, HirKind};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
-use std::sync::OnceLock;
 
 /// A person's pattern is far below these.
 const MAX_PATTERN_BYTES: usize = 8192;
@@ -309,10 +308,21 @@ impl Parser<'_> {
     }
 
     fn literal(&self, c: char) -> Node {
-        match self.ignore_case.then(|| folds().forms(c)).flatten() {
-            Some(forms) => Node::Set(format!("[{}]", forms.iter().map(|form| code(*form)).collect::<String>())),
-            None => Node::Literal(c),
+        let forms = self.characters(&[(c, c)]);
+        match forms.ranges() {
+            [one] if one.len() == 1 => Node::Literal(c),
+            _ => Node::Set(format!("[{}]", body_of(&forms))),
         }
+    }
+
+    /// These characters and, where case is ignored, all that are the same then by Unicode's simple case folding. That is one answer
+    /// on every system; Git's goes by the libraries it was built with (docs/ARCHITECTURE.md, "Find in files").
+    fn characters(&self, runs: &[(char, char)]) -> ClassUnicode {
+        let mut all = ClassUnicode::new(runs.iter().map(|&(start, end)| ClassUnicodeRange::new(start, end)));
+        if self.ignore_case {
+            all.case_fold_simple();
+        }
+        all
     }
 
     /// The counts of `{…}`; the `{` is read.
@@ -410,20 +420,7 @@ impl Parser<'_> {
                 closed = false;
             }
         }
-        let mut body = String::new();
-        for &(start, end) in &members {
-            body.push_str(&code(start));
-            if end != start {
-                body.push('-');
-                body.push_str(&code(end));
-            }
-        }
-        if self.ignore_case {
-            let inside = |c: char| members.iter().any(|&(start, end)| start <= c && c <= end);
-            for group in folds().groups.iter().filter(|group| group.iter().any(|&c| inside(c))) {
-                body.extend(group.iter().filter(|&&c| !inside(c)).map(|&c| code(c)));
-            }
-        }
+        let mut body = body_of(&self.characters(&members));
         body.push_str(&classes);
         let holds_line_feed = members.iter().any(|&(start, end)| start <= '\n' && '\n' <= end);
         Ok(Node::Set(match (negated, holds_line_feed) {
@@ -491,48 +488,9 @@ fn code(c: char) -> String {
     format!(r"\x{{{:X}}}", c as u32)
 }
 
-// -------------------------------------------------------------------------------------------------------------------
-// Ignoring case
-
-/// The characters that are one when case is ignored: those with the same upper-case letter.
-struct Folds {
-    groups: Vec<Vec<char>>,
-    group_of: std::collections::HashMap<char, usize>,
-}
-
-impl Folds {
-    fn forms(&self, c: char) -> Option<&[char]> {
-        self.group_of.get(&c).map(|&group| self.groups[group].as_slice())
-    }
-}
-
-fn folds() -> &'static Folds {
-    static FOLDS: OnceLock<Folds> = OnceLock::new();
-    FOLDS.get_or_init(|| {
-        let one = |mut letters: std::char::ToUppercase| match (letters.next(), letters.next()) {
-            (Some(letter), None) => Some(letter),
-            _ => None,
-        };
-        // A letter whose upper case is more than one character has the letter that is its lower case, if any has.
-        let mut above = std::collections::HashMap::new();
-        for c in (0..0x2_0000).filter_map(char::from_u32) {
-            let mut lower = c.to_lowercase();
-            if let (Some(small), None) = (lower.next(), lower.next())
-                && small != c
-            {
-                above.entry(small).or_insert(c);
-            }
-        }
-        let mut same: BTreeMap<char, Vec<char>> = BTreeMap::new();
-        for c in (0..0x2_0000).filter_map(char::from_u32) {
-            let upper = one(c.to_uppercase()).or_else(|| above.get(&c).copied().filter(|_| c != 'ß'));
-            same.entry(upper.unwrap_or(c)).or_default().push(c);
-        }
-        let groups: Vec<Vec<char>> = same.into_values().filter(|group| group.len() > 1).collect();
-        let group_of = groups.iter().enumerate().flat_map(|(place, group)| group.iter().map(move |&c| (c, place)));
-        let group_of = group_of.collect();
-        Folds { groups, group_of }
-    })
+/// The body of a class with these characters.
+fn body_of(set: &ClassUnicode) -> String {
+    set.iter().map(|run| format!("{}-{}", code(run.start()), code(run.end()))).collect()
 }
 
 // -------------------------------------------------------------------------------------------------------------------

@@ -142,7 +142,7 @@ const LONGEST_POINTER: u64 = 1 << 20;
 fn named_in(dot_git: &Path, folder: &Path) -> std::io::Result<Option<PathBuf>> {
     let text = crate::held_file::read(dot_git)?;
     let named = without_line_end(&text).strip_prefix(b"gitdir: ").filter(|named| !named.is_empty());
-    Ok(named.and_then(crate::paths::from_bytes).map(|named| full_path(folder.join(named))))
+    Ok(named.and_then(|named| crate::paths::named_by_gitdir(folder, named)))
 }
 
 fn without_line_end(text: &[u8]) -> &[u8] {
@@ -158,7 +158,8 @@ fn names_a_commit_or_a_branch(head: &[u8]) -> bool {
     }
 }
 
-/// Whether the folder is there and the names in it can be asked for.
+/// Whether the folder is there and the names in it can be asked for. (Git for Windows takes a file in its place for the folder, a
+/// known difference: docs/ARCHITECTURE.md, "A folder with a `.git` that is no repository".)
 fn can_be_entered(folder: &Path) -> bool {
     // (Windows has no such right, and takes the dot for a part of the name in a `\\?\` path)
     let inside = if cfg!(windows) { folder.to_path_buf() } else { folder.join(".") };

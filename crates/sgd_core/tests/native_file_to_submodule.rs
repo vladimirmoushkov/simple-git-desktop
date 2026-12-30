@@ -375,6 +375,9 @@ fn a_file_in_the_place_of_a_tracked_folder_stops_the_move() {
 /// The folder of a submodule has changed for Git, too, where a file stands in the place of a folder above it, whatever the
 /// move does with the submodule: nothing is written. (The entry must not stay in the index either: the next commit would bring
 /// the submodule back. As it stops, Git 2.56.1's `merge` deletes the file; the engine leaves it.)
+///
+/// A known difference on Windows: where two folders are missing below the file (`g/b/a`), Git does not see it there. It goes on, takes
+/// the submodule out of the index and leaves the file. The engine stops as on the other systems.
 #[test]
 fn a_file_above_the_folder_of_a_submodule_stops_the_move() {
     const OTHER: &str = "2222222222222222222222222222222222222222";
@@ -472,25 +475,39 @@ fn a_file_above_the_folder_of_a_submodule_stops_the_move() {
         let gits = by_git(&pair.git, action, T0 + 600);
         let ours = by_the_engine(&pair.native, action, T0 + 600);
         let after = snapshot(&pair.native);
+        let git_goes_on = cfg!(windows) && *path == "g/b/a";
         let right = match (&ours, there.contains("file")) {
             (Ok(()), false) => gits.ok() && snapshot(&pair.git) == after,
             (Err(error), true) => {
-                assert!(gits.text().contains(path), "fixture: {}", gits.text());
                 let named = error.to_string().contains(path);
+                let gits_right = if git_goes_on {
+                    gits.ok() && std::fs::read(pair.git.join("g")).is_ok_and(|text| text == b"mine\n")
+                } else {
+                    !gits.ok() && gits.text().contains(path)
+                };
                 // (what is staged in a stash makes Git's `reset` first, which leaves a line in the log of HEAD, also here; a
                 // stash that makes a file of a submodule is refused before that)
                 let refused_first = *becomes == "a file" && sgd_core::unsupported(error).is_some();
                 let reset_first = *action == "apply" && !refused_first;
-                let unchanged = if reset_first { snapshot(&pair.git) } else { before.clone() };
-                !gits.ok() && unchanged == after && named && pair.native.join("g").is_file()
+                let is_unchanged = match (reset_first, git_goes_on) {
+                    (false, _) => after == before,
+                    (true, false) => after == snapshot(&pair.git),
+                    (true, true) => {
+                        let is_reset = |line: &&str| line.ends_with("\treset: moving to HEAD");
+                        after.lines().filter(|line| !is_reset(line)).eq(before.lines().filter(|line| !is_reset(line)))
+                    }
+                };
+                gits_right && is_unchanged && named && pair.native.join("g").is_file()
             }
             _ => false,
         };
         if !right {
             let git = gits.text();
             wrong.push(format!(
-                "{path}, {becomes}, {there}, {action}: Git {} {git:?}, the engine {ours:?}\n--- before:\n{before}\n--- after:\n{after}",
-                gits.code
+                "{path}, {becomes}, {there}, {action}: Git {} {git:?}, the engine {ours:?}\n--- before:\n{before}\n--- after:\n{after}\n\
+                 --- after Git's:\n{}",
+                gits.code,
+                snapshot(&pair.git)
             ));
         }
     }

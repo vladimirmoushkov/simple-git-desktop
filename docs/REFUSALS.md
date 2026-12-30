@@ -123,6 +123,7 @@ A split or a sparse index is refused with two commands for a terminal. They writ
 | Push to a folder | The configuration names a receive hook for the target | "hook.x in the Git configuration is a pre-receive hook, which Git would run in ..." | runs the hook | few | network_policy.rs `check_local_push_target` | native_configured_hooks `a_push_into_a_folder_whose_configuration_names_a_hook_is_refused` |
 | Everything that runs hooks | `core.hooksPath` of a form not followed | "core.hooksPath cannot be followed as Git follows it" | does it | few | native_write/hooks.rs `locate` | native_unreadable_text `a_hooks_path_is_followed_as_git_follows_it_or_refused` |
 | Commit, undo, squash | `i18n.commitEncoding` is not UTF-8; a message to squash is not UTF-8 | the setting or the commit is named | does it | old projects | native_write/guards.rs `unsupported_text_setting_of`; native_write/rewrite.rs `plain_message` | native_unreadable_text |
+| Stage | A folder without tracked files has a `.git` file that your account may not read. Changes lists the files beside it | "failed open - '.../n/.git' is locked: Permission denied" | stops at it too; its status has the folder as one row | nearly nobody | native_write/staging.rs | none |
 | Stash | A submodule was added or removed; a file is marked assume-unchanged, skip-worktree or intent-to-add; the length of a short commit name depends on how Git counts an index of many packs | what stops it is named | does it | few | native_stash_push.rs `push` | native_stash_submodule `a_submodule_that_was_added_or_removed_is_not_stashed_and_nothing_changes` |
 | Apply a stash | An untracked file of the stash needs a folder where the branch has a file or link, or the place of a folder that the branch has files in | "the untracked file 'f/x' of the stash needs a folder where this branch has the file 'f'" | writes its half of the files and stops | few | native_stash_apply.rs `refuse_one_name_for_two` | native_stash_push `an_untracked_file_whose_name_the_branch_uses_in_another_way_is_refused_before_the_first_write` |
 | Apply a stash that has a staged part (the copy of a discard from Staged has one) | Something else is staged | "b.txt is staged, and the stash has staged changes of its own. Nothing was changed. Unstage or commit b.txt, and try again." | `git stash apply --index` refuses it too | people who discard from Staged while something else is staged | native_stash_apply.rs `staged_beside` | sgd_app/src/views/stash/tests.rs `apply_of_a_discarded_copy_beside_other_staged_changes_says_what_to_do` |
@@ -186,6 +187,8 @@ A split or a sparse index is refused with two commands for a terminal. They writ
 - Credential helpers are not run. The app reads what Git Credential Manager keeps in the system's store, and on Windows also
   what `wincred` keeps there. Otherwise it asks you to sign in, and the first question of a clone says so when your Git settings
   name another helper. An empty `credential.helper` is followed: no saved sign-in is used or saved.
+- A commit whose folders are not stored in Git's order, as a few other programs have written them: Git may list a changed file twice,
+  as deleted and as added. Here it is one changed file (`native_commit_files_tree`).
 
 ## What this page does not cover
 

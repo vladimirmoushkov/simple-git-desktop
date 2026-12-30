@@ -801,47 +801,69 @@ fn a_list_that_is_away_for_a_moment_is_waited_for() {
     reads_go_on(&store, writes, || !list.exists());
 }
 
-/// A list that is another one at each look, and always with a table that is gone: after three seconds the read says that
+/// A list that is another one at each look, and always with a table that cannot be read: after three seconds the read says that
 /// somebody is writing. It never answers without having read a table.
+///
+/// No race decides whether a look meets another list, however slow the writer is. The last table of each list is a named pipe:
+/// opening it waits for somebody who writes there, and the writer comes only when the next list is in place. (A pipe has no
+/// length, and a table that cannot be read counts as one that is gone.)
 #[cfg(unix)]
 #[test]
 fn a_list_that_changes_at_every_look_is_said() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
+    use std::time::{Duration, Instant};
     let store = OneTable::new("changing");
     let there = std::fs::read_to_string(store.folder.join("tables.list")).unwrap().trim_end().to_string();
     let git = common::native([]);
     assert!(git.read_inventory(&store.at, None).is_ok());
-    // (the tables before the missing one are opened first: a look lasts longer than a list is there)
-    let names = |by: usize, turn: usize| -> Vec<String> {
-        let missing = format!("{}-{by}{turn:07x}.ref", store.name);
-        std::iter::repeat_n(there.clone(), 2_000).chain([missing]).collect()
+    let put = |turn: usize| -> PathBuf {
+        let pipe = store.folder.join(store.name_of(turn));
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a path that ends with a NUL.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
+        store.list(0, &[there.clone(), store.name_of(turn)]);
+        pipe
     };
-    store.list(0, &names(0, 0)); // (before the first read)
+    let mut last = put(1); // (before the first read)
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let (store, stop, names) = (&store, &stop, &names);
-        for by in 1..=2 {
-            scope.spawn(move || {
-                for turn in 0.. {
-                    store.list(by, &names(by, turn));
-                    if stop.load(Ordering::Relaxed) {
-                        break;
+        let (folder, stop, put) = (&store.folder, &stop, &put);
+        scope.spawn(move || {
+            // (for reading too: this way the opening never waits)
+            let let_go = |pipe: &Path| std::fs::File::options().read(true).write(true).open(pipe);
+            let begun = Instant::now();
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Whoever opens the pipe of an old list goes on at once: it stays open for a second, and then it is gone.
+                let mut old = std::collections::VecDeque::new();
+                // (a read that would go on for ever meets the same list twice in the end, and says something else)
+                for turn in (2..).take_while(|_| !stop.load(Ordering::Relaxed) && begun.elapsed().as_secs() < 60) {
+                    let pipe = std::mem::replace(&mut last, put(turn));
+                    old.push_back((let_go(&pipe).unwrap(), pipe));
+                    if old.len() > 20 {
+                        let (open, pipe) = old.pop_front().unwrap();
+                        std::fs::remove_file(pipe).unwrap();
+                        drop(open);
                     }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-            });
-        }
-        let is_said = |what: &str, read: &dyn Fn() -> Result<String, String>| {
-            // (one that saw the same list twice says that the table is missing, and is asked again)
-            let mut said = Vec::new();
-            for _ in 0..20 {
-                let begun = std::time::Instant::now();
-                let error = read().map(|found| panic!("{what}: an answer without tables, {found}")).unwrap_err();
-                if error.contains("another program is changing them; try again in a moment") {
-                    assert!(begun.elapsed().as_secs() >= 3, "{what}: after {:?}", begun.elapsed());
-                    return;
-                }
-                said.push(error);
+            }));
+            // Whatever ended it: from here on no read waits at a pipe.
+            let is_pipe = |entry: &std::fs::DirEntry| entry.file_type().is_ok_and(|kind| kind.is_fifo());
+            let there = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            let _open: Vec<_> = there.filter(is_pipe).filter_map(|entry| let_go(&entry.path()).ok()).collect();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
             }
-            panic!("{what}: {said:#?}");
+            ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        });
+        let is_said = |what: &str, read: &dyn Fn() -> Result<String, String>| {
+            let begun = Instant::now();
+            let error = read().map(|found| panic!("{what}: an answer without tables, {found}")).unwrap_err();
+            let after = begun.elapsed();
+            assert!(error.contains("another program is changing them; try again in a moment"), "{what}: {error}");
+            // (three seconds by a clock of whole milliseconds)
+            assert!(after >= Duration::from_millis(2_990), "{what}: after {after:?}");
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             is_said("the store", &|| match store.read() {

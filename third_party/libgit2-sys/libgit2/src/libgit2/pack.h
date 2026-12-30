@@ -87,7 +87,7 @@ typedef git_array_t(struct pack_chain_elem) git_dependency_chain;
 
 /* Simple Git Desktop: what each pack may have, and what all together may borrow beyond (README.md, patch 65) */
 #define GIT_PACK_CACHE_MEMORY_LIMIT (16 * 1024 * 1024)
-#define GIT_PACK_CACHE_SHARED_LIMIT (80 * 1024 * 1024)
+#define GIT_PACK_CACHE_SHARED_LIMIT 0
 /*
  * Simple Git Desktop: a base above the first is large. Large ones have at most
  * the second together in a pack, they take the place only of each other, and

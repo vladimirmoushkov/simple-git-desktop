@@ -140,6 +140,7 @@ mod submodules;
 mod sync_commits;
 mod trailer_block;
 mod transport;
+mod tree_deltas;
 mod unpushed;
 mod worktree_place;
 mod write_guard;

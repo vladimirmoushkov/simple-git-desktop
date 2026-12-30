@@ -364,7 +364,7 @@ impl Program {
         command.envs(questions.iter().flat_map(|questions| questions.variables()));
         let process = Process::start(command).map_err(|error| self.not_started(&error))?;
         if variant == Variant::Ssh {
-            *process.is_master.lock().unwrap() = Some(self.question_for_a_master(process.id)?);
+            *process.is_master.lock().unwrap() = Some(self.question_for_a_master()?);
         }
         if let Some(questions) = &*questions {
             let _ = process.questions.set(questions.clone());
@@ -427,9 +427,9 @@ impl Program {
         !self.has_the_apps_helper.load(Ordering::Relaxed) && crate::ssh_askpass::person_has_a_helper(&self.git)
     }
 
-    /// Whether other sessions may go through the program with this number, by the settings `ssh -G` names. (`-G` never
+    /// Where the program listens for other sessions when it is a master, by the settings `ssh -G` names. (`-G` never
     /// connects. `-O check` does, with `ControlMaster yes`.)
-    fn question_for_a_master(&self, process: u32) -> Result<MasterQuestion> {
+    fn question_for_a_master(&self) -> Result<MasterQuestion> {
         let mut arguments: Vec<OsString> = self.choice.own.iter().map(OsString::from).collect();
         arguments.push(OsString::from("-G"));
         arguments.extend(options(Variant::Ssh, self.address.port.as_deref())?.into_iter().map(OsString::from));
@@ -437,10 +437,7 @@ impl Program {
         // The second one for a folder that is gone, where nothing starts: a Cancel takes a clone's away at once.
         let mut commands = [self.command(&arguments)?, self.command(&arguments)?];
         commands[1].current_dir(std::path::MAIN_SEPARATOR_STR);
-        Ok(Box::new(move |has_answered| {
-            let settings = commands.into_iter().find_map(settings_said_by);
-            settings.is_some_and(|settings| may_be_shared(process, &settings, has_answered))
-        }))
+        Ok(Box::new(move || control_path(&commands.into_iter().find_map(settings_said_by)?)))
     }
 
     /// Git's question to a program of an unknown name: one that takes `-G` is an OpenSSH.
@@ -640,8 +637,8 @@ impl Queue {
     }
 }
 
-/// Whether other sessions may go through a program, given whether the server has answered.
-type MasterQuestion = Box<dyn FnOnce(bool) -> bool + Send>;
+/// Where a program listens for other sessions, when it is one that does.
+type MasterQuestion = Box<dyn FnOnce() -> Option<PathBuf> + Send>;
 
 struct Process {
     child: Mutex<(Child, Option<ExitStatus>)>,
@@ -772,6 +769,11 @@ impl Process {
     /// does not: without its pipes only our own session in it ends. (Asking that takes a program, so nobody waits for it
     /// here.)
     fn kill(self: &Arc<Self>) {
+        self.kill_or_leave(GRACE);
+    }
+
+    /// `patience`: how long a master that is ending by itself may take for that.
+    fn kill_or_leave(self: &Arc<Self>, patience: Duration) {
         self.input.close();
         self.output.close();
         let is_master = {
@@ -787,14 +789,80 @@ impl Process {
         let process = self.clone();
         std::thread::spawn(move || {
             if process.ended_within(Duration::ZERO).is_none() {
-                if is_master(process.has_answered.load(Ordering::Relaxed)) { process.leave() } else { process.end() }
+                match is_master() {
+                    Some(path) if process.may_be_shared(&path, patience) => process.leave(),
+                    _ => process.end(),
+                }
             }
+            let watched = process.clone();
+            std::thread::spawn(move || {
+                let since = Instant::now();
+                while watched.ended_within(Duration::ZERO).is_none() && since.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let ended = watched.ended_within(Duration::ZERO);
+                let ended = ended.map_or("still runs".to_string(), |status| status.to_string());
+                eprintln!("SSHASK | the ssh ended | {ended} | ssh {}", watched.id);
+            });
             ASKED.lock().unwrap().retain(|other| !Arc::ptr_eq(other, &process));
             // (takes note of its end, so that no dead process stays in the system's list)
             while process.was_left.load(Ordering::Relaxed) && process.ended_within(Duration::ZERO).is_none() {
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
+    }
+
+    /// Whether other sessions may go through the program (or one it started: a wrapper may have started the real ssh): it
+    /// listens at the control socket, or nobody does. After `ssh -O stop` a master has none any more, and its sessions go on.
+    /// Before the server has answered there is none yet.
+    ///
+    /// An ssh at its end stops listening first and removes the file of the socket after that. Killed in between, it would leave
+    /// the file, and with `ControlMaster yes` OpenSSH shares no connection any more where one is. So a file at which nobody
+    /// listens gives it `patience` to end by itself. (One that hangs beside a file left there earlier does not.)
+    #[cfg(unix)]
+    fn may_be_shared(&self, path: &Path, patience: Duration) -> bool {
+        // Probe, not for joining: with SGD_PROBE_WAIT_MS (0.3, say) that long lies between the connection and the question who
+        // listens, and it is asked again until the answer is another one, so that it meets the moment in which the ssh stops
+        // listening.
+        let asks_on = std::env::var_os("SGD_PROBE_WAIT_MS").is_some();
+        let (since, mut round) = (Instant::now(), 1);
+        let mut listener = Listener::at(path, self.id);
+        while asks_on && listener == Listener::Itself && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_micros(50));
+            listener = Listener::at(path, self.id);
+            round += 1;
+        }
+        let (asked, why) = (since.elapsed(), PROBE_WHY.lock().unwrap().clone());
+        let mut then = String::new();
+        if matches!(listener, Listener::Silent | Listener::Unknown) {
+            if self.ended_within(patience).is_none() {
+                listener = Listener::at(path, self.id);
+                then = format!(", still running after {:?}: {}", since.elapsed() - asked, PROBE_WHY.lock().unwrap());
+            } else {
+                then = format!(", ended by itself after {:?}", since.elapsed() - asked);
+            }
+        }
+        let has_answered = self.has_answered.load(Ordering::Relaxed);
+        let is_shared = match listener {
+            Listener::Itself => true,
+            Listener::Another | Listener::Unknown => false,
+            Listener::None | Listener::Silent => has_answered,
+        };
+        let end = match (then.contains("ended by itself"), is_shared) {
+            (true, _) => "ended by itself",
+            (false, true) => "left",
+            (false, false) => "KILLED",
+        };
+        eprintln!(
+            "SSHASK | {why}{then} | has_answered {has_answered} | {end} | ssh {}, asked {round} times in {asked:?}",
+            self.id
+        );
+        is_shared
+    }
+
+    #[cfg(windows)]
+    fn may_be_shared(&self, _path: &Path, _patience: Duration) -> bool {
+        false
     }
 
     fn leave(&self) {
@@ -823,13 +891,17 @@ impl Process {
         }
     }
 
+    /// At the end of the app. An OpenSSH may listen for other sessions: asked to end, it removes the file of its socket, which
+    /// would stay otherwise, and with `ControlMaster yes` keep the person's next connections from being shared.
     #[cfg(unix)]
     fn kill_now(&self) {
         if let Ok(child) = self.child.try_lock()
             && child.1.is_none()
             && !self.was_left.load(Ordering::Relaxed)
         {
-            hooks::kill_it(&self.tree, self.id);
+            let is_openssh = self.is_asked.load(Ordering::Relaxed)
+                || self.is_master.try_lock().is_ok_and(|question| question.is_some());
+            if is_openssh { hooks::ask_to_end(&self.tree) } else { hooks::kill_it(&self.tree, self.id) }
         }
     }
 
@@ -842,8 +914,9 @@ impl Process {
             return; // after a Cancel nobody waits: it is ended or left in a moment
         }
         let Some(status) = self.ended_within(GRACE) else {
-            // (it is ended or left when the operation is over: the app may be closed right after it)
-            self.kill();
+            // (it is ended or left when the operation is over: the app may be closed right after it. The time to end by itself
+            // it has had.)
+            self.kill_or_leave(SLICE);
             self.ended_within(GRACE);
             return;
         };
@@ -914,31 +987,76 @@ fn settings_said_by(mut command: Command) -> Option<Vec<u8>> {
     Some(settings)
 }
 
-/// Whether other sessions may go through the program `first` (or one it started: a wrapper may have started the real ssh):
-/// with `ControlMaster` among its `settings` it holds the control socket, or nobody does. After `ssh -O stop` a master has
-/// none any more, and its sessions go on. Before the server `has_answered` there is none yet.
+/// The path of the control socket, with `ControlMaster` among the `settings`.
 #[cfg(unix)]
-fn may_be_shared(first: u32, settings: &[u8], has_answered: bool) -> bool {
+fn control_path(settings: &[u8]) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    unsafe extern "C" {
-        fn getsid(process: i32) -> i32;
-    }
     let value = |name: &[u8]| settings.split(|byte| *byte == b'\n').find_map(|line| line.strip_prefix(name));
-    if value(b"controlmaster ").is_none_or(|value| value == b"false") {
-        return false;
-    }
-    let Some(path) = value(b"controlpath ").filter(|path| *path != b"none") else { return false };
-    match std::os::unix::net::UnixStream::connect(std::ffi::OsStr::from_bytes(path)) {
-        // SAFETY: only asks.
-        Ok(socket) => process_behind(&socket).is_some_and(|it| it > 0 && unsafe { getsid(it) } == first as i32),
-        Err(_) => has_answered,
-    }
+    value(b"controlmaster ").filter(|value| *value != b"false")?;
+    let path = value(b"controlpath ").filter(|path| *path != b"none")?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
 }
 
 /// (Windows' own OpenSSH has no `ControlMaster`.)
 #[cfg(windows)]
-fn may_be_shared(_first: u32, _settings: &[u8], _has_answered: bool) -> bool {
-    false
+fn control_path(_settings: &[u8]) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
+static PROBE_WHY: Mutex<String> = Mutex::new(String::new());
+
+/// Who listens at a control socket.
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum Listener {
+    /// The program that is asked about, or one it started.
+    Itself,
+    Another,
+    /// There is no such file.
+    None,
+    /// The file is there, and nobody listens.
+    Silent,
+    /// Somebody did a moment ago, and the system no longer says who.
+    Unknown,
+}
+
+#[cfg(unix)]
+impl Listener {
+    /// `first`: the program that is asked about.
+    fn at(path: &Path, first: u32) -> Listener {
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(socket) => {
+                let wait: Option<f64> = std::env::var("SGD_PROBE_WAIT_MS").ok().and_then(|text| text.parse().ok());
+                if let Some(wait) = wait {
+                    std::thread::sleep(Duration::from_secs_f64(wait / 1000.0));
+                }
+                let behind = process_behind(&socket);
+                let error = std::io::Error::last_os_error();
+                let listener = Listener::behind(&socket, first);
+                let error = if behind.is_none() { format!(" ({error})") } else { String::new() };
+                *PROBE_WHY.lock().unwrap() = format!("connected, listener {behind:?}{error}, {listener:?}");
+                listener
+            }
+            Err(error) => {
+                *PROBE_WHY.lock().unwrap() = format!("not connected: {error}");
+                if error.kind() == std::io::ErrorKind::NotFound { Listener::None } else { Listener::Silent }
+            }
+        }
+    }
+
+    fn behind(socket: &std::os::unix::net::UnixStream, first: u32) -> Listener {
+        unsafe extern "C" {
+            fn getsid(process: i32) -> i32;
+        }
+        // SAFETY: only asks.
+        match process_behind(socket).map(|it| if it > 0 { unsafe { getsid(it) } } else { 0 }) {
+            Some(session) if session == first as i32 => Listener::Itself,
+            // (0: a process this system does not show us, in a container for example)
+            Some(0..) => Listener::Another,
+            _ => Listener::Unknown,
+        }
+    }
 }
 
 /// The process that listens at the other end.
@@ -1098,5 +1216,46 @@ impl Write for Stream {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    /// An ssh may end between the connection to its control socket and the question who listens there. The systems say
+    /// different things then, and none of them may be taken for the ssh of somebody else.
+    #[test]
+    fn a_listener_that_has_just_ended_is_not_somebody_elses() {
+        const CHILD: &str = "SGD_LISTENER_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let _listener = UnixListener::bind(path).unwrap();
+            std::thread::sleep(Duration::from_secs(60)); // (it is ended long before)
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("sgd-listener-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(Listener::at(&path, 1), Listener::None);
+        let name = "network_ssh_program::tests::a_listener_that_has_just_ended_is_not_somebody_elses";
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", name]).env(CHILD, &path).stdin(Stdio::null()).stdout(Stdio::null());
+        prepare(&mut command);
+        let mut child = command.spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        let socket = loop {
+            match UnixStream::connect(&path) {
+                Ok(socket) => break socket,
+                Err(error) => assert!(Instant::now() < until, "{error}"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(Listener::behind(&socket, child.id()), Listener::Itself);
+        assert_eq!(Listener::behind(&socket, std::process::id()), Listener::Another);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(Listener::behind(&socket, child.id()), Listener::Unknown);
+        assert_eq!(Listener::at(&path, child.id()), Listener::Silent);
+        std::fs::remove_file(&path).unwrap();
     }
 }

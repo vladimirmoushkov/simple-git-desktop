@@ -840,7 +840,6 @@ fn applying_and_popping_a_stash_is_done_in_process() {
     git.apply_stash(&location(&dir), &entry, true, &Cancel::new()).unwrap();
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "changed\n");
     assert!(git.stashes(&location(&dir)).unwrap().is_empty(), "a pop drops the stash");
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 #[test]

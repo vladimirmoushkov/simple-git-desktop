@@ -4,7 +4,7 @@
 //! picks one of them: nothing is cut off step by step, so no step has to remember what the one before it met.
 //! What Git does: `artifacts/nogit/design/behaviour-submodule-url.md` and `tests/native_sheet_submodule_url.rs`.
 
-use crate::process::git_error;
+use crate::errors::git_error;
 use crate::submodule_config::{
     is_absolute_path, is_dir_sep, starts_with_dot_dot_slash, starts_with_dot_slash, url_is_local_not_ssh,
 };

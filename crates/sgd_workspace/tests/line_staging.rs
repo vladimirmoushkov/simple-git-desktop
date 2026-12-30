@@ -387,7 +387,7 @@ fn lines_are_staged_and_unstaged_by_the_built_in_engine(cx: &mut TestAppContext)
     let sandbox = Sandbox::new("lines_native");
     let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
     sandbox.write(&repo, "f.txt", FIVE_CHANGED);
-    let (app, git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
     let lines = lines(&app, cx);
     assert_eq!(lines.read_with(cx, |lines, _| lines.action().map_err(str::to_string)), Ok(LineAction::Stage));
@@ -413,7 +413,6 @@ fn lines_are_staged_and_unstaged_by_the_built_in_engine(cx: &mut TestAppContext)
     toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "four-b"));
     assert!(apply(&app, cx, None));
     assert_eq!(index_text(&repo, "f.txt"), "one\nTWO\nthree\nfour\nfive\n");
-    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
 /// A request is what the person saw: when the file changed since, the write is refused with Git's sentence and
@@ -423,7 +422,7 @@ fn a_stale_request_is_refused_by_the_built_in_engine_and_changes_nothing(cx: &mu
     let sandbox = Sandbox::new("lines_native_stale");
     let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
     sandbox.write(&repo, "f.txt", FIVE_CHANGED);
-    let (app, git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
     toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "four-b"));
     let before = index_text(&repo, "f.txt");
@@ -436,7 +435,6 @@ fn a_stale_request_is_refused_by_the_built_in_engine_and_changes_nothing(cx: &mu
     let error = app.operations.read_with(cx, |o, _| o.error().map(|e| format!("{} {}", e.summary, e.details)));
     let error = error.expect("the refusal is shown");
     assert!(error.contains("changed since it was shown"), "{error}");
-    assert_eq!(git.cli_attempts(), Vec::<String>::new());
 }
 
 // ------------------------------------------------------- T2.6: staging and the comparison, built-in engine, no Git CLI
@@ -460,7 +458,7 @@ fn a_file_with_staged_and_unstaged_edits_shows_each_part_in_its_own_list(cx: &mu
     let sandbox = Sandbox::new("lines_native_both");
     let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
     sandbox.write(&repo, "f.txt", FIVE_CHANGED);
-    let (app, git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     stage_two_changes(&app, cx, &repo);
     assert_eq!(status(&repo), [("MM".to_string(), "f.txt".to_string())]);
     assert_eq!(app.staged_paths(cx), ["f.txt"]);
@@ -489,7 +487,6 @@ fn a_file_with_staged_and_unstaged_edits_shows_each_part_in_its_own_list(cx: &mu
     assert_eq!(index_text(&repo, "f.txt"), FIVE_CHANGED);
     assert_eq!(status(&repo), [("M ".to_string(), "f.txt".to_string())]);
     assert!(app.unstaged_paths(cx).is_empty());
-    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
 fn doc_has_text(doc: &Document, text: &str) -> bool {
@@ -533,7 +530,6 @@ fn a_comparison_read_before_an_index_write_is_not_reused_after_it(cx: &mut TestA
         (before.document.additions, before.document.removals),
         (after.document.additions, after.document.removals)
     );
-    assert_eq!(git.cli_attempts(), Vec::<String>::new());
 }
 
 /// A line request is what was on screen: when another program changed the index after the preview was read so that
@@ -544,7 +540,7 @@ fn a_line_request_made_before_an_index_write_by_another_program_is_refused(cx: &
     let sandbox = Sandbox::new("lines_native_stale_index");
     let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
     sandbox.write(&repo, "f.txt", FIVE_CHANGED);
-    let (app, git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
     let replaced = row_with(&doc, Layout::Split, 1, "TWO");
     toggle(&app, cx, Layout::Split, 0, replaced);
@@ -561,7 +557,6 @@ fn a_line_request_made_before_an_index_write_by_another_program_is_refused(cx: &
     let error = app.operations.read_with(cx, |o, _| o.error().map(|e| format!("{} {}", e.summary, e.details)));
     let error = error.expect("the refusal is shown");
     assert!(error.contains("changed since it was shown"), "{error}");
-    assert_eq!(git.cli_attempts(), Vec::<String>::new());
 
     // After F5 the preview is read again and the remaining change can be staged as usual.
     app.refresh(cx);
@@ -578,7 +573,7 @@ fn a_commit_after_line_staging_takes_the_staged_lines_and_undo_works_like_git(cx
     let sandbox = Sandbox::new("lines_native_commit");
     let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
     sandbox.write(&repo, "f.txt", FIVE_CHANGED);
-    let (app, git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     stage_two_changes(&app, cx, &repo);
     assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.has_identity())), "no commit identity");
     app.type_message(cx, "Two of the three changes");
@@ -619,7 +614,6 @@ fn a_commit_after_line_staging_takes_the_staged_lines_and_undo_works_like_git(cx
     assert_eq!(status(&repo), status(&twin), "the status as after `git reset --mixed`");
     assert_eq!(index_text(&repo, "f.txt"), index_text(&twin, "f.txt"), "the index as Git's");
     assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), FIVE_CHANGED);
-    assert!(git.cli_attempts().is_empty(), "no Git program: {:?}", git.cli_attempts());
 }
 
 /// Rapid selection of three files ends on the third one's document, and F5 pressed in the middle of it and after it
@@ -633,7 +627,7 @@ fn rapid_selection_and_f5_end_on_the_latest_document(cx: &mut TestAppContext) {
     sandbox.write(&repo, "a.txt", FIVE_CHANGED);
     sandbox.write(&repo, "b.txt", &big.replace("row 7\n", "row seven\n"));
     sandbox.write(&repo, "c.txt", FIVE_CHANGED);
-    let (app, git) = Harness::open_native(cx, &repo);
+    let app = Harness::open(cx, &repo);
     // Every document the comparison shows, in order: the earlier selections' reads are still running when the last
     // one is made, so none of them may ever appear (a result that arrives later is dropped, not shown and replaced).
     let shown_paths = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -674,5 +668,4 @@ fn rapid_selection_and_f5_end_on_the_latest_document(cx: &mut TestAppContext) {
     assert!(apply(&app, cx, None));
     assert_eq!(index_text(&repo, "c.txt"), "one\ntwo\nthree\nfour\nfour-b\nfive\n");
     assert_eq!(index_text(&repo, "a.txt"), FIVE);
-    assert_eq!(git.cli_attempts(), Vec::<String>::new());
 }

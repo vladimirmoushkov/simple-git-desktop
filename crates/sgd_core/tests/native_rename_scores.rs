@@ -12,7 +12,7 @@ mod common;
 use common::{Sandbox, id_digits, run};
 use sgd_core::{DiffKind, DiffRequest, Git, RepositoryLocation};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 
 const FILE: &str = "100644";
@@ -1198,17 +1198,4 @@ fn a_small_rename_needs_little_memory() {
         println!("MEMORY {}: {bytes:?} bytes asked for", case.name);
         assert!(bytes[1] < 64 * 1024, "{}: {} bytes for two files of ten lines", case.name, bytes[1]);
     }
-}
-
-/// The engine's own list never came from a Git program.
-#[test]
-fn no_git_program_is_started() {
-    let fixture = Fixture::new("no_program");
-    let text = lines(10, "common");
-    let cases = [renamed("one", &*text, changed(&text, 2))];
-    let (parent, commit) = fixture.commits(&cases).remove(0);
-    let files = fixture.git.commit_files(&fixture.location, &commit, Some(&parent)).unwrap();
-    assert_eq!(files.len(), 1);
-    assert!(fixture.git.cli_attempts().is_empty(), "started a Git program: {:?}", fixture.git.cli_attempts());
-    assert!(Path::new(&fixture.root).exists());
 }

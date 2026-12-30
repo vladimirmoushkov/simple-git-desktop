@@ -101,7 +101,6 @@ fn assert_author_matches(git: &Git, location: Option<&RepositoryLocation>, direc
             }
         }
     }
-    assert!(git.cli_attempts().is_empty(), "{case}: {:?}", git.cli_attempts());
 }
 
 fn repo(sandbox: &Sandbox, name: &str) -> (PathBuf, RepositoryLocation) {
@@ -214,10 +213,8 @@ fn include_if_gitdir_and_onbranch_are_followed_like_git() {
 fn the_search_folders_are_the_test_homes() {
     let _files = GlobalFiles::take();
     let git = native();
-    let locations = git.locations().current().expect("known at once");
+    let locations = git.configuration_files_for_tests();
     assert!(locations.config_global.iter().any(|file| file.starts_with(home())), "{locations:?}");
-    assert!(git.locations().confirmed().is_some());
-    assert!(locations.git_version.is_none());
 }
 
 fn forward(path: &Path) -> String {
@@ -336,7 +333,6 @@ fn include_if_hasconfig_that_matches_no_remote_is_ignored_as_git_ignores_it() {
     let git = native();
     git.open(&path).expect("an include that applies to no remote does not refuse the open");
     assert_eq!(git.configured_author(Some(&location)).expect("author").identity.name, "Plain");
-    assert!(git.cli_attempts().is_empty());
 }
 
 /// Git 2.56.1 includes for `includeIf "worktree:"` and `"worktree/i:"` by the real path of the working folder (the sheet
@@ -483,7 +479,6 @@ fn include_if_hostname_stops_writes_and_leaves_reading() {
             assert!(found.requirement.contains(".gitconfig\""), "{what}: the file is not named: {found:?}");
         }
         assert_eq!(run(&path, &["status", "--porcelain"]), before);
-        assert!(git.cli_attempts().is_empty());
     }
     for condition in ["nothing:x", "Hostname:*", "GITDIR:**"] {
         global(condition);
@@ -580,7 +575,6 @@ fn a_setting_that_changed_between_two_operations_counts_for_the_next() {
             }
         }
     }
-    assert!(git.cli_attempts().is_empty());
 }
 
 /// What one configuration gives for `user.name`: a value, or that reading fails.
@@ -599,7 +593,6 @@ fn both_names(path: &Path) -> (Read, Read, String) {
     };
     let git = native();
     let read = git.open(path).and_then(|location| git.configured_author(Some(&location)));
-    assert!(git.cli_attempts().is_empty());
     match read {
         Ok(author) => (theirs, Read::Name(author.identity.name), String::new()),
         Err(error) => (theirs, Read::Refused, format!("{error:#}")),
@@ -794,7 +787,6 @@ fn include_if_pattern_that_cannot_be_decided_stops_writes_and_leaves_reading() {
     let found = sgd_core::unsupported(&error).unwrap_or_else(|| panic!("{error:#}"));
     assert!(found.requirement.contains("includeIf \"hasconfig:remote.*.url:…\""), "{found:?}");
     assert!(found.requirement.contains("could not decide") && found.requirement.contains(".gitconfig\""), "{found:?}");
-    assert!(git.cli_attempts().is_empty());
     let said = format!("EVIDENCE given up: open {opened:?}, status {status:?}: {}", found.requirement);
     writeln!(std::io::stderr(), "{said}").unwrap();
 }
@@ -1121,7 +1113,6 @@ fn include_if_hasconfig_in_an_included_file_and_in_config_worktree_is_read_again
             run(&main, &["remote", "set-url", "origin", url]);
             assert_eq!(shown(&git, &location, &path), count, "{url}, in config.worktree: {in_config_worktree}");
         }
-        assert!(git.cli_attempts().is_empty());
     }
 }
 

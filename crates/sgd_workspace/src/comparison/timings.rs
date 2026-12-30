@@ -6,11 +6,11 @@
 //! Events, in the order one request produces them:
 //! - `read` (the worker, when `ComparisonService::read` returns): `cache` (`hit`, `miss` or `uncached`, the last
 //!   where the inputs changed during the read and the document was not kept), `onset_ms` (the request until the worker
-//!   began), `patch_ms`, `document_ms` and `children` (Git programs the comparison started during the read).
+//!   began), `patch_ms`, `document_ms`.
 //! - `rows` (the UI thread, when the document replaced the previous one): `applied_ms` from the request. The window is
 //!   asked to draw at once, so this is the first-frame time to within one frame.
 //! - `colour` (when the full-file colours arrive, or the selection moved on first): `colour_ms` from the document being
-//!   shown, `children` started meanwhile, and `superseded`.
+//!   shown, and `superseded`.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;

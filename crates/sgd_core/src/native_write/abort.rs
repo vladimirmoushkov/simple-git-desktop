@@ -23,11 +23,11 @@ use super::worktree_guard::{self, MoveRequest};
 use super::worktree_writer::{self, GITLINK};
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::errors::{GitError, git_error, unsupported_error};
 use crate::lfs::bring::{self, Round};
 use crate::lfs::store::Reading;
 use crate::model::RepositoryLocation;
 use crate::object_id::Format;
-use crate::process::{GitError, git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::ref_store::{Pseudo, pseudo_bytes, pseudo_is_set, set_pseudo};
 use crate::repository::require_worktree;
@@ -413,14 +413,6 @@ fn commit_of(state: &HeadState) -> Result<Oid> {
             Err(unsupported_error(MERGE.to_string(), "the branch has no commit yet; nothing was changed"))
         }
     }
-}
-
-/// The Git edition has no abort: `git merge --abort` does not look at what was confirmed.
-fn only_built_in(git: &Git) -> Result<()> {
-    if git.is_native() {
-        return Ok(());
-    }
-    Err(unsupported_error(MERGE.to_string(), "only the built-in engine does it; nothing was changed"))
 }
 
 /// The tree of what this merge or pick (`head`: `MERGE_HEAD`, `CHERRY_PICK_HEAD`) left in the working folder (`AUTO_MERGE`,
@@ -862,9 +854,8 @@ fn merge_heads_of(git_dir: &Path) -> Vec<u8> {
 impl Git {
     /// What aborting the merge in progress would lose for good: the paths of the files whose resolution, or whose staged
     /// change, is neither what the merge made nor what HEAD has. To be shown before [`Git::abort_merge`], and handed to it.
-    /// An error when no merge is in progress, when it cannot be told, and in the Git edition.
+    /// An error when no merge is in progress, and when it cannot be told.
     pub fn count_lost_with_merge(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
-        only_built_in(self)?;
         let repo = super::open_for_write(self, location, MERGE)?;
         must_be_merging(repo.path())?;
         let index = repo.read_index().map_err(|e| super::fatal(&e))?;
@@ -874,7 +865,7 @@ impl Git {
     /// `git merge --abort`: the files and the index go back to HEAD, and the changes that `--autostash` put aside come back.
     /// Changes that are not staged and that the merge did not touch stay. `confirmed` are the paths the person agreed to
     /// lose ([`Git::count_lost_with_merge`]): it refuses, with nothing changed, when there are others by
-    /// now. The answer is what the person should know afterwards. The Git edition refuses by name.
+    /// now. The answer is what the person should know afterwards.
     pub fn abort_merge(
         &self,
         location: &RepositoryLocation,
@@ -882,7 +873,6 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
-        only_built_in(self)?;
         self.in_write_lock_with_large_files(location, WriteKind::AbortMerge, cancel, progress, |round| {
             require_worktree(location)?;
             abort_merge(self, location, confirmed, None, progress, cancel, round).map_err(with_advice)
@@ -907,7 +897,6 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
-        only_built_in(self)?;
         self.in_write_lock_with_large_files(location, WriteKind::AbortMerge, cancel, progress, |round| {
             require_worktree(location)?;
             abort_merge(self, location, &seen.lost, Some(seen), progress, cancel, round).map_err(with_advice)

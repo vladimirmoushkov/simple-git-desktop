@@ -1,4 +1,4 @@
-//! The in-process first History pages, and the in-process answer to a search for a commit ID, must equal `git log`
+//! The first History pages, and the answer to a search for a commit ID, must equal `git log`
 //! (order, parents, author, date, subject). Port of `HistoryTests.cs` (its date and subject cases are unit tests in
 //! `native.rs`).
 
@@ -37,12 +37,8 @@ fn assert_history(git: &Git, repo: &Path, pages: usize, page_size: usize) {
     let location = git.open(repo).unwrap();
     let tip = run(repo, &["rev-parse", "HEAD"]).trim().to_string();
     let mut commits = Vec::new();
-    let mut native_pages = 0;
     for page in 0..pages {
         let read = git.history_page(&location, &tip, page, page_size).unwrap();
-        if git.last_route("history") == Some("native") {
-            native_pages += 1;
-        }
         commits.extend(read.items);
         if !read.has_next {
             break;
@@ -50,7 +46,7 @@ fn assert_history(git: &Git, repo: &Path, pages: usize, page_size: usize) {
     }
     let expected = git_log(repo, &tip, commits.len());
     assert_eq!(expected.trim_end_matches('\0'), describe(&commits).trim_end_matches('\0'));
-    assert!(native_pages > 0, "the in-process walk really answered");
+    assert!(!commits.is_empty(), "nothing to compare");
 }
 
 #[test]
@@ -186,17 +182,13 @@ fn search_by_commit_id_matches_rev_parse_and_git_log_without_a_process() {
         let resolved =
             run(&repo, &["rev-parse", "--verify", "--quiet", &format!("{query}^{{commit}}")]).trim().to_string();
         let expected = git_log(&repo, &resolved, 1);
-        let started = git.processes_started();
         let page = git.history_search_page(&location, &tip, &query, 0, 200).unwrap();
         assert_eq!(expected.trim_end_matches('\0'), describe(&page.items).trim_end_matches('\0'), "{query}");
-        assert_eq!(git.last_route("history"), Some("native"), "answered in-process: {query}");
-        assert_eq!(git.processes_started(), started, "no process for {query}");
     }
     let page = git.history_search_page(&location, &tip, &shadowed, 0, 200).unwrap();
     assert_eq!(page.items[0].id, ids[9]);
-    // Not an object: the messages are searched (in-process too).
+    // Not an object: the messages are searched.
     let page = git.history_search_page(&location, &tip, "deadbeef00", 0, 200).unwrap();
-    assert_eq!(git.last_route("history"), Some("native"));
     assert!(page.items.is_empty());
 }
 

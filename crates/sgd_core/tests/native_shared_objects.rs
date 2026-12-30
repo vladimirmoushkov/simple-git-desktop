@@ -224,7 +224,7 @@ fn an_object_that_is_not_there_is_named_by_whichever_thread_misses_it() {
     let error = git.switch(&here, "many", None, &cancel).unwrap_err();
     assert_eq!(
         first_line(&error),
-        "Simple Git Desktop can't switch branches yet: an object the move needs is not in the repository: d7/f207.txt; \
+        "Simple Git Desktop can't switch branches: an object the move needs is not in the repository: d7/f207.txt; \
          nothing was changed."
     );
     assert_eq!(state_of_files(&at), before);

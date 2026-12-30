@@ -1,4 +1,4 @@
-//! The built-in status reports `submodule_content` as the command route does (this binary: a private global
+//! The built-in status says whether it looked into the submodules (this binary: a private global
 //! configuration without a submodule rule; `native_submodule_content_global.rs`: one with `diff.ignoreSubmodules`).
 
 mod common;
@@ -9,11 +9,11 @@ use sgd_core::{Cancel, WatchJournal};
 use std::path::Path;
 use submodule_fixture::{changes_of, dirty, engines, open, superproject};
 
-/// `submodule_content` of the built-in status is the command route's, for the same checkout and configuration: false
-/// (the content is read apart, a submodule is listed when its recorded commit moved) unless a configuration sets a
-/// submodule ignore rule, then true. Without a rule the rows are the command route's too.
+/// `submodule_content` of the status is false (the content is read apart, a submodule is listed when its recorded commit
+/// moved) unless a configuration sets a submodule ignore rule, then true. Without a rule the rows are those of Git's status
+/// with `--ignore-submodules=dirty`.
 #[test]
-fn the_built_in_status_reports_submodule_content_as_the_command_route_does() {
+fn the_status_leaves_the_content_of_submodules_out_unless_a_rule_is_set() {
     let cases: [(&str, &[&str], &str); 3] = [
         ("no rule", &[], ""),
         ("a local submodule.<name>.ignore", &["config", "submodule.libs/lib-a.ignore", "dirty"], ""),
@@ -50,9 +50,6 @@ fn the_built_in_status_reports_submodule_content_as_the_command_route_does() {
                 changes_of(&expected)
             ));
         }
-        if !native.cli_attempts().is_empty() {
-            failures.push(format!("{label}: a Git program was asked for: {:?}", native.cli_attempts()));
-        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -68,7 +65,7 @@ fn a_submodule_with_an_edited_and_an_untracked_file_counts_two_inside() {
     let (_, native) = engines(&sandbox, "");
     let location = open(&native, &sup);
     let status = native.status(&location).unwrap();
-    assert!(!status.submodule_content, "the content is left out, as on the command route");
+    assert!(!status.submodule_content, "the content is left out");
     assert!(
         status.changes.iter().all(|change| change.path != "libs/lib-a"),
         "a submodule whose commit did not move is not listed: {:?}",
@@ -77,7 +74,6 @@ fn a_submodule_with_an_edited_and_an_untracked_file_counts_two_inside() {
     let submodules = native.list_submodule_checkouts(&location).unwrap();
     let lib_a = submodules.iter().find(|submodule| submodule.path == "libs/lib-a").unwrap();
     assert_eq!(native.count_changes_inside(lib_a, 100, &Cancel::new()).unwrap(), 2);
-    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
 }
 
 /// Where Git looks for what is there outside a sparse checkout, and the two settings with which it does not.
@@ -244,7 +240,7 @@ fn a_status_from_the_journal_follows_a_submodule_outside() {
         let journal = WatchJournal { since: position, now: position + 1, paths: Some(vec![path.to_string()]) };
         position += 1;
         let ours = native.status_since(&location, &journal).unwrap();
-        assert_eq!(native.last_route("status"), Some("incremental"), "{what}");
+        assert_eq!(native.last_status_route(), Some("incremental"), "{what}");
         assert_eq!(ours.unread, [], "{what}");
         let theirs = gits.status(&sup);
         assert_eq!(changes_of(&ours), changes_of(&theirs), "{what}");

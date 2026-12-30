@@ -2,13 +2,13 @@
 //! (`HEAD` and those of a merge in progress) and the index, which says what was renamed.
 
 use super::{BLAME_BYTE_LIMIT, BlameCheckoutNotShown, OPERATION, walk};
+use crate::errors::{Decline, busy_error, git_error, unsupported_error};
 use crate::index::IndexFile;
 use crate::model::RepositoryLocation;
 use crate::native_patch::attributes::{self, Attributes, IndexBlob, IndexFallback, Setting, Sources};
 use crate::native_patch::convert::{Converter, Stopped};
 use crate::native_renames::Candidate;
 use crate::object_id::Format;
-use crate::process::{Decline, busy_error, git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Config, ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};

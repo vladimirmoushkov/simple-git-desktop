@@ -13,8 +13,9 @@
 use super::template::Template;
 use crate::Git;
 use crate::config_value::{self, Choose};
+use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
-use crate::process::{full_path, git_error, unsupported_error};
+use crate::paths::full_path;
 use anyhow::Result;
 use git2::{Config, Repository, RepositoryInitOptions};
 use std::path::Path;

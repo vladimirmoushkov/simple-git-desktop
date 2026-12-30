@@ -10,7 +10,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Git, ReadOptions, ReadRoute, RepositoryStatus, WatchJournal};
+use sgd_core::{Git, RepositoryStatus, WatchJournal};
 use std::path::{Path, PathBuf};
 
 struct Rng(u64);
@@ -45,9 +45,7 @@ fn describe(status: &RepositoryStatus) -> String {
 }
 
 fn native_git() -> Git {
-    let git = common::native([]);
-    git.set_read_options(ReadOptions { status: ReadRoute::Native, ..ReadOptions::default() });
-    git
+    common::native([])
 }
 
 /// The files of the checkout outside `.git` (and outside nested repositories), as paths relative to it with `/`.
@@ -351,11 +349,11 @@ fn random_edits_give_the_full_scans_and_gits_status_after_every_step() {
             let journal =
                 WatchJournal { since: n as u64, now: n as u64 + 1, paths: if lost { None } else { Some(touched) } };
             let ours = git.status_since(&location, &journal).expect("incremental status");
-            if git.last_route("status") == Some("incremental") {
+            if git.last_status_route() == Some("incremental") {
                 incremental += 1;
             }
             let full = git.status(&location).expect("status");
-            if git.last_route("status") == Some("native") {
+            if git.last_status_route() == Some("native") {
                 native += 1;
             }
             let history = || done.join("\n");

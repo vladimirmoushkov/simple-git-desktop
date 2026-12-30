@@ -7,8 +7,8 @@
 
 use super::commit::transaction_line;
 use super::hooks::{HookSet, RefTransaction, Strength, index_changed};
+use crate::errors::git_error;
 use crate::object_id::Format;
-use crate::process::git_error;
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Reference, Repository};

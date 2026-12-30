@@ -5,7 +5,7 @@ mod common;
 
 use common::{Sandbox, run};
 use sgd_core::native_write::set_failpoint;
-use sgd_core::{Cancel, Git};
+use sgd_core::{Cancel, CherryPickOptions, DiscardList, Git, Keep, RepositoryLocation};
 use std::path::{Path, PathBuf};
 
 fn name(number: usize) -> String {
@@ -121,8 +121,59 @@ fn an_object_that_is_there_but_cannot_be_read_is_not_called_absent() {
         open(&file);
         open(&objects);
         open(&file);
-        assert!(said.contains(&expected), "{case}: {said}");
+        assert!(said.contains(&expected) && !said.contains(" yet"), "{case}: {said}");
         is_as_before(&folder);
+    }
+}
+
+/// No version of the app reads such an object, and Git doesn't either. So the text has no "yet", and it doesn't send anybody to
+/// Git with the same.
+#[test]
+fn of_a_damaged_object_no_move_says_yet() {
+    type Move = fn(&Git, &RepositoryLocation, &dyn Fn(&str) -> String) -> anyhow::Result<()>;
+    let moves: [(&str, &str, Move); 5] = [
+        ("switch branches", "side", |git, at, _| git.switch(at, "side", None, &Cancel::new())),
+        ("merge these branches", "side", |git, at, id| {
+            git.merge_branch(at, "main", &id("main"), "side", None, &Cancel::new())
+        }),
+        ("cherry-pick this commit", "side", |git, at, id| {
+            git.cherry_pick(at, &[id("side")], &CherryPickOptions::default(), None, &Cancel::new()).map(drop)
+        }),
+        ("apply this stash", "stash", |git, at, _| {
+            git.apply_stash(at, &git.stashes(at)?[0], false, &Cancel::new()).map(drop)
+        }),
+        ("discard changes", "main", |git, at, _| {
+            let files = git.status(at)?.changes;
+            let seen = git.discard_preview(at, &files, DiscardList::Unstaged)?;
+            git.discard(at, &seen, &Keep::AsStash("Discarded".to_string()), None, &Cancel::new()).map(drop)
+        }),
+    ];
+    for (what, whose, action) in moves {
+        let sandbox = Sandbox::new("move_objects_yet");
+        let folder = repository(&sandbox, 5);
+        // (so that the merge is no fast-forward)
+        sandbox.write(&folder, "main.txt", "main\n");
+        run(&folder, &["add", "-A"]);
+        run(&folder, &["commit", "--quiet", "-m", "of main alone"]);
+        sandbox.write(&folder, &name(2), "changed\n");
+        if whose == "stash" {
+            run(&folder, &["stash", "--quiet"]);
+        } else if whose == "side" {
+            run(&folder, &["checkout", "--quiet", "."]);
+        }
+        let id = |name: &str| run(&folder, &["rev-parse", name]).trim().to_string();
+        let blob = id(&format!("{whose}:{}", name(2)));
+        let file = folder.join(".git").join("objects").join(&blob[..2]).join(&blob[2..]);
+        let before = run(&folder, &["status", "--porcelain"]);
+        let git = engine();
+        let at = git.open(&folder).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "no object").unwrap();
+        let said = format!("{:#}", action(&git, &at, &id).expect_err(what));
+        assert!(said.starts_with(&format!("Simple Git Desktop can't {what}: ")), "{said}");
+        assert!(said.contains("is damaged (objects/") && !said.contains(" yet"), "{said}");
+        assert!(said.to_lowercase().contains("nothing was changed") && !said.contains("with Git"), "{said}");
+        assert_eq!(run(&folder, &["status", "--porcelain"]), before, "{what}");
     }
 }
 

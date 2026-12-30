@@ -95,14 +95,14 @@ impl Retries {
         let (said, server) = first_question(message)?;
         let failed = |text: String| {
             let text = crate::config_value::without_sign_in(&text);
-            crate::process::git_error(format!("fatal: unable to access '{address}': {text}"), 128)
+            crate::errors::git_error(format!("fatal: unable to access '{address}': {text}"), 128)
         };
         let Some(tried) = TRIED.get() else { return Some(failed(said.to_string())) };
         Some(match self.next(tried, server, SystemTime::now()) {
             Next::Stop => failed(said.to_string()),
             Next::Enough(wait) => {
                 let when = wait.map_or("later".to_string(), |wait| format!("in {wait} seconds"));
-                crate::process::git_error(format!("fatal: rate limited by '{address}', please try again {when}"), 128)
+                crate::errors::git_error(format!("fatal: rate limited by '{address}', please try again {when}"), 128)
             }
             Next::TooLong { wait, longest, by_the_server: true } => failed(format!(
                 "the server limits requests and asks to wait {wait} s, longer than http.maxRetryTime allows ({longest} s)"

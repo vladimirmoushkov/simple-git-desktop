@@ -100,14 +100,13 @@ pub struct RepositoryStatus {
     /// (a commit then says what is wrong with it).
     pub merge_heads: Vec<String>,
     /// The read looked inside the submodules' checkouts, so a submodule with modified or untracked files is in
-    /// `changes`. False for the workspace status on the command route, which leaves that to
+    /// `changes`. False for a workspace status that leaves that to
     /// `Git::has_changes_inside`: a submodule is then listed only when its recorded commit moved. True by default
-    /// (C#: `SubmoduleContent = true`), and for the in-process read, which declines checkouts it cannot answer.
+    /// (C#: `SubmoduleContent = true`).
     pub submodule_content: bool,
     /// Paths the read could not answer exactly and left out of `changes` (an intent-to-add entry, a file a filter
     /// converts, a name that is not text): the built-in status refuses a file, never the whole checkout, because a wrong
-    /// row would be acted on ("Stage all") and a missing Changes list would leave nothing to act on. Empty on the command
-    /// route, which Git answers whole.
+    /// row would be acted on ("Stage all") and a missing Changes list would leave nothing to act on.
     pub unread: Vec<UnreadPath>,
     /// Why the whole status could not be read (the checkout opens, History and the branches work, and Changes shows
     /// this); `changes` is then empty. None when the status was read.
@@ -373,7 +372,7 @@ pub struct StashApplyResult {
     pub conflicts: Vec<String>,
     pub dropped: bool,
     /// Files outside a sparse checkout that were written because their change is not staged, or left as they are, each in a
-    /// sentence. Empty with Git, which says nothing of the first.
+    /// sentence. (Git says nothing of the first.)
     pub notices: Vec<String>,
 }
 
@@ -500,8 +499,8 @@ pub struct CherryPickResult {
     pub message: String,
     /// The commits a completed run made, oldest first (for a continue or skip, since the sequence began).
     pub created: Vec<String>,
-    /// The files the built-in engine could not handle and left as they are, each in a sentence (`message` has them too).
-    /// Empty with Git, which prints its warnings.
+    /// The files that could not be handled and were left as they are, each in a sentence (`message` has them too). Git prints
+    /// a warning for each.
     pub notices: Vec<String>,
 }
 
@@ -843,9 +842,7 @@ impl SuperprojectLink {
     }
 }
 
-/// Git's speed-ups for large working trees, as one checkout's local configuration has them: the built-in file monitor
-/// (`core.fsmonitor=true`, a daemon per worktree; Windows and macOS, Git 2.37 or later, not on a network drive) and
-/// What Repository settings shows about refreshing under the built-in engine (design note `speedup-native`, 4):
+/// What Repository settings shows about refreshing (design note `speedup-native`, 4):
 /// whether the app's own watcher can serve the checkout, and Git's own speed-ups an earlier version or the user's Git
 /// left on in the repository's configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -856,44 +853,4 @@ pub struct NativeRefreshState {
     pub git_file_monitor: bool,
     /// `core.untrackedCache` is true there.
     pub git_untracked_cache: bool,
-}
-
-impl NativeRefreshState {
-    /// Git's own file monitor or untracked-files cache is on: Repository settings offers to turn them off.
-    pub fn git_speed_ups_on(&self) -> bool {
-        self.git_file_monitor || self.git_untracked_cache
-    }
-}
-
-/// the untracked cache (`core.untrackedCache=true`). C#: `GitSpeedUpState`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitSpeedUpState {
-    /// Git's file monitor can run for this working tree.
-    pub file_monitor_supported: bool,
-    /// Why it cannot (`None` when it can).
-    pub file_monitor_unavailable: Option<String>,
-    /// `core.fsmonitor` is true in the local configuration.
-    pub file_monitor_on: bool,
-    /// `core.fsmonitor` names a hook (for example Watchman): left as it is.
-    pub custom_file_monitor: bool,
-    /// `core.untrackedCache` is true in the local configuration.
-    pub untracked_cache_on: bool,
-}
-
-impl GitSpeedUpState {
-    /// Everything the speed-up controls is on: the untracked cache, and a file monitor where one can run.
-    pub fn is_on(&self) -> bool {
-        self.untracked_cache_on && (self.file_monitor_on || self.custom_file_monitor || !self.file_monitor_supported)
-    }
-}
-
-/// What `apply_speed_up` turned on. C#: `GitSpeedUpResult`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GitSpeedUpResult {
-    /// The file monitor is on (set now, already set, or a hook the user configured).
-    pub file_monitor: bool,
-    /// The untracked cache is on.
-    pub untracked_cache: bool,
-    /// Initialized submodules that got the same settings.
-    pub submodules: usize,
 }

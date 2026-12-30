@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Git, ReadOptions, ReadRoute, RepositoryLocation, RepositoryStatus};
+use sgd_core::{Git, RepositoryLocation, RepositoryStatus};
 use std::path::Path;
 
 fn describe(status: &RepositoryStatus) -> String {
@@ -18,11 +18,10 @@ fn describe(status: &RepositoryStatus) -> String {
 
 fn same(git: &Git, location: &RepositoryLocation, repo: &Path, step: &str) {
     let read = git.status(location).unwrap();
-    assert_eq!(git.last_route("status"), Some("native"), "native status answered after: {step}");
+    assert_eq!(git.last_status_route(), Some("native"), "native status answered after: {step}");
     assert_eq!(describe(&common::oracle::workspace_status(repo).unwrap()), describe(&read), "after: {step}");
     let tip = run(repo, &["rev-parse", "HEAD"]).trim().to_string();
     let page = git.history_page(location, &tip, 0, 5).unwrap();
-    assert_eq!(git.last_route("history"), Some("native"), "native history answered after: {step}");
     let log: Vec<String> = run(repo, &["log", "-5", "--format=%H"]).lines().map(String::from).collect();
     assert_eq!(log, page.items.iter().map(|commit| commit.id.clone()).collect::<Vec<_>>(), "after: {step}");
 }
@@ -40,11 +39,6 @@ fn changes_made_by_git_are_visible_to_a_reused_handle() {
     run(&repo, &["push", "--quiet", "-u", "origin", "main"]);
 
     let git = common::native([]);
-    git.set_read_options(ReadOptions {
-        status: ReadRoute::Native,
-        commit_files: ReadRoute::Native,
-        ..ReadOptions::default()
-    });
     let location = git.open(&repo).unwrap();
 
     same(&git, &location, &repo, "open");

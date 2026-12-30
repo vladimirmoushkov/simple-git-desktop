@@ -1,7 +1,7 @@
-//! The body of the Repository settings dialog: alias, commit identity, "Speed up Git" (under the built-in engine
-//! "Refresh from file changes", with a line and Turn off for Git's own speed-ups left on) and the remote (its choice,
-//! name, URL, authentication, HTTPS account and the connection check). Port of
-//! `Views/Dialogs/RepositorySettingsDialogView.axaml(.cs)`; the account list loads when its list opens.
+//! The body of the Repository settings dialog: alias, commit identity, "Refresh from file changes" (with a line and
+//! Turn off for Git's own speed-ups left on) and the remote (its choice, name, URL, authentication, HTTPS account and
+//! the connection check). Port of `Views/Dialogs/RepositorySettingsDialogView.axaml(.cs)`; the account list loads when
+//! its list opens.
 
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, IntoElement, ParentElement as _, Render,
@@ -29,7 +29,6 @@ pub struct RepositorySettingsView {
     authentication: Entity<AuthenticationView>,
     account: Entity<ComboText>,
     edit_identities: FocusHandle,
-    speed_up: FocusHandle,
     refresh: FocusHandle,
     turn_off: FocusHandle,
     cancel_work: FocusHandle,
@@ -112,7 +111,6 @@ impl RepositorySettingsView {
             authentication,
             account,
             edit_identities: cx.focus_handle().tab_stop(true),
-            speed_up: cx.focus_handle().tab_stop(true),
             refresh: cx.focus_handle().tab_stop(true),
             turn_off: cx.focus_handle().tab_stop(true),
             cancel_work: cx.focus_handle().tab_stop(true),
@@ -175,10 +173,7 @@ impl Render for RepositorySettingsView {
         let (show_account, show_github) = (dialog.show_account(cx), dialog.show_github_accounts(cx));
         let (account, account_choices, loading_accounts) =
             (dialog.account().to_string(), dialog.account_choices().to_vec(), dialog.is_loading_accounts());
-        let (speed_label, speed_on, speed_enabled, speed_hint) =
-            (dialog.speed_up_label(), dialog.speed_up(), dialog.can_change_speed_up(), dialog.speed_up_hint());
-        let (refresh_offered, refresh_on, refresh_enabled) =
-            (dialog.refresh_offered(), dialog.refresh_from_changes(), dialog.can_change_refresh());
+        let (refresh_on, refresh_enabled) = (dialog.refresh_from_changes(), dialog.can_change_refresh());
         let (git_line, can_turn_off) = (dialog.git_speed_ups_line(), dialog.can_turn_off_git_speed_ups());
 
         sync_input(&self.alias, &alias, true, cx);
@@ -215,23 +210,9 @@ impl Render for RepositorySettingsView {
             )
             .children(identity_detail.map(|detail| hint_line(detail, false, false, &palette)));
 
-        let speed_dialog = self.dialog.clone();
-        let speed_offered = self.dialog.read(cx).speed_up_offered();
-        let speed_box = speed_offered.then(|| {
-            div()
-                .child(
-                    CheckBox::new("speed-up", speed_label, speed_on)
-                        .help(speed_hint.clone())
-                        .enabled(speed_enabled)
-                        .focus(&self.speed_up)
-                        .on_toggle(move |on, _, cx| speed_dialog.update(cx, |dialog, cx| dialog.set_speed_up(on, cx))),
-                )
-                .child(hint_line(speed_hint, false, true, &palette))
-        });
         let refresh_dialog = self.dialog.clone();
         let turn_off_dialog = self.dialog.clone();
-        let refresh_box = refresh_offered.then(|| {
-            div()
+        let refresh_box = div()
                 .child(
                     CheckBox::new("refresh-from-changes", REFRESH_LABEL, refresh_on)
                         .help(REFRESH_HINT)
@@ -261,8 +242,7 @@ impl Render for RepositorySettingsView {
                                     turn_off_dialog.update(cx, |dialog, cx| dialog.turn_off_git_speed_ups(cx))
                                 }),
                         )
-                }))
-        });
+                }));
 
         let cancel_dialog = self.dialog.clone();
         let cancel = can_cancel.then(|| {
@@ -408,8 +388,7 @@ impl Render for RepositorySettingsView {
                     )),
             )
             .child(identity_box)
-            .children(speed_box)
-            .children(refresh_box)
+            .child(refresh_box)
             .child(
                 div()
                     .flex()

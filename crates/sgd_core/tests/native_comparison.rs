@@ -1,8 +1,7 @@
 //! The built-in engine (`Git::native`) reads every comparison without a Git program, and what it reads is what `git
 //! diff` prints (spec section 6, "Task 2. Comparison and line identity"). One fixture with a change of every kind a
 //! Changes list or a History selection can ask about: each request is read by the built-in engine and by the Git program,
-//! and the lines must be equal. The built-in engine's instance must record no
-//! Git attempt, and the export of the same requests must equal what `git diff` writes, byte for byte.
+//! and the lines must be equal. The export of the same requests must equal what `git diff` writes, byte for byte.
 //!
 //! A request the built-in engine does not make is `Unsupported` with a reason and never an empty diff: those cases are
 //! listed by name and counted, so a case that stops being answered shows as a failure here and not as a lost row.
@@ -10,7 +9,7 @@
 mod common;
 
 use common::{Sandbox, oracle, run, run_input};
-use sgd_core::{Cancel, DiffKind, DiffRequest, FileText, Git, PatchLine, ReadOptions, RepositoryLocation, unsupported};
+use sgd_core::{Cancel, DiffKind, DiffRequest, FileText, Git, PatchLine, RepositoryLocation, unsupported};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -58,7 +57,7 @@ const NOTHING_SHOWN: [&str; 3] = [
     "a deeper file, staged side",
 ];
 
-/// Both engines read `request`; the lines must be equal and the built-in engine must have started nothing.
+/// Git and the engine read `request`: the lines and the export must be equal.
 fn same(world: &World, label: &str, request: &DiffRequest) -> Vec<PatchLine> {
     let expected = oracle::patch(request).unwrap_or_else(|e| panic!("{label}: {e}"));
     // Where there is nothing to show, the case says so; anywhere else two empty sides would compare nothing.
@@ -66,14 +65,11 @@ fn same(world: &World, label: &str, request: &DiffRequest) -> Vec<PatchLine> {
     assert_eq!(expected.is_empty(), nothing, "{label}: what Git shows");
     let lines = world.native.patch(&world.location, request).unwrap_or_else(|e| panic!("{label}: native: {e:#}"));
     assert_eq!(lines, expected, "{label}: the lines differ from `git diff` ({request:?})");
-    assert!(world.native.cli_attempts().is_empty(), "{label}: a Git program was asked for");
-    assert_eq!(world.native.last_route("patch"), Some("native"), "{label}");
     // The export: the bytes Git writes.
     let mut exported = Vec::new();
     world.native.export_patch(&world.location, request, &mut exported, Some(&Cancel::new())).expect(label);
     let by_git = oracle::diff(request, false).unwrap_or_else(|e| panic!("{label}: export by git: {e}"));
     assert_eq!(String::from_utf8_lossy(&exported), String::from_utf8_lossy(&by_git), "{label}: the export differs");
-    assert!(world.native.cli_attempts().is_empty(), "{label}: the export asked for a Git program");
     lines
 }
 
@@ -222,13 +218,11 @@ fn files_above_the_byte_budget_are_still_made_without_git() {
     });
     // The byte limit of the options is Git-process budget: without a Git program the file has nowhere else to go, so a text
     // file above it is compared here (up to core.bigFileThreshold) and equals `git diff`, for the display and for an export.
-    world.native.set_read_options(ReadOptions { native_patch_byte_limit: 512 * 1024, ..ReadOptions::default() });
     same(&world, "control", &request(&world, "ok.txt", DiffKind::Worktree));
     for name in ["big.txt", "huge.txt"] {
         let lines = same(&world, name, &request(&world, name, DiffKind::Worktree));
         assert!(lines.len() > 5, "{name}: no rows");
     }
-    world.native.set_read_options(ReadOptions::default());
     same(&world, "a 660 KB text file under the default limit", &request(&world, "big.txt", DiffKind::Worktree));
 }
 
@@ -268,7 +262,6 @@ fn an_export_stops_when_cancelled_and_when_the_destination_fails() {
         .export_patch(&world.location, &request, &mut Failing(1000), None)
         .expect_err("the destination fails");
     assert!(format!("{error:#}").contains("the disk is full"), "{error:#}");
-    assert!(world.native.cli_attempts().is_empty());
 }
 
 /// Git's automatic abbreviation grows with the object count (2^16 objects -> 9 digits). A staged change, an untracked file
@@ -419,12 +412,10 @@ fn an_export_keeps_diff_suppress_blank_empty() {
     let by_git = oracle::diff(&request, false).expect("export by git");
     assert_eq!(String::from_utf8_lossy(&exported), String::from_utf8_lossy(&by_git));
     assert!(!String::from_utf8_lossy(&exported).contains("\n \n"), "the user's setting is kept in the export");
-    assert!(world.native.cli_attempts().is_empty());
     // The display never depends on it: the lines equal Git's with the option forced off, and are answered in-process.
     let lines = world.native.patch(&world.location, &request).expect("the display is answered");
     assert!(!lines.is_empty());
     assert_eq!(lines, oracle::patch(&request).unwrap());
-    assert!(world.native.cli_attempts().is_empty());
 }
 
 /// A name Git writes in quotes is shown with the header Git prints (the names cannot exist on Windows, so the case runs
@@ -519,7 +510,6 @@ fn an_export_cancelled_midway_stops_after_some_bytes() {
         world.native.export_patch(&world.location, &request, &mut writer, Some(&cancel)).expect_err("cancelled");
     assert!(sgd_core::is_cancelled(&error), "{error:#}");
     assert!(writer.written >= 64 * 1024 && writer.written < full.len(), "{} of {}", writer.written, full.len());
-    assert!(world.native.cli_attempts().is_empty());
 }
 
 /// Names Git writes in quotes (a quote mark, a backslash, a tab, a line feed, a bell, DEL) and names with non-ASCII letters (which
@@ -660,7 +650,6 @@ fn a_sparse_index_is_read_like_git() {
         .patch(&world.location, &request(&world, "out/far.txt", DiffKind::Worktree))
         .expect_err("a skip-worktree file");
     assert!(unsupported(&error).is_some(), "{error:#}");
-    assert!(world.native.cli_attempts().is_empty());
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! Where the engine's network operations go: `url.<base>.insteadOf` and `pushInsteadOf` as Git applies them
-//! (`git help config`). Twins against the command Git on local bare repositories: the test looks at which one received a
+//! (`git help config`). Twins against Git on local bare repositories: the test looks at which one received a
 //! push (or was fetched from) and that the others are unchanged. Every address is a folder on this disk.
 
 mod common;
@@ -275,7 +275,6 @@ fn a_push_goes_where_gits_goes() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 #[test]

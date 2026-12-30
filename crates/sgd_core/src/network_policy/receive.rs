@@ -7,8 +7,8 @@
 
 use super::{Denial, unreadable_configuration};
 use crate::config_value::{Read, Setting, Unusable, Why};
+use crate::errors::git_error;
 use crate::network_error::refused;
-use crate::process::git_error;
 use anyhow::Result;
 use git2::{Config, ConfigEntry, ConfigLevel};
 

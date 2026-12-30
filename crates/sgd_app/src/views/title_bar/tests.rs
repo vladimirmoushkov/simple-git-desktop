@@ -11,7 +11,7 @@
 //! Not ported (checked by the view models' own tests, or they are Avalonia-only): the timings printed by `Measure`
 //! (`MEASURE …` lines), `ChipPanelFollowsNames` (the `layout` tests cover the widths: C#'s `ShrinkPanel` is not an
 //! element here), the start-up focus and Welcome checks (areas of the window's keyboard and focus rules and of the
-//! Welcome view), the bare repository's Changes tab (the sidebar's), the Speed up Git steps (settings) and the
+//! Welcome view), the bare repository's Changes tab (the sidebar's) and the
 //! slowed-Git dialog timings (`sgd_workspace` tests `new_branch_opens_before_the_branches_are_read…`).
 
 use std::cell::RefCell;
@@ -869,7 +869,6 @@ fn picking_a_branch_switches_over_the_built_in_engine_without_a_git_program(cx: 
         selector.read_with(&view.cx, |selector, _| selector.highlighted().map(|item| item.item.key.clone())),
         Some("docs/cleanup".to_string())
     );
-    let before = git.cli_attempts().len();
     view.press("enter");
     assert_eq!(flyout(&mut view), None);
     assert!(
@@ -882,8 +881,6 @@ fn picking_a_branch_switches_over_the_built_in_engine_without_a_git_program(cx: 
     assert_eq!(run(&header.main, &["branch", "--show-current"]).trim(), "docs/cleanup");
     assert!(!header.main.join("docs/index.md").exists(), "the branch has no index page: the file went");
     assert_eq!(run(&header.main, &["status", "--porcelain"]).trim(), "");
-    let attempts = git.cli_attempts();
-    assert!(attempts.len() == before, "the switch asked for no Git program: {:?}", &attempts[before..]);
     let tree = tree(&mut view);
     assert_eq!(tree.expect(Role::Button, "Branch").description.as_deref(), Some("docs/cleanup"));
 }

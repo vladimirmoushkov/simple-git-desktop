@@ -39,5 +39,4 @@ fn a_global_core_worktree_is_declined_with_its_own_words_and_never_opened_elsewh
         }
         Ok(location) => assert_eq!(location.worktree_path, expected.worktree_path, "opened at another folder"),
     }
-    assert!(native.cli_attempts().is_empty());
 }

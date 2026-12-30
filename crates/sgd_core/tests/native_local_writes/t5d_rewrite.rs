@@ -754,8 +754,7 @@ fn squash_that_fails_or_dies_leaves_the_branch_alone() {
 // -------------------------------------------------------------------------- the public calls of the History view
 
 /// `Git::squash_commits` and `Git::undo_commit_with_placement` in native mode (the calls the view makes, with the
-/// write lock around them) against the same calls with the command line: the same commits, files and refs, and the
-/// built-in engine asked for no Git program.
+/// write lock around them) against the same calls with the command line: the same commits, files and refs.
 #[test]
 fn the_public_squash_and_undo_calls_reach_the_engine_and_equal_the_command_lines() {
     let sb = Sandbox::new("t5d_public_squash");
@@ -808,7 +807,6 @@ fn the_public_squash_and_undo_calls_reach_the_engine_and_equal_the_command_lines
     let r = native.undo_commit_with_placement(&pair.location(), "main", &head_id(&pair.native)).unwrap();
     assert_eq!(o, r);
     assert_equal_after("undo", &pair);
-    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
 }
 
 /// The public call and the plain commands: the answer (text of a refusal), the commits, files, index, refs and state.
@@ -822,7 +820,6 @@ fn public_squash(
     let native = native_dated(time);
     let o = oracle(time).squash_commits(&location(&pair.git), "main", &g, &selection(&pair.git), message, None);
     let r = native.squash_commits(&pair.location(), "main", &n, &selection(&pair.native), message, None);
-    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
     match (o, r) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(a), Err(b)) => {

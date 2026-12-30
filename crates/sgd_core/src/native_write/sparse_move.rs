@@ -12,7 +12,7 @@ use super::lock_owner::file_identity;
 use super::present::Walk;
 use super::sparse::{InOrder, Rules};
 use super::worktree_writer::fold_name;
-use crate::process::unsupported_error;
+use crate::errors::unsupported_error;
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, Oid};
 use std::collections::{BTreeSet, HashMap, HashSet};

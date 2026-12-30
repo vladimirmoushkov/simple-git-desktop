@@ -3,7 +3,7 @@
 //! The open checkout's submodules as sub-repositories: the "Submodules" row under the Changes lists, the Submodules
 //! list (in place of the lists, like the stash list), and the detail shown in the comparison area for a selected
 //! submodule (a Changes row or a list row). The list itself comes from files after every status read
-//! (`Git::list_submodules`, no Git process); "changed inside" comes from `SubmoduleScan`. Git runs only on demand: the
+//! (`Git::list_submodules`, no Git process); "changed inside" comes from `SubmoduleScan`. Read only on demand: the
 //! list's distances ("moved +3") and `.gitmodules` when the list is open, and a detail's commits when it is shown;
 //! both are cached by their inputs (commit IDs, the file's stamp). UI thread.
 //!

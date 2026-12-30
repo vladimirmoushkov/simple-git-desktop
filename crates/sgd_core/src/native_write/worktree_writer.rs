@@ -690,6 +690,8 @@ pub struct Stopped {
     pub created_folders: Vec<PathBuf>,
     /// The person's Cancel stopped it.
     pub cancelled: bool,
+    /// The disk is full: once there is room, the same move goes on.
+    pub disk_full: bool,
     /// The entries of the files that were written whole before it stopped.
     pub written: Box<[IndexEntry]>,
 }
@@ -2897,6 +2899,7 @@ fn apply_counting(
             created: files,
             created_folders: folders,
             cancelled: false,
+            disk_full: false,
             written: Box::default(),
         }
     };
@@ -3022,7 +3025,7 @@ fn apply_counting(
         }
     }
     if let Some(cause) = full {
-        return Err(stopped(notices, format!("the disk is full ({cause})"), changed));
+        return Err(Stopped { disk_full: true, ..stopped(notices, format!("the disk is full ({cause})"), changed) });
     }
 
     // 2. writes: the files first (the small ones by several workers, the large ones one at a time: each worker holds a
@@ -3198,6 +3201,7 @@ fn apply_counting(
     }
     if let Some(cause) = full {
         return Err(Stopped {
+            disk_full: true,
             written: whole(entries, &written),
             ..stopped(notices, format!("the disk is full ({cause})"), true)
         });

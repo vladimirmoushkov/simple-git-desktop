@@ -123,7 +123,6 @@ fn diff_relative_changes_no_file_list_and_needs_no_command_line() {
     let parent = Some(with_parent.parents[0].as_str());
     let expected = gits(&repo, &with_parent.id, parent);
     assert_eq!(expected, describe(&native, &location, &with_parent.id, parent));
-    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
 }
 
 /// The side of `request` as Git has it: the revision and path the comparison shows there, or for the new side of the
@@ -192,7 +191,7 @@ fn syntax_sources_match_cat_file_for_every_kind_and_side() {
     let native = native();
     let location = native.open(&repo).unwrap();
     // Requests name the checkout as the app does, by the opened location's path (the sandbox's may be a short
-    // 8.3 form on Windows, which the in-process route does not take for the same folder).
+    // 8.3 form on Windows, which is not taken for the same folder).
     let repo = location.worktree_path.clone().unwrap();
     let paths = [
         "plain.cs",
@@ -233,8 +232,6 @@ fn syntax_sources_match_cat_file_for_every_kind_and_side() {
 
     compare_all();
     // Every side is read in-process.
-    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
-    assert_eq!(native.processes_started(), 0);
 
     // Decoded as the C# app's StreamReader decodes: a UTF-8 mark is dropped, a UTF-16 mark selects UTF-16.
     let index_side = |path: &str| request(&repo, path, None, DiffKind::Index, None, None);

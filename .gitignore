@@ -4,6 +4,5 @@
 artifacts/
 *.user
 design/.icon-cache/
-design/lab/shots/
 *.stackdump
 /target/

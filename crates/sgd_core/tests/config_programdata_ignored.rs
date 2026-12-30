@@ -41,5 +41,4 @@ fn a_program_data_config_file_is_not_read() {
         .map(|c| format!("{}{} {} <- {:?}", c.index_code, c.worktree_code, c.path, c.old_path))
         .collect();
     assert!(rows.iter().any(|row| row.starts_with("R.") && row.contains("new.txt")), "{rows:?}");
-    assert!(git.cli_attempts().is_empty());
 }

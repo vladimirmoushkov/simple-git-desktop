@@ -1,12 +1,6 @@
-//! How Git reaches a remote: authentication profiles and the transport runner. Port of `GitAuthentication.cs` and
-//! `GitRepository.Transport.cs`, with the upstream lookup `FindUpstreamAsync` (`GitRepository.Revisions.cs`) that push
-//! needs.
+//! How a remote is reached: its authentication profile, and what kind of address it has. Port of `GitAuthentication.cs`.
 
-use crate::Git;
-use crate::cancel::{Cancel, invalid_argument};
-use crate::parse::lines;
-use crate::process::{GitResult, RunOptions};
-use crate::revisions::Upstream;
+use crate::cancel::invalid_argument;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -72,42 +66,6 @@ impl GitAuthentication {
             return Err(invalid_argument("Choose an existing private key file."));
         }
         Ok(())
-    }
-
-    /// The Git arguments for the profile: Git Credential Manager is selected as the only helper.
-    pub(crate) fn command_arguments(&self, args: &[String]) -> Vec<String> {
-        if self.kind == GitAuthenticationKind::HttpsGcm {
-            let mut all: Vec<String> =
-                ["-c", "credential.helper=", "-c", "credential.helper=manager"].map(String::from).into();
-            all.extend(args.iter().cloned());
-            all
-        } else {
-            args.to_vec()
-        }
-    }
-
-    /// The variables that make Git use the profile's SSH client (None for Git's defaults and for HTTPS).
-    pub(crate) fn command_environment(&self) -> Result<Option<Vec<(String, String)>>> {
-        if matches!(self.kind, GitAuthenticationKind::GitDefaults | GitAuthenticationKind::HttpsGcm) {
-            return Ok(None);
-        }
-        let client = quote(&executable_path(self.client_path.as_deref())?);
-        let command = match self.kind {
-            GitAuthenticationKind::OpenSshKey if is_existing_file(self.key_path.as_deref()) => {
-                format!("{client} -o IdentitiesOnly=yes -i {}", quote(self.key_path.as_deref().unwrap_or_default()))
-            }
-            GitAuthenticationKind::OpenSshKey => return Err(invalid_argument("Choose an existing private key file.")),
-            GitAuthenticationKind::OpenSshAgent => client,
-            GitAuthenticationKind::Pageant => format!("{client} -agent -batch"),
-            _ => return Err(invalid_argument("Choose a supported authentication method.")),
-        };
-        Ok(Some(vec![
-            ("GIT_SSH_COMMAND".to_string(), command),
-            (
-                "GIT_SSH_VARIANT".to_string(),
-                if self.kind == GitAuthenticationKind::Pageant { "plink" } else { "ssh" }.to_string(),
-            ),
-        ]))
     }
 }
 
@@ -279,104 +237,6 @@ fn executable_path(path: Option<&str>) -> Result<String> {
     if executable { Ok(path.to_string()) } else { Err(error()) }
 }
 
-fn quote(path: &str) -> String {
-    format!("'{}'", path.replace('\\', "/").replace('\'', "'\"'\"'"))
-}
-
-impl Git {
-    /// The remote a fetch or pull of the checkout uses: the current branch's, else the only remote, else "origin"
-    /// (C#: `FetchRemoteAsync`).
-    pub(crate) fn fetch_remote(&self, directory: &Path, cancel: Option<&Cancel>) -> Result<Option<String>> {
-        let branch = self.run_cancellable(directory, &["symbolic-ref", "--quiet", "--short", "HEAD"], cancel)?;
-        branch.ensure_success(&[1])?;
-        if branch.exit_code == 0 {
-            let key = format!("branch.{}.remote", branch.output.trim());
-            let tracking = self.run_cancellable(directory, &["config", "--get", &key], cancel)?;
-            tracking.ensure_success(&[1])?;
-            let name = tracking.output.trim();
-            if tracking.exit_code == 0 && !name.is_empty() {
-                return Ok(Some(name.to_string()));
-            }
-        }
-        let remotes = self.run_cancellable(directory, &["remote"], cancel)?;
-        remotes.ensure_success(&[])?;
-        let names = lines(&remotes.output);
-        Ok(if names.len() == 1 {
-            Some(names[0].to_string())
-        } else if names.contains(&"origin") {
-            Some("origin".to_string())
-        } else {
-            None
-        })
-    }
-
-    /// Runs a command that talks to a remote (C#: `RunTransportAsync`): with the profile's arguments and SSH variables
-    /// and `interactive` (credential prompts allowed). `write` is C#'s `!readOnly`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_transport(
-        &self,
-        directory: &Path,
-        args: &[String],
-        cancel: Option<&Cancel>,
-        authentication: Option<&GitAuthentication>,
-        read_only: bool,
-        literal: bool,
-        input: Option<Vec<u8>>,
-    ) -> Result<GitResult> {
-        let environment = match authentication {
-            Some(profile) => profile.command_environment()?.unwrap_or_default(),
-            None => Vec::new(),
-        };
-        let args = match authentication {
-            Some(profile) => profile.command_arguments(args),
-            None => args.to_vec(),
-        };
-        let options = RunOptions {
-            write: !read_only,
-            literal_paths: literal,
-            interactive: true,
-            input,
-            environment,
-            cancel: cancel.cloned(),
-            ..Default::default()
-        };
-        self.run_with(directory, &args, &options)
-    }
-
-    /// The upstream of `branch`, when it tracks a branch of a remote (C#: `FindUpstreamAsync` with a token;
-    /// `find_upstream` in `revisions.rs` is the same read without one).
-    pub(crate) fn find_upstream_cancellable(
-        &self,
-        directory: &Path,
-        branch: &str,
-        cancel: Option<&Cancel>,
-    ) -> Result<Option<Upstream>> {
-        let reference = format!("refs/heads/{branch}");
-        let result = self.run_cancellable(
-            directory,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
-                &reference,
-            ],
-            cancel,
-        )?;
-        result.ensure_success(&[])?;
-        let found = lines(&result.output)
-            .into_iter()
-            .map(|line| line.split('\0').collect::<Vec<_>>())
-            .find(|row| row.len() == 4 && row[0] == reference);
-        Ok(match found {
-            Some(row) if !row[2].is_empty() && row[3].starts_with("refs/heads/") => Some(Upstream {
-                tracking_ref: row[1].to_string(),
-                remote: row[2].to_string(),
-                remote_ref: row[3].to_string(),
-            }),
-            _ => None,
-        })
-    }
-}
-
 #[cfg(test)]
 mod host_tests {
     use super::address_has_no_host;
@@ -465,19 +325,6 @@ mod tests {
             "Choose an installed SSH client program."
         );
         assert!(GitAuthentication::new(GitAuthenticationKind::GitDefaults).validate("anything").is_ok());
-    }
-
-    #[test]
-    fn a_gcm_profile_selects_the_manager_and_an_ssh_profile_the_client() {
-        let gcm = GitAuthentication::new(GitAuthenticationKind::HttpsGcm);
-        let args = gcm.command_arguments(&["fetch".to_string()]);
-        assert_eq!(args, ["-c", "credential.helper=", "-c", "credential.helper=manager", "fetch"]);
-        assert!(gcm.command_environment().unwrap().is_none());
-        assert_eq!(
-            GitAuthentication::new(GitAuthenticationKind::OpenSshAgent).command_arguments(&["push".into()]),
-            ["push"]
-        );
-        assert_eq!(quote(r"C:\Program Files\it's\ssh.exe"), r#"'C:/Program Files/it'"'"'s/ssh.exe'"#);
     }
 
     #[test]

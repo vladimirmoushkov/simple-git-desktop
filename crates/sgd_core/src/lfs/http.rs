@@ -10,6 +10,7 @@ use super::endpoint::Endpoint;
 use super::pointer::Pointer;
 use super::ssh_sign_in::{Reached, SignIn};
 use crate::Git;
+use crate::errors::git_error;
 use crate::network_auth::{StoredCredential, origin_of};
 use crate::network_error::{LargeFiles, NeedsSignIn, SignInReason, refused};
 use crate::network_policy::protections::{LeastTls, check_pins_of_server, least_tls_of_server, no_redirects};
@@ -17,7 +18,6 @@ use crate::network_policy::{
     check_protocol_allowed, check_remote, extra_headers_by_name, has_header_by_name, percent_decode, proxy,
 };
 use crate::network_sign_in_scope::Scope;
-use crate::process::git_error;
 use crate::transport::Url;
 use anyhow::Result;
 use base64::Engine as _;

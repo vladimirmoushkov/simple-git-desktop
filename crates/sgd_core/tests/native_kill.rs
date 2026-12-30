@@ -55,8 +55,6 @@ const THE_SAME: &[&str] = &[
     "pull_with_progress",
     "pull_noticing",
     "push_with_progress",
-    "apply_speed_up",
-    "remove_speed_up",
 ];
 
 fn large_files(scene: &Scene) {

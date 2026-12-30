@@ -274,7 +274,7 @@ impl Batch {
                 owed(&self.objects, |owed| owed.paid = owed.paid.max(debts));
                 self.done = true;
             })
-            .map_err(|e| crate::process::git_error(format!("fatal: cannot flush the objects to the disk: {e}"), 128))
+            .map_err(|e| crate::errors::git_error(format!("fatal: cannot flush the objects to the disk: {e}"), 128))
     }
 
     fn wrote(&self) -> bool {

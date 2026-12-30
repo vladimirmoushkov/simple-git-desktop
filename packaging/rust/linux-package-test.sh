@@ -22,7 +22,7 @@ info "system: ${PRETTY_NAME:-unknown}, $(uname -m); package: $package"
 
 # Container images leave documentation (the man page) out of what a package installs: Ubuntu's and Debian's through
 # dpkg's path-exclude, Fedora's through tsflags=nodocs, Arch's through NoExtract. A desktop system installs it, so the
-# test undoes that first (as packaging/linux/package-test.sh does).
+# test undoes that first.
 case "$format" in
   deb) for f in $(grep -l '^path-exclude' /etc/dpkg/dpkg.cfg.d/* 2>/dev/null); do mv "$f" /tmp/; info "dpkg exclusion removed: $f"; done ;;
   rpm) for f in /etc/dnf/dnf.conf /etc/dnf/libdnf5.conf.d/*.conf /usr/share/dnf5/libdnf.conf.d/*.conf; do
@@ -69,7 +69,19 @@ grep -q '^Icon=simple-git-desktop$' "$desktop" && grep -q '^Exec=simple-git-desk
 
 # Every library the executable links must resolve (dlopened ones, Vulkan and Wayland, are not in this list).
 ldd "$app" >/tmp/ldd.txt 2>&1
-if grep -q 'not found' /tmp/ldd.txt; then grep 'not found' /tmp/ldd.txt | sed 's/^/  /'; fail "ldd: libraries missing after the install"
+if grep -q 'not found' /tmp/ldd.txt; then
+  grep 'not found' /tmp/ldd.txt | sed 's/^/  /'; fail "ldd: libraries missing after the install"
+  # Which package has each of them: the reason is mostly a dependency that names the wrong one. Debian's tools know
+  # the installed packages only; Arch's list of files is fetched here, on a failure alone.
+  [ "$format" = archlinux ] && pacman -Fy >/tmp/files.log 2>&1
+  for lib in $(awk '/not found/ {print $1}' /tmp/ldd.txt); do
+    case "$format" in
+      deb) who=$(dpkg -S "*/$lib" 2>/dev/null) ;;
+      rpm) who=$(dnf -q provides "*/$lib" 2>/dev/null | head -n 12) ;;
+      archlinux) who=$(pacman -Fq "$lib" 2>/dev/null) ;;
+    esac
+    info "$lib is in: $(printf '%s' "${who:-no package found}" | tr '\n' ' ')"
+  done
 else pass "ldd: $(grep -c '=>' /tmp/ldd.txt) libraries, none missing"; fi
 info "linked: $(awk '/=>/ {print $1}' /tmp/ldd.txt | sort | tr '\n' ' ')"
 # The libraries the app opens at run time must be installed by the dependencies: the Vulkan loader and Wayland client.

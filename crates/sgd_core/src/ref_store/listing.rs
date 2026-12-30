@@ -296,7 +296,7 @@ fn files_alike(common: &Path, full: &str) -> anyhow::Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let unreadable = |error: std::io::Error| {
-        crate::process::git_error(
+        crate::errors::git_error(
             format!("fatal: the branches and tags cannot be read ({error}); nothing was changed"),
             128,
         )
@@ -346,7 +346,7 @@ fn packed_alike(common: &Path, full: &str) -> anyhow::Result<Vec<String>> {
 pub(crate) fn one_spelling(repo: &Repository, name: &str, operation: &str) -> anyhow::Result<String> {
     let mut stored = stored_alike(repo.commondir(), &format!("refs/heads/{name}"))?;
     if stored.len() > 1 {
-        return Err(crate::process::unsupported_error(
+        return Err(crate::errors::unsupported_error(
             operation,
             format!(
                 "the branch '{name}' is stored under two spellings, with its accents in one piece and in several, and this disk \

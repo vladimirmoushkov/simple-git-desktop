@@ -225,7 +225,7 @@ impl HistoryRules {
         result
     }
 
-    /// A Git object ID the terminal command accepts (40 or 64 hexadecimal digits).
+    /// A full Git object ID (40 or 64 hexadecimal digits).
     pub fn is_full_object_id(id: &str) -> bool {
         (id.len() == 40 || id.len() == 64) && id.chars().all(|c| c.is_ascii_hexdigit())
     }

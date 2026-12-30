@@ -12,10 +12,6 @@ use sgd_core::{Cancel, Identity};
 use std::time::{Duration, Instant};
 use support::*;
 
-fn no_program(git: &sgd_core::Git) {
-    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
-}
-
 fn stage_both(pair: &Pair, name: &str, text: &str) {
     pair.both(|d| {
         write(d, name, text);
@@ -43,7 +39,6 @@ fn commit_through_the_application_entry_point_matches_git() {
     .unwrap();
     assert_eq!(head_id(&pair.git), head_id(&pair.native), "the commit objects are identical");
     assert_same("commit", &pair);
-    no_program(&git);
 }
 
 #[test]
@@ -68,7 +63,6 @@ fn the_identity_of_the_app_is_author_and_committer() {
     git.commit(&pair.location(), "by robin", Some(&identity), None, &Cancel::new()).unwrap();
     assert_eq!(head_id(&pair.git), head_id(&pair.native));
     assert_same("identity", &pair);
-    no_program(&git);
 }
 
 #[test]
@@ -88,7 +82,6 @@ fn a_blank_message_and_a_signing_repository_change_nothing() {
     git_ok(&pair.native, &["config", "--unset", "commit.gpgsign"]);
     assert_eq!(snapshot(&pair.native), before);
     assert!(lock_files(&pair.native).is_empty());
-    no_program(&git);
 }
 
 #[test]
@@ -127,7 +120,6 @@ fn cancel_stops_a_running_hook_and_leaves_the_repository_as_it_was() {
     std::fs::remove_file(pair.native.join(".git/COMMIT_EDITMSG")).ok();
     assert_eq!(snapshot(&pair.native), before);
     assert!(lock_files(&pair.native).is_empty());
-    no_program(&git);
 }
 
 #[test]
@@ -145,7 +137,6 @@ fn create_branch_matches_switch_create() {
     let oracle = git_try(&pair.git, &["switch", "--create", "topic"]);
     assert!(!oracle.ok() && again.contains("already exists") && oracle.text().contains("already exists"), "{again}");
     assert_eq!(snapshot(&pair.native), before);
-    no_program(&git);
 }
 
 #[test]
@@ -159,7 +150,6 @@ fn nothing_to_commit_in_a_clean_working_tree_says_what_git_says() {
     let failed = error.downcast_ref::<sgd_core::GitError>().expect("a Git error");
     assert_eq!(failed.exit_code, 1);
     assert_eq!(failed.message.trim(), oracle.stdout.trim(), "the sentence is Git's");
-    no_program(&git);
 }
 
 #[test]
@@ -181,7 +171,6 @@ fn a_branch_name_that_clashes_with_a_branch_folder_is_refused_in_gits_words() {
         assert_eq!(failed.message.trim(), wanted, "{name}");
     }
     assert_same("clashing names", &pair);
-    no_program(&git);
 }
 
 #[test]
@@ -201,7 +190,6 @@ fn a_post_checkout_hook_with_another_code_fails_the_call_with_one_and_gits_first
     assert_eq!(failed.message.trim_end(), oracle.stderr.trim_end().replace("\r\n", "\n"), "{error:#}");
     assert!(failed.message.starts_with("Switched to a new branch 'topic'"), "{}", failed.message);
     assert_same("create with a post-checkout that exits 3", &pair);
-    no_program(&git);
 }
 
 #[test]
@@ -224,7 +212,6 @@ fn a_failing_post_checkout_hook_still_leaves_the_new_branch_and_fails_the_call_l
     assert!(failed.message.contains("post-checkout says no"), "the hook's output is in the details: {error:#}");
     assert!(oracle.stderr.contains("post-checkout says no"));
     assert_same("create with a failing post-checkout", &pair);
-    no_program(&git);
 }
 
 #[test]
@@ -235,7 +222,6 @@ fn create_branch_before_the_first_commit_moves_only_head() {
     let git = native();
     git.create_branch(&pair.location(), "topic").unwrap();
     assert_same("create on an unborn branch", &pair);
-    no_program(&git);
 }
 
 #[test]
@@ -257,7 +243,6 @@ fn delete_branch_removes_a_merged_branch_and_refuses_an_unmerged_one_like_git() 
     assert_same("refuse an unmerged branch", &pair);
     let missing = git.delete_branch(&pair.location(), "nope").unwrap_err().to_string();
     assert!(missing.contains("not found"), "{missing}");
-    no_program(&git);
 }
 
 #[test]
@@ -278,7 +263,6 @@ fn initialize_creates_main_and_opens_it_and_a_second_call_opens_what_is_there() 
     let again = git.initialize(&native_dir).unwrap();
     assert_eq!(again.git_directory, location.git_directory);
     assert_eq!(read(&native_dir, "kept.txt"), "kept\n");
-    no_program(&git);
 }
 
 #[test]
@@ -290,5 +274,4 @@ fn switching_through_the_application_entry_point_matches_git_switch() {
     git.switch(&pair.location(), "other", None, &Cancel::new()).unwrap();
     assert_eq!(head_id(&pair.git), head_id(&pair.native));
     assert_same("switch", &pair);
-    no_program(&git);
 }

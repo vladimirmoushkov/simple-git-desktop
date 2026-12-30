@@ -7,9 +7,9 @@
 //! that file before it removes the loose ones. What this module does not understand (a link among the folders, a
 //! `packed-refs` that is not as Git writes it, reftables) makes it ask libgit2 for every name.
 
+use crate::errors::git_error;
 use crate::network_packed as packed;
 use crate::object_id::Format;
-use crate::process::git_error;
 use crate::ref_store::has_tables;
 use anyhow::Result;
 use git2::{Oid, ReferenceType, Repository};

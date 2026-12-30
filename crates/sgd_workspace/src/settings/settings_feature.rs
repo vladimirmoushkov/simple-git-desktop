@@ -7,8 +7,8 @@
 //! - `open_in_editor` opens a file in the editor chosen in Settings (Export patch, Open in editor).
 //! - `forget_repository` clears a removed repository's identity and remote authentication.
 //! - `authentication_for` gives the saved mode per remote for fetch, pull, push, rewrite and clone.
-//! - It is the header's `HeaderHooks`: the speed-up after an add, the clone dialog's authentication fields, "Add
-//!   remote…" and Repository settings from the repository flyout.
+//! - It is the header's `HeaderHooks`: the clone dialog's authentication fields, "Add remote…" and Repository settings
+//!   from the repository flyout.
 //! - `SettingsShell` (the dialogs' view of the shell) is `ShellSide`, over the workspace controller and the title bar.
 //!
 //! Deviations: `ViewPrewarm` (the frontend builds the dialog views at idle) is not here: views are not built ahead
@@ -22,13 +22,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext as _, Entity, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Git, RepositoryLocation};
+use sgd_core::Git;
 
 use super::{
     AuthenticationFields, AuthenticationRules, CommitIdentities, DiagnosticsFacts, DiagnosticsReport,
     GitAuthentication, GitHubAccountsDialog, IdentitiesDialog, IdentityEditor, OpenCheckout, PathKeys,
     RecentRepository, RemoteAuthenticationStore, RepositoryDiagnostics, RepositoryPreferences,
-    RepositorySettingsDialog, SettingsDialog, SettingsHost, SettingsShell, SettingsStore, SpeedUpFeature, UpdateCheck,
+    RepositorySettingsDialog, SettingsDialog, SettingsHost, SettingsShell, SettingsStore, UpdateCheck,
 };
 use crate::commands::{CommandRegistry, repository_commands, settings_commands};
 use crate::dialogs::{Completion, DialogModel, DialogService};
@@ -37,7 +37,7 @@ use crate::operations::{OperationError, OperationTracker};
 use crate::platform::{KnownFolder, PlatformServices, ShellLaunchError, ToolDiscovery};
 use crate::shell::TitleBarViewModel;
 use crate::threading::Clock;
-use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
+use crate::workflow::{WorkspaceController, WorkspaceEvent};
 
 /// The status-row notice after Copy diagnostics.
 pub const DIAGNOSTICS_COPIED_NOTICE: &str = "Diagnostics copied. Paste them into your bug report.";
@@ -69,7 +69,6 @@ struct ShellSide {
     workspace: Entity<WorkspaceController>,
     operations: Entity<OperationTracker>,
     title: WeakEntity<TitleBarViewModel>,
-    speed_up: Entity<SpeedUpFeature>,
 }
 
 impl SettingsShell for ShellSide {
@@ -95,22 +94,11 @@ impl SettingsShell for ShellSide {
             self.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
         }
     }
-
-    fn apply_speed_up(&self, on: bool, git: Git, location: RepositoryLocation, caption: String, cx: &mut App) {
-        self.speed_up.update(cx, |feature, cx| {
-            if on {
-                feature.turn_on(git, location, caption, false, cx).detach();
-            } else {
-                feature.turn_off(git, location, caption, cx).detach();
-            }
-        });
-    }
 }
 
 /// C#: `SettingsFeature`.
 pub struct SettingsFeature {
     host: SettingsHost,
-    speed_up: Entity<SpeedUpFeature>,
     workspace: Entity<WorkspaceController>,
     title: WeakEntity<TitleBarViewModel>,
     commands: Entity<CommandRegistry>,
@@ -136,21 +124,11 @@ impl SettingsFeature {
             clock,
             git,
         } = parts;
-        let speed_up = {
-            let (workspace, settings, operations, os) =
-                (workspace.clone(), settings.clone(), operations.clone(), discovery.probe().os());
-            cx.new(|_| SpeedUpFeature::new(workspace, settings, operations, os))
-        };
-        let side = Rc::new(ShellSide {
-            workspace: workspace.clone(),
-            operations: operations.clone(),
-            title: title.clone(),
-            speed_up: speed_up.clone(),
-        });
+        let side =
+            Rc::new(ShellSide { workspace: workspace.clone(), operations: operations.clone(), title: title.clone() });
         let host = SettingsHost::new(settings, dialogs, operations, updates, platform, discovery, clock, git, side, cx);
         Rc::new(Self {
             host,
-            speed_up,
             workspace,
             title,
             commands,
@@ -165,11 +143,6 @@ impl SettingsFeature {
     /// What every dialog is made with.
     pub fn host(&self) -> &SettingsHost {
         &self.host
-    }
-
-    /// "Speed up Git": Git's file monitor and untracked-files cache per repository.
-    pub fn speed_up(&self) -> &Entity<SpeedUpFeature> {
-        &self.speed_up
     }
 
     /// "Check for updates": the setting in Settings and the status-row notice (the shell owns it).
@@ -251,7 +224,6 @@ impl SettingsFeature {
         };
         let ui_scale = self.ui_scale.get();
         let home = host.discovery.probe().folder(KnownFolder::Home);
-        let speed_up_read = host.speed_up_read.clone();
         cx.spawn(async move |cx| {
             let process = cx
                 .background_spawn(crate::threading::caught(async move {
@@ -284,7 +256,7 @@ impl SettingsFeature {
                     let (mut file_monitor, mut untracked_cache) = (None, None);
                     // The built-in engine uses neither of Git's speed-ups: both are off for it, also where the
                     // repository's configuration turns them on for a Git program.
-                    if !location.is_bare && git.is_native() {
+                    if !location.is_bare {
                         let (git, location) = (git.clone(), location.clone());
                         let job = cx.background_spawn(crate::threading::caught(async move {
                             git.read_native_refresh(&location).ok()
@@ -295,29 +267,6 @@ impl SettingsFeature {
                             };
                             file_monitor = Some(off(state.git_file_monitor));
                             untracked_cache = Some(off(state.git_untracked_cache));
-                        }
-                    } else if !location.is_bare {
-                        let cancel = Cancel::new();
-                        let (git, location, read, cancel_read) =
-                            (git.clone(), location.clone(), speed_up_read.clone(), cancel.clone());
-                        let job = cx.background_spawn(crate::threading::caught(async move {
-                            read.read(&git, &location, &cancel_read).ok()
-                        }));
-                        let state = limited(cx, job).await.and_then(Result::ok).flatten();
-                        cancel.cancel();
-                        if let Some(state) = state {
-                            file_monitor = Some(if state.custom_file_monitor {
-                                "a hook".to_string()
-                            } else if state.file_monitor_on {
-                                "on".to_string()
-                            } else if let Some(reason) =
-                                state.file_monitor_unavailable.as_deref().filter(|reason| !reason.is_empty())
-                            {
-                                format!("off ({})", reason.trim_end_matches('.'))
-                            } else {
-                                "off".to_string()
-                            });
-                            untracked_cache = Some(if state.untracked_cache_on { "on" } else { "off" }.to_string());
                         }
                     }
                     Some(RepositoryDiagnostics {
@@ -374,7 +323,7 @@ impl SettingsFeature {
         shown
     }
 
-    /// GitHub accounts. `backend`: GCM access (tests pass a fake; `None` uses Git's credential-manager).
+    /// GitHub accounts. `backend`: where they are saved (tests pass a fake; `None` uses the engine's sign-in store).
     pub fn show_github_accounts(&self, backend: Option<Arc<dyn super::GitHubAccounts>>, cx: &mut App) -> Completion {
         let host = self.host.clone();
         let dialog = cx.new(|cx| GitHubAccountsDialog::new(host, backend, cx));
@@ -571,10 +520,6 @@ async fn limited<T: 'static>(cx: &mut gpui::AsyncApp, job: Task<T>) -> Option<T>
 }
 
 impl HeaderHooks for SettingsFeature {
-    fn speed_up_after_added(&self, session: &WorkspaceSession, silent: bool, cx: &mut App) {
-        self.speed_up.update(cx, |feature, cx| feature.after_added(session, silent, cx).detach());
-    }
-
     fn forget_repository(&self, common_directory: &str, cx: &mut App) {
         SettingsFeature::forget_repository(self, common_directory, cx);
     }

@@ -6,6 +6,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::errors::{GitError, git_error, unsupported_error};
 use crate::links::is_link_at;
 use crate::model::RepositoryLocation;
 use crate::native_write::config_text::Written;
@@ -13,7 +14,7 @@ use crate::native_write::path_rules::{System, cannot_be_held, is_dot_git_anywher
 use crate::native_write::sharing;
 use crate::native_write::worktree_writer::MadeFile;
 use crate::network_native::CloneOptions;
-use crate::process::{GitError, full_path, git_error, unsupported_error};
+use crate::paths::full_path;
 use crate::progress::Progress;
 use crate::submodule_folder::SubmoduleFolder;
 use crate::transport::GitAuthentication;
@@ -681,7 +682,7 @@ impl Git {
             // reference is updated by that, so the hook may let it pass, and the update goes on). This engine cannot
             // fetch a commit by id, so it says so and changes nothing (the fetch wrote nothing).
             if crate::native_write::hook_failed(&error).is_some() {
-                return crate::process::unsupported_error(
+                return crate::errors::unsupported_error(
                     "fetch in a submodule",
                     "a hook of the submodule refused the fetch, and Git then fetches the commit by its id, which this engine does not do",
                 )

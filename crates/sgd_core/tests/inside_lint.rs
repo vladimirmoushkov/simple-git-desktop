@@ -23,14 +23,12 @@ const MODULES: &str = "`.gitmodules`: no writer makes it as a link";
 const FOLLOWED: &str = "in what the `.git` of a folder leads to, which Git follows too";
 const ADDRESS: &str = "the folder of an address whose transport was allowed";
 const BOUNDARY: &str = "says whether a folder is the one it was, before something in it is removed";
-const COMMAND: &str = "the route with a Git program only, which the built-in engine does not take";
 
 const PLACES: &[Place] = &[
     ("sgd_core/src/blame/checkout.rs", "index", 1, GIT),
     ("sgd_core/src/blame/checkout.rs", "read", 1, LOOKED),
     ("sgd_core/src/blame/settings.rs", "path_of", 1, PERSON),
     ("sgd_core/src/config_context.rs", "*", 0, PERSON),
-    ("sgd_core/src/conflicts.rs", "take_conflict_side_with_progress", 2, COMMAND),
     ("sgd_core/src/file_history.rs", "file_history_once", 1, GIT),
     ("sgd_core/src/index.rs", "read_index_unless", 2, GIT),
     ("sgd_core/src/inside.rs", "walk", 1, TOP),
@@ -39,12 +37,10 @@ const PLACES: &[Place] = &[
     ("sgd_core/src/inventory.rs", "real_path", 1, OTHERS),
     ("sgd_core/src/kept_commits.rs", "*", 0, GIT),
     ("sgd_core/src/layout.rs", "locate", 1, TOP),
-    ("sgd_core/src/locations.rs", "cache_key", 1, PERSON),
     ("sgd_core/src/native.rs", "standard_attribute_locations", 1, PERSON),
-    ("sgd_core/src/native.rs", "command_attribute_files", 1, PERSON),
     ("sgd_core/src/native.rs", "object_folders", 1, GIT),
     ("sgd_core/src/native.rs", "same_path", 2, TOP),
-    ("sgd_core/src/native.rs", "read_status_from", 3, GIT),
+    ("sgd_core/src/native.rs", "read_status_from", 1, GIT),
     ("sgd_core/src/native.rs", "hashes_by", 1, LOOKED),
     ("sgd_core/src/native.rs", "hash_of", 1, LOOKED),
     ("sgd_core/src/native.rs", "is_small_and_loose", 1, GIT),
@@ -75,18 +71,14 @@ const PLACES: &[Place] = &[
     ("sgd_core/src/network_sign_in_scope.rs", "superprojects", 1, TOP),
     ("sgd_core/src/network_ssh.rs", "*", 0, PERSON),
     ("sgd_core/src/network_stage.rs", "*", 0, GIT),
-    ("sgd_core/src/operations.rs", "lock_residue", 1, GIT),
     ("sgd_core/src/other_repository.rs", "format_of_source", 1, ADDRESS),
     ("sgd_core/src/other_repository.rs", "can_be_entered", 1, FOLLOWED),
     ("sgd_core/src/pack_commits.rs", "*", 0, GIT),
     ("sgd_core/src/patchformat.rs", "*", 0, GIT),
     ("sgd_core/src/plain_file.rs", "open_with_length", 1, "says what the file is that was opened by the same name"),
     ("sgd_core/src/plain_file.rs", "name_of_open", 1, "the system's own name of an open file"),
-    ("sgd_core/src/process.rs", "*", 0, PERSON),
     ("sgd_core/src/program_lookup.rs", "*", 0, PERSON),
     ("sgd_core/src/repository.rs", "*", 0, OTHERS),
-    ("sgd_core/src/revisions.rs", "undo_index_and_ref", 1, COMMAND),
-    ("sgd_core/src/speed_up.rs", "*", 0, COMMAND),
     ("sgd_core/src/ssh_askpass/proof.rs", "*", 0, OWN),
     (
         "sgd_core/src/stamp.rs",
@@ -101,6 +93,7 @@ const PLACES: &[Place] = &[
     ("sgd_core/src/stamp.rs", "includes", 1, "a settings file, which is read behind a link as Git does"),
     ("sgd_core/src/stash.rs", "*", 0, GIT),
     ("sgd_core/src/state.rs", "*", 0, TOP),
+    ("sgd_core/src/speed_up.rs", "read_native_refresh", 1, GIT),
     ("sgd_core/src/submodule_clone.rs", "*", 0, OTHERS),
     ("sgd_core/src/submodule_details.rs", "read_submodule_declarations", 1, MODULES),
     ("sgd_core/src/submodule_details.rs", "find_superproject", 5, TOP),

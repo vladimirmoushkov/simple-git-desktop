@@ -1,7 +1,7 @@
 //! Wave 2 of the built-in status: what it answers must equal `git status --porcelain=v2 --branch --untracked-files=all`
-//! (read through the command Git, the oracle, with every submodule looked into), and what it cannot answer exactly it
+//! (the oracle, with every submodule looked into), and what it cannot answer exactly it
 //! declines with a reason. Git (the installed one) builds the fixtures and is the oracle; the built-in engine under test
-//! never starts a program (`cli_attempts` stays empty).
+//! never starts a program.
 
 mod common;
 
@@ -52,7 +52,6 @@ fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     let got =
         built_in.status(&location).unwrap_or_else(|error| panic!("{what}: the built-in status failed: {error:#}"));
     assert_eq!(describe(&want), describe(&got), "{what}");
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     got
 }
 
@@ -262,7 +261,6 @@ fn a_rule_that_shows_everything_gives_the_whole_status_git_gives() {
         let got = built_in.status(&location).unwrap_or_else(|error| panic!("{what}: {error:#}"));
         assert_eq!(describe(&want), describe(&got), "{what}");
         assert!(got.submodule_content, "{what}: the whole status was not read");
-        assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     };
     same("a clean submodule");
     let sub = path.join("sub");

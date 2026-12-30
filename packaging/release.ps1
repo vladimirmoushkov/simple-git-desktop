@@ -754,12 +754,12 @@ $stages = @(
        } }
 
     @{ Name = 'ci'
-       Plan = 'wait for the CI and Rust runs of the commit'
+       Plan = 'wait for the Rust run of the commit'
        Verify = { }
        Act = {
            $result = Wait-For 'CI' 90 {
                $runs = @(Get-GhJson run list --commit $script:state.commit --limit 50 --json 'databaseId,workflowName,status,conclusion,url,event' | Where-Object { $_.event -eq 'push' })
-               $each = @(foreach ($name in 'CI', 'Rust') { Get-RunResult (Get-Run @($runs | Where-Object { $_.workflowName -eq $name })) $name })
+               $each = @(foreach ($name in 'Rust') { Get-RunResult (Get-Run @($runs | Where-Object { $_.workflowName -eq $name })) $name })
                $failed = @($each | Where-Object State -eq 'failed')
                if ($failed) { return $failed[0] }
                $waiting = @($each | Where-Object State -ne 'ok')

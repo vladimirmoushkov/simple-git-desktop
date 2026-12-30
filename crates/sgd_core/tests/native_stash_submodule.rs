@@ -155,7 +155,6 @@ fn apply_both(label: &str, before: Step, ends: Ends) {
         let theirs = oracle(T0 + 700).apply_stash(&location(&s.command), &first(&s.command), drop, &Cancel::new());
         let engine = native_dated(T0 + 700);
         let ours = engine.apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
-        assert!(engine.cli_attempts().is_empty(), "{label}: a Git program was asked for");
         match (ends, theirs, ours) {
             (Ends::AsGit, Ok(theirs), Ok(ours)) => {
                 assert_eq!(ours, theirs, "{label}: the result (right: Git's)");
@@ -390,7 +389,6 @@ fn stash_and_cherry_pick_gives_the_changes_back_beside_a_submodule() {
     let theirs = run(&oracle(T0 + 600), &s.command);
     let engine = native_dated(T0 + 600);
     let ours = run(&engine, &s.native);
-    assert!(engine.cli_attempts().is_empty(), "a Git program was asked for");
     assert_eq!(ours, theirs);
     assert_same_state(&s, "stash and cherry-pick");
     assert_eq!(read(&s.native, "a.txt"), "one\nTWO\n");
@@ -441,7 +439,6 @@ fn a_stash_is_made_beside_a_submodule_as_git_makes_it_and_its_folder_stays() {
             let push = |git: &dyn Writes, dir: &Path| git.stash(&location(dir), None, untracked, &Cancel::new());
             let theirs = push(&oracle(T0 + 500), &s.command).unwrap_or_else(|error| panic!("{label}: Git: {error:#}"));
             let ours = push(&engine, &s.native).unwrap_or_else(|error| panic!("{label}: {error:#}"));
-            assert!(engine.cli_attempts().is_empty(), "{label}: a Git program was asked for");
             assert_eq!(ours, theirs, "{label}: the result (right: Git's)");
             assert_eq!(ours.created, edited, "{label}: a submodule alone is nothing to save");
             assert_same_state(&s, &label);

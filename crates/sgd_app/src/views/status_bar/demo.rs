@@ -55,20 +55,20 @@ pub fn apply(state: &str, operations: &Entity<OperationTracker>, cx: &mut App) -
         "notice" | "notice-two" | "notice-long" => {
             let (text, actions): (SharedString, Vec<NoticeAction>) = match state {
                 "notice" => (
-                    "Git speed-ups turned on for orchard".into(),
-                    vec![NoticeAction::new("Undo", |_, _| {}).with_tooltip("Turn Git's speed-ups off again")],
+                    "Cherry-picked 2 commits to feature/x".into(),
+                    vec![NoticeAction::new("Show", |_, _| {}).with_tooltip("Select the 2 new commits in History")],
                 ),
                 "notice-two" => (
-                    "Speed up Git for 3 repositories in your list?".into(),
+                    "Simple Git Desktop 0.35.0 is available".into(),
                     vec![
-                        NoticeAction::new("Speed up", |_, _| {})
-                            .with_tooltip("Turn on Git's file monitor and untracked cache"),
-                        NoticeAction::new("Not now", |_, _| {}).with_tooltip("Ask no more"),
+                        NoticeAction::new("Download", |_, _| {})
+                            .with_tooltip("Open the release on GitHub to download it"),
+                        NoticeAction::new("Skip this version", |_, _| {}).with_tooltip("Don't offer 0.35.0 again"),
                     ],
                 ),
                 _ => (
-                    format!("Git speed-ups turned on for {long_name}").into(),
-                    vec![NoticeAction::new("Undo", |_, _| {}).with_tooltip("Turn Git's speed-ups off again")],
+                    format!("Cherry-picked 2 commits to {long_name}").into(),
+                    vec![NoticeAction::new("Show", |_, _| {}).with_tooltip("Select the 2 new commits in History")],
                 ),
             };
             operations.update(cx, |tracker, cx| tracker.show_notice(Some(text), actions, cx));

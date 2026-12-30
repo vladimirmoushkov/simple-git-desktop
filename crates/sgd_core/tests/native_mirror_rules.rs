@@ -88,7 +88,7 @@ fn native() -> Git {
     common::native(vec![("GIT_CONFIG_GLOBAL".to_string(), file)])
 }
 
-/// The command Git with the same global file.
+/// Git with the same global file.
 fn git(directory: &Path, args: &[&str]) -> String {
     let file = text(&rules().file);
     run_with(&[("GIT_CONFIG_GLOBAL", file.as_str())], directory, args)
@@ -155,7 +155,6 @@ fn clone_fetch_and_test_connection_reach_the_mirror_git_reaches() {
     assert_eq!(refs(&ours), refs(&theirs));
     assert_eq!(run(&ours, &["rev-parse", "origin/main"]).trim(), next);
     assert_eq!(read(&ours.join(".git/FETCH_HEAD")), read(&theirs.join(".git/FETCH_HEAD")));
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 #[test]
@@ -188,7 +187,6 @@ fn a_push_reaches_the_mirror_of_an_insteadof_and_of_a_pushinsteadof_rule() {
         }
         assert_eq!(found, [(true, true, true), (true, true, true)], "{rule}");
     }
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 #[test]
@@ -232,7 +230,6 @@ fn submodules_are_cloned_and_updated_from_the_mirror() {
     sandbox.commit(&added, "outer");
     built_in.add_submodule(&built_in.open(&added).unwrap(), &written, "lib", None, None, &Cancel::new()).unwrap();
     assert_eq!(run(&added.join("lib"), &["rev-parse", "HEAD"]).trim(), next);
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// The sign-in, `http.<url>.*` and the proxy are looked up for the address contacted, never for the one written.
@@ -281,5 +278,4 @@ fn over_http_the_settings_and_the_sign_in_are_those_of_the_address_contacted() {
     let before = read(&rules.log).lines().count();
     let refused = built_in.fetch(&location, &Cancel::new(), None);
     assert!(refused.is_err() && requests(before).is_empty(), "{refused:?}");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }

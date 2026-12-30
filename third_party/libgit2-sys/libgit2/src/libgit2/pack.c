@@ -444,6 +444,30 @@ cleanup:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: a window that is in use stays mapped where it is. Who has
+ * one looks into it again without a lock: the locks are those of all who read
+ * the pack. NULL: `offset` is not in it (README.md, patch 145).
+ */
+static unsigned char *pack_window_again(
+		struct git_pack_file *p,
+		git_mwindow *w,
+		off64_t offset,
+		unsigned int *left)
+{
+	size_t at;
+
+	if (!w || offset < w->offset || w->window_map.len < p->oid_size)
+		return NULL;
+
+	at = (size_t)(offset - w->offset);
+	if (at > w->window_map.len - p->oid_size)
+		return NULL;
+
+	*left = (unsigned int)(w->window_map.len - at);
+	return (unsigned char *)w->window_map.data + at;
+}
+
 static unsigned char *pack_window_open(
 		struct git_pack_file *p,
 		git_mwindow **w_cursor,
@@ -451,6 +475,9 @@ static unsigned char *pack_window_open(
 		unsigned int *left)
 {
 	unsigned char *pack_data = NULL;
+
+	if ((pack_data = pack_window_again(p, *w_cursor, offset, left)) != NULL)
+		return pack_data;
 
 	if (git_mutex_lock(&p->lock) < 0) {
 		git_error_set(GIT_ERROR_THREAD, "unable to lock packfile");
@@ -556,7 +583,8 @@ static int packfile_unpack_header1(
 	return 0;
 }
 
-int git_packfile_unpack_header(
+/* (the window stays open for the caller) */
+static int unpack_header(
 		size_t *size_p,
 		git_object_t *type_p,
 		struct git_pack_file *p,
@@ -567,6 +595,9 @@ int git_packfile_unpack_header(
 	unsigned int left;
 	unsigned long used;
 	int error;
+
+	if ((base = pack_window_again(p, *w_curs, *curpos, &left)) != NULL)
+		goto opened;
 
 	if ((error = git_mutex_lock(&p->lock)) < 0)
 		return error;
@@ -593,8 +624,8 @@ int git_packfile_unpack_header(
 	if (base == NULL)
 		return GIT_EBUFS;
 
+opened:
 	error = packfile_unpack_header1(&used, size_p, type_p, base, left);
-	git_mwindow_close(w_curs);
 	if (error == GIT_EBUFS)
 		return error;
 	else if (error < 0)
@@ -604,13 +635,27 @@ int git_packfile_unpack_header(
 	return 0;
 }
 
-int git_packfile_resolve_header(
+int git_packfile_unpack_header(
 		size_t *size_p,
 		git_object_t *type_p,
 		struct git_pack_file *p,
+		git_mwindow **w_curs,
+		off64_t *curpos)
+{
+	int error = unpack_header(size_p, type_p, p, w_curs, curpos);
+
+	git_mwindow_close(w_curs);
+	return error;
+}
+
+/* (the caller closes the window) */
+static int resolve_header(
+		size_t *size_p,
+		git_object_t *type_p,
+		struct git_pack_file *p,
+		git_mwindow **window,
 		off64_t offset)
 {
-	git_mwindow *w_curs = NULL;
 	off64_t curpos = offset;
 	size_t size;
 	git_object_t type;
@@ -637,7 +682,7 @@ int git_packfile_resolve_header(
 	git_mutex_unlock(&p->mwf.lock);
 	git_mutex_unlock(&p->lock);
 
-	error = git_packfile_unpack_header(&size, &type, p, &w_curs, &curpos);
+	error = unpack_header(&size, &type, p, window, &curpos);
 	if (error < 0)
 		return error;
 
@@ -645,9 +690,7 @@ int git_packfile_resolve_header(
 		size_t base_size;
 		git_packfile_stream stream;
 
-		error = get_delta_base(&base_offset, p, &w_curs, &curpos, type, offset);
-		git_mwindow_close(&w_curs);
-
+		error = get_delta_base(&base_offset, p, window, &curpos, type, offset);
 		if (error < 0)
 			return error;
 
@@ -664,20 +707,31 @@ int git_packfile_resolve_header(
 
 	while (type == GIT_PACKFILE_OFS_DELTA || type == GIT_PACKFILE_REF_DELTA) {
 		curpos = base_offset;
-		error = git_packfile_unpack_header(&size, &type, p, &w_curs, &curpos);
+		error = unpack_header(&size, &type, p, window, &curpos);
 		if (error < 0)
 			return error;
 		if (type != GIT_PACKFILE_OFS_DELTA && type != GIT_PACKFILE_REF_DELTA)
 			break;
 
-		error = get_delta_base(&base_offset, p, &w_curs, &curpos, type, base_offset);
-		git_mwindow_close(&w_curs);
-
+		error = get_delta_base(&base_offset, p, window, &curpos, type, base_offset);
 		if (error < 0)
 			return error;
 	}
 	*type_p = type;
 
+	return error;
+}
+
+int git_packfile_resolve_header(
+		size_t *size_p,
+		git_object_t *type_p,
+		struct git_pack_file *p,
+		off64_t offset)
+{
+	git_mwindow *w_curs = NULL;
+	int error = resolve_header(size_p, type_p, p, &w_curs, offset);
+
+	git_mwindow_close(&w_curs);
 	return error;
 }
 
@@ -688,11 +742,13 @@ int git_packfile_resolve_header(
  * object at `off`. `chain` is used a stack, popping gives the right
  * order to apply deltas on. If an object is found in the pack's base
  * cache, we stop calculating there.
+ *
+ * Simple Git Desktop: the last window stays open for the caller (README.md, patch 145).
  */
 static int pack_dependency_chain(git_dependency_chain *chain_out,
 				 git_pack_cache_entry **cached_out, off64_t *cached_off,
 				 struct pack_chain_elem *small_stack, size_t *stack_sz,
-				 struct git_pack_file *p, off64_t obj_offset)
+				 struct git_pack_file *p, git_mwindow **window, off64_t obj_offset)
 {
 	git_dependency_chain chain = GIT_ARRAY_INIT;
 	git_mwindow *w_curs = NULL;
@@ -735,7 +791,7 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
 
 		elem->base_key = obj_offset;
 
-		error = git_packfile_unpack_header(&size, &type, p, &w_curs, &curpos);
+		error = unpack_header(&size, &type, p, &w_curs, &curpos);
 		if (error < 0)
 			goto on_error;
 
@@ -748,8 +804,6 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
 			break;
 
 		error = get_delta_base(&base_offset, p, &w_curs, &curpos, type, obj_offset);
-		git_mwindow_close(&w_curs);
-
 		if (error < 0)
 			goto on_error;
 
@@ -764,9 +818,11 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
 
 	*stack_sz = elem_pos + 1;
 	*chain_out = chain;
+	*window = w_curs;
 	return error;
 
 on_error:
+	git_mwindow_close(&w_curs);
 	git_array_clear(chain);
 	return error;
 }
@@ -809,7 +865,7 @@ int git_packfile_unpack(
 	 * TODO: optionally check the CRC on the packfile
 	 */
 
-	error = pack_dependency_chain(&chain, &cached, obj_offset, small_stack, &stack_size, p, *obj_offset);
+	error = pack_dependency_chain(&chain, &cached, obj_offset, small_stack, &stack_size, p, &w_curs, *obj_offset);
 	if (error < 0)
 		return error;
 
@@ -838,7 +894,6 @@ int git_packfile_unpack(
 		if (!cached) {
 			curpos = elem->offset;
 			error = packfile_unpack_compressed(obj, p, &w_curs, &curpos, elem->size, elem->type);
-			git_mwindow_close(&w_curs);
 			base_type = elem->type;
 		}
 		if (error < 0)
@@ -885,7 +940,6 @@ int git_packfile_unpack(
 		elem = &stack[elem_pos - 1];
 		curpos = elem->offset;
 		error = packfile_unpack_compressed(&delta, p, &w_curs, &curpos, elem->size, elem->type);
-		git_mwindow_close(&w_curs);
 
 		if (error < 0) {
 			/* We have transferred ownership of the data to the cache, unless it had no room. */
@@ -928,6 +982,7 @@ int git_packfile_unpack(
 	}
 
 cleanup:
+	git_mwindow_close(&w_curs);
 	if (error < 0) {
 		git__free(obj->data);
 		if (cached)
@@ -1033,11 +1088,8 @@ static int packfile_unpack_compressed(
 
 		if ((error = git_zstream_set_input(&zstream, in, window_len)) < 0 ||
 		    (error = git_zstream_get_output_chunk(data + total, &bytes, &zstream)) < 0) {
-			git_mwindow_close(mwindow);
 			goto out;
 		}
-
-		git_mwindow_close(mwindow);
 
 		consumed = window_len - (unsigned int)zstream.in_len;
 

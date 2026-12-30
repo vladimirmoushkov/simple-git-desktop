@@ -462,6 +462,73 @@ fn a_legacy_file_mode_is_read_as_git_reads_it() {
     assert!(ours.is_empty(), "{:?}", shown(&ours));
 }
 
+/// Trees whose entries are not in Git's order, as other programs have written them: Git lists such a commit all the same. One
+/// that has a name twice is refused, and the refusal names it.
+///
+/// Known: where a changed folder stands far from its place in one of the two trees, Git lists its files twice, as deleted and as
+/// added. Here a file that both commits have is a modified one.
+#[test]
+fn trees_out_of_order_are_listed_as_git_lists_them() {
+    let sb = Sandbox::new("cft_out_of_order");
+    let dir = repository(&sb, "repo");
+    let object = |kind: &str, content: &[u8]| {
+        git_input(&dir, &["hash-object", "-w", "-t", kind, "--literally", "--stdin"], content)
+    };
+    let tree = |entries: &[(&str, &str, &str)]| {
+        let mut content = Vec::new();
+        for (mode, name, id) in entries {
+            content.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            content.extend((0..id.len()).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()));
+        }
+        object("tree", &content)
+    };
+    let (one, two) = (object("blob", b"one\n"), object("blob", b"two\n"));
+    let (one, two) = (one.as_str(), two.as_str());
+    let (before, after) = (tree(&[("100644", "f", one)]), tree(&[("100644", "f", two)]));
+    let (before, after) = (before.as_str(), after.as_str());
+    const FILE: &str = "100644";
+    const FOLDER: &str = "40000";
+    let commits = |old: &[(&str, &str, &str)], new: &[(&str, &str, &str)]| {
+        let first = commit_tree(&dir, &tree(old), None, T0);
+        let second = commit_tree(&dir, &tree(new), Some(&first), T0 + 60);
+        (first, second)
+    };
+    let in_order = [(FILE, "a", one), (FILE, "a-b", one), (FILE, "d", one)];
+    let turned = [(FILE, "d", two), (FILE, "a-b", one), (FILE, "a", one)];
+    let like_files = [(FOLDER, "a", before), (FILE, "a-b", one), (FILE, "b", one)];
+    let like_files_too = [(FOLDER, "a", after), (FILE, "a-b", one), (FILE, "b", two)];
+    for (old, new, count, shape) in [
+        (&in_order[..], &turned[..], 1, "only the new tree is out of order"),
+        (&turned[..], &in_order[..], 1, "only the old tree is out of order"),
+        (&turned[..], &[(FILE, "d", one), turned[1], turned[2]][..], 1, "both are, in the same way"),
+        (&like_files[..], &like_files_too[..], 2, "a folder in the place of a file with its name"),
+        (
+            &[(FILE, "a.txt", one), (FOLDER, "a", before)][..],
+            &[(FILE, "a.txt", one), (FOLDER, "a", after)][..],
+            1,
+            "in order",
+        ),
+    ] {
+        let (first, second) = commits(old, new);
+        assert_like_git(&dir, &second, None, shape);
+        assert_like_git(&dir, &first, Some(&second), shape);
+        assert_eq!(native().commit_files(&location(&dir), &second, None).unwrap().len(), count, "{shape}");
+    }
+    let far = [(FILE, "d", one), (FOLDER, "c", after), (FILE, "a-b", one), (FILE, "a", one)];
+    let (_, second) = commits(&[(FILE, "a", one), (FILE, "a-b", one), (FOLDER, "c", before), (FILE, "d", one)], &far);
+    assert_eq!(shown(&oracle::commit_files(&dir, &second, None).unwrap()), ["D c/f None", "A c/f None"]);
+    assert_eq!(shown(&native().commit_files(&location(&dir), &second, None).unwrap()), ["M c/f None"]);
+    for twice in [
+        &[(FILE, "a", one), (FILE, "a", two)][..],
+        &[(FILE, "a", one), (FILE, "a-b", one), (FOLDER, "a", before)][..],
+        &[(FILE, "a", two), (FILE, "b", one), (FILE, "a", one)][..],
+    ] {
+        let (_, second) = commits(&[(FILE, "a", one)], twice);
+        let error = native().commit_files(&location(&dir), &second, None).unwrap_err().to_string();
+        assert!(error.contains(&tree(twice)) && error.contains("duplicate entries"), "{error}");
+    }
+}
+
 /// H4: an object that cannot be read is named, and is not blamed on renames or a setting.
 #[test]
 fn a_missing_object_is_named_and_is_not_blamed_on_renames() {
@@ -482,6 +549,67 @@ fn a_missing_object_is_named_and_is_not_blamed_on_renames() {
     let text = error.to_string();
     assert!(text.contains(&tree), "the missing object is named: {text}");
     assert!(!text.contains("renames"), "{text}");
+}
+
+/// Two commits with files in 1,200 folders on three levels, made with `fast-import`. The second changes, adds, deletes and
+/// moves files in nearly all of them, puts folders in the place of files, and takes some folders away.
+fn wide_repository(sb: &Sandbox, name: &str) -> (PathBuf, String) {
+    let dir = repository(sb, name);
+    let mut stream = String::from("commit refs/heads/main\ncommitter A <a@example.com> 1700000000 +0000\ndata 1\n1\n");
+    let put = |stream: &mut String, path: &str, text: &str| {
+        *stream += &format!("M 100644 inline {path}\ndata {}\n{text}\n", text.len());
+    };
+    let folders =
+        || (0..1_200).map(|number| (number, format!("part{}/group{}/folder{number}", number % 6, number % 30)));
+    for (number, folder) in folders() {
+        put(&mut stream, &format!("{folder}/one.txt"), &format!("one of {number}\n"));
+        put(&mut stream, &format!("{folder}/two.txt"), &format!("two of {number}, long enough to be moved\n"));
+    }
+    stream += "commit refs/heads/main\ncommitter A <a@example.com> 1700000060 +0000\ndata 1\n2\n";
+    for (number, folder) in folders() {
+        match number % 8 {
+            0..=2 | 7 if number % 40 != 7 => {
+                put(&mut stream, &format!("{folder}/one.txt"), &format!("changed in {number}\n"))
+            }
+            3 => put(&mut stream, &format!("{folder}/new/below.txt"), &format!("new in {number}\n")),
+            4 => stream += &format!("D {folder}/one.txt\n"),
+            5 if number % 40 == 5 => stream += &format!("R {folder}/two.txt {folder}/moved.txt\n"),
+            5 => {}
+            6 => put(&mut stream, &format!("{folder}/one.txt/inner.txt"), &format!("a folder now, {number}\n")),
+            _ => stream += &format!("D {folder}\n"),
+        }
+    }
+    git_input(&dir, &["fast-import", "--quiet"], stream.as_bytes());
+    let head = git_ok(&dir, &["rev-parse", "main"]).trim().to_string();
+    (dir, head)
+}
+
+/// Where many folders changed, several threads read them: the list is Git's, for a commit and for two branches, and a folder
+/// that is not there is named.
+#[test]
+fn a_commit_of_many_folders_is_listed_as_git_lists_it() {
+    let sb = Sandbox::new("cft_wide");
+    let (dir, head) = wide_repository(&sb, "repo");
+    let expected = oracle::commit_files(&dir, &head, None).unwrap();
+    assert!(expected.len() > 900 && expected.iter().any(|file| file.code == 'R'), "{}", expected.len());
+    let ours = native();
+    for turn in 0..5 {
+        let files = ours.commit_files(&location(&dir), &head, None).unwrap();
+        assert!(shown(&files) == shown(&expected), "turn {turn}");
+    }
+    let parent = git_ok(&dir, &["rev-parse", "main~1"]).trim().to_string();
+    let files = ours.list_changed_files(&location(&dir), &head, &parent, &sgd_core::Cancel::new()).unwrap();
+    assert_eq!(shown(&files), shown(&oracle::commit_files(&dir, &parent, Some(&head)).unwrap()));
+
+    // (every object on its own, so that one can go)
+    let loose = repository(&sb, "loose");
+    let pack = std::fs::read_dir(dir.join(".git/objects/pack")).unwrap().map(|file| file.unwrap().path());
+    let pack = pack.into_iter().find(|file| file.extension().is_some_and(|end| end == "pack")).unwrap();
+    git_input(&loose, &["unpack-objects", "-q"], &std::fs::read(pack).unwrap());
+    let tree = git_ok(&loose, &["rev-parse", &format!("{head}:part3/group9/folder609")]).trim().to_string();
+    remove_object(&loose.join(".git/objects").join(&tree[..2]).join(&tree[2..]));
+    let error = ours.commit_files(&location(&loose), &head, None).expect_err("a tree is missing");
+    assert!(error.to_string().contains(&tree), "{error}");
 }
 
 /// H8: a blob that rename detection needs and that is missing is named, as a tree is, and is not blamed on renames.

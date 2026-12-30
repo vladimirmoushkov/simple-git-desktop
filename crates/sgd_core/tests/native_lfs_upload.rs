@@ -4,14 +4,14 @@
 
 mod common;
 
+use common::every_step::{EveryStep, Run};
 use common::{Sandbox, run};
 use sgd_core::{Cancel, Git, Progress};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1424,39 +1424,49 @@ fn a_push_into_a_folder_that_is_killed_leaves_nothing_half_made() {
     run(&at.folder, &["config", "lfs.concurrenttransfers", "1"]);
     case.commit(&at, 1002);
     case.commit(&at, 700_000);
-    let (before, mut steps) = (at.references(), Vec::new());
-    loop {
-        let (counted, die_at) = (Rc::new(Cell::new(0)), steps.len());
-        let last = Rc::new(RefCell::new(String::new()));
-        let (count, name) = (counted.clone(), last.clone());
+    let (before, was) = (at.references(), run(&at.remote, &["rev-parse", "main"]));
+    let push_until = |this: Run| {
         sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
-            if !step.starts_with("lfs:") {
-                return None;
-            }
-            *name.borrow_mut() = step.to_string();
-            (count.replace(count.get() + 1) == die_at).then_some(true)
+            (step.starts_with("lfs:") && this.is_at(step)).then_some(true)
         })));
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| push(&git, &at.folder)));
         sgd_core::native_write::set_failpoint(None);
-        if let Ok(done) = done {
-            done.unwrap();
-            break;
-        }
-        let step = last.borrow().clone();
+        done
+    };
+    let is_done = |step: &str| {
+        assert_eq!(run(&at.remote, &["rev-parse", "main"]), run(&at.folder, &["rev-parse", "main"]), "{step}");
+        at.assert_whole(step);
+        assert!(at.object("1002.bin").exists() && at.object("700000.bin").exists(), "{step}");
+    };
+    let mut every = EveryStep::default();
+    for this in every.by_ref() {
+        // (as before the first push)
+        let _ = std::fs::remove_dir_all(at.remote.join("lfs"));
+        run(&at.remote, &["update-ref", "refs/heads/main", was.trim()]);
+        run(&at.folder, &["update-ref", "refs/remotes/origin/main", was.trim()]);
+        let done = push_until(this.clone());
+        let Some(step) = this.reached().map(|step| format!("{step:?}")) else {
+            done.unwrap().unwrap();
+            is_done("not stopped");
+            continue;
+        };
+        assert!(done.is_err(), "{step}");
         assert_eq!(at.references(), before, "{step}");
         at.assert_whole(&step);
-        steps.push(step);
-        // (every second time the next push meets what this one left)
-        if steps.len() % 2 == 1 {
-            let _ = std::fs::remove_dir_all(at.remote.join("lfs"));
+        // the next push meets what this one left, and dies at the same step where it still has one
+        match push_until(this.once_more()) {
+            Ok(done) => done.unwrap(),
+            Err(_) => {
+                assert_eq!(at.references(), before, "{step}, twice");
+                at.assert_whole(&step);
+                push(&git, &at.folder).unwrap();
+            }
         }
+        is_done(&step);
     }
     for step in ["lfs:copy", "lfs:part", "lfs:full", "lfs:rename", "lfs:folder"] {
-        assert!(steps.iter().any(|seen| seen == step), "{step} was not reached: {steps:?}");
+        assert!(every.had.iter().any(|had| had.name == step), "{step} was not reached: {:?}", every.had);
     }
-    assert_eq!(run(&at.remote, &["rev-parse", "main"]), run(&at.folder, &["rev-parse", "main"]));
-    at.assert_whole("the end");
-    assert!(at.object("1002.bin").exists() && at.object("700000.bin").exists());
 }
 
 /// Several go at a time. One that can't be put there stops the others: nothing half-made stays, no branch moves, and the next

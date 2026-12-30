@@ -13,6 +13,7 @@ import random
 import shutil
 import subprocess
 import sys
+import time
 
 SEED = 0x5347440001
 FOLDERS = 30
@@ -178,6 +179,11 @@ def main():
     edited = rng.sample(paths, 15)
     for p in edited[:12]:
         write(p, edit(rng, files[p], rng.randrange(30, 200)))
+    # A status reads every file that was written in the second of the index: no `git add` in the second of the 3,000 files, or
+    # how long the apps take to start would depend on the moment this script ran.
+    newest = max(os.stat(os.path.join(repo, p)).st_mtime for p in paths)
+    while int(time.time()) <= int(newest):
+        time.sleep(0.05)
     for p in edited[12:14]:
         write(p, edit(rng, files[p], 20))
         git("add", "--", p)

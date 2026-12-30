@@ -29,6 +29,8 @@ fn time(pair: usize) -> i64 {
 struct Discard {
     twins: Twins,
     changed: usize,
+    /// The changed files, a line each.
+    names: String,
     engine: Option<(Git, RepositoryLocation, Vec<Change>)>,
 }
 
@@ -38,6 +40,7 @@ impl Case for Discard {
             change(dir, 0..self.changed, pair + 1_000);
             git_ok(dir, &["status", "--porcelain"]);
         });
+        self.names = (0..self.changed).map(|file| format!("{}\n", path_of(file))).collect::<String>();
         let git = native_dated(time(pair));
         let location = location(&self.twins.ours);
         let files = git.status(&location).expect("status").changes;
@@ -46,9 +49,8 @@ impl Case for Discard {
     }
 
     fn git(&mut self, pair: usize) {
-        let names: String = (0..self.changed).map(|file| format!("{}\n", path_of(file))).collect();
         let args = ["stash", "push", "-q", "-m", MESSAGE, "--pathspec-from-file=-"];
-        git_op(&self.twins.git, time(pair), &args, Some(names.as_bytes()));
+        git_op(&self.twins.git, time(pair), &args, Some(self.names.as_bytes()));
     }
 
     fn ours(&mut self, _pair: usize) {
@@ -80,7 +82,12 @@ impl Case for Discard {
 fn discarding_changes_against_git() {
     let mut ratios = Vec::new();
     for (files, changed) in sizes(&[(1_000, 1), (1_000, 1_000), (10_000, 1), (10_000, 1_000)]) {
-        let mut discard = Discard { twins: Twins::repository("cell_discard", files, 50), changed, engine: None };
+        let mut discard = Discard {
+            twins: Twins::repository("cell_discard", files, 50),
+            changed,
+            names: String::new(),
+            engine: None,
+        };
         ratios.push(measure("discard", &format!("files={files} changed={changed}"), &mut discard));
     }
     verdict(&ratios);

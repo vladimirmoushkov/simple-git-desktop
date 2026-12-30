@@ -18,7 +18,7 @@ mod common;
 mod support;
 
 use cells::*;
-use sgd_core::{Cancel, FileHistoryFrom, FileHistoryRequest, Git, RepositoryLocation};
+use sgd_core::{Cancel, FileHistoryFrom, FileHistoryPage, FileHistoryRequest, Git, RepositoryLocation};
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -57,7 +57,11 @@ type Listed = (String, String);
 struct History {
     repo: PathBuf,
     engine: Option<(Git, RepositoryLocation)>,
+    /// What Git printed, read only when the two are compared (that reading is not Git's time).
+    printed: Vec<u8>,
     git: Vec<Listed>,
+    /// What the engine answered, made into `ours` when the two are compared.
+    page: Option<FileHistoryPage>,
     ours: Vec<Listed>,
 }
 
@@ -80,16 +84,7 @@ impl Case for History {
             "--",
             NAMES[2],
         ];
-        let printed = git_read(&self.repo, T0, &args, None);
-        self.git = String::from_utf8_lossy(&printed)
-            .split('\x01')
-            .skip(1)
-            .map(|record| {
-                let mut fields = record.split('\0').filter(|field| !field.is_empty());
-                let id = fields.next().expect("an id").to_string();
-                (id, fields.next_back().expect("a name").to_string())
-            })
-            .collect();
+        self.printed = git_read(&self.repo, T0, &args, None);
     }
 
     fn ours(&mut self, _pair: usize) {
@@ -102,16 +97,26 @@ impl Case for History {
             from: FileHistoryFrom::Page(0),
             page_size: 200,
         };
-        let page = git.file_history(location, &request, &Cancel::new()).expect("history");
+        self.page = Some(git.file_history(location, &request, &Cancel::new()).expect("history"));
+    }
+
+    fn check(&mut self, _pair: usize) {
+        let page = self.page.take().expect("an answer");
         assert!(page.next.is_none(), "the history fits one page");
         self.ours = page
             .entries
             .into_iter()
             .map(|entry| (entry.commit.id, entry.files.into_iter().next_back().expect("a file").path))
             .collect();
-    }
-
-    fn check(&mut self, _pair: usize) {
+        self.git = String::from_utf8_lossy(&self.printed)
+            .split('\x01')
+            .skip(1)
+            .map(|record| {
+                let mut fields = record.split('\0').filter(|field| !field.is_empty());
+                let id = fields.next().expect("an id").to_string();
+                (id, fields.next_back().expect("a name").to_string())
+            })
+            .collect();
         assert!(self.git.len() > 40, "Git listed {} commits", self.git.len());
         assert_eq!(self.git, self.ours);
     }
@@ -125,7 +130,8 @@ fn the_history_of_a_renamed_file_against_git() {
         let sandbox = Sandbox::new("cell_file_history");
         let repo = sandbox.path("repo");
         build(&repo, files);
-        let mut history = History { repo, engine: None, git: Vec::new(), ours: Vec::new() };
+        let mut history =
+            History { repo, engine: None, printed: Vec::new(), git: Vec::new(), page: None, ours: Vec::new() };
         let detail = format!("files={files} commits={COMMITS} renames={}", RENAMED_AT.len());
         ratios.push(measure("file-history", &detail, &mut history));
     }

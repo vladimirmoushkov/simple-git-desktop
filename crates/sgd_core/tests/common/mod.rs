@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod cache_tree;
+pub mod every_step;
 #[cfg(windows)]
 pub mod marked;
 pub mod no_ssh;

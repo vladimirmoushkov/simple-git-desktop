@@ -9,6 +9,9 @@
 //! failing, then the second, until all had their turn. The outcome must name the reason every time, except for `UNTOLD`, and
 //! what a person had is there, before and after the next try.
 //!
+//! Which file it is, is said by a number. A run that closes other files than the one before would jump over one of them: so all
+//! runs of an operation are compared by the names of their files (`same_files`), and a loop that did not have each file fails.
+//!
 //! No file is closed twice, whatever failed: by then the number can be that of a file which another thread has opened.
 
 #![cfg(target_os = "linux")]
@@ -21,15 +24,17 @@ mod stands;
 #[path = "common/writes.rs"]
 mod writes;
 
+use common::every_step::{EveryStep, plain};
 use common::{Sandbox, native, run};
 use sgd_core::{Cancel, CherryPickOptions, DiscardList, Git, Keep, RepositoryLocation};
 use stands::Looks;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::ManuallyDrop;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Files whose error is not told, by a part of the path, and why.
@@ -60,27 +65,130 @@ fn real(name: &std::ffi::CStr) -> OnFd {
     unsafe { std::mem::transmute::<*mut c_void, OnFd>(dlsym(NEXT, name.as_ptr())) }
 }
 
+/// Which calls are counted: the others work.
+#[derive(Clone, Copy, PartialEq)]
+enum Call {
+    Close,
+    Flush,
+}
+
 struct Watch {
     below: PathBuf,
+    call: Call,
     /// Which one fails, counted from 0.
     fails: usize,
-    seen: usize,
+    /// The files of the calls so far, by their [`plain`] names below it.
+    files: Vec<String>,
     flushed: HashSet<(u64, u64)>,
     failed: Option<PathBuf>,
 }
 
+impl Watch {
+    /// Whether this is the call that fails.
+    fn counts(&mut self, call: Call, path: PathBuf) -> bool {
+        if self.call != call {
+            return false;
+        }
+        let fails = self.files.len() == self.fails;
+        self.files.push(plain(&path.strip_prefix(&self.below).unwrap().to_string_lossy()));
+        if fails {
+            self.failed = Some(path);
+        }
+        fails
+    }
+}
+
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+/// The process that has the watch.
+static PROCESS: AtomicU32 = AtomicU32::new(0);
+/// The files of each run of the loop that is under way, up to the one that failed.
+static RUNS: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
 /// Off: a flushed file fails at its close like any other, as if it had not been flushed.
 static FLUSHES_COUNT: AtomicBool = AtomicBool::new(true);
 static TURN: Mutex<()> = Mutex::new(());
 /// How often a descriptor was closed that was not open.
 static CLOSED_AGAIN: AtomicUsize = AtomicUsize::new(0);
-/// The flushes of written files, and which of them fails, counted from 0.
-static FLUSHES: AtomicUsize = AtomicUsize::new(0);
-static FLUSH_THAT_FAILS: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 fn turn() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What `look` finds at the watch, which is waited for: another thread has it for a moment at each of its closes, and a file that
+/// is passed by then is one that nobody ever makes fail.
+///
+/// Passed by are only a close within `look` itself, and a process between its `fork` and its program: there nobody is left who
+/// would give the lock back.
+fn watched<T>(look: impl FnOnce(&mut Option<Watch>) -> T) -> Option<T> {
+    thread_local! {
+        static HAS_IT: Cell<bool> = const { Cell::new(false) };
+    }
+    struct GivesBack;
+    impl Drop for GivesBack {
+        fn drop(&mut self) {
+            HAS_IT.set(false);
+        }
+    }
+    if PROCESS.load(Ordering::Relaxed) != std::process::id() || HAS_IT.replace(true) {
+        return None;
+    }
+    let _gives_back = GivesBack;
+    Some(look(&mut WATCH.lock().unwrap_or_else(PoisonError::into_inner)))
+}
+
+/// Whether the runs of an operation closed the same files, each up to the one that failed there, the last one all of them.
+/// Otherwise one could have been jumped over.
+fn same_files(runs: &[Vec<String>]) -> Result<(), String> {
+    let (whole, stopped) = runs.split_last().expect("a run");
+    let other = stopped.iter().enumerate().find(|(at, run)| run.len() != at + 1 || !whole.starts_with(run));
+    match other {
+        None if whole.len() == stopped.len() => Ok(()),
+        None => Err(format!("{} runs with a file that failed, and the last one closed {whole:?}", stopped.len())),
+        Some((at, run)) => Err(format!("run {at} closed other files, {run:?}, than the last one, {whole:?}")),
+    }
+}
+
+/// Both ways to go through an operation, here and in `common::every_step`, for one whose runs are not alike.
+#[test]
+fn what_a_loop_leaves_out_is_said() {
+    let runs =
+        |runs: &[&[&str]]| runs.iter().map(|run| run.iter().map(|file| file.to_string()).collect()).collect::<Vec<_>>();
+    assert_eq!(same_files(&runs(&[&["a"], &["a", "b"], &["a", "b", "c"], &["a", "b", "c"]])), Ok(()));
+    assert_eq!(same_files(&runs(&[&[]])), Ok(()));
+    // `b` was not counted: in a run that failed at the next one, in the last run, and in all of them but the last
+    for wrong in [
+        &[&["a"][..], &["a", "c"], &["a", "b", "c"]][..],
+        &[&["a"], &["a", "b"], &["a", "c"]],
+        &[&["a"], &["a", "b", "c"]],
+        &[&["a"], &["a", "b"], &["a", "b", "c"], &["a", "b"]],
+    ] {
+        assert!(same_files(&runs(wrong)).is_err(), "{wrong:?}");
+    }
+    // a step that every second run has
+    let (mut every, mut number) = (EveryStep::default(), 0);
+    for run in every.by_ref() {
+        number += 1;
+        for step in ["one", "open:a.txt", "two", "one"] {
+            if (step != "open:a.txt" || number % 2 == 1) && run.is_at(step) {
+                break;
+            }
+        }
+    }
+    let mut had: Vec<String> = every.had.iter().map(|step| format!("{step:?}")).collect();
+    had.sort();
+    assert_eq!(had, ["one", "one (1 before it)", "open:a.txt", "two"]);
+    for (name, same) in [
+        (".git/objects/tmp_object_git2_abc67f6ce2d9a5cb", ".git/objects/tmp_object_git2_#"),
+        (
+            ".sgd-25e2841883f/.git/objects/pack/pack_git2_2dd4adc6895aidx.lock",
+            ".sgd-#/.git/objects/pack/pack_git2_#idx.lock",
+        ),
+        (".git/index.sgd-2386601-0.lock", ".git/index.sgd-#-#.lock"),
+        (".git/modules/.s25e284-a/config.lock", ".git/modules/.s#/config.lock"),
+        ("folder/b.txt", "folder/b.txt"),
+        ("f8.txt", "f8.txt"),
+    ] {
+        assert_eq!(plain(name), same);
+    }
 }
 
 /// The path and the metadata of a regular file below the watched folder that is open for writing.
@@ -98,16 +206,22 @@ fn written(fd: c_int, below: &Path) -> Option<(PathBuf, std::fs::Metadata)> {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsync(fd: c_int) -> c_int {
-    if let Some(watch) = WATCH.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
-        && FLUSHES_COUNT.load(Ordering::Relaxed)
-        && let Some((_, metadata)) = written(fd, &watch.below)
-    {
-        if FLUSHES.fetch_add(1, Ordering::Relaxed) == FLUSH_THAT_FAILS.load(Ordering::Relaxed) {
-            // SAFETY: errno is this thread's. (5: EIO)
-            unsafe { *__errno_location() = 5 };
-            return -1;
+    let fails = watched(|watch| {
+        if let Some(watch) = watch.as_mut()
+            && FLUSHES_COUNT.load(Ordering::Relaxed)
+            && let Some((path, metadata)) = written(fd, &watch.below)
+        {
+            if watch.counts(Call::Flush, path) {
+                return true;
+            }
+            watch.flushed.insert((metadata.dev(), metadata.ino()));
         }
-        watch.flushed.insert((metadata.dev(), metadata.ino()));
+        false
+    });
+    if fails == Some(true) {
+        // SAFETY: errno is this thread's. (5: EIO)
+        unsafe { *__errno_location() = 5 };
+        return -1;
     }
     // SAFETY: the system's own function, with the caller's descriptor.
     unsafe { real(c"fsync")(fd) }
@@ -115,22 +229,23 @@ unsafe extern "C" fn fsync(fd: c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn close(fd: c_int) -> c_int {
-    let mut fails = false;
-    if let Ok(mut watch) = WATCH.try_lock()
-        && let Some(watch) = watch.as_mut()
-        && let Some((path, metadata)) = written(fd, &watch.below)
-        // (an empty file loses nothing)
-        && metadata.len() > 0
-        && !watch.flushed.contains(&(metadata.dev(), metadata.ino()))
-    {
-        fails = watch.seen == watch.fails;
-        watch.seen += 1;
-        if fails {
-            // SAFETY: the descriptor is open for writing.
-            unsafe { ftruncate(fd, metadata.len() as i64 / 2) };
-            watch.failed = Some(path);
+    let fails = watched(|watch| {
+        if let Some(watch) = watch.as_mut()
+            && let Some((path, metadata)) = written(fd, &watch.below)
+            // (an empty file loses nothing)
+            && metadata.len() > 0
+            && !watch.flushed.contains(&(metadata.dev(), metadata.ino()))
+        {
+            let fails = watch.counts(Call::Close, path);
+            if fails {
+                // SAFETY: the descriptor is open for writing.
+                unsafe { ftruncate(fd, metadata.len() as i64 / 2) };
+            }
+            return fails;
         }
-    }
+        false
+    });
+    let fails = fails == Some(true);
     // SAFETY: the system's own function, with the caller's descriptor; errno is this thread's.
     unsafe {
         let closed = real(c"close")(fd);
@@ -146,16 +261,44 @@ unsafe extern "C" fn close(fd: c_int) -> c_int {
     }
 }
 
-/// Runs `operation` with the `fails`-th written file below `below` failing at its close; the file, when there was one.
-fn with_failing<T>(below: &Path, fails: usize, operation: impl FnOnce() -> T) -> (T, Option<PathBuf>) {
+/// Runs `operation` with the `fails`-th call for a written file below `below` failing; the files of the calls up to that one, and
+/// the file of that one, when there was one.
+fn watching<T>(
+    below: &Path,
+    call: Call,
+    fails: usize,
+    operation: impl FnOnce() -> T,
+) -> (T, Vec<String>, Option<PathBuf>) {
     let below = below.canonicalize().unwrap();
-    let watch = Watch { below, fails, seen: 0, flushed: HashSet::new(), failed: None };
-    *WATCH.lock().unwrap() = Some(watch);
+    PROCESS.store(std::process::id(), Ordering::Relaxed);
+    let new = Watch { below, call, fails, files: Vec::new(), flushed: HashSet::new(), failed: None };
+    watched(|watch| *watch = Some(new));
     let result = operation();
-    let watch = WATCH.lock().unwrap().take().unwrap();
+    let mut watch = watched(Option::take).flatten().unwrap();
     let again = CLOSED_AGAIN.swap(0, Ordering::Relaxed);
     assert_eq!(again, 0, "closed twice after {:?} failed", watch.failed);
-    (result, watch.failed)
+    watch.files.truncate(fails.saturating_add(1));
+    (result, watch.files, watch.failed)
+}
+
+/// The same for a loop that begins with 0 and goes on until nothing failed. Each file had its turn then.
+fn with_failing_call<T>(below: &Path, call: Call, fails: usize, operation: impl FnOnce() -> T) -> (T, Option<PathBuf>) {
+    let (result, files, failed) = watching(below, call, fails, operation);
+    let mut runs = RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    if fails == 0 {
+        runs.clear();
+    }
+    assert_eq!(runs.len(), fails, "a loop has a run for each number");
+    runs.push(files);
+    if failed.is_none() {
+        same_files(&runs).unwrap_or_else(|other| panic!("{other}"));
+    }
+    (result, failed)
+}
+
+/// With the `fails`-th written file failing at its close.
+fn with_failing<T>(below: &Path, fails: usize, operation: impl FnOnce() -> T) -> (T, Option<PathBuf>) {
+    with_failing_call(below, Call::Close, fails, operation)
 }
 
 fn engine() -> Git {
@@ -356,9 +499,10 @@ fn does_one_write_with_a_failing_file() {
     }
     let place = Place::of(name, Path::new(parts[2]));
     common::git_executable();
-    let (answer, failed) = with_failing(&place.root, fails, || place.call(name));
+    let (answer, closed, failed) = watching(&place.root, Call::Close, fails, || place.call(name));
     let line = |text: String| text.replace('\n', " / ");
     println!("ANSWER|{}", line(answer.clone()));
+    closed.iter().for_each(|file| println!("CLOSED|{file}"));
     place.look().print("FIRST");
     let Some(failed) = failed else { return };
     println!("FILE|{}", failed.strip_prefix(place.root.canonicalize().unwrap()).unwrap().display());
@@ -398,12 +542,21 @@ fn with_each_file_failing(name: &str) -> Vec<String> {
     if !whole.starts_with("ok") && !name.ends_with("with a conflict") {
         return vec![format!("! {name}: the write itself: {whole}")];
     }
-    let mut report = Vec::new();
+    let (mut report, mut runs) = (Vec::new(), Vec::new());
+    let all = stands::lines_of(&output, "CLOSED|");
     for fails in 0.. {
         stands::copy(&kept, &place.root);
         let (answer, output) = run(&fails.to_string());
+        runs.push(stands::lines_of(&output, "CLOSED|"));
         let Some(file) = stands::lines_of(&output, "FILE|").pop() else {
-            report.push(format!("  {name}: {fails} written files"));
+            let same = same_files(&runs).and_then(|()| match runs.last() == Some(&all) {
+                true => Ok(()),
+                false => Err(format!("the first run closed other files: {all:?}, the last one {:?}", runs.last())),
+            });
+            report.push(match same {
+                Ok(()) => format!("  {name}: {fails} written files"),
+                Err(other) => format!("! {name}: {other}"),
+            });
             break;
         };
         let first = Looks::read(&output, "FIRST");
@@ -520,8 +673,8 @@ fn a_file_cut_off_at_its_close_is_taken_back() {
     let git = engine();
     let mut found = false;
     for fails in 0.. {
-        run(&checkout, &["reset", "--quiet", "--hard", "main"]);
-        run(&checkout, &["switch", "--quiet", "main"]);
+        // (in one step: a reset on the other branch would move that one)
+        run(&checkout, &["switch", "--quiet", "--discard-changes", "main"]);
         let (answer, failed) = with_failing(&checkout, fails, || {
             said(git.switch_noticing(&open(&git, &checkout), "other", None, &Cancel::new()))
         });
@@ -562,8 +715,9 @@ fn a_clone_that_cannot_write_where_its_history_begins_fails() {
     let git = engine();
     FLUSHES_COUNT.store(false, Ordering::Relaxed);
     let mut found = false;
+    let target = sandbox.path(&["cloned"]);
     for fails in 0.. {
-        let target = sandbox.path(&[&format!("cloned{fails}")]);
+        let _ = std::fs::remove_dir_all(&target);
         let (answer, failed) =
             with_failing(&sandbox.root, fails, || said(git.clone_repository(&source, &target, &Cancel::new(), None)));
         let Some(failed) = failed else { break };
@@ -591,13 +745,10 @@ fn a_file_whose_flush_fails_is_closed() {
     for name in ["clone", "commit"] {
         let (mut failed, mut refused) = (0, 0);
         for fails in 0.. {
-            FLUSHES.store(0, Ordering::Relaxed);
-            FLUSH_THAT_FAILS.store(fails, Ordering::Relaxed);
-            let (answer, _) = with_failing(&sandbox.root, usize::MAX, || match name {
-                "clone" => {
-                    let target = sandbox.path(&[&format!("cloned{fails}")]);
-                    said(git.clone_repository(&source, &target, &Cancel::new(), None))
-                }
+            let target = sandbox.path(&["cloned"]);
+            let _ = std::fs::remove_dir_all(&target);
+            let (answer, failing) = with_failing_call(&sandbox.root, Call::Flush, fails, || match name {
+                "clone" => said(git.clone_repository(&source, &target, &Cancel::new(), None)),
                 _ => {
                     sandbox.write(&checkout, "a.txt", &format!("{fails}\n"));
                     let here = open(&git, &checkout);
@@ -608,7 +759,6 @@ fn a_file_whose_flush_fails_is_closed() {
                     )
                 }
             });
-            FLUSH_THAT_FAILS.store(usize::MAX, Ordering::Relaxed);
             let left: Vec<PathBuf> = std::fs::read_dir("/proc/self/fd")
                 .unwrap()
                 .flatten()
@@ -616,7 +766,7 @@ fn a_file_whose_flush_fails_is_closed() {
                 .filter_map(|fd| written(fd, &below).map(|(path, _)| path))
                 .collect();
             assert!(left.is_empty(), "{name}, flush {fails}: still open: {left:?}: {answer}");
-            if FLUSHES.load(Ordering::Relaxed) <= fails {
+            if failing.is_none() {
                 assert!(answer.starts_with("ok"), "{name}: {answer}");
                 break;
             }
@@ -648,8 +798,9 @@ fn a_local_clone_with_an_object_that_is_cut_off_fails_or_copies_it_again() {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for (name, local) in [("copied", git2::build::CloneLocal::NoLinks), ("linked", git2::build::CloneLocal::Local)]
         {
+            let target = sandbox.path(&[name]);
             for fails in 0.. {
-                let target = sandbox.path(&[&format!("{name}{fails}")]);
+                let _ = std::fs::remove_dir_all(&target);
                 let (result, failed) = with_failing(&sandbox.root, fails, || {
                     let mut builder = git2::build::RepoBuilder::new();
                     builder.bare(true).clone_local(local).clone(&source.to_string_lossy(), &target).map(drop)

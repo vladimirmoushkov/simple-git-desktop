@@ -7,6 +7,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use common::every_step::{EveryStep, same_times, settle};
 use sgd_core::native_write::{CommitRequest, set_failpoint};
 use sgd_core::{Cancel, CherryPickResult};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -251,7 +252,10 @@ fn a_continue_of_a_pick_that_stopped_anywhere_can_be_finished() {
             git_ok(d, &["add", "a.txt"]);
         });
         let (kept, by_git) = (sb.path("kept"), sb.path("by-git"));
+        // (each file is read again for an index that is as new as the files: more steps, and in each run the same)
+        settle(&pair.native, true);
         copy(&pair.native, &kept);
+        same_times(&pair.native, &kept);
         assert_eq!(git_dated_try(&pair.git, T0 + 40, &["cherry-pick", "--continue"]).code, 0);
         let whole_pick = whole(&pair.git);
         let go_on = || {
@@ -261,24 +265,19 @@ fn a_continue_of_a_pick_that_stopped_anywhere_can_be_finished() {
         assert_eq!(go_on(), "done");
         assert_whole("not stopped", &pair);
         let (mut wrong, mut as_git) = (Vec::new(), Vec::new());
-        let mut at = 0;
-        'steps: loop {
-            for dies in [true, false] {
+        for dies in [true, false] {
+            let mut every = EveryStep::default();
+            for run in every.by_ref() {
                 copy(&kept, &pair.native);
-                let stopped = std::rc::Rc::new(std::cell::RefCell::new(None));
-                let (seen, mut count) = (stopped.clone(), 0);
-                set_failpoint(Some(Box::new(move |name| {
-                    count += 1;
-                    (count == at + 1).then(|| {
-                        *seen.borrow_mut() = Some(name.to_string());
-                        dies
-                    })
-                })));
+                same_times(&kept, &pair.native);
+                let this = run.clone();
+                set_failpoint(Some(Box::new(move |name| this.is_at(name).then_some(dies))));
                 let outcome = catch_unwind(AssertUnwindSafe(go_on));
                 set_failpoint(None);
-                let Some(name) = stopped.take() else { break 'steps };
+                let Some(at) = run.reached() else { continue };
+                let name = at.name.as_str();
                 let first = outcome.unwrap_or_else(|_| "died".to_string());
-                let mut story = vec![format!("{more}, {at} {name}, dies {dies}: {first}")];
+                let mut story = vec![format!("{more}, {at:?}, dies {dies}: {first}")];
                 let checked = git_ok(&pair.native, &["fsck", "--no-dangling", "--no-progress"]);
                 for lock in ["index.lock", "HEAD.lock", "refs/heads/main.lock"] {
                     let _ = std::fs::remove_file(git_dir(&pair.native).join(lock));
@@ -333,11 +332,10 @@ fn a_continue_of_a_pick_that_stopped_anywhere_can_be_finished() {
                     _ => wrong.push(story),
                 }
             }
-            at += 1;
+            assert!(every.had.len() > 10, "{:?}", every.had);
         }
         println!("AS GIT, {}: {}", as_git.len(), as_git.join("\n"));
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
-        assert!(at > 10, "{at}");
     }
 }
 

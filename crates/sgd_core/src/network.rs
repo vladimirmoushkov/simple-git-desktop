@@ -7,7 +7,7 @@
 
 use crate::Git;
 use crate::cancel::{Cancel, Cancelled, invalid_argument};
-use crate::model::{RemoteRewrite, RepositoryLocation};
+use crate::model::{PushPlan, PushTarget, RemoteRewrite, RepositoryLocation};
 use crate::mutation::Mutation;
 use crate::network_ssh_address::Address;
 use crate::parse::lines;
@@ -43,6 +43,11 @@ pub fn address_with_a_secret(password: bool) -> &'static str {
     } else {
         "Leave everything from \"?\" on out of the address."
     }
+}
+
+/// The refusal of a push to an upstream that is not the one the person was shown.
+pub(crate) fn upstream_changed(branch: &str) -> anyhow::Error {
+    git_error(format!("The upstream of {branch} changed meanwhile; nothing was sent."), 1)
 }
 
 /// Plain or with progress: the two C# overload families share their steps.
@@ -245,7 +250,15 @@ impl Git {
         first_remote: Option<&str>,
         authentication: Option<&AuthenticationProfiles>,
     ) -> Result<()> {
-        self.push_flavoured(location, branch, first_remote, Flavour::Plain, &Cancel::new(), authentication).map(drop)
+        self.push_flavoured(
+            location,
+            branch,
+            PushTarget::Usual { first_remote },
+            Flavour::Plain,
+            &Cancel::new(),
+            authentication,
+        )
+        .map(drop)
     }
 
     /// Push with progress. Cancellable until every object has been sent; the remote then decides.
@@ -272,14 +285,28 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
     ) -> Result<Vec<String>> {
-        self.push_flavoured(location, branch, first_remote, Flavour::Tracked(progress), cancel, authentication)
+        let target = PushTarget::Usual { first_remote };
+        self.push_flavoured(location, branch, target, Flavour::Tracked(progress), cancel, authentication)
+    }
+
+    /// `push_noticing` to a chosen place.
+    pub fn push_to_noticing(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        target: PushTarget<'_>,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<Vec<String>> {
+        self.push_flavoured(location, branch, target, Flavour::Tracked(progress), cancel, authentication)
     }
 
     fn push_flavoured(
         &self,
         location: &RepositoryLocation,
         branch: &str,
-        first_remote: Option<&str>,
+        target: PushTarget<'_>,
         flavour: Flavour,
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
@@ -289,14 +316,23 @@ impl Git {
             Flavour::Plain => None,
         };
         let branch = &*self.branch_name(location, branch);
-        let first_remote = first_remote.map(|name| self.remote_name(location, name, false));
-        let first_remote = first_remote.as_deref();
+        let spelled = match target {
+            PushTarget::Usual { first_remote: Some(name) } | PushTarget::Named { remote: name, .. } => {
+                Some(self.remote_name(location, name, false))
+            }
+            _ => None,
+        };
+        let target = match (target, spelled.as_deref()) {
+            (PushTarget::Usual { .. }, name) => PushTarget::Usual { first_remote: name },
+            (PushTarget::Named { follow, .. }, Some(remote)) => PushTarget::Named { remote, follow },
+            (other, _) => other,
+        };
         // (outside of what is repeated, so that nothing is asked or sent twice)
         let notes = crate::network_push_notes::PushNotes::default();
         crate::network_retry::repeating(cancel, progress, |progress| {
             let flavour = flavour.reporting(progress);
             crate::lfs::upload::rounds(self, location, progress, cancel, &notes.uploads, || {
-                self.push_once(location, branch, first_remote, flavour, cancel, authentication, &notes)
+                self.push_once(location, branch, target, flavour, cancel, authentication, &notes)
             })
         })?;
         Ok(notes.lines())
@@ -307,7 +343,7 @@ impl Git {
         &self,
         location: &RepositoryLocation,
         branch: &str,
-        first_remote: Option<&str>,
+        target: PushTarget<'_>,
         flavour: Flavour,
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
@@ -325,41 +361,78 @@ impl Git {
             None,
             || {
                 if self.is_native() {
-                    return self.native_push(location, branch, first_remote, cancel, progress, authentication, notes);
+                    return self.native_push(location, branch, target, cancel, progress, authentication, notes);
                 }
                 let directory = require_worktree(location)?;
-                let tracked = matches!(flavour, Flavour::Tracked(_));
-                if let Some(tracking) = self.find_upstream_cancellable(&directory, branch, lock_cancel)? {
-                    let refspec = format!("refs/heads/{branch}:{}", tracking.remote_ref);
-                    let mut args = vec!["push"];
-                    if tracked {
-                        args.push("--progress");
+                let (remote, follow) = match target {
+                    PushTarget::Named { remote, follow } => (remote, follow),
+                    PushTarget::Usual { first_remote } => {
+                        if let Some(tracking) = self.find_upstream_cancellable(&directory, branch, lock_cancel)? {
+                            return self.push_refspec(
+                                location,
+                                &directory,
+                                &tracking.remote,
+                                &format!("refs/heads/{branch}:{}", tracking.remote_ref),
+                                flavour,
+                                cancel,
+                                authentication,
+                            );
+                        }
+                        let Some(remote) = first_remote.filter(|r| !r.trim().is_empty()) else {
+                            return Err(git_error("Choose a remote to publish this branch.", -1));
+                        };
+                        (remote, true)
                     }
-                    args.extend(["--", &tracking.remote, &refspec]);
-                    let profile = authentication_for(authentication, Some(&tracking.remote));
-                    return self.run_remote_command(
-                        location,
-                        &directory,
-                        &args,
-                        flavour,
-                        TrackedOperation::Push,
-                        cancel,
-                        profile,
-                    );
-                }
-                let Some(first_remote) = first_remote.filter(|r| !r.trim().is_empty()) else {
-                    return Err(git_error("Choose a remote to publish this branch.", -1));
+                    PushTarget::Shown { remote, reference } => {
+                        let tracking = self.find_upstream_cancellable(&directory, branch, lock_cancel)?;
+                        if !tracking.is_some_and(|it| it.remote == remote && it.remote_ref == reference) {
+                            return Err(upstream_changed(branch));
+                        }
+                        return self.push_refspec(
+                            location,
+                            &directory,
+                            remote,
+                            &format!("refs/heads/{branch}:{reference}"),
+                            flavour,
+                            cancel,
+                            authentication,
+                        );
+                    }
                 };
                 let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
                 let mut args = vec!["push"];
-                if tracked {
+                if matches!(flavour, Flavour::Tracked(_)) {
                     args.push("--progress");
                 }
-                args.extend(["--set-upstream", "--", first_remote, &refspec]);
-                let profile = authentication_for(authentication, Some(first_remote));
+                if follow {
+                    args.push("--set-upstream");
+                }
+                args.extend(["--", remote, &refspec]);
+                let profile = authentication_for(authentication, Some(remote));
                 self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Push, cancel, profile)
             },
         )
+    }
+
+    /// `git push -- <remote> <refspec>`, with progress where `flavour` asks for it.
+    #[allow(clippy::too_many_arguments)]
+    fn push_refspec(
+        &self,
+        location: &RepositoryLocation,
+        directory: &Path,
+        remote: &str,
+        refspec: &str,
+        flavour: Flavour,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
+        let mut args = vec!["push"];
+        if matches!(flavour, Flavour::Tracked(_)) {
+            args.push("--progress");
+        }
+        args.extend(["--", remote, refspec]);
+        let profile = authentication_for(authentication, Some(remote));
+        self.run_remote_command(location, directory, &args, flavour, TrackedOperation::Push, cancel, profile)
     }
 
     /// Replaces the remote branch with the local one (`git push --force-with-lease=<ref>:<id> -- <remote>
@@ -631,6 +704,13 @@ impl Git {
             refuse_a_place_that_is_not_text(&path)?;
         }
         Ok((path, parent))
+    }
+
+    /// What has to be known of a push of `branch` before it is made: whether to ask, and the remote the push settings
+    /// name. Only reads.
+    pub fn push_plan(&self, location: &RepositoryLocation, branch: &str) -> Result<PushPlan> {
+        let branch = &*self.branch_name(location, branch);
+        self.native_push_plan(location, branch)
     }
 
     /// The names of the repository's remotes (`git remote`).

@@ -528,3 +528,46 @@ fn tab_reaches_the_buttons_of_the_stash_pane(cx: &mut TestAppContext) {
     view.press("space");
     wait_page(&mut view, StashPage::List);
 }
+
+/// A copy that a discard from Staged made has a staged part. While something else is staged, Apply is refused, and the
+/// status row says why and what to do; nothing changes.
+#[sgd_selfcheck_macros::view_test]
+fn apply_of_a_discarded_copy_beside_other_staged_changes_says_what_to_do(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stash_apply_beside_staged");
+    let main = sandbox.repository("orchard", &[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    sandbox.write(&main, "a.txt", "two\n");
+    sandbox.write(&main, "b.txt", "two\n");
+    run(&main, &["add", "a.txt", "b.txt"]);
+    let mut view = ViewHarness::open(cx, &main);
+    view.click("staged:0");
+    view.press("delete");
+    view.settle();
+    assert!(view.tab_to("Discard"), "no Discard button by keyboard");
+    view.press("enter");
+    view.settle();
+    let after = run(&main, &["status", "--porcelain=v2"]);
+    assert!(!after.contains("a.txt"), "{after}");
+
+    let list = stashes(&mut view);
+    assert!(view.wait_until(|_, cx| list.read(cx).count() == 1), "the copy was not listed");
+    view.settle();
+    view.click("stash-row");
+    wait_page(&mut view, StashPage::List);
+    view.click("stash:0");
+    wait_page(&mut view, StashPage::Detail);
+    wait_files(&mut view, 1);
+    view.click("stash:apply");
+    view.settle();
+    let said = view.read(|workspace, cx| {
+        workspace.shell().read(cx).operations().read(cx).error().map(|error| error.summary.clone())
+    });
+    assert_eq!(
+        said.as_deref(),
+        Some(
+            "b.txt is staged, and the stash has staged changes of its own. Nothing was changed. Unstage or commit \
+             b.txt, and try again."
+        )
+    );
+    assert_eq!(run(&main, &["status", "--porcelain=v2"]), after);
+    assert_eq!(list.read_with(&view.cx, |list, _| list.count()), 1);
+}

@@ -1,7 +1,9 @@
 //! Find in files against Git: the same files, lines, columns and marks as `git grep` in the working folder, in what is
 //! staged and in a commit. The behaviour these rows pin was found by running Git 2.56.1.
 //!
-//! Classes and ignored case go by the system's language in Git, so those rows are compared under a UTF-8 one (Linux).
+//! The engine means the same by a pattern on every system: what Git means by it under a UTF-8 language of Linux. Git itself takes
+//! that from the system and from the libraries it was built with. Where its answer is another one for that reason, the row has the
+//! engine's answer written out, which is asked for everywhere, and Git is asked where it means the same ([`Apart`], `PARTED`).
 
 mod common;
 
@@ -10,6 +12,7 @@ use sgd_core::{
     BadPattern, Cancel, Git, GrepContent, GrepFile, GrepLimits, GrepPlace, GrepRequest, GrepSummary, PatternKind,
     RepositoryLocation, is_cancelled, unsupported,
 };
+use std::fmt::Write as _;
 use std::path::Path;
 
 fn native() -> Git {
@@ -23,7 +26,7 @@ fn open(folder: &Path) -> (Git, RepositoryLocation) {
     (git, location)
 }
 
-/// The language both sides go by: a UTF-8 one where the system has one by a fixed name.
+/// The language Git goes by: a UTF-8 one where the system has one by a fixed name.
 fn locale() -> &'static str {
     if cfg!(target_os = "linux") { "C.utf8" } else { "C" }
 }
@@ -56,6 +59,21 @@ fn fixed(pattern: &str) -> Ask {
 
 fn regex(pattern: &str) -> Ask {
     Ask { kind: PatternKind::Extended, ..fixed(pattern) }
+}
+
+impl std::fmt::Display for Ask {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} {:?}", if self.kind == PatternKind::Plain { "-F" } else { "-E" }, self.pattern)?;
+        f.write_str(if self.ignore_case { " -i" } else { "" })?;
+        f.write_str(if self.words { " -w" } else { "" })?;
+        match &self.place {
+            GrepPlace::Checkout { new_files: false } => {}
+            GrepPlace::Checkout { new_files: true } => f.write_str(", new files too")?,
+            GrepPlace::Staged => f.write_str(", staged")?,
+            GrepPlace::Commit(_) => f.write_str(", in the commit")?,
+        }
+        if self.paths.is_empty() { Ok(()) } else { write!(f, ", {:?}", self.paths) }
+    }
 }
 
 impl Ask {
@@ -208,17 +226,83 @@ fn oracle(folder: &Path, ask: &Ask) -> Result<Vec<Row>, String> {
     Ok(rows.into_iter().map(|(_, row)| row).collect())
 }
 
+/// An answer in short: each file with the line and the column of its matches.
+fn short(rows: &[Row]) -> String {
+    let mut text = String::new();
+    let mut last = None;
+    for (path, line) in rows {
+        if last != Some(path) {
+            text += if last.is_none() { "" } else { ", " };
+            text += path;
+            last = Some(path);
+        }
+        match line {
+            Some((number, column, _)) => write!(text, " {number}:{column}").unwrap(),
+            None => text += " binary",
+        }
+    }
+    text
+}
+
+/// What the engine answers, or how that is no whole answer.
+fn answer(folder: &Path, ask: &Ask) -> Result<Vec<Row>, String> {
+    let (git, location) = open(folder);
+    let (files, summary) = engine(&git, &location, ask).map_err(|error| format!("{error:#}"))?;
+    let is_whole = summary.unread.is_empty() && !summary.stopped_at_limit && summary.files_matched == files.len();
+    if is_whole { Ok(rows(&files)) } else { Err(format!("{summary:?}")) }
+}
+
+/// Where Git's answer to a pattern is another one than under Linux. On macOS the system's regular expressions are others: `\s` is an
+/// s and `\b` a b, an empty branch is an error, no count may be above 255, and a dot finds a NUL. And on macOS and Windows Git has no
+/// UTF-8 language here: a letter beyond ASCII is none, so a word can begin or end beside it, and a lone byte is a character.
+#[derive(Debug, Clone, Copy)]
+enum Apart {
+    Mac,
+    MacAndWindows,
+}
+
+impl Apart {
+    fn is_here(self) -> bool {
+        cfg!(target_os = "macos") || matches!(self, Apart::MacAndWindows) && cfg!(windows)
+    }
+}
+
+/// Where the engine does not answer `written`, in short, or Git not the same on a system where it means the same.
+fn difference_from(written: &str, folder: &Path, ask: &Ask, apart: Apart) -> Option<String> {
+    match answer(folder, ask).map(|rows| short(&rows)) {
+        Ok(ours) if ours == written => (!apart.is_here()).then(|| difference(folder, ask)).flatten(),
+        ours => Some(format!("{ask}: {ours:?} and not {written:?}")),
+    }
+}
+
+/// Where the engine does not answer as Git does. (A test of many patterns gathers these and tells all of them at its end.)
+fn difference(folder: &Path, ask: &Ask) -> Option<String> {
+    let (ours, gits) = (answer(folder, ask), oracle(folder, ask));
+    if ours.is_ok() && ours == gits {
+        return None;
+    }
+    let told = |answer: &Result<Vec<Row>, String>| match answer {
+        Ok(rows) => short(rows),
+        Err(error) => format!("the error {error}"),
+    };
+    let (in_short, gits_in_short) = (told(&ours), told(&gits));
+    if in_short == gits_in_short {
+        return Some(format!("{ask}: {ours:?} where Git has {gits:?}"));
+    }
+    Some(format!("{ask}: {in_short} where Git has {gits_in_short}"))
+}
+
 /// The engine answers as Git does; returns the answer.
 #[track_caller]
 fn same(folder: &Path, ask: &Ask) -> Vec<Row> {
-    let (git, location) = open(folder);
-    let expected = oracle(folder, ask).unwrap_or_else(|error| panic!("{ask:?}: {error}"));
-    let (files, summary) = engine(&git, &location, ask).unwrap_or_else(|error| panic!("{ask:?}: {error:#}"));
-    assert_eq!(rows(&files), expected, "{ask:?}");
-    assert_eq!(summary.unread, Vec::new(), "{ask:?}");
-    assert!(!summary.stopped_at_limit, "{ask:?}");
-    assert_eq!(summary.files_matched, files.len(), "{ask:?}");
-    expected
+    none(difference(folder, ask));
+    answer(folder, ask).unwrap()
+}
+
+#[track_caller]
+fn none(wrong: impl IntoIterator<Item = String>) {
+    let wrong: Vec<String> = wrong.into_iter().collect();
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// Takes out of Git's answer the lines a file of the working folder does not have (see
@@ -239,6 +323,7 @@ fn each_place(head: &str) -> [GrepPlace; 4] {
 
 #[test]
 fn lines_columns_and_patterns_of_many_kinds_are_gits() {
+    let mut wrong = Vec::new();
     let sandbox = Sandbox::new("lines");
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "a.txt", "foo bar foo\nFOO Foo foo\n\nno\nbar here\n");
@@ -252,13 +337,14 @@ fn lines_columns_and_patterns_of_many_kinds_are_gits() {
     sandbox.write(&repo, "a-", "foo\n");
     sandbox.write(&repo, "a0", "foo\n");
     sandbox.write(&repo, "a/b.txt", "foo\n");
-    sandbox.write(&repo, "quote \"name\" ü.txt", "foo\n");
+    // (no name on Windows has a `"`)
+    sandbox.write(&repo, if cfg!(windows) { "quote 'name' ü.txt" } else { "quote \"name\" ü.txt" }, "foo\n");
     sandbox.write(&repo, "new.txt", "foo\n");
     let head = sandbox.commit(&repo, "one");
     let plain = ["foo", "FOO", "", "bar\nhere", "foo\nbar", "o b", "\u{feff}foo", "a.b", "(o|oo)", "\t"];
     for pattern in plain {
         for place in each_place(&head) {
-            same(&repo, &fixed(pattern).at(place));
+            wrong.extend(difference(&repo, &fixed(pattern).at(place)));
         }
     }
     // (`^$` also names a line a file does not have, which is told apart below)
@@ -267,11 +353,8 @@ fn lines_columns_and_patterns_of_many_kinds_are_gits() {
         "zzz\n",
         "foo$",
         "foo.$",
-        "\\s$",
         "^foo",
         "^FOO",
-        "a.b",
-        "a[^x]b",
         "$",
         "^",
         "x*",
@@ -285,8 +368,19 @@ fn lines_columns_and_patterns_of_many_kinds_are_gits() {
     ];
     for pattern in expressions {
         for place in each_place(&head) {
-            same(&repo, &regex(pattern).at(place.clone()));
-            same(&repo, &regex(pattern).i().at(place));
+            wrong.extend(difference(&repo, &regex(pattern).at(place.clone())));
+            wrong.extend(difference(&repo, &regex(pattern).i().at(place)));
+        }
+    }
+    // (`latin1.txt` has a byte between the two letters that is no character in UTF-8)
+    for (pattern, apart, written) in [
+        ("\\s$", Apart::Mac, "cr.txt 1:6, crlf.txt 1:4 2:8"),
+        ("a.b", Apart::MacAndWindows, ""),
+        ("a[^x]b", Apart::MacAndWindows, ""),
+    ] {
+        for place in each_place(&head) {
+            wrong.extend(difference_from(written, &repo, &regex(pattern).at(place.clone()), apart));
+            wrong.extend(difference_from(written, &repo, &regex(pattern).i().at(place), apart));
         }
     }
     // Changes in the working folder and the index tell the places apart.
@@ -294,8 +388,9 @@ fn lines_columns_and_patterns_of_many_kinds_are_gits() {
     run(&repo, &["add", "a.txt"]);
     sandbox.write(&repo, "a.txt", "foo changed\n");
     for place in each_place(&head) {
-        same(&repo, &fixed("foo").at(place));
+        wrong.extend(difference(&repo, &fixed("foo").at(place)));
     }
+    none(wrong);
 }
 
 #[test]
@@ -305,24 +400,26 @@ fn a_line_that_does_not_exist_is_not_told() {
     sandbox.write(&repo, "one.txt", "a\n");
     sandbox.write(&repo, "gap.txt", "ab\n\n");
     sandbox.commit(&repo, "one");
-    let (git, location) = open(&repo);
-    for (pattern, lines) in [("^$", vec![("gap.txt", 2)]), ("\\B", vec![("gap.txt", 1), ("gap.txt", 2)])] {
+    for (pattern, written) in [("^$", "gap.txt 2:1"), ("\\B", "gap.txt 1:2 2:1")] {
+        let ours = answer(&repo, &regex(pattern)).unwrap();
+        assert_eq!(short(&ours), written, "{pattern}");
         // Git also tells the empty "line" after the last line feed of a file whose lines did not match: it is left out
-        // here.
-        let mut expected = oracle(&repo, &regex(pattern)).unwrap();
-        let before = expected.len();
-        without_lines_beyond_the_file(&repo, &mut expected);
-        assert!(before > expected.len(), "{pattern}: Git tells no line that the file does not have");
-        let (files, _) = engine(&git, &location, &regex(pattern)).unwrap();
-        let got = rows(&files);
-        assert_eq!(got, expected, "{pattern}");
-        let at: Vec<(&str, u64)> = got.iter().map(|(path, line)| (path.as_str(), line.as_ref().unwrap().0)).collect();
-        assert_eq!(at, lines, "{pattern}");
+        // here. (Git for Windows doesn't tell it, and with `\B`, `$` or `x*` not the empty last line either that the file has. On
+        // macOS `\B` is the letter B.)
+        if pattern == "\\B" && !cfg!(target_os = "linux") {
+            continue;
+        }
+        let mut gits = oracle(&repo, &regex(pattern)).unwrap();
+        let before = gits.len();
+        without_lines_beyond_the_file(&repo, &mut gits);
+        assert_eq!(before > gits.len(), !cfg!(windows), "{pattern}: a line that the file does not have");
+        assert_eq!(ours, gits, "{pattern}");
     }
 }
 
 #[test]
 fn whole_words_are_gits() {
+    let mut wrong = Vec::new();
     let sandbox = Sandbox::new("words");
     let repo = sandbox.init("repo");
     let lines = [
@@ -347,8 +444,8 @@ fn whole_words_are_gits() {
     let patterns =
         ["foo", "bar", "a", "(foo", "foo)", "s", "", "trail", "a-b", "x-y", "lead", "  ", "-", "b", "aa", "é", "fo"];
     for pattern in patterns {
-        same(&repo, &fixed(pattern).w());
-        same(&repo, &fixed(pattern).w().i());
+        wrong.extend(difference(&repo, &fixed(pattern).w()));
+        wrong.extend(difference(&repo, &fixed(pattern).w().i()));
     }
     let expressions = [
         "foo",
@@ -361,58 +458,67 @@ fn whole_words_are_gits() {
         "a-b\na",
         "a*",
         "a+",
-        "\\bfoo",
-        "foo\\b",
         "[a-z]+",
         "[a-z]{2}",
         "o.f",
         "(a|ab)c?",
         "^foo",
         "foo$",
-        ".",
         "s",
-        "\\<a",
-        "a\\>",
         "\\Ba",
         "a b",
         "x.?y",
     ];
     for pattern in expressions {
-        same(&repo, &regex(pattern).w());
-        same(&repo, &regex(pattern).w().i());
+        wrong.extend(difference(&repo, &regex(pattern).w()));
+        wrong.extend(difference(&repo, &regex(pattern).w().i()));
     }
+    for (pattern, apart, written) in [
+        ("\\bfoo", Apart::MacAndWindows, "a.txt 1:9 8:2 11:1 14:7"),
+        ("foo\\b", Apart::Mac, "a.txt 1:9 8:2 11:1 14:3"),
+        (".", Apart::MacAndWindows, "a.txt 3:1 4:1 5:1 6:1 9:6 10:1 12:1 13:9 15:1"),
+        ("\\<a", Apart::Mac, "a.txt 3:1 5:1 6:1 13:9 15:1"),
+        ("a\\>", Apart::Mac, "a.txt 3:1 5:1 6:1 13:9 15:1"),
+    ] {
+        wrong.extend(difference_from(written, &repo, &regex(pattern).w(), apart));
+        wrong.extend(difference_from(written, &repo, &regex(pattern).w().i(), apart));
+    }
+    none(wrong);
 }
 
 #[test]
 fn word_assertions_are_gits() {
+    let mut wrong = Vec::new();
     let sandbox = Sandbox::new("assertions");
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "a.txt", "abc abc_ -abc- ábc abc9\nfoo\n a \n__\né_é x‿y a\u{301}b\n");
     sandbox.commit(&repo, "one");
-    let patterns = [
-        "\\babc\\b",
-        "\\<abc",
-        "abc\\>",
-        "\\Babc",
-        "c\\B",
-        "\\ba",
-        "\\b",
-        "\\bfoo|bar\\b",
-        "\\w+",
-        "\\W+",
-        "\\s\\<",
-        "\\<\\w{3}\\>",
-        "(\\<a|_)\\b",
-        "\\b.\\b",
-        "a\\b",
-        "\\bb",
-        "x\\b",
-        "\\by",
-    ];
-    for pattern in patterns {
-        same(&repo, &regex(pattern));
-        same(&repo, &regex(pattern).i());
+    // (without a match on every system, for another reason on macOS)
+    wrong.extend(difference(&repo, &regex("\\Babc")));
+    wrong.extend(difference(&repo, &regex("\\Babc").i()));
+    for (pattern, apart, written) in [
+        ("\\babc\\b", Apart::Mac, "a.txt 1:1"),
+        ("\\<abc", Apart::Mac, "a.txt 1:1"),
+        ("abc\\>", Apart::Mac, "a.txt 1:1"),
+        ("c\\B", Apart::Mac, "a.txt 1:7"),
+        ("\\ba", Apart::Mac, "a.txt 1:1 3:2 5:13"),
+        ("\\b", Apart::MacAndWindows, "a.txt 1:1 2:1 3:2 4:1 5:1"),
+        ("\\bfoo|bar\\b", Apart::Mac, "a.txt 2:1"),
+        ("\\w+", Apart::MacAndWindows, "a.txt 1:1 2:1 3:2 4:1 5:1"),
+        ("\\W+", Apart::MacAndWindows, "a.txt 1:4 3:1 5:6"),
+        ("\\s\\<", Apart::Mac, "a.txt 1:4 3:1 5:6"),
+        ("\\<\\w{3}\\>", Apart::MacAndWindows, "a.txt 1:1 2:1 5:1"),
+        ("(\\<a|_)\\b", Apart::MacAndWindows, "a.txt 1:8 3:2 4:2 5:13"),
+        ("\\b.\\b", Apart::MacAndWindows, "a.txt 1:4 3:2 5:6"),
+        ("a\\b", Apart::Mac, "a.txt 3:2 5:13"),
+        ("\\bb", Apart::MacAndWindows, "a.txt 5:16"),
+        ("x\\b", Apart::Mac, "a.txt 5:7"),
+        ("\\by", Apart::Mac, "a.txt 5:11"),
+    ] {
+        wrong.extend(difference_from(written, &repo, &regex(pattern), apart));
+        wrong.extend(difference_from(written, &repo, &regex(pattern).i(), apart));
     }
+    none(wrong);
 }
 
 /// The matches in a line, as `git grep -o` tells them.
@@ -489,10 +595,7 @@ fn extended_expressions_mean_what_they_mean_to_git() {
     let patterns = [
         "a{2}",
         "a{2,}",
-        "a{,2}",
-        "a{,}",
         "a{01}",
-        "a{1}*",
         "a{32767}",
         "a{32768}",
         "a{ 1}",
@@ -535,20 +638,6 @@ fn extended_expressions_mean_what_they_mean_to_git() {
         "\\$",
         "()",
         "a()b",
-        "a||b",
-        "|a",
-        "a|",
-        "||",
-        "(|a)",
-        "(|)",
-        "a**",
-        "a*+",
-        "a+?",
-        "a??",
-        "a{2}?",
-        "a{2}+",
-        "a{2}{2}",
-        "a.*?b",
         "()*",
         "(){2}",
         "(a$)*",
@@ -649,10 +738,52 @@ fn extended_expressions_mean_what_they_mean_to_git() {
         "[[:alpha:][:digit:]]",
         "[^[:alnum:][:space:]]",
     ];
+    // The regular expressions of macOS read these otherwise (see `Apart`). Those with a match in every line:
+    let every_line = "a.txt 1:1 2:1 3:1 4:1 5:1 6:1 7:1 8:1 9:1";
+    let of_every_line =
+        ["a{,2}", "a{,}", "a{1}*", "a||b", "|a", "a|", "||", "(|a)", "(|)", "a**", "a*+", "a+?", "a??", "a{2}?"];
+    // Those that are errors:
+    let errors = [
+        "a{ 1}",
+        "a{",
+        "a{x",
+        "a{x}",
+        "a{,x",
+        "a{,x}",
+        "a{}",
+        "{x}",
+        "{",
+        "{,1}",
+        "a|{",
+        "\\<*",
+        "\\>*",
+        "\\b*",
+        "\\b+",
+        "\\B*",
+        "a\\b{2}",
+        "\\<{1}",
+        "a{1}{",
+        "[[.space.]]",
+    ];
+    // Those with a match in some lines:
+    let some_lines = [("a{2}+", "a.txt 1:1 2:1"), ("a{2}{2}", "a.txt 1:1"), ("a.*?b", "a.txt 2:1 3:1 4:4 7:1 8:1")];
     let (git, location) = open(&repo);
     let mut told = Vec::new();
+    let written = of_every_line.map(|pattern| (pattern, every_line)).into_iter().chain(some_lines);
+    for (pattern, written) in written {
+        told.extend(difference_from(written, &repo, &regex(pattern), Apart::Mac));
+    }
+    for pattern in errors {
+        let is_error = engine(&git, &location, &regex(pattern)).is_err_and(|error| error.is::<BadPattern>());
+        if !is_error {
+            told.push(format!("{pattern}: not told as an error"));
+        }
+    }
     for pattern in patterns {
         let ask = regex(pattern);
+        if cfg!(target_os = "macos") && errors.contains(&pattern) {
+            continue;
+        }
         let mut theirs = oracle(&repo, &ask);
         if let Ok(theirs) = &mut theirs {
             without_lines_beyond_the_file(&repo, theirs);
@@ -679,7 +810,7 @@ fn extended_expressions_mean_what_they_mean_to_git() {
             (Err(said), Ok(_)) => told.push(format!("{pattern:?}: answered where Git says {said}")),
         }
     }
-    assert!(told.is_empty(), "{}", told.join("\n"));
+    none(told);
 }
 
 #[test]
@@ -716,162 +847,254 @@ fn what_git_answers_and_the_engine_cannot_is_refused_by_name() {
     assert_eq!(rows(&files), [("b.txt".to_string(), Some((1, 1, "é".to_string())))]);
 }
 
-/// One line for each character, numbered by its place in `characters`.
-#[cfg(target_os = "linux")]
-fn characters_file(sandbox: &Sandbox, characters: &[&str]) -> std::path::PathBuf {
+/// One line of `c.txt` for each character.
+fn characters_file(sandbox: &Sandbox, characters: &str) -> std::path::PathBuf {
     let repo = sandbox.init("repo");
-    let text: String = characters.iter().map(|c| format!("{c}\n")).collect();
+    let text: String = characters.chars().map(|c| format!("{c}\n")).collect();
     sandbox.write(&repo, "c.txt", &text);
-    // (one of them is a NUL: the file is still read as text)
+    // (one of them can be a NUL: the file is still read as text)
     sandbox.write(&repo, ".gitattributes", "c.txt diff\n");
     sandbox.commit(&repo, "one");
     repo
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn ignored_case_is_gits_under_a_utf8_language() {
-    let letters = [
-        "i", "I", "ı", "İ", "s", "S", "ſ", "σ", "ς", "Σ", "µ", "μ", "Μ", "β", "ϐ", "Β", "θ", "ϑ", "Θ", "ǅ", "ǆ", "Ǆ",
-        "k", "K", "\u{212a}", "ω", "Ω", "\u{2126}", "å", "Å", "\u{212b}", "ß", "ẞ", "é", "É", "ᾀ", "ᾈ", "ẛ", "ṡ", "Ṡ",
-        "a", "A", "z", "Z", "_", "1", "κ", "ϰ", "Κ", "ε", "ϵ", "Ε", "π", "ϖ", "ρ", "ϱ", "φ", "ϕ", "日", "ª", "א", "٣",
-        "-",
-    ];
-    // (for the ranges below)
-    let signs = ["^", "[", "{", "|", "`", "~", "\\"];
-    let sandbox = Sandbox::new("case");
-    let repo = characters_file(&sandbox, &[&letters[..], &signs].concat());
-    for letter in letters {
-        same(&repo, &fixed(letter).i());
-        same(&repo, &regex(&format!("[{letter}]")).i());
-        same(&repo, &regex(&format!("[^{letter}]")).i());
-    }
-    for pattern in [
-        "[a-z]",
-        "[^a-z]",
-        "[A-Z]",
-        "[[:lower:]]",
-        "[[:upper:]]",
-        "[^[:upper:]]",
-        "[α-ω]",
-        "\\w",
-        ".",
-        "[0-z]",
-        "[^a-|]",
-        "[[-|]",
-        "[A-z]",
-        "[a-\\]",
-        "[ -~]",
-    ] {
-        // (ranges beyond ASCII are an error to Git here)
-        if pattern != "[α-ω]" {
-            same(&repo, &regex(pattern).i());
-        }
-    }
-    // (the ends of a range count as capitals)
-    for pattern in ["[_-z]", "[Z-a]"] {
-        assert!(oracle(&repo, &regex(pattern).i()).is_err() && oracle(&repo, &regex(pattern)).is_ok());
-        let (git, location) = open(&repo);
-        let refused = engine(&git, &location, &regex(pattern).i()).unwrap_err();
-        assert!(refused.downcast_ref::<sgd_core::BadPattern>().is_some(), "{refused:#}");
-    }
+/// The characters of `characters_file` that were found.
+fn found(rows: &Result<Vec<Row>, String>, characters: &str) -> String {
+    let all: Vec<char> = characters.chars().collect();
+    let numbers = rows.iter().flatten().map(|(_, line)| line.as_ref().expect("a line").0);
+    numbers.map(|number| all[number as usize - 1]).collect()
 }
 
-#[cfg(target_os = "linux")]
+/// The characters of `all` that are in `these`, or that are not.
+fn of(all: &str, these: &str, are_in: bool) -> String {
+    all.chars().filter(|&c| these.contains(c) == are_in).collect()
+}
+
+/// Letters on which Git's answers part under Linux: what a Git with PCRE2 has for them as plain text (that is the everyday Git), and
+/// what the system's library has, which every Git asks for letters in brackets and one without PCRE2 for all.
+const PARTED: &[(&str, &str, &str)] = &[
+    ("iI", "iI", "iIı"),
+    ("ı", "ı", "iIı"),
+    ("kK", "kK\u{212a}", "kK"),
+    ("\u{212a}", "kK\u{212a}", "\u{212a}"),
+    ("ωΩ", "ωΩ\u{2126}", "ωΩ"),
+    ("\u{2126}", "ωΩ\u{2126}", "\u{2126}"),
+    ("åÅ", "åÅ\u{212b}", "åÅ"),
+    ("\u{212b}", "åÅ\u{212b}", "\u{212b}"),
+    ("θϑΘ", "θϑΘϴ", "θϑΘ"),
+    ("ϴ", "θϑΘϴ", "ϴ"),
+    ("ß", "ßẞ", "ß"),
+    ("ẞ", "ßẞ", "ẞ"),
+];
+
+/// Ignored case is Unicode's simple case folding, on every system: each of these is a group whose letters are found by each other.
+/// Git's answers go by the libraries it was built with; where they part, they are in `PARTED`.
+#[test]
+fn ignored_case_is_simple_case_folding() {
+    let groups = [
+        "iI",
+        "ı",
+        "İ",
+        "sSſ",
+        "σςΣ",
+        "µμΜ",
+        "βϐΒ",
+        "θϑΘϴ",
+        "ǅǆǄ",
+        "kK\u{212a}",
+        "ωΩ\u{2126}",
+        "åÅ\u{212b}",
+        "ßẞ",
+        "éÉ",
+        "ᾀᾈ",
+        "ẛṡṠ",
+        "aA",
+        "zZ",
+        "_",
+        "1",
+        "κϰΚ",
+        "εϵΕ",
+        "πϖ",
+        "ρϱ",
+        "φϕ",
+        "日",
+        "ª",
+        "א",
+        "٣",
+        "-",
+        "ɷ",
+    ];
+    // (for the ranges below)
+    let signs = "^[{|`~\\";
+    let all = groups.concat() + signs;
+    let sandbox = Sandbox::new("case");
+    let repo = characters_file(&sandbox, &all);
+    let mut wrong = Vec::new();
+    // Git's side is only asked under Linux: elsewhere it has no language here in which these are letters.
+    let builds = cfg!(target_os = "linux").then(|| git_says(&repo, &["grep", "-P", "\\w"].map(String::from)).is_ok());
+    for group in groups {
+        for letter in group.chars() {
+            let parted = PARTED.iter().find(|(letters, _, _)| letters.contains(letter));
+            let bracket = parted.map_or(group, |(_, _, by_the_system)| by_the_system);
+            let plain = match (parted, builds) {
+                (Some((_, by_pcre2, _)), Some(true)) => by_pcre2,
+                _ => bracket,
+            };
+            for (ask, ours, gits) in [
+                (fixed(&letter.to_string()), of(&all, group, true), of(&all, plain, true)),
+                (regex(&letter.to_string()), of(&all, group, true), of(&all, plain, true)),
+                (regex(&format!("[{letter}]")), of(&all, group, true), of(&all, bracket, true)),
+                (regex(&format!("[^{letter}]")), of(&all, group, false), of(&all, bracket, false)),
+            ] {
+                let ask = ask.i().only(&["c.txt"]);
+                let answers = found(&answer(&repo, &ask), &all);
+                if answers != ours {
+                    wrong.push(format!("{ask}: {answers} and not {ours}"));
+                }
+                if builds.is_some() {
+                    let answers = found(&oracle(&repo, &ask), &all);
+                    if answers != gits {
+                        wrong.push(format!("{ask}: Git has {answers} and not {gits}"));
+                    }
+                }
+            }
+        }
+    }
+    none(wrong);
+}
+
+#[test]
+fn ranges_and_classes_where_case_is_ignored() {
+    let all = "iIsSσΣéÉßaAzZkK_1日ª٣-^[{|`~\\";
+    let sandbox = Sandbox::new("case-ranges");
+    let repo = characters_file(&sandbox, all);
+    let letters = "iIsSaAzZkK";
+    let every_letter = "iIsSσΣéÉßaAzZkK日ª٣";
+    let mut wrong = Vec::new();
+    for (pattern, chosen) in [
+        ("[a-z]", letters.to_string()),
+        ("[A-Z]", letters.to_string()),
+        ("[^a-z]", of(all, letters, false)),
+        // (every letter, those without a case too)
+        ("[[:lower:]]", every_letter.to_string()),
+        ("[[:upper:]]", every_letter.to_string()),
+        ("[^[:upper:]]", of(all, every_letter, false)),
+        ("\\w", format!("{every_letter}_1")),
+        (".", all.to_string()),
+        // (the ends of a range count as capitals)
+        ("[0-z]", format!("{letters}1")),
+        ("[^a-|]", of(all, &format!("{letters}^[_`{{|\\"), false)),
+        ("[[-|]", "^[_`{|\\".to_string()),
+        ("[A-z]", letters.to_string()),
+        ("[a-\\]", format!("{letters}[\\")),
+        ("[ -~]", of(all, "σΣéÉß日ª٣", false)),
+    ] {
+        let ask = regex(pattern).i().only(&["c.txt"]);
+        let (ours, chosen) = (found(&answer(&repo, &ask), all), of(all, &chosen, true));
+        if ours != chosen {
+            wrong.push(format!("{ask}: {ours} and not {chosen}"));
+        }
+        if cfg!(target_os = "linux") {
+            wrong.extend(difference(&repo, &ask));
+        }
+    }
+    let (git, location) = open(&repo);
+    // Errors only where case is ignored. (To Git, too, but on macOS, where at least one of them is none.)
+    for pattern in ["[_-z]", "[Z-a]"] {
+        let (plain, folded) = (regex(pattern), regex(pattern).i());
+        let is_bad = engine(&git, &location, &folded).is_err_and(|error| error.is::<BadPattern>());
+        if !is_bad || engine(&git, &location, &plain).is_err() {
+            wrong.push(format!("{pattern}: not an error with ignored case alone"));
+        }
+        if !cfg!(target_os = "macos") && (oracle(&repo, &folded).is_ok() || oracle(&repo, &plain).is_err()) {
+            wrong.push(format!("{pattern}: to Git not an error with ignored case alone"));
+        }
+    }
+    // (ranges beyond ASCII are an error to Git under Linux)
+    let ask = regex("[α-ω]").i();
+    let ours = found(&answer(&repo, &ask), all);
+    if ours != "σΣ" {
+        wrong.push(format!("{ask}: {ours} and not σΣ"));
+    }
+    none(wrong);
+}
+
+/// The classes hold what they hold to Git under a UTF-8 language of Linux; Git is only asked there: elsewhere it has no such
+/// language here.
 #[test]
 fn the_classes_are_gits_under_a_utf8_language() {
-    let characters = [
-        "a",
-        "Z",
-        "é",
-        "É",
-        "ǅ",
-        "ſ",
-        "中",
-        "ｱ",
-        "1",
-        "١",
-        "۵",
-        "०",
-        "²",
-        "½",
-        "Ⅻ",
-        "ⅻ",
-        "①",
-        "_",
-        " ",
-        "\t",
-        "\u{b}",
-        "\u{c}",
-        "\u{d}",
-        "\u{85}",
-        "\u{a0}",
-        "\u{1680}",
-        "\u{180e}",
-        "\u{2000}",
-        "\u{2003}",
-        "\u{2007}",
-        "\u{200a}",
-        "\u{200b}",
-        "\u{202f}",
-        "\u{205f}",
-        "\u{3000}",
-        "\u{feff}",
-        "\u{2028}",
-        "\u{2029}",
-        "\u{1}",
-        "\u{1f}",
-        "\u{7f}",
-        "\u{9f}",
-        "\0",
-        "!",
-        "-",
-        "€",
-        "§",
-        "±",
-        "\u{301}",
-        "\u{345}",
-        "\u{903}",
-        "‿",
-        "ª",
-        "º",
-        "ʰ",
-        "ⓐ",
-        "Ⓐ",
-        "ᴬ",
-        "😀",
-        "\u{e000}",
-        "\u{378}",
-        "\u{10ffff}",
-        "\u{ad}",
-        "\u{600}",
-    ];
+    let all = "aZéÉǅſ中ｱ1١۵०²½Ⅻⅻ①_ \t\u{b}\u{c}\u{d}\u{85}\u{a0}\u{1680}\u{180e}\u{2000}\u{2003}\u{2007}\u{200a}\u{200b}\u{202f}\u{205f}\u{3000}\u{feff}\u{2028}\u{2029}\u{1}\u{1f}\u{7f}\u{9f}\0!-€§±\u{301}\u{345}\u{903}‿ªºʰⓐⒶᴬ😀\u{e000}\u{378}\u{10ffff}\u{ad}\u{600}";
     let sandbox = Sandbox::new("classes");
-    let repo = characters_file(&sandbox, &characters);
-    let classes =
-        ["alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit"];
-    for class in classes {
-        same(&repo, &regex(&format!("[[:{class}:]]")));
-        same(&repo, &regex(&format!("[^[:{class}:]]")));
+    let repo = characters_file(&sandbox, all);
+    let mut wrong = Vec::new();
+    for (inside, held) in [
+        ("alnum", "aZéÉǅſ中ｱ1١۵०Ⅻⅻ\u{345}\u{903}ªºʰⓐⒶᴬ"),
+        ("alpha", "aZéÉǅſ中ｱ١۵०Ⅻⅻ\u{345}\u{903}ªºʰⓐⒶᴬ"),
+        ("blank", " \t\u{1680}\u{2000}\u{2003}\u{200a}\u{205f}\u{3000}"),
+        ("cntrl", "\t\u{b}\u{c}\u{d}\u{85}\u{2028}\u{2029}\u{1}\u{1f}\u{7f}\u{9f}\0"),
+        ("digit", "1"),
+        (
+            "graph",
+            "aZéÉǅſ中ｱ1١۵०²½Ⅻⅻ①_\u{a0}\u{180e}\u{2007}\u{200b}\u{202f}\u{feff}!-€§±\u{301}\u{345}\u{903}‿ªºʰⓐⒶᴬ😀\u{e000}\u{ad}\u{600}",
+        ),
+        ("lower", "aéǅſⅻ\u{345}ªºʰⓐᴬ"),
+        (
+            "print",
+            "aZéÉǅſ中ｱ1١۵०²½Ⅻⅻ①_ \u{a0}\u{1680}\u{180e}\u{2000}\u{2003}\u{2007}\u{200a}\u{200b}\u{202f}\u{205f}\u{3000}\u{feff}!-€§±\u{301}\u{345}\u{903}‿ªºʰⓐⒶᴬ😀\u{e000}\u{ad}\u{600}",
+        ),
+        ("punct", "²½①_\u{a0}\u{180e}\u{2007}\u{200b}\u{202f}\u{feff}!-€§±\u{301}‿😀\u{e000}\u{ad}\u{600}"),
+        ("space", " \t\u{b}\u{c}\u{d}\u{1680}\u{2000}\u{2003}\u{200a}\u{205f}\u{3000}\u{2028}\u{2029}"),
+        ("upper", "ZÉǅⅫⒶ"),
+        ("xdigit", "a1"),
+    ] {
+        let word = held.to_string() + "_";
+        let mut patterns = vec![(format!("[[:{inside}:]]"), held, true), (format!("[^[:{inside}:]]"), held, false)];
+        match inside {
+            "space" => patterns.extend([("\\s".to_string(), held, true), ("\\S".to_string(), held, false)]),
+            "alnum" => patterns.extend([
+                ("\\w".to_string(), &*word, true),
+                ("\\W".to_string(), &*word, false),
+                ("\\b".to_string(), &*word, true),
+            ]),
+            _ => {}
+        }
+        for (pattern, held, are_in) in patterns {
+            let ask = regex(&pattern).only(&["c.txt"]);
+            let (ours, held) = (found(&answer(&repo, &ask), all), of(all, held, are_in));
+            if ours != held {
+                wrong.push(format!("{ask}: {ours:?} and not {held:?}"));
+            }
+            if cfg!(target_os = "linux") {
+                wrong.extend(difference(&repo, &ask));
+            }
+        }
     }
-    for pattern in ["\\w", "\\W", "\\s", "\\S", ".", "[^a]", "a\\b", "\\b"] {
-        same(&repo, &regex(pattern));
+    // (a NUL is no character for the dot, and one that is not `a`)
+    let no_nul = all.replace('\0', "");
+    for (pattern, held) in [(".", &*no_nul), ("a\\b", "a"), ("[^a]", &all[1..])] {
+        let ask = regex(pattern).only(&["c.txt"]);
+        assert_eq!(found(&answer(&repo, &ask), all), held, "{ask}");
+        if cfg!(target_os = "linux") {
+            wrong.extend(difference(&repo, &ask));
+        }
     }
+    none(wrong);
 }
 
 // ---- binary files and attributes ----
 
 #[test]
 fn binary_files_are_those_of_git() {
+    let mut wrong = Vec::new();
     let sandbox = Sandbox::new("binary");
     let repo = sandbox.init("repo");
-    sandbox.write_bytes(&repo, "nul.bin", b"foo\0bar\n");
+    sandbox.write_bytes(&repo, "zero.bin", b"foo\0bar\n");
     let mut late = vec![b'x'; 7999];
     late.extend_from_slice(b"\0\nfoo\n");
-    sandbox.write_bytes(&repo, "nul-7999.txt", &late);
+    sandbox.write_bytes(&repo, "zero-7999.txt", &late);
     let mut later = vec![b'x'; 8000];
     later.extend_from_slice(b"\0\nfoo\n");
-    sandbox.write_bytes(&repo, "nul-8000.txt", &later);
+    sandbox.write_bytes(&repo, "zero-8000.txt", &later);
     for name in ["a.bin", "b.nodiff", "c.macro", "d.text", "e.bindriver", "f.textdriver", "g.autodriver"] {
         sandbox.write_bytes(&repo, name, b"foo\0 text\nfoo\n");
     }
@@ -896,26 +1119,27 @@ fn binary_files_are_those_of_git() {
     std::fs::write(repo.join(".git/info/attributes"), "*.info binary\n").unwrap();
     let head = sandbox.commit(&repo, "one");
     for place in each_place(&head) {
-        same(&repo, &fixed("foo").at(place.clone()));
-        same(&repo, &regex("fo+").at(place));
+        wrong.extend(difference(&repo, &fixed("foo").at(place.clone())));
+        wrong.extend(difference(&repo, &regex("fo+").at(place)));
     }
     assert!(!marker.exists(), "a textconv program was started");
     // The working folder's rules are taken for a commit too, and none from its tree.
     sandbox.write(&repo, ".gitattributes", "*.txt binary\n");
     for place in each_place(&head) {
-        same(&repo, &fixed("foo").at(place));
+        wrong.extend(difference(&repo, &fixed("foo").at(place)));
     }
     // Rules that are only staged count for the working folder and the index, not for a commit.
     run(&repo, &["add", ".gitattributes"]);
     std::fs::remove_file(repo.join(".gitattributes")).unwrap();
     for place in each_place(&head) {
-        same(&repo, &fixed("foo").at(place));
+        wrong.extend(difference(&repo, &fixed("foo").at(place)));
     }
     // The size that makes Git's diffs call a file binary does not count here.
     run(&repo, &["config", "core.bigFileThreshold", "10"]);
     for place in each_place(&head) {
-        same(&repo, &fixed("foo").at(place));
+        wrong.extend(difference(&repo, &fixed("foo").at(place)));
     }
+    none(wrong);
 }
 
 #[test]
@@ -948,6 +1172,7 @@ fn a_bare_repository_is_searched_in_its_commits() {
 
 #[test]
 fn the_files_searched_are_those_of_git() {
+    let mut wrong = Vec::new();
     let sandbox = Sandbox::new("which");
     let repo = sandbox.init("repo");
     let files = [
@@ -1026,21 +1251,22 @@ fn the_files_searched_are_those_of_git() {
         assert!(made.success(), "mkfifo");
     }
     for place in each_place(&head) {
-        same(&repo, &fixed("foo").at(place.clone()));
-        same(&repo, &regex("foo [a-z]+").at(place));
+        wrong.extend(difference(&repo, &fixed("foo").at(place.clone())));
+        wrong.extend(difference(&repo, &regex("foo [a-z]+").at(place)));
     }
     // A submodule's folder without a repository in it: its files are new files.
     std::fs::rename(repo.join("module"), sandbox.path(&["module-moved"])).unwrap();
     sandbox.write(&repo, "module/loose", "foo loose in a submodule's folder\n");
     for place in each_place(&head) {
-        same(&repo, &fixed("foo").at(place));
+        wrong.extend(difference(&repo, &fixed("foo").at(place)));
     }
     // Capitals: a new file whose name differs only in them.
     run(&repo, &["config", "core.ignorecase", "true"]);
     sandbox.write(&repo, "SAME", "foo in capitals\n");
     for place in each_place(&head) {
-        same(&repo, &fixed("foo").at(place));
+        wrong.extend(difference(&repo, &fixed("foo").at(place)));
     }
+    none(wrong);
 }
 
 /// With `core.ignorecase` a file whose name on the disk differs from the tracked one only in capitals is that file, where the
@@ -1094,51 +1320,74 @@ fn names_that_are_not_text_are_searched_and_files_that_cannot_be_read_are_named(
     use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new("names");
     let repo = sandbox.init("repo");
-    let latin = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
-    std::fs::write(repo.join(latin), "foo\n").unwrap();
-    // A second name that reads the same once the byte that is no text is replaced.
-    std::fs::write(repo.join(std::ffi::OsStr::from_bytes(b"caf\xe8.txt")), "foo other\n").unwrap();
-    // Names whose order is another one once that byte is replaced.
-    std::fs::write(repo.join(std::ffi::OsStr::from_bytes(b"a\x80b")), "foo\n").unwrap();
-    for name in ["a", "a\u{e9}", "a\u{e9}b", "b"] {
+    for name in ["a", "a\u{e9}", "a\u{e9}b", "b", "plain", "locked"] {
         sandbox.write(&repo, name, "foo\n");
     }
-    sandbox.write(&repo, "plain", "foo\n");
-    sandbox.write(&repo, "locked", "foo\n");
-    // (a link is not searched, and is no new file)
-    std::os::unix::fs::symlink("plain", repo.join(std::ffi::OsStr::from_bytes(b"link\xe9"))).unwrap();
-    let head = sandbox.commit(&repo, "one");
+    sandbox.commit(&repo, "one");
+    // (the disk of macOS takes no name that is not text: there these files are in the index and the commit only)
+    let on_disk = cfg!(target_os = "linux");
+    let latin = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    let odd: [(&[u8], &str, &str); 4] = [
+        (b"caf\xe9.txt", "100644", "foo\n"),
+        // A second name that reads the same once the byte that is no text is replaced.
+        (b"caf\xe8.txt", "100644", "foo other\n"),
+        // A name whose order among the others is another one once that byte is replaced.
+        (b"a\x80b", "100644", "foo\n"),
+        // (a link is not searched, and is no new file)
+        (b"link\xe9", "120000", "plain"),
+    ];
+    for (name, mode, text) in odd {
+        let id = common::run_input(&repo, text, &["hash-object", "-w", "--stdin"]);
+        let mut entry = std::ffi::OsString::from(format!("{mode},{},", id.trim()));
+        entry.push(std::ffi::OsStr::from_bytes(name));
+        let mut command = common::command();
+        command.current_dir(&repo).args(["update-index", "--add", "--cacheinfo"]).arg(entry);
+        assert!(command.status().unwrap().success(), "{name:?}");
+        let file = repo.join(std::ffi::OsStr::from_bytes(name));
+        match mode {
+            _ if !on_disk => {}
+            "120000" => std::os::unix::fs::symlink(text, file).unwrap(),
+            _ => std::fs::write(file, text).unwrap(),
+        }
+    }
+    run(&repo, &["commit", "-qm", "two"]);
+    let head = run(&repo, &["rev-parse", "HEAD"]).trim().to_string();
     // (with new files too: these are tracked, so none of them is new or left unread)
     for place in each_place(&head) {
+        let is_there = on_disk || !matches!(place, GrepPlace::Checkout { .. });
         let found = same(&repo, &fixed("foo").at(place));
-        assert_eq!(found.iter().filter(|(path, _)| path == "caf\u{fffd}.txt").count(), 2, "{found:?}");
+        let count = found.iter().filter(|(path, _)| path == "caf\u{fffd}.txt").count();
+        assert_eq!(count, if is_there { 2 } else { 0 }, "{found:?}");
     }
-    // A new one is named once, beside the two that read the same.
-    std::fs::write(repo.join(std::ffi::OsStr::from_bytes(b"caf\xe7.txt")), "foo new\n").unwrap();
     let (git, location) = open(&repo);
-    let (files, summary) = engine(&git, &location, &fixed("foo").at(WITH_NEW)).unwrap();
-    assert_eq!(files.iter().filter(|file| file.path == "caf\u{fffd}.txt").count(), 2);
-    assert_eq!(summary.unread.iter().map(|unread| unread.path.as_str()).collect::<Vec<_>>(), ["caf\u{fffd}.txt"]);
-    std::fs::remove_file(repo.join(std::ffi::OsStr::from_bytes(b"caf\xe7.txt"))).unwrap();
-    // A folder in the place of a tracked one is new: nothing below it is searched, and it is named.
-    std::fs::remove_file(repo.join(latin)).unwrap();
-    std::fs::create_dir(repo.join(latin)).unwrap();
-    std::fs::write(repo.join(latin).join("inner"), "foo inner\n").unwrap();
-    let (files, summary) = engine(&git, &location, &fixed("foo").at(WITH_NEW)).unwrap();
-    assert_eq!(files.iter().filter(|file| file.path.starts_with("caf")).count(), 1);
-    assert_eq!(summary.unread.iter().map(|unread| unread.path.as_str()).collect::<Vec<_>>(), ["caf\u{fffd}.txt"]);
-    std::fs::remove_dir_all(repo.join(latin)).unwrap();
-    std::fs::write(repo.join(latin), "foo\n").unwrap();
-    let (git, location) = open(&repo);
-    let (files, _) = engine(&git, &location, &fixed("foo")).unwrap();
+    let (files, _) = engine(&git, &location, &fixed("foo").at(GrepPlace::Staged)).unwrap();
     assert!(!files.iter().find(|file| file.path.starts_with("caf")).unwrap().path_is_text);
+    if on_disk {
+        // A new one is named once, beside the two that read the same.
+        std::fs::write(repo.join(std::ffi::OsStr::from_bytes(b"caf\xe7.txt")), "foo new\n").unwrap();
+        let (files, summary) = engine(&git, &location, &fixed("foo").at(WITH_NEW)).unwrap();
+        assert_eq!(files.iter().filter(|file| file.path == "caf\u{fffd}.txt").count(), 2);
+        assert_eq!(summary.unread.iter().map(|unread| unread.path.as_str()).collect::<Vec<_>>(), ["caf\u{fffd}.txt"]);
+        std::fs::remove_file(repo.join(std::ffi::OsStr::from_bytes(b"caf\xe7.txt"))).unwrap();
+        // A folder in the place of a tracked one is new: nothing below it is searched, and it is named.
+        std::fs::remove_file(repo.join(latin)).unwrap();
+        std::fs::create_dir(repo.join(latin)).unwrap();
+        std::fs::write(repo.join(latin).join("inner"), "foo inner\n").unwrap();
+        let (files, summary) = engine(&git, &location, &fixed("foo").at(WITH_NEW)).unwrap();
+        assert_eq!(files.iter().filter(|file| file.path.starts_with("caf")).count(), 1);
+        assert_eq!(summary.unread.iter().map(|unread| unread.path.as_str()).collect::<Vec<_>>(), ["caf\u{fffd}.txt"]);
+        std::fs::remove_dir_all(repo.join(latin)).unwrap();
+        std::fs::write(repo.join(latin), "foo\n").unwrap();
+    }
+    let (files, _) = engine(&git, &location, &fixed("foo")).unwrap();
+    assert_eq!(files.iter().any(|file| !file.path_is_text), on_disk);
     std::fs::set_permissions(repo.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(repo.join("locked")).is_ok() {
         common::not_run("a file that cannot be read: this user reads every file");
         return;
     }
     let (files, summary) = engine(&git, &location, &fixed("foo")).unwrap();
-    assert_eq!(files.len(), 8);
+    assert_eq!(files.len(), if on_disk { 8 } else { 5 });
     assert_eq!(summary.unread.len(), 1);
     assert_eq!(summary.unread[0].path, "locked");
     std::fs::set_permissions(repo.join("locked"), std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -1396,6 +1645,7 @@ fn the_files_beside_a_git_that_is_no_repository_are_searched_as_by_git() {
 /// Contents that programs write: other line ends, other encodings, text that is changed on its way to the disk.
 #[test]
 fn contents_of_other_kinds_are_read_as_git_reads_them() {
+    let mut wrong = Vec::new();
     let sandbox = Sandbox::new("contents");
     let repo = sandbox.init("repo");
     let wide = |text: &str| -> Vec<u8> {
@@ -1409,7 +1659,11 @@ fn contents_of_other_kinds_are_read_as_git_reads_them() {
     sandbox.write_bytes(&repo, "latin", b"caf\xe9 foo \xe9\n\xe9foo\n");
     sandbox.write(&repo, "ident.c", "/* $Id$ */ foo\n");
     sandbox.write(&repo, "lines.dos", "foo dos\n\nfoo\n");
-    sandbox.write(&repo, ".gitattributes", "*-known.txt working-tree-encoding=UTF-16\n*.c ident\n*.dos eol=crlf\n");
+    sandbox.write(
+        &repo,
+        ".gitattributes",
+        "*-known.txt working-tree-encoding=UTF-16LE-BOM\n*.c ident\n*.dos eol=crlf\n",
+    );
     let head = sandbox.commit(&repo, "one");
     // (on the disk as Git writes them)
     for name in ["ident.c", "lines.dos", "utf16-known.txt"] {
@@ -1417,12 +1671,53 @@ fn contents_of_other_kinds_are_read_as_git_reads_them() {
     }
     run(&repo, &["checkout", "--", "."]);
     for place in each_place(&head) {
-        for pattern in ["foo$", "^foo", "foo.", "[[:space:]]foo", "\\$Id", "dos", "f.o", "\\bfoo\\b", "[^o]$"] {
+        for pattern in ["foo$", "^foo", "foo.", "[[:space:]]foo", "\\$Id", "dos"] {
             for ask in [regex(pattern), regex(pattern).w(), regex(pattern).i()] {
-                same(&repo, &ask.at(place.clone()));
+                wrong.extend(difference(&repo, &ask.at(place.clone())));
             }
         }
     }
+    // (`utf16` has a NUL beside each letter, and `latin` bytes that are no characters in UTF-8)
+    for (pattern, apart, whole_words, on_disk, in_git) in [
+        (
+            "f.o",
+            Apart::Mac,
+            &[false, true][..],
+            "ident.c 1:55, latin 1:6 2:2, lines.dos 1:1 3:1, mac 1:5, marked 1:4, mixed 1:1 2:1 3:2 4:1 5:3",
+            "ident.c 1:12, latin 1:6 2:2, lines.dos 1:1 3:1, mac 1:5, marked 1:4, mixed 1:1 2:1 3:2 4:1 5:3, utf16-known.txt 1:1",
+        ),
+        (
+            "\\bfoo\\b",
+            Apart::MacAndWindows,
+            &[false, true][..],
+            "ident.c 1:55, latin 1:6, lines.dos 1:1 3:1, mac 1:5, marked 1:4, mixed 1:1 2:1 3:2 4:1 5:3",
+            "ident.c 1:12, latin 1:6, lines.dos 1:1 3:1, mac 1:5, marked 1:4, mixed 1:1 2:1 3:2 4:1 5:3, utf16-known.txt 1:1",
+        ),
+        (
+            "[^o]$",
+            Apart::MacAndWindows,
+            &[false],
+            ".gitattributes 1:46 2:9 3:14, lines.dos 1:8 2:1 3:4, mac 1:16, marked 1:19, mixed 1:4 3:6 4:8, utf16 binary, utf16-known.txt binary",
+            ".gitattributes 1:46 2:9 3:14, lines.dos 1:7, mac 1:16, marked 1:19, mixed 1:4 3:6 4:8, utf16 binary, utf16-known.txt 1:9 2:7",
+        ),
+        (
+            "[^o]$",
+            Apart::MacAndWindows,
+            &[true],
+            "lines.dos 2:1, mixed 3:6, utf16 binary, utf16-known.txt binary",
+            "mixed 3:6, utf16 binary",
+        ),
+    ] {
+        for place in each_place(&head) {
+            let written = if matches!(place, GrepPlace::Checkout { .. }) { on_disk } else { in_git };
+            for &words in whole_words {
+                let ask = Ask { words, ..regex(pattern).at(place.clone()) };
+                wrong.extend(difference_from(written, &repo, &ask, apart));
+                wrong.extend(difference_from(written, &repo, &ask.i(), apart));
+            }
+        }
+    }
+    none(wrong);
 }
 
 /// Very many patterns at once, as a list that is pasted.
@@ -1718,6 +2013,7 @@ fn a_cancelled_search_with_a_hard_pattern_ends() {
 /// A large pattern gets a file in pieces, and a line that is longer than such a piece another way: the answers are Git's.
 #[test]
 fn a_large_pattern_finds_the_same_in_lines_of_every_length() {
+    let mut wrong = Vec::new();
     let sandbox = Sandbox::new("large-pattern");
     let repo = sandbox.init("repo");
     let long = |text: &str| format!("{}{text}{}", "xy ".repeat(9000), " zz".repeat(9000));
@@ -1730,15 +2026,17 @@ fn a_large_pattern_finds_the_same_in_lines_of_every_length() {
     sandbox.write(&repo, "without", &format!("{text}{}", long("needle")));
     sandbox.write(&repo, "only", &long("Needle"));
     let head = sandbox.commit(&repo, "one");
-    // (the part after the | is what makes it large; it is nowhere)
-    for pattern in ["needle|Q{3000}", "needle$|^$|Q{3000}", "[[:alpha:]]eedle|Q{3000}", "Q{3000}", "needle|Q{3000}\nzz"]
-    {
+    // (this is what makes them large; it is nowhere. The regular expressions of macOS take no count above 255.)
+    let large = "Q{250}".repeat(12);
+    for pattern in ["needle|LARGE", "needle$|^$|LARGE", "[[:alpha:]]eedle|LARGE", "LARGE", "needle|LARGE\nzz"] {
+        let pattern = &pattern.replace("LARGE", &large);
         for ask in [regex(pattern), regex(pattern).w(), regex(pattern).i()] {
             for place in [CHECKOUT, GrepPlace::Commit(head.clone())] {
-                same(&repo, &ask.clone().at(place));
+                wrong.extend(difference(&repo, &ask.clone().at(place)));
             }
         }
     }
+    none(wrong);
 }
 
 /// A blob that is not there, one that is no object, one that ends too early, one that holds the content of another, and

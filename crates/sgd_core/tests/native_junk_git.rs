@@ -53,6 +53,12 @@ fn named(text: &str, folder: &Path, other: &Path) {
     write(folder, ".git", &text.replace("OTHER", &other.join(".git").to_string_lossy().replace('\\', "/")));
 }
 
+/// `more` stands behind the name of the folder that holds the Git folder.
+fn on_the_way(more: &str, folder: &Path, other: &Path) {
+    let other_text = other.to_string_lossy().replace('\\', "/");
+    named(&format!("gitdir: {other_text}{more}/.git\n"), folder, other);
+}
+
 fn with_head(folder: &Path, text: &str) {
     repository(folder);
     write(folder, ".git/HEAD", text);
@@ -96,6 +102,11 @@ const KINDS: &[(&str, Make)] = &[
     ("gitdir: a repository, a space too few", |n, other| named("gitdir:OTHER\n", n, other)),
     ("gitdir: a repository, a space too many", |n, other| named("gitdir:  OTHER\n", n, other)),
     ("gitdir: a repository, a space behind it", |n, other| named("gitdir: OTHER \n", n, other)),
+    ("gitdir: a repository, a dot behind it", |n, other| named("gitdir: OTHER.\n", n, other)),
+    ("gitdir: a repository, a slash behind it", |n, other| named("gitdir: OTHER/\n", n, other)),
+    ("gitdir: a repository, a slash and a dot behind it", |n, other| named("gitdir: OTHER/.\n", n, other)),
+    ("gitdir: a repository, a space on the way", |n, other| on_the_way(" ", n, other)),
+    ("gitdir: a repository, a dot on the way", |n, other| on_the_way(".", n, other)),
     ("gitdir: a repository, a second line", |n, other| named("gitdir: OTHER\nmore\n", n, other)),
     ("Gitdir: a repository", |n, other| named("Gitdir: OTHER\n", n, other)),
     ("a line before gitdir:", |n, other| named("\ngitdir: OTHER\n", n, other)),
@@ -171,6 +182,9 @@ const KINDS: &[(&str, Make)] = &[
     }),
     ("commondir: another repository", |n, other| shared(n, other, "OTHER\n")),
     ("commondir: another repository, no line end", |n, other| shared(n, other, "OTHER")),
+    ("commondir: another repository, a space behind it", |n, other| shared(n, other, "OTHER \n")),
+    ("commondir: another repository, a dot behind it", |n, other| shared(n, other, "OTHER.\n")),
+    ("commondir: another repository, a slash behind it", |n, other| shared(n, other, "OTHER/\n")),
     ("commondir: nowhere", |n, other| shared(n, other, "nowhere\n")),
     ("commondir: a second line", |n, other| shared(n, other, "OTHER\nmore\n")),
 ];
@@ -221,6 +235,18 @@ const UNIX_KINDS: &[(&str, Make)] = {
 };
 #[cfg(not(unix))]
 const UNIX_KINDS: &[(&str, Make)] = &[];
+
+/// A known difference on Windows: Git takes a file in the place of `objects` or `refs` for that folder there, so it lists such a
+/// repository as one row, and stages a pointer for it (an error where `refs` is the file). The engine shows and stages the files, as
+/// it and Git do on every other system: the repository is broken. So on Windows it is held against what Git does where that
+/// folder is missing.
+fn made_for_git(kind: &str, make: Make) -> Make {
+    match kind {
+        "objects: a file" if cfg!(windows) => |n, _| without(n, "objects"),
+        "refs: a file" if cfg!(windows) => |n, _| without(n, "refs"),
+        _ => make,
+    }
+}
 
 fn kinds() -> impl Iterator<Item = &'static (&'static str, Make)> {
     KINDS.iter().chain(UNIX_KINDS)
@@ -315,9 +341,13 @@ fn the_files_beside_a_git_that_is_no_repository_are_listed_as_by_git() {
     for (kind, make) in kinds() {
         for was in [Was::Nothing, Was::FileInIt, Was::File] {
             let sb = Sandbox::new("junk_git_status");
-            let d = sb.path("checkout");
-            checkout(&d, *make, was);
-            let (gits, ours) = (rows_of_git(&d), rows_of_the_engine(&d));
+            let pair = Pair { git: sb.path("git"), native: sb.path("native") };
+            checkout(&pair.git, made_for_git(kind, *make), was);
+            checkout(&pair.native, *make, was);
+            let (gits, ours) = (rows_of_git(&pair.git), rows_of_the_engine(&pair.native));
+            if cfg!(windows) && kind.ends_with(": a file") && was == Was::Nothing {
+                assert_eq!(rows_of_git(&pair.native), ["?? n/"], "{kind}: no difference any more, see `made_for_git`");
+            }
             if was == Was::Nothing {
                 closed += usize::from(gits == ["?? n/"]);
                 open += usize::from(gits == ["?? n/loose", "?? n/sub/deep"]);
@@ -328,7 +358,7 @@ fn the_files_beside_a_git_that_is_no_repository_are_listed_as_by_git() {
             if gits != ours && !is_known {
                 wrong.push(format!("{kind}, {was:?}: Git {gits:?}, the engine {ours:?}"));
             }
-            open_again(&d);
+            pair.both(open_again);
         }
     }
     assert_eq!(closed + open, kinds().count(), "fixture: each kind is one of the two");
@@ -363,7 +393,8 @@ fn the_files_beside_a_git_that_is_no_repository_are_staged_as_by_git() {
         for was in [Was::Nothing, Was::FileInIt, Was::File] {
             let sb = Sandbox::new("junk_git_stage");
             let pair = Pair { git: sb.path("git"), native: sb.path("native") };
-            pair.both(|d| checkout(d, *make, was));
+            checkout(&pair.git, made_for_git(kind, *make), was);
+            checkout(&pair.native, *make, was);
             if was == Was::Nothing {
                 is_repository = rows_of_git(&pair.git) == ["?? n/"];
             }
@@ -429,8 +460,9 @@ fn a_stash_leaves_a_folder_with_a_git_as_it_is_and_names_it() {
                 }
                 let sb = Sandbox::new("junk_git_stash");
                 let pair = Pair { git: sb.path("git"), native: sb.path("native") };
+                checkout(&pair.git, made_for_git(kind, *make), was);
+                checkout(&pair.native, *make, was);
                 pair.both(|d| {
-                    checkout(d, *make, was);
                     if more {
                         write(d, "a.txt", "changed\n");
                         write(d, "new.txt", "new\n");
@@ -510,13 +542,14 @@ fn a_file_whose_name_such_a_folder_has_is_compared_as_deleted() {
     let mut shown = 0;
     for (kind, make) in kinds() {
         let sb = Sandbox::new("junk_git_patch");
-        let d = sb.path("checkout");
-        checkout(&d, *make, Was::File);
-        let is_repository = !rows_of_git(&d).contains(&"?? n/loose".to_string());
+        let pair = Pair { git: sb.path("git"), native: sb.path("native") };
+        checkout(&pair.git, made_for_git(kind, *make), Was::File);
+        checkout(&pair.native, *make, Was::File);
+        let is_repository = !rows_of_git(&pair.git).contains(&"?? n/loose".to_string());
         let git = native();
-        let at = git.open(&d).unwrap();
-        let asked = sgd_core::DiffRequest {
-            directory: at.command_directory().clone(),
+        let at = git.open(&pair.native).unwrap();
+        let asked = |directory: &Path| sgd_core::DiffRequest {
+            directory: directory.to_path_buf(),
             path: "n".into(),
             old_path: None,
             kind: sgd_core::DiffKind::Worktree,
@@ -525,11 +558,12 @@ fn a_file_whose_name_such_a_folder_has_is_compared_as_deleted() {
             ignore_whitespace: false,
             full_context: false,
         };
-        let ours = git.patch(&at, &asked);
+        let ours = git.patch(&at, &asked(at.command_directory()));
         let right = match (&ours, is_repository) {
             (Ok(lines), false) => {
                 shown += 1;
-                *lines == common::oracle::patch_lines(&common::oracle::diff(&asked, true).unwrap()) && !lines.is_empty()
+                *lines == common::oracle::patch_lines(&common::oracle::diff(&asked(&pair.git), true).unwrap())
+                    && !lines.is_empty()
             }
             (Err(error), true) => error.to_string().contains("changed between a file, a link and a submodule"),
             _ => false,
@@ -537,7 +571,7 @@ fn a_file_whose_name_such_a_folder_has_is_compared_as_deleted() {
         if !right {
             wrong.push(format!("{kind}: {ours:?}"));
         }
-        open_again(&d);
+        pair.both(open_again);
     }
     assert!(shown > 20, "fixture: {shown} folders without a repository");
     assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));

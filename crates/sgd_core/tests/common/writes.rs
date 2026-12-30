@@ -440,6 +440,11 @@ pub fn writes() -> Vec<Row> {
             done(git.apply_stash_with_progress(&on.side, &on.stash(0), false, None, &Cancel::new()))
         }),
         row("drop_stash", |git, on| git.drop_stash(&on.repo, &on.stash(1), &Cancel::new())),
+        row("discard", |git, on| done(discarded(git, on))),
+        row("undo_discard", |git, on| {
+            let done = discarded(git, on)?;
+            all_done(git.undo_discard(&on.repo, &done, None, &Cancel::new()))
+        }),
         row("add_worktree", |git, on| {
             let path = on.fixture.sandbox.path(&["added"]);
             git.add_worktree(&on.repo, &path, "added", Some("main"), None, &Cancel::new())
@@ -478,6 +483,10 @@ pub fn writes() -> Vec<Row> {
         }),
         after(absolute_remote, "push_noticing", |git, on| {
             all_done(git.push_noticing(&on.repo, "main", None, None, &Cancel::new(), None))
+        }),
+        after(absolute_remote, "push_to_noticing", |git, on| {
+            let under_its_own_name = PushTarget::Named { remote: "origin", follow: true };
+            all_done(git.push_to_noticing(&on.repo, "main", under_its_own_name, None, &Cancel::new(), None))
         }),
         after(one_behind, "rewrite_remote", |git, on| {
             git.rewrite_remote(&on.repo, &rewrite(on), None, &Cancel::new(), None)
@@ -528,6 +537,14 @@ pub fn writes() -> Vec<Row> {
 
 pub fn dated() -> Vec<(String, String)> {
     ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|name| (name.to_string(), "1600200000 +0000".to_string())).to_vec()
+}
+
+/// The changed file of the Unstaged list, discarded with a copy.
+fn discarded(git: &Git, on: &Scene) -> anyhow::Result<sgd_core::Discarded> {
+    let files = [change("src/code.txt", '.', 'M')];
+    let seen = git.discard_preview(&on.repo, &files, sgd_core::DiscardList::Unstaged)?;
+    let keep = sgd_core::Keep::AsStash("Discarded: src/code.txt".to_string());
+    git.discard(&on.repo, &seen, &keep, None, &Cancel::new())
 }
 
 /// The status a person looked at: Git's, which reads the repositories that the engine refuses, too.

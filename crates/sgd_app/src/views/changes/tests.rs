@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, TestAppContext};
 use sgd_workspace::commands::changes_commands;
+use sgd_workspace::dialogs::{ConfirmationDialog, DialogModel};
 use sgd_workspace::operations::OperationOptions;
 use sgd_workspace::shell::ComposerViewModel;
 use sgd_workspace::workflow::{ChangeSection, ChangeSelection, ChangesWorkflow, ComparisonEvent, FileItem};
@@ -340,7 +341,7 @@ fn ctrl_a_ctrl_click_and_the_section_menu_commands(cx: &mut TestAppContext) {
     // The Unstaged section's More menu: Invert selection, then Clear selection.
     view.click("more:unstaged");
     let labels: Vec<String> = menu_items(&mut view).into_iter().map(|(label, _)| label).collect();
-    assert_eq!(labels, ["Select all", "Clear selection", "Invert selection", "Stash changes…"]);
+    assert_eq!(labels, ["Select all", "Clear selection", "Invert selection", "Stash changes…", "Discard changes…"]);
     view.read(|workspace, cx| {
         let menu = workspace.changes_tab().read(cx).menu().read(cx);
         for id in ["changes.selectAll", "changes.invertSelection", "changes.clearSelection"] {
@@ -1271,4 +1272,623 @@ fn resolving_a_conflict_outside_a_sparse_checkout_asks_before_it_records_a_delet
         assert_eq!(now.lines().filter(|line| line.starts_with("D  out/")).count(), 7, "{now}");
         assert!(now.lines().any(|line| line == "M  in/a.txt"), "{now}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// "Delete file…" and "Discard changes…"
+
+/// The title, the message and the paths of the open question, if one is open.
+fn question(view: &mut ViewHarness) -> Option<(String, String, String)> {
+    let service = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    let dialog = service.read_with(&view.cx, |service, _| service.current().cloned())?;
+    let dialog = dialog.downcast::<ConfirmationDialog>().expect("a confirmation");
+    Some(dialog.read_with(&view.cx, |dialog, _| {
+        (
+            dialog.dialog().title.to_string(),
+            dialog.message.to_string(),
+            dialog.target.as_ref().map(ToString::to_string).unwrap_or_default(),
+        )
+    }))
+}
+
+fn notice(view: &mut ViewHarness) -> Option<String> {
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    operations.read_with(&view.cx, |tracker, _| tracker.notice().map(ToString::to_string))
+}
+
+/// Clicks the unstaged row of `path`.
+fn select_unstaged(view: &mut ViewHarness, path: &str) {
+    let at = unstaged(view).iter().position(|item| item.path == path).unwrap_or_else(|| panic!("{path} is not listed"));
+    view.click(&format!("unstaged:{at}"));
+}
+
+/// The subjects of the stash list, newest first, as `git stash list --format=%gs` prints them: the messages of the
+/// reflog of `refs/stash`, which is gone or empty when nothing is kept.
+fn stashes(checkout: &Path) -> String {
+    let log = std::fs::read_to_string(checkout.join(".git/logs/refs/stash")).unwrap_or_default();
+    log.lines().rev().filter_map(|line| line.split_once('\t')).map(|(_, subject)| format!("{subject}\n")).collect()
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_delete_key_asks_and_the_deleted_file_comes_back_with_undo(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_delete_key");
+    let checkout = fixture(&sandbox, "repo");
+    sandbox.write(&checkout, "notes.txt", "my notes\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let status = common::run(&checkout, &["status", "--porcelain=v2", "--untracked-files=all"]);
+    select_unstaged(&mut view, "notes.txt");
+    view.press("delete");
+    view.settle();
+    let (title, message, target) = question(&mut view).expect("the question");
+    assert_eq!((title.as_str(), target.as_str()), ("Delete notes.txt?", "notes.txt"));
+    assert_eq!(message, "Git does not track the file. A copy is kept in the stash list, and Undo brings it back.");
+    // Cancel has the focus: Enter by mistake changes nothing.
+    assert_eq!(view.focused_name().as_deref(), Some("Cancel"));
+    view.press("enter");
+    wait_idle(&mut view);
+    assert_eq!(question(&mut view), None);
+    assert!(checkout.join("notes.txt").exists());
+    assert_eq!(stashes(&checkout), "");
+
+    view.press("delete");
+    view.settle();
+    assert!(view.tab_to("Delete"), "no Delete button by keyboard");
+    view.press("enter");
+    wait_idle(&mut view);
+    assert!(!checkout.join("notes.txt").exists());
+    assert_eq!(stashes(&checkout).trim(), "On main: Discarded: notes.txt");
+    assert_eq!(notice(&mut view).as_deref(), Some("Deleted notes.txt"));
+    assert!(unstaged(&mut view).iter().all(|item| item.path != "notes.txt"));
+
+    view.click("status:notice:0");
+    wait_idle(&mut view);
+    assert_eq!(std::fs::read_to_string(checkout.join("notes.txt")).unwrap(), "my notes\n");
+    assert_eq!(common::run(&checkout, &["status", "--porcelain=v2", "--untracked-files=all"]), status);
+    assert_eq!(stashes(&checkout), "");
+    assert_eq!(notice(&mut view).as_deref(), Some("Brought back notes.txt"));
+    assert_eq!(selection(&mut view).1, ["notes.txt"]);
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_menu_says_delete_for_new_files_and_discard_for_the_rest(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_menu");
+    let checkout = fixture(&sandbox, "repo");
+    sandbox.write(&checkout, "notes.txt", "my notes\n");
+    sandbox.write(&checkout, "other.txt", "others\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let at = |view: &mut ViewHarness, path: &str| unstaged(view).iter().position(|item| item.path == path).unwrap();
+    let last = |view: &mut ViewHarness| menu_items(view).last().cloned();
+    let notes = at(&mut view, "notes.txt");
+    right_click(&mut view, &format!("unstaged:{notes}"));
+    assert_eq!(last(&mut view), Some(("Delete file…".to_string(), true)));
+    view.press("escape");
+    view.click(&format!("unstaged:{notes}"));
+    view.press("shift-down");
+    right_click(&mut view, &format!("unstaged:{notes}"));
+    assert_eq!(last(&mut view), Some(("Delete 2 files…".to_string(), true)));
+    view.press("escape");
+    let changed = at(&mut view, "src/file0.txt");
+    right_click(&mut view, &format!("unstaged:{changed}"));
+    assert_eq!(last(&mut view), Some(("Discard changes…".to_string(), true)));
+    view.press("escape");
+    // the section's own menu offers it for its selection
+    view.click("more:unstaged");
+    view.settle();
+    assert_eq!(last(&mut view), Some(("Discard changes…".to_string(), true)));
+    choose(&mut view, changes_commands::DISCARD_SELECTED);
+    let (title, message, _) = question(&mut view).expect("the question");
+    assert_eq!(title, "Discard the changes in file0.txt?");
+    assert!(message.starts_with("It goes back to the last commit."), "{message}");
+    let before = common::run(&checkout, &["status", "--porcelain=v2"]);
+    view.press("escape");
+    wait_idle(&mut view);
+    assert_eq!(question(&mut view), None);
+    assert_eq!((common::run(&checkout, &["status", "--porcelain=v2"]), stashes(&checkout)), (before, String::new()));
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn discarding_a_staged_file_changed_again_takes_both_from_staged_and_one_from_unstaged(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_staged");
+    let checkout = fixture(&sandbox, "repo");
+    sandbox.write(&checkout, "src/file8.txt", "staged 8 and more\n");
+    sandbox.write(&checkout, "src/file9.txt", "staged 9 and more\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let read = |name: &str| std::fs::read_to_string(checkout.join(name)).unwrap();
+
+    select_unstaged(&mut view, "src/file8.txt");
+    view.press("delete");
+    view.settle();
+    let (_, message, _) = question(&mut view).expect("the question");
+    assert!(message.starts_with("It goes back to what is staged."), "{message}");
+    assert!(view.tab_to("Discard"));
+    view.press("enter");
+    wait_idle(&mut view);
+    assert_eq!(read("src/file8.txt"), "staged 8\n");
+    assert_eq!(notice(&mut view).as_deref(), Some("Discarded the changes in file8.txt"));
+    assert!(staged(&mut view).iter().any(|item| item.path == "src/file8.txt"));
+
+    let at = staged(&mut view).iter().position(|item| item.path == "src/file9.txt").unwrap();
+    view.click(&format!("staged:{at}"));
+    view.press("delete");
+    view.settle();
+    let (_, message, _) = question(&mut view).expect("the question");
+    assert!(message.contains("The staged changes and those that are not staged both go."), "{message}");
+    assert!(view.tab_to("Discard"));
+    view.press("enter");
+    wait_idle(&mut view);
+    assert_eq!(read("src/file9.txt"), "one 9\n");
+    assert!(staged(&mut view).iter().all(|item| item.path != "src/file9.txt"));
+}
+
+/// Discards the row of `path` in the staged list and says what the question told.
+fn discard_staged(view: &mut ViewHarness, path: &str, button: &str) -> String {
+    let at = staged(view).iter().position(|item| item.path == path).unwrap_or_else(|| panic!("{path} is not listed"));
+    view.click(&format!("staged:{at}"));
+    view.press("delete");
+    view.settle();
+    let (_, message, _) = question(view).expect("the question");
+    assert!(view.tab_to(button), "no {button} button by keyboard");
+    view.press("enter");
+    wait_idle(view);
+    message
+}
+
+/// A file taken out of the index whose file is still there: HEAD's comes back in its place, and the question says that
+/// the one there goes.
+#[sgd_selfcheck_macros::view_test]
+fn the_question_tells_of_the_file_that_a_staged_deletion_left_there(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_untracked");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    crate::views::minigit::run(&checkout, &["rm", "--cached", "a.txt"]);
+    sandbox.write(&checkout, "a.txt", "my own work\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    // the file by itself: it is in the last commit
+    select_unstaged(&mut view, "a.txt");
+    view.press("delete");
+    view.settle();
+    let (_, message, _) = question(&mut view).expect("the question");
+    assert!(message.starts_with("Git does not track the file. A copy is kept"), "{message}");
+    view.press("escape");
+    wait_idle(&mut view);
+
+    let message = discard_staged(&mut view, "a.txt", "Discard");
+    assert!(message.contains("The staged changes and those that are not staged both go."), "{message}");
+    assert_eq!(std::fs::read_to_string(checkout.join("a.txt")).unwrap(), "one\n");
+    view.click("status:notice:0");
+    wait_idle(&mut view);
+    assert_eq!(std::fs::read_to_string(checkout.join("a.txt")).unwrap(), "my own work\n");
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_question_names_the_old_name_of_a_renamed_file(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_renamed");
+    let checkout = sandbox.repository("repo", &[("docs/old.txt", "one\ntwo\nthree\n")]);
+    crate::views::minigit::run(&checkout, &["mv", "docs/old.txt", "new.txt"]);
+    let mut view = ViewHarness::open(cx, &checkout);
+    let message = discard_staged(&mut view, "new.txt", "Discard");
+    assert!(message.starts_with("It goes back to the last commit, as docs/old.txt."), "{message}");
+    assert_eq!(notice(&mut view).as_deref(), Some("Discarded the changes in new.txt"));
+    assert!(checkout.join("docs/old.txt").exists() && !checkout.join("new.txt").exists());
+}
+
+/// A new file far down in the choice is what a person must not overlook: it comes first, and is marked.
+#[sgd_selfcheck_macros::view_test]
+fn the_question_names_the_files_that_are_deleted_first(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_deleted_first");
+    let names: Vec<String> = (1..=6).map(|at| format!("chapter-{at}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "one\n")).collect();
+    let checkout = sandbox.repository("repo", &files);
+    names.iter().for_each(|name| drop(sandbox.write(&checkout, name, "two\n")));
+    sandbox.write(&checkout, "notes.txt", "my notes\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    select_unstaged(&mut view, "chapter-1.txt");
+    view.press(&format!("{}-a", primary()));
+    view.press("delete");
+    view.settle();
+    let (title, message, target) = question(&mut view).expect("the question");
+    assert_eq!(title, "Discard the changes in 6 files and delete 1 new file?");
+    assert!(message.contains("Git does not track the new file."), "{message}");
+    assert_eq!(
+        target,
+        "notes.txt (will be deleted)\nchapter-1.txt\nchapter-2.txt\nchapter-3.txt\nchapter-4.txt\nand 2 more"
+    );
+    assert!(tree(&mut view).outline().contains("notes.txt (will be deleted)"), "{}", tree(&mut view).outline());
+    view.press("escape");
+    wait_idle(&mut view);
+    assert_eq!(stashes(&checkout), "");
+}
+
+/// The session's checkout is `checkout` now.
+fn switch_to(view: &mut ViewHarness, checkout: &Path) {
+    let controller = view.shell.read_with(&view.cx, |shell, _| shell.workspace().clone());
+    controller.update(&mut view.cx, |controller, cx| controller.open(checkout, cx));
+    let (there, name) = (controller.clone(), checkout.file_name().unwrap().to_string_lossy().into_owned());
+    let is_there = move |_: &crate::workspace::Workspace, cx: &gpui::App| {
+        there.read(cx).session().is_some_and(|session| session.checkout_path().ends_with(&name))
+    };
+    assert!(view.wait_until(is_there), "{} did not open", checkout.display());
+    view.settle();
+}
+
+fn two_checkouts_with_notes(sandbox: &Sandbox) -> [std::path::PathBuf; 2] {
+    ["first", "second"].map(|name| {
+        let checkout = sandbox.repository(name, &[("a.txt", "one\n")]);
+        sandbox.write(&checkout, "notes.txt", &format!("notes of the {name}\n"));
+        checkout
+    })
+}
+
+/// The Undo of the discard that the status row tells of, and a press on it that comes when the row says something else already:
+/// each thing the person starts takes a notice away.
+fn late_undo(view: &mut ViewHarness) -> impl Fn(&mut ViewHarness) + use<> {
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    let undo = operations.read_with(&view.cx, |tracker, _| tracker.notice_actions().first().cloned()).expect("Undo");
+    assert_eq!(undo.label.as_ref(), "Undo");
+    move |view| {
+        view.cx.update(|window, cx| (undo.run)(window, cx));
+        view.cx.run_until_parked();
+    }
+}
+
+fn notes(checkout: &Path) -> Option<String> {
+    std::fs::read_to_string(checkout.join("notes.txt")).ok()
+}
+
+/// The question was asked about one checkout, and another is open when it is answered, or when Undo is pressed.
+#[sgd_selfcheck_macros::view_test]
+fn an_answer_and_undo_do_nothing_after_the_checkout_changed(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_switched");
+    let [first, second] = two_checkouts_with_notes(&sandbox);
+    let mut view = ViewHarness::open(cx, &first);
+    select_unstaged(&mut view, "notes.txt");
+    view.press("delete");
+    view.settle();
+    switch_to(&mut view, &second);
+    assert!(question(&mut view).is_some(), "the question is still open");
+    assert!(view.tab_to("Delete"), "no Delete button by keyboard");
+    view.press("enter");
+    wait_idle(&mut view);
+    assert_eq!(notice(&mut view).as_deref(), Some(sgd_workspace::header::CHECKOUT_CHANGED));
+    assert_eq!(notes(&first).as_deref(), Some("notes of the first\n"));
+    assert_eq!(notes(&second).as_deref(), Some("notes of the second\n"));
+    assert_eq!((stashes(&first), stashes(&second)), (String::new(), String::new()));
+
+    // Undo of a discard in the first, pressed in the second
+    switch_to(&mut view, &first);
+    select_unstaged(&mut view, "notes.txt");
+    view.press("delete");
+    view.settle();
+    assert!(view.tab_to("Delete"), "no Delete button by keyboard");
+    view.press("enter");
+    wait_idle(&mut view);
+    assert_eq!(notes(&first), None);
+    let press_late = late_undo(&mut view);
+    switch_to(&mut view, &second);
+    press_late(&mut view);
+    wait_idle(&mut view);
+    assert_eq!(notice(&mut view).as_deref(), Some(sgd_workspace::header::CHECKOUT_CHANGED));
+    assert_eq!(notes(&first), None);
+    assert_eq!(notes(&second).as_deref(), Some("notes of the second\n"));
+    assert_eq!(stashes(&first).trim(), "On main: Discarded: notes.txt");
+    // back in the first, the same press brings it back
+    switch_to(&mut view, &first);
+    press_late(&mut view);
+    wait_idle(&mut view);
+    assert_eq!(notes(&first).as_deref(), Some("notes of the first\n"));
+    assert_eq!(stashes(&first), "");
+}
+
+/// Another write runs when the question is answered, or when Undo is pressed: the row says so, and Undo stays.
+#[sgd_selfcheck_macros::view_test]
+fn an_answer_and_undo_wait_for_a_running_write(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_beside_a_write");
+    let [checkout, _] = two_checkouts_with_notes(&sandbox);
+    let mut view = ViewHarness::open(cx, &checkout);
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    let start = |view: &mut ViewHarness| {
+        operations.update(&mut view.cx, |tracker, cx| {
+            tracker.start("Committing…", OperationOptions::UNCANCELLABLE_WRITE, cx).unwrap()
+        })
+    };
+    let finish = |view: &mut ViewHarness, write: sgd_workspace::operations::OperationHandle| {
+        operations.update(&mut view.cx, |tracker, cx| tracker.complete(write.id(), None, Vec::new(), cx));
+        view.settle();
+    };
+    select_unstaged(&mut view, "notes.txt");
+    view.press("delete");
+    view.settle();
+    assert!(view.tab_to("Delete"), "no Delete button by keyboard");
+    let write = start(&mut view);
+    view.press("enter");
+    assert_eq!(notice(&mut view).as_deref(), Some(sgd_workspace::header::BLOCKED_BY_WRITE));
+    finish(&mut view, write);
+    assert_eq!((notes(&checkout).as_deref(), stashes(&checkout).as_str()), (Some("notes of the first\n"), ""));
+
+    view.press("delete");
+    view.settle();
+    assert!(view.tab_to("Delete"), "no Delete button by keyboard");
+    view.press("enter");
+    wait_idle(&mut view);
+    assert_eq!(notes(&checkout), None);
+    let press_late = late_undo(&mut view);
+    let write = start(&mut view);
+    press_late(&mut view);
+    assert_eq!(notice(&mut view).as_deref(), Some(sgd_workspace::header::BLOCKED_BY_WRITE));
+    assert_eq!(notes(&checkout), None);
+    finish(&mut view, write);
+    view.click("status:notice:0");
+    wait_idle(&mut view);
+    assert_eq!((notes(&checkout).as_deref(), stashes(&checkout).as_str()), (Some("notes of the first\n"), ""));
+}
+
+/// The action waits for what the engine sees of the files: until then a click on it and Enter do nothing.
+#[sgd_selfcheck_macros::view_test]
+fn the_action_is_off_until_the_files_were_read(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_reading");
+    let [checkout, _] = two_checkouts_with_notes(&sandbox);
+    let mut view = ViewHarness::open(cx, &checkout);
+    select_unstaged(&mut view, "notes.txt");
+    let commands = view.shell.read_with(&view.cx, |shell, _| shell.commands().clone());
+    let service = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    // (the reading runs on the test's executor, and nothing below lets that go on)
+    view.cx.update(|window, cx| {
+        assert!(sgd_workspace::commands::CommandRegistry::execute(
+            &commands,
+            changes_commands::DISCARD_SELECTED,
+            window,
+            cx
+        ));
+    });
+    view.cx.update(|window, cx| drop(window.draw(cx)));
+    let dialog = service.read_with(&view.cx, |service, _| service.current().cloned()).expect("the question");
+    let button = view.bounds("dialog:buttons").expect("the buttons are drawn");
+    let at = gpui::point(button.right() - gpui::px(40.), button.center().y);
+    view.cx.update(|window, cx| {
+        let modifiers = gpui::Modifiers::none();
+        window.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: at, pressed_button: None, modifiers }),
+            cx,
+        );
+        drop(window.draw(cx));
+        let (button, click_count) = (gpui::MouseButton::Left, 1);
+        let down = gpui::MouseDownEvent { button, position: at, modifiers, click_count, first_mouse: false };
+        window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+        let up = gpui::MouseUpEvent { button, position: at, modifiers, click_count };
+        window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+    });
+    let is_open = |view: &mut ViewHarness| {
+        view.cx.update(|_, cx| service.read(cx).current().is_some_and(|dialog| !dialog.state(cx).is_closed()))
+    };
+    assert!(is_open(&mut view), "the click closed the question");
+    // what Enter on the action does
+    view.cx.update(|_, cx| {
+        assert!(!dialog.can_accept(cx));
+        dialog.accept(cx);
+    });
+    assert!(is_open(&mut view), "Enter closed the question");
+    view.settle();
+    assert_eq!(notes(&checkout).as_deref(), Some("notes of the first\n"));
+    // once they were read, the same click discards
+    view.click_at(at.x.into(), at.y.into());
+    wait_idle(&mut view);
+    assert_eq!((notes(&checkout), stashes(&checkout).trim()), (None, "On main: Discarded: notes.txt"));
+}
+
+/// Another program saves a file after its copy was kept and before the file goes: it stays, and the row does not say that
+/// it was deleted.
+#[sgd_selfcheck_macros::view_test]
+fn a_file_that_was_left_is_not_called_deleted(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_left");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&checkout, "notes.txt", "my notes\n");
+    sandbox.write(&checkout, "other.txt", "others\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    if !sgd_core::native_write::hooks::shell_available(&view.git) {
+        return;
+    }
+    let hook = "#!/bin/sh\ngrep -q refs/stash && [ \"$1\" = committed ] && echo newer > notes.txt\nexit 0\n";
+    let hook = sandbox.write(&checkout, ".git/hooks/reference-transaction", hook);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = hook;
+    for (chosen, said) in [(1, "Nothing was deleted"), (2, "Deleted other.txt")] {
+        select_unstaged(&mut view, "notes.txt");
+        if chosen == 2 {
+            view.press("shift-down");
+        }
+        view.press("delete");
+        view.settle();
+        assert!(view.tab_to("Delete"), "no Delete button by keyboard");
+        view.press("enter");
+        wait_idle(&mut view);
+        assert_eq!(std::fs::read_to_string(checkout.join("notes.txt")).unwrap(), "newer\n");
+        let notice = notice(&mut view).expect("what was done");
+        assert!(notice.starts_with(&format!("{said} · notes.txt changed while")), "{notice}");
+        // Undo is there only when it has something to bring back
+        let buttons = tree(&mut view);
+        assert_eq!(buttons.find(gpui::Role::Button, "Undo").is_some(), chosen == 2, "{}", buttons.outline());
+        sandbox.write(&checkout, "notes.txt", "my notes again\n");
+    }
+    assert!(!checkout.join("other.txt").exists());
+    view.click("status:notice:0");
+    wait_idle(&mut view);
+    assert_eq!(std::fs::read_to_string(checkout.join("other.txt")).unwrap(), "others\n");
+    let notice = notice(&mut view).expect("what was brought back");
+    assert!(notice.starts_with("Brought back other.txt · The copy stays in the stash list"), "{notice}");
+}
+
+/// A checkout where `d/f.txt` shows as deleted and a file `d` is where its folder was.
+fn file_in_the_way(sandbox: &Sandbox) -> std::path::PathBuf {
+    let checkout = sandbox.repository("repo", &[("d/f.txt", "in the folder\n")]);
+    std::fs::remove_file(checkout.join("d/f.txt")).unwrap();
+    std::fs::remove_dir(checkout.join("d")).unwrap();
+    sandbox.write(&checkout, "d", "a file now\n");
+    checkout
+}
+
+/// What the status row has of an error.
+fn said_error(view: &mut ViewHarness) -> Option<String> {
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    operations.read_with(&view.cx, |tracker, _| tracker.error().map(|error| error.summary.clone()))
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn a_file_in_the_way_is_said_in_the_question_which_only_closes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_in_the_way");
+    let checkout = file_in_the_way(&sandbox);
+    let mut view = ViewHarness::open(cx, &checkout);
+    select_unstaged(&mut view, "d/f.txt");
+    for key in ["enter", "escape"] {
+        view.press("delete");
+        wait_idle(&mut view);
+        let (title, message, target) = question(&mut view).expect("the question stays");
+        assert_eq!((title.as_str(), target.as_str()), ("Discard the changes in f.txt?", "d/f.txt"));
+        assert!(message.contains("d is where d/f.txt has to be"), "{message}");
+        assert!(!message.contains("goes back"), "{message}");
+        assert!(!message.contains("stash list"), "{message}");
+        let buttons = tree(&mut view);
+        assert!(buttons.find(gpui::Role::Button, "Close").is_some(), "{}", buttons.outline());
+        assert!(buttons.find(gpui::Role::Button, "Cancel").is_none(), "{}", buttons.outline());
+        assert!(buttons.find(gpui::Role::Button, "Discard").is_none(), "{}", buttons.outline());
+        // (the Cancel button that had the focus is gone)
+        assert_eq!(view.focused_name().as_deref(), Some("Close"), "before {key}");
+        view.press(key);
+        wait_idle(&mut view);
+        assert_eq!(question(&mut view), None, "after {key}");
+    }
+    assert_eq!(said_error(&mut view), None);
+    assert_eq!(std::fs::read_to_string(checkout.join("d")).unwrap(), "a file now\n");
+    assert_eq!(stashes(&checkout), "");
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn a_refusal_that_comes_after_cancel_changes_nothing(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_cancelled_refusal");
+    let checkout = file_in_the_way(&sandbox);
+    let mut view = ViewHarness::open(cx, &checkout);
+    select_unstaged(&mut view, "d/f.txt");
+    let status = common::run(&checkout, &["status", "--porcelain=v2", "--untracked-files=all"]);
+    let commands = view.shell.read_with(&view.cx, |shell, _| shell.commands().clone());
+    let service = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    // the question is closed before anything of its reading has run
+    view.cx.update(|window, cx| {
+        let execute = sgd_workspace::commands::CommandRegistry::execute;
+        assert!(execute(&commands, changes_commands::DISCARD_SELECTED, window, cx));
+        let dialog = service.read(cx).current().cloned().expect("the question");
+        dialog.cancel(cx);
+    });
+    wait_idle(&mut view);
+    assert_eq!(question(&mut view), None);
+    assert_eq!((said_error(&mut view), notice(&mut view)), (None, None));
+    assert_eq!(common::run(&checkout, &["status", "--porcelain=v2", "--untracked-files=all"]), status);
+    assert_eq!(stashes(&checkout), "");
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn a_file_in_conflict_cannot_be_discarded(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_conflict");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    let run = |args: &[&str]| crate::views::minigit::run(&checkout, args);
+    run(&["switch", "-c", "side"]);
+    sandbox.write(&checkout, "a.txt", "theirs\n");
+    sandbox.commit(&checkout, "Theirs");
+    run(&["switch", "main"]);
+    sandbox.write(&checkout, "a.txt", "ours\n");
+    sandbox.commit(&checkout, "Ours");
+    assert!(crate::views::minigit::try_run(&checkout, &["merge", "side"]).is_err());
+    let mut view = ViewHarness::open(cx, &checkout);
+    select_unstaged(&mut view, "a.txt");
+    let discard = view.cx.update(|_, cx| crate::views::command::command(changes_commands::DISCARD_SELECTED, cx));
+    assert!(!discard.enabled);
+    view.press("delete");
+    view.settle();
+    assert_eq!(question(&mut view), None);
+}
+
+/// The files of a folder whose `.git` leads nowhere are rows of their own (as Git lists them): each can be deleted by
+/// itself, and neither its neighbour nor the `.git` goes with it.
+#[sgd_selfcheck_macros::view_test]
+fn delete_file_takes_one_file_beside_a_git_that_is_no_repository(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_delete_junk_git");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&checkout, "copied/.git", "gitdir: nowhere\n");
+    sandbox.write(&checkout, "copied/notes.txt", "my notes\n");
+    sandbox.write(&checkout, "copied/other.txt", "others\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let at = unstaged(&mut view).iter().position(|item| item.path == "copied/notes.txt").expect("a row of its own");
+    right_click(&mut view, &format!("unstaged:{at}"));
+    assert_eq!(menu_items(&mut view).last().cloned(), Some(("Delete file…".to_string(), true)));
+    view.press("escape");
+    view.click(&format!("unstaged:{at}"));
+    view.press("delete");
+    view.settle();
+    let (title, _, target) = question(&mut view).expect("the question");
+    assert_eq!((title.as_str(), target.as_str()), ("Delete notes.txt?", "copied/notes.txt"));
+    assert!(view.tab_to("Delete"), "no Delete button by keyboard");
+    view.press("enter");
+    wait_idle(&mut view);
+    assert!(!checkout.join("copied/notes.txt").exists());
+    assert_eq!(std::fs::read_to_string(checkout.join("copied/.git")).unwrap(), "gitdir: nowhere\n");
+    assert_eq!(std::fs::read_to_string(checkout.join("copied/other.txt")).unwrap(), "others\n");
+}
+
+/// What is written while the question is open is left alone: the discard is refused by name, and nothing is kept or lost.
+#[sgd_selfcheck_macros::view_test]
+fn a_file_written_while_the_question_is_open_is_left_alone(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_changed_meanwhile");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&checkout, "a.txt", "two\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    select_unstaged(&mut view, "a.txt");
+    view.press("delete");
+    view.settle();
+    assert!(question(&mut view).is_some(), "the question");
+    sandbox.write(&checkout, "a.txt", "three, written meanwhile\n");
+    assert!(view.tab_to("Discard"), "no Discard button by keyboard");
+    view.press("enter");
+    wait_idle(&mut view);
+    assert_eq!(std::fs::read_to_string(checkout.join("a.txt")).unwrap(), "three, written meanwhile\n");
+    assert_eq!(stashes(&checkout), "");
+    let said = error_text(&mut view);
+    assert!(said.contains("a.txt changed since it was read"), "{said}");
+}
+
+/// Undo writes over nothing that came after the discard, and the copy stays in the stash list.
+#[sgd_selfcheck_macros::view_test]
+fn undo_leaves_a_file_made_after_the_discard(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_discard_undo_newer");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&checkout, "notes.txt", "my notes\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    select_unstaged(&mut view, "notes.txt");
+    view.press("delete");
+    view.settle();
+    assert!(view.tab_to("Delete"), "no Delete button by keyboard");
+    view.press("enter");
+    wait_idle(&mut view);
+    assert!(!checkout.join("notes.txt").exists());
+    sandbox.write(&checkout, "notes.txt", "other notes, made meanwhile\n");
+    view.click("status:notice:0");
+    wait_idle(&mut view);
+    assert_eq!(std::fs::read_to_string(checkout.join("notes.txt")).unwrap(), "other notes, made meanwhile\n");
+    assert_eq!(stashes(&checkout).trim(), "On main: Discarded: notes.txt");
+    let said = error_text(&mut view);
+    assert!(said.contains("notes.txt"), "{said}");
+    // the new file out of the way, the button beside the error brings the old one back
+    std::fs::rename(checkout.join("notes.txt"), checkout.join("other.txt")).unwrap();
+    view.click("status:error-action");
+    wait_idle(&mut view);
+    assert_eq!(notes(&checkout).as_deref(), Some("my notes\n"));
+    assert_eq!(stashes(&checkout), "");
+}
+
+/// The error in the status row, with its details.
+fn error_text(view: &mut ViewHarness) -> String {
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    operations.read_with(&view.cx, |tracker, _| {
+        tracker.error().map(|error| format!("{}\n{}", error.summary, error.details)).unwrap_or_default()
+    })
 }

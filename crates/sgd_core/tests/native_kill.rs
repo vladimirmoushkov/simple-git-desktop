@@ -83,6 +83,38 @@ fn sparse_with_settings(scene: &Scene) {
     std::fs::write(info.join("sparse-checkout"), "/*\n!/docs/\n").unwrap();
 }
 
+/// A new file, one that is gone, one that is staged and changed further, and one whose line ends a checkout would change.
+const EVERY_KIND: &[(&str, char, char)] =
+    &[("gone.txt", '.', 'D'), ("lines.txt", '.', 'M'), ("new/one.txt", '?', '?'), ("twice.txt", 'M', 'M')];
+
+fn files_of_every_kind(scene: &Scene) {
+    let (sandbox, repo) = (&scene.fixture.sandbox, &scene.fixture.repo);
+    for name in ["gone.txt", "lines.txt", "twice.txt"] {
+        sandbox.write(repo, name, "one\ntwo\n");
+    }
+    run(repo, &["add", "gone.txt", "lines.txt", "twice.txt"]);
+    run(repo, &["commit", "--quiet", "-m", "more files"]);
+    run(repo, &["config", "core.autocrlf", "input"]);
+    std::fs::remove_file(repo.join("gone.txt")).unwrap();
+    sandbox.write(repo, "lines.txt", "one\r\nchanged\n");
+    sandbox.write(repo, "twice.txt", "one\nstaged\n");
+    run(repo, &["add", "twice.txt"]);
+    sandbox.write(repo, "twice.txt", "one\nand changed\n");
+    sandbox.write(repo, "new/one.txt", "only here\n");
+}
+
+fn every_kind_discarded(git: &sgd_core::Git, on: &Scene) -> anyhow::Result<sgd_core::Discarded> {
+    let files: Vec<sgd_core::Change> = EVERY_KIND
+        .iter()
+        .map(|(path, index, worktree)| sgd_core::Change {
+            is_untracked: *index == '?',
+            ..writes::change(path, *index, *worktree)
+        })
+        .collect();
+    let seen = git.discard_preview(&on.repo, &files, sgd_core::DiscardList::Unstaged)?;
+    git.discard(&on.repo, &seen, &sgd_core::Keep::AsStash("Discarded: 4 files".to_string()), None, &Cancel::new())
+}
+
 /// The first relative path of the repository is written, and before it the settings that say so.
 fn relative_paths(scene: &Scene) {
     run(&scene.fixture.repo, &["config", "worktree.useRelativePaths", "true"]);
@@ -118,6 +150,11 @@ fn rows() -> Vec<Row> {
     }));
     rows.push(after(relative_side, "move_worktree with relative paths", |git, on| {
         git.move_worktree(&on.repo, &on.worktree(&on.fixture.side), &on.fixture.sandbox.path(&["moved"]))
+    }));
+    rows.push(after(files_of_every_kind, "every kind: discard", |git, on| done(every_kind_discarded(git, on))));
+    rows.push(after(files_of_every_kind, "every kind: undo_discard", |git, on| {
+        let discarded = every_kind_discarded(git, on)?;
+        writes::all_done(git.undo_discard(&on.repo, &discarded, None, &Cancel::new()))
     }));
     for row in &mut rows {
         if row.name.ends_with("_interrupted_merge") {
@@ -389,10 +426,16 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         let mut still = locks(&folder);
         still.retain(|lock| !lock.contains("/.git/modules/") && again != "done");
         let at_the_end = belongings(&scene);
-        let lost: Vec<&String> =
+        let mut lost: Vec<&String> =
             lost.into_iter().chain(had.intersection(&left).filter(|id| !at_the_end.contains(*id))).collect();
+        // (a stash has the text of a file, as Git's has, and not the line ends that Git converts: those bytes are an object
+        // for Undo, which nothing names)
+        if name == "every kind: undo_discard" {
+            lost.retain(|id| tried(&scene.fixture.repo, &["cat-file", "-e", id]).is_err());
+        }
         let last = again.rsplit(" THEN ").next().unwrap();
         let is_whole = now == "as after" || last == "done" && then == "as after";
+        let is_copied_twice = name.ends_with("discard") && last == "done" && one_copy_more(&after, &stands);
         // (killed after the stash was made and before its record: the second try makes the same stash again)
         let is_twice = name.starts_with("stash") && last == "done" && newest_stash_is_there_twice(&scene.fixture.repo);
         // (the merge is made: the prepared message alone stays, as with Git, and the second try has nothing to do)
@@ -405,7 +448,7 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
             || !lost.is_empty()
             || !checked.trim().is_empty()
             || !still.is_empty()
-            || !(is_whole || is_twice || is_only_its_message || is_told);
+            || !(is_whole || is_twice || is_copied_twice || is_only_its_message || is_told);
         report.push(format!(
             "{} {name} | {step} | {now} | locks {locked:?} | lost {lost:?} | fsck {:?} | again: {again} | {then} | locks {still:?} | {stays_in_the_way:?}",
             if wrong { "!" } else { " " },
@@ -413,6 +456,31 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         ));
     }
     report
+}
+
+/// Whether `found` is `after` with one more copy of a discard in the stash list: the first try was killed after it had made
+/// its copy, and the second made its own, as a second `git stash push` does. (The older copy can have `refs/stash` then.)
+fn one_copy_more(after: &str, found: &str) -> bool {
+    let entries = |text: &str| {
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|line| !line.starts_with("refs/stash "))
+            .map(|line| match line.strip_prefix("stash@{").and_then(|rest| rest.split_once("} ")) {
+                Some((_, entry)) => format!("stash {entry}"),
+                None => line.to_string(),
+            })
+            .collect();
+        lines.sort();
+        lines
+    };
+    let (mut wanted, mut more) = (entries(after), Vec::new());
+    for line in entries(found) {
+        match wanted.iter().position(|one| *one == line) {
+            Some(at) => drop(wanted.remove(at)),
+            None => more.push(line),
+        }
+    }
+    wanted.is_empty() && matches!(&more[..], [copy] if copy.starts_with("stash On main: Discarded: "))
 }
 
 /// What the second try says where it does not do the rest by itself. Git says the same after it was killed there, unless the
@@ -444,6 +512,12 @@ const TOLD: &[(&str, &str)] = &[
     ("check_out_recorded_submodules", "Your local changes to the following files would be overwritten by checkout"),
     ("check_out_latest_submodule", "Your local changes to the following files would be overwritten by checkout"),
     ("remove_submodule", "please stage your changes to .gitmodules"),
+    // (the file is as the discard leaves it already, and what was thrown away is in the stash list: a second try starts
+    // from the list of changes as it was before the first)
+    ("discard", "changed since it was read"),
+    ("undo_discard", "changed since it was read"),
+    ("every kind: discard", "changed since it was read"),
+    ("every kind: undo_discard", "changed since it was read"),
 ];
 
 /// The writes that are killed nowhere, and why there is no step in them.

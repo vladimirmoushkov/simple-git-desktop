@@ -592,6 +592,20 @@ fn unchanged(txn: &IndexTxn, path: &str) -> Result<bool> {
     Ok(diff.deltas().len() == 0)
 }
 
+/// What follows Git's refusal of a stash with a staged part while `names` are staged: Git calls them local changes and names no
+/// way out. (The app shows a last line that ends so in place of Git's first.)
+fn staged_beside(names: &[String]) -> String {
+    let (who, them) = match names {
+        [one] => (format!("{one} is"), one.as_str()),
+        [one, other] => (format!("{one} and {other} are"), "them"),
+        _ => (format!("{} and {} other files are", names[0], names.len() - 1), "them"),
+    };
+    format!(
+        "{who} staged, and the stash has staged changes of its own. Nothing was changed. Unstage or commit {them}, and try \
+         again."
+    )
+}
+
 /// What Git's patch of one staged change (`git apply --cached`) does to an index entry.
 enum Staged {
     /// It applies, and the entry is this one then.
@@ -997,8 +1011,10 @@ pub(crate) fn apply_commit(
             names.sort();
             return Err(git_error(
                 format!(
-                    "error: Your local changes to the following files would be overwritten by merge:\n  {}\nIndex was not unstashed.",
-                    names.join("\n  ")
+                    "error: Your local changes to the following files would be overwritten by merge:\n  {}\nIndex was not \
+                     unstashed.\n{}",
+                    names.join("\n  "),
+                    staged_beside(&names)
                 ),
                 1,
             ));

@@ -247,6 +247,21 @@ fn staged_edit(d: &Path) {
     git_ok(d, &["add", "b.txt"]);
 }
 
+/// Git's refusal of a stash with a staged part while a file is staged, with the engine's line after it: Git calls the file a
+/// local change and names no way out. Any other refusal as it is.
+fn with_a_way_out(said: &str) -> String {
+    let file = said
+        .strip_prefix("error: Your local changes to the following files would be overwritten by merge:\n  ")
+        .and_then(|rest| rest.strip_suffix("\nIndex was not unstashed."));
+    match file {
+        Some(file) => format!(
+            "{said}\n{file} is staged, and the stash has staged changes of its own. Nothing was changed. Unstage or commit \
+             {file}, and try again."
+        ),
+        None => said.to_string(),
+    }
+}
+
 #[test]
 fn applying_a_stash_matches_the_command_route() {
     let cases: Vec<(&str, Setup, Setup, bool, Ends)> = vec![
@@ -520,10 +535,10 @@ fn applying_a_stash_matches_the_command_route() {
             match (expected, actual, ends) {
                 (Ok(e), Ok(a), Ends::Applied) => assert_eq!(a, e, "{label}: the result"),
                 (Err(e), Err(a), Ends::Refused) => {
-                    assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label}: the refusal")
+                    assert_eq!(format!("{a:#}"), with_a_way_out(&format!("{e:#}")), "{label}: the refusal")
                 }
                 (Err(e), Err(a), Ends::SaferRefusal) => {
-                    assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label}: the refusal");
+                    assert_eq!(format!("{a:#}"), with_a_way_out(&format!("{e:#}")), "{label}: the refusal");
                     assert_eq!(dump::dump(&s.native, &s.native_root), before, "{label}: the engine changed something");
                     return;
                 }

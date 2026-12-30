@@ -38,7 +38,7 @@ mod workspace_controller;
 
 pub(crate) use change_selection::group;
 pub use change_selection::{ChangeSection, ChangeSelection};
-pub use changes_actions::ChangesActions;
+pub use changes_actions::{ChangesActions, discard_question_sample};
 pub use changes_workflow::{AfterWrite, ChangesEvent, ChangesWorkflow, FileList};
 pub use checkout_watch::{CheckoutWatch, Root};
 pub use cherry_pick_actions::CherryPickActions;

@@ -253,16 +253,40 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop();
+        give_back(&self.root);
     }
 }
 
+/// The folders that a server or a test of this run has now.
+static TAKEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// An empty folder for one server or test alone. Rows that run beside each other may give the same name: then one would remove the
+/// folder under the other, and a server whose log is gone closes its connections without an answer.
+fn take_folder(kind: &str, name: &str) -> PathBuf {
+    let folder = init().root.join(kind).join(name);
+    let mut taken = TAKEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let is_free = !taken.contains(&folder);
+    if is_free {
+        taken.push(folder.clone());
+    }
+    drop(taken);
+    assert!(is_free, "two at once want the folder {kind}/{name}: each needs a name of its own");
+    remove_all(&folder);
+    folder
+}
+
+fn give_back(folder: &Path) {
+    TAKEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|taken| taken != folder);
+}
+
 /// A proxy of its own (`proxy_server.py` with `--auth basic:USER:PASSWORD` or `--auth negotiate`), which ends with the
-/// returned value or with this test binary.
+/// returned value or with this test binary. (Each gets a number, so rows may give the same name.)
 pub fn proxy(name: &str, extra: &[&str]) -> Server {
+    static NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let init = init();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("proxy_server.py");
-    let root = init.root.join("proxies").join(name);
-    remove_all(&root);
+    let root = take_folder("proxies", &format!("{name}-{number}"));
     start_proxy_with(&init.python, &script, &root, extra)
 }
 
@@ -271,8 +295,7 @@ pub fn proxy(name: &str, extra: &[&str]) -> Server {
 pub fn fixture(name: &str, args: &[&str]) -> Server {
     let init = init();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("fixture_server.py");
-    let root = init.root.join("fixtures").join(name);
-    remove_all(&root);
+    let root = take_folder("fixtures", name);
     start(&init.python, &script, &root, args)
 }
 
@@ -282,12 +305,51 @@ pub fn backend(name: &str, extra: &[&str]) -> Server {
     let init = init();
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("http_backend_server.py");
-    let root = init.root.join("backends").join(name);
-    remove_all(&root);
+    let root = take_folder("backends", name);
     let git_text = init.server_git.to_str().unwrap().to_string();
     let mut args = vec!["--git", git_text.as_str()];
     args.extend_from_slice(extra);
     start(&init.python, &script, &root, &args)
+}
+
+/// What a server with `--take-of-push` has written down, for one that stands between two writes of a push.
+#[derive(Debug, Clone, Default)]
+pub struct Taking {
+    log: PathBuf,
+    before: usize,
+}
+
+impl Taking {
+    pub fn of(server: &Server) -> Taking {
+        let mut taking = Taking { log: server.log.clone(), before: 0 };
+        taking.before = taking.lines("got").len();
+        taking
+    }
+
+    fn lines(&self, kind: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(format!("{}.{kind}", self.log.display())).unwrap_or_default();
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// How much of the last push came, and how long its last chunks were.
+    pub fn last(&self) -> Vec<usize> {
+        self.lines("got").last().unwrap().split(' ').map(|number| number.parse().unwrap()).collect()
+    }
+
+    /// Gives the server a moment to take what went out. When it has all that it is to take, it ends the connection: then this
+    /// waits until that is known here, and says true.
+    pub fn has_ended(&self) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if self.lines("got").len() == self.before {
+            return false;
+        }
+        let began = std::time::Instant::now();
+        while self.lines("taken").last().is_some_and(|line| line == "reads") && began.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        true
+    }
 }
 
 /// An SSH server like `ssh_ed25519` (its host key and accounts) with extra arguments (for example `--stall-at`), serving its
@@ -297,8 +359,7 @@ pub fn ssh_backend(name: &str, extra: &[&str]) -> Server {
     // (it stops here on a machine without paramiko)
     let _ = init.servers.ssh_ed25519.port;
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("ssh_server.py");
-    let root = init.root.join("backends").join(name);
-    remove_all(&root);
+    let root = take_folder("backends", name);
     let (git, host_key) = (init.server_git.display().to_string(), init.root.join("host-ed25519").display().to_string());
     let authorized = format!("{}.pub", init.servers.keys.ed25519.display());
     let mut args = vec!["--git", &git, "--host-key", &host_key, "--authorized", &authorized];
@@ -976,8 +1037,7 @@ pub struct Scratch {
 
 impl Scratch {
     pub fn new(name: &str) -> Scratch {
-        let dir = init().root.join("work").join(name);
-        let _ = fs::remove_dir_all(&dir);
+        let dir = take_folder("work", name);
         fs::create_dir_all(&dir).unwrap();
         Scratch { dir }
     }
@@ -999,6 +1059,7 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         remove_all(&self.dir);
+        give_back(&self.dir);
         no_ssh::check();
     }
 }

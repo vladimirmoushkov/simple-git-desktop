@@ -22,6 +22,10 @@
 //!   (`Git::apply_lines`), through the same tracker path as the file writes.
 //! - New: in a sparse checkout the built-in engine asks before a file in conflict that is not there is recorded as
 //!   deleted (`ask_record_deleted`).
+//! - New: "Delete file…" and "Discard changes…", with their question and Undo (`discard`).
+
+mod discard;
+pub use discard::discard_question_sample;
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -867,6 +871,22 @@ impl ChangesActions {
         }
         {
             let (run, actions) = (changes.clone(), actions.clone());
+            let workspace = self.workspace.clone();
+            let (when, reason) = ((workspace.clone(), changes.clone()), (workspace, changes.clone()));
+            handlers.push((
+                changes_commands::DISCARD_SELECTED,
+                CommandHandler::new(move |_, cx| {
+                    let selection = run.read(cx).selection().clone();
+                    actions
+                        .update(cx, |actions, cx| actions.discard(selection.section(), selection.items(), cx).detach())
+                        .ok();
+                })
+                .when(move |cx| Self::discard_blocked(when.0.read(cx), when.1.read(cx)).is_none())
+                .disabled_reason(move |cx| Self::discard_blocked(reason.0.read(cx), reason.1.read(cx))),
+            ));
+        }
+        {
+            let (run, actions) = (changes.clone(), actions.clone());
             let (when, reason) = (changes.clone(), changes.clone());
             handlers.push((
                 changes_commands::STAGE_ALL,
@@ -1049,6 +1069,7 @@ impl ChangesActions {
         } else {
             0
         };
+        let discard_label = Self::discard_label(selection.section(), selection.items());
         let stage_label = ChangeSelection::count_label("Stage", in_unstaged);
         let unstage_label = ChangeSelection::count_label("Unstage", in_staged);
         // The shared context menu shows the action of the list the selection is in.
@@ -1057,11 +1078,13 @@ impl ChangesActions {
         self.commands.update(cx, |commands, cx| {
             commands.set_label(changes_commands::STAGE_SELECTED, &stage_label, cx);
             commands.set_label(changes_commands::UNSTAGE_SELECTED, &unstage_label, cx);
+            commands.set_label(changes_commands::DISCARD_SELECTED, &discard_label, cx);
             commands.set_visible(changes_commands::STAGE_SELECTED, stage_visible, cx);
             commands.set_visible(changes_commands::UNSTAGE_SELECTED, unstage_visible, cx);
             for id in [
                 changes_commands::STAGE_SELECTED,
                 changes_commands::UNSTAGE_SELECTED,
+                changes_commands::DISCARD_SELECTED,
                 changes_commands::STAGE_ALL,
                 changes_commands::UNSTAGE_ALL,
                 changes_commands::SELECT_ALL,

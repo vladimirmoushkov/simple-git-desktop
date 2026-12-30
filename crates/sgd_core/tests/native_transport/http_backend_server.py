@@ -29,6 +29,7 @@ request with a sign-in counts; with --hang-up-then-silent the next one after tha
 --take-of-push NAME: the file NAME in the root says how many bytes of a push are read (`1000`, or `1000 reset`). Git gets those,
 and the connection is closed without an answer, or reset. `.taken` has a line `reads` when a push begins, and then one with how
 many bytes came. (A push that ends before that is given to Git as far as it came, as a server does that passes on what it reads.)
+`.got` has a line for each before Git gets it: how many bytes came, and how long the last three chunks were.
 --endless-question: the 401 to a POST says that it has a body, and that never ends. `.own` has a line for each request with the
 headers that begin with X-.
 --reset WHEN ends every connection with a reset: once it is there, after a request, or after a 403 to it.
@@ -122,8 +123,9 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def _beginning(self, size):
-        """So many bytes of the body, or as many as came."""
+        """So many bytes of the body, or as many as came, and how long its last chunks were."""
         data = bytearray()
+        chunks = []
 
         def take(end):
             while len(data) < end and (part := self.rfile.read1(end - len(data))):
@@ -135,19 +137,21 @@ class Handler(BaseHTTPRequestHandler):
                 take(min(size, int(self.headers.get("Content-Length") or 0)))
             else:
                 while len(data) < size and (chunk := int(self.rfile.readline().strip() or b"0", 16)):
+                    chunks.append(chunk)
                     if not take(min(len(data) + chunk, size)):
                         break
                     if len(data) < size:
                         self._take(2)
         except OSError:
             pass  # (a reset)
-        return bytes(data)
+        return bytes(data), chunks[-3:]
 
     def _take_of_push(self):
         with open(os.path.join(ARGS.root, ARGS.take_of_push), encoding="ascii") as f:
             size, *how = f.read().split()
         log("reads", ".taken")
-        body = self._beginning(int(size))
+        body, chunks = self._beginning(int(size))
+        log(" ".join(map(str, [len(body), *chunks])), ".got")
         subprocess.run([ARGS.git, "http-backend"], input=body, env=self._environment(len(body)), capture_output=True)
         log(str(len(body)), ".taken")
         if how:

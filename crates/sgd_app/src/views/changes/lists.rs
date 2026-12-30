@@ -291,6 +291,8 @@ impl ChangesTab {
             MenuEntry::Command(history_commands::REVEAL_FILE),
             MenuEntry::Command(history_commands::OPEN_FILE_EXTERNALLY),
             MenuEntry::Command(history_commands::COPY_PATH),
+            MenuEntry::Separator,
+            MenuEntry::Command(changes_commands::DISCARD_SELECTED),
         ];
         // The menu reads what the commands offer: it opens once they have heard of the selection made above. Without
         // the wait, a row of the other list would get that list's verb, greyed out.
@@ -387,6 +389,11 @@ impl ChangesTab {
             entries.push(MenuChoice::Separator);
             entries.push(MenuChoice::Command(stash_commands::STASH));
         }
+        // (for the selection in this list)
+        if selection.section() == section && !selection.is_empty() {
+            entries.push(MenuChoice::Separator);
+            entries.push(MenuChoice::Command(changes_commands::DISCARD_SELECTED));
+        }
         // C#: `BottomEdgeAlignedRight`.
         let position = point(target.right(), target.bottom() + px(2.));
         self.menu.update(cx, |menu, cx| menu.open_custom(position, gpui::Anchor::TopRight, &entries, window, cx));
@@ -421,6 +428,11 @@ impl ChangesTab {
                 true
             }
             "space" | "enter" if !modifiers.modified() => self.activate_selection(window, cx),
+            "delete" if !modifiers.modified() => self.ask_to_discard(window, cx),
+            // (a Mac keyboard's delete key is Backspace, and Cmd with it moves files to the bin)
+            "backspace" if cfg!(target_os = "macos") && secondary(modifiers) && !modifiers.shift && !modifiers.alt => {
+                self.ask_to_discard(window, cx)
+            }
             _ => false,
         }
     }
@@ -466,6 +478,15 @@ impl ChangesTab {
         }
         let id = if item.staged { changes_commands::UNSTAGE_SELECTED } else { changes_commands::STAGE_SELECTED };
         crate::views::command::execute(id, window, cx);
+        true
+    }
+
+    /// The Delete key: "Delete file…" or "Discard changes…" for the selection (a question comes first).
+    fn ask_to_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.changes.read(cx).selection().is_empty() {
+            return false;
+        }
+        crate::views::command::execute(changes_commands::DISCARD_SELECTED, window, cx);
         true
     }
 

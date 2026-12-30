@@ -137,6 +137,10 @@ Git's other credential helpers and filter programs (`filter` in `.gitattributes`
 app asks you to sign in instead, or says what it cannot do. The git-lfs program is not needed, except where a hook of
 your repository calls it.
 
+The terminal buttons take Windows Terminal, else PowerShell 7, Windows PowerShell or `cmd`; on a Mac iTerm or Terminal;
+on Linux `$TERMINAL`, `x-terminal-emulator` or the first of the common ones that is there. **Open in editor** takes the
+editor of Settings, else Notepad, the Mac's text editor or what `xdg-open` starts.
+
 ## What the app does not do yet
 
 In these cases the app says so and leaves things as they were:
@@ -165,6 +169,10 @@ repository's own settings as they are. Repository settings says when they are on
 | Linux | `${XDG_CONFIG_HOME:-~/.config}/SimpleGitDesktop/settings.json` |
 
 To use a different file, set `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` to its full path before starting the app. Uninstalling never deletes settings; remove the file yourself if you want a clean slate.
+
+Settings are written whole to a file beside the old one, which then takes its place; the window waits for that when it
+closes. A damaged settings file is kept as `settings.json.corrupt-<time>`. One that can't be read is never written over:
+what you change then holds until the app closes.
 
 When that file does not exist yet, the first start imports older settings once, read-only, and never changes the older file:
 

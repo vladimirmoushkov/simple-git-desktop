@@ -745,40 +745,48 @@ fn settings_that_change_the_list() {
     check_paths(&folder, &["g", "f"]);
 }
 
+/// Two commits of files with these names; the second changes each. The names are in the index only: the disk of macOS holds none
+/// that is not text, and a history does not look at the disk.
+fn commits_of_names(folder: &Path, names: &[&[u8]]) {
+    for subject in ["names", "changes"] {
+        for (number, name) in names.iter().enumerate() {
+            let text = if subject == "names" { format!("{number}\n") } else { "changed\n".to_string() };
+            let blob = common::run_input(folder, &text, &["hash-object", "-w", "--stdin"]);
+            let mut entry = std::ffi::OsString::from(format!("100644,{},", blob.trim()));
+            entry.push(os_path(name));
+            let mut command = common::command();
+            command.current_dir(folder).args(["update-index", "--add", "--cacheinfo"]).arg(entry);
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        run(folder, &["commit", "-qm", subject]);
+    }
+}
+
 #[test]
 fn names_of_every_kind() {
     let sandbox = Sandbox::new("history_odd_names");
-    let names = ["sp ace", "q\"uote", "tab\there", "café", ":colon", "-dash", "a[1]", "a1", "star*", "d.e/f g"];
+    let mut names = vec!["sp ace", "café", "-dash", "a[1]", "a1", "d.e/f g"];
+    // (no name on Windows holds one of these signs, and Git takes the first one into no index there: "Invalid path")
+    if !cfg!(windows) {
+        names.extend(["q\"uote", "tab\there", ":colon", "star*"]);
+    }
     let folder = checkout(&sandbox, "r", false);
-    for (number, name) in names.iter().enumerate() {
-        let file = folder.join(name);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, format!("{number}\n")).unwrap();
-    }
-    run(&folder, &["add", "-A"]);
-    run(&folder, &["commit", "-qm", "names"]);
-    for name in names {
-        std::fs::write(folder.join(name), "changed\n").unwrap();
-    }
-    run(&folder, &["commit", "-qam", "changes"]);
+    commits_of_names(&folder, &names.iter().map(|name| name.as_bytes()).collect::<Vec<_>>());
     check_paths(&folder, &names);
 }
 
+/// (Not on Windows, where Git takes no such name in an argument either.)
 #[cfg(unix)]
 #[test]
 fn a_name_that_is_no_text() {
-    use std::os::unix::ffi::OsStrExt;
     let sandbox = Sandbox::new("history_bytes");
     let folder = checkout(&sandbox, "r", false);
-    let name = std::ffi::OsStr::from_bytes(b"bad\xff\xfe");
-    std::fs::write(folder.join(name), "1\n").unwrap();
-    run(&folder, &["add", "-A"]);
-    run(&folder, &["commit", "-qm", "one"]);
-    std::fs::write(folder.join(name), "2\n").unwrap();
-    run(&folder, &["commit", "-qam", "two"]);
+    commits_of_names(&folder, &[b"bad\xff\xfe"]);
     let (git, location) = open(&folder);
     let ours = Ours { git: &git, location: &location };
     check(&folder, &ours, "HEAD", b"bad\xff\xfe", &[200]);
+    assert_eq!(ours.all("HEAD", b"bad\xff\xfe", true, 200).len(), 2);
     assert!(ours.all("HEAD", b"bad\xff", true, 200).is_empty());
 }
 

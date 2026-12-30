@@ -115,6 +115,12 @@ fn up_to_date_is_not_an_error() {
     same_state("up to date", &both);
 }
 
+/// What the row says where a pull finds that both sides have new commits.
+const DIVERGED: &str = "This branch and its upstream have diverged. What was fetched is here; Merge in the sync button \
+joins the two.\n\n";
+const DIVERGED_WITH_REBASE: &str = "This branch and its upstream have diverged. What was fetched is here. Your Git \
+settings ask a pull to rebase, which the app does not do: Merge in the sync button makes a merge commit instead.\n\n";
+
 #[test]
 fn a_diverged_branch_is_refused() {
     let sandbox_files = |sandbox: &Sandbox, server: &Path| commit_on(sandbox, server, "s.txt", "server two");
@@ -125,9 +131,37 @@ fn a_diverged_branch_is_refused() {
         run_with(&FIXED_DATES, clone, &["commit", "--quiet", "-m", "local"]);
     });
     assert!(!worked);
-    says("diverged", (&said, "Diverging branches"), (&ours, "merge or rebase in a terminal"));
-    assert!(ours.contains("fatal: Not possible to fast-forward, aborting."), "{ours}");
+    says("diverged", (&said, "Diverging branches"), (&ours, DIVERGED));
+    assert!(ours.ends_with("fatal: Not possible to fast-forward, aborting."), "{ours}");
     same_state("diverged", &both);
+}
+
+#[test]
+fn a_diverged_branch_whose_settings_ask_for_a_rebase_is_told_that_the_app_merges() {
+    let cases: [(&[(&str, &str)], &str); 6] = [
+        (&[("pull.rebase", "true")], DIVERGED_WITH_REBASE),
+        (&[("pull.rebase", "merges")], DIVERGED_WITH_REBASE),
+        (&[("branch.main.rebase", "interactive")], DIVERGED_WITH_REBASE),
+        (&[("pull.rebase", "true"), ("branch.main.rebase", "false")], DIVERGED),
+        (&[("pull.rebase", "false")], DIVERGED),
+        (&[("pull.rebase", "false"), ("branch.main.rebase", "true")], DIVERGED_WITH_REBASE),
+    ];
+    for (index, (settings, expected)) in cases.into_iter().enumerate() {
+        let name = format!("pull_diverged_rebase_{index}");
+        let server_commit = |sandbox: &Sandbox, server: &Path| commit_on(sandbox, server, "s.txt", "server two");
+        let (worked, _, ours, both) = case(&name, server_commit, |clone| {
+            std::fs::write(clone.join("l.txt"), "local\n").unwrap();
+            run(clone, &["add", "-A"]);
+            run_with(&FIXED_DATES, clone, &["commit", "--quiet", "-m", "local"]);
+            for (key, value) in settings {
+                run(clone, &["config", key, value]);
+            }
+        });
+        // (the app pulls with --no-rebase, so Git stops here too)
+        assert!(!worked, "{settings:?}");
+        assert!(ours.starts_with(expected), "{settings:?}: {ours}");
+        same_state(&name, &both);
+    }
 }
 
 #[test]

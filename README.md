@@ -93,6 +93,7 @@ files when needed.
 | Stage several lines | Check individual lines, drag along a gutter or Shift-click for a range on that side. Press Enter or click **Stage**. Esc clears the selection. |
 | Stage a whole hunk | Point at the hunk and click the plus beside the scrollbar. The minus unstages a hunk. With full context on, the hunk covers the file. |
 | Stage files | Use a row button, multi-select, or **Stage all**. The section menu can select all, clear or invert the selection. |
+| Discard changes or delete a file | Right-click the file and choose **Discard changes…** or **Delete file…**, or press Delete (on macOS also ⌘⌫). A question comes first and names the files, those that will be deleted before the others. A copy goes into the stash list, and **Undo** in the status row brings the files back, with what was staged. Where there is no commit yet, or the new files together are larger than 100 MB, no copy is kept, and the question says that it can't be undone. |
 | Copy a path | Open **More** above the diff. **Copy path** gives the local path. **Copy relative path** gives a shareable path such as `src/app/Main.cs`. |
 | Finish the commit | Write a message, expand the editor for a Markdown preview, choose an identity and check the branch on **Commit**. You can undo the latest eligible local commit. |
 
@@ -110,6 +111,12 @@ whole file, ignore whitespace, inspect renames, file modes and missing final new
 includes collapsed lines in the search. A plus after the count means Find has reached 20,000 matches. Narrow the
 query to see the rest. Drag to copy code, double-click a line, or use **Select all** on the side you want.
 
+**Find in files** (Ctrl+Shift+G, or the search button beside Refresh) searches the contents of the checkout's files: plain text
+or an extended regular expression, whole words, one folder, with or without new files.
+
+**Blame** shows who last changed each line, in which commit and how long ago. From a line, open its commit in History or see the
+file as it was before that change. Right-click a file, or open **More** above the diff.
+
 Syntax colors cover about 100 languages and common filenames, including Dockerfile, Makefile, SQL, Kotlin, Lua,
 Scala, Haskell, Elixir, Zig, Nix, HCL, Git ignore files, attributes and rebase instructions. Perl, SCSS, Less,
 Fish, Vim, CSV and LaTeX use lightweight lexical highlighting.
@@ -119,6 +126,10 @@ Fish, Vim, CSV and LaTeX use lightweight lexical highlighting.
 **History** marks unpushed commits. Search by ID or message, filter changed files, compare a merge with any parent,
 copy the commit ID, message or details. Select consecutive commits to squash them when
 eligible.
+
+**History of this file**, in a file's menu, lists only the commits that changed it, also under its earlier names.
+**Compare branches** (Ctrl+Shift+D) shows the commits that one branch has and another lacks, in both directions, or every
+file that differs between the two.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/history-dark.png">
@@ -150,8 +161,10 @@ The sync menu groups the individual operations and a separately confirmed remote
 </p>
 
 Progress, cancellation and error details appear above the comparison. You can cancel transfers while it is safe
-to do so. Local writes finish once started. A cancelled clone preserves unrelated destination files. If a
-cancelled submodule add leaves files to inspect, open **Details** before retrying.
+to do so, staging or unstaging files and a commit until they are recorded, and a cherry-pick until it changes the
+first file. After that, and in every other local write, the work finishes once started; **Cancel** is there only while
+large files are downloaded or your signing program is waited for. A cancelled clone preserves unrelated destination
+files. If a cancelled submodule add leaves files to inspect, open **Details** before retrying.
 
 Choose how each remote signs in: automatically, HTTPS with an account name, SSH with a private key file, or SSH with
 an agent. When a server needs something, the app asks: a user name and password or token, a key's passphrase, whether
@@ -183,9 +196,12 @@ Use ⌘ in place of Ctrl on macOS. Alt access keys are available on Windows and 
 | Next or previous pane | F6, Shift+F6 |
 | Refresh | F5 |
 | Search commits, or search text with the diff focused | Ctrl+F |
+| Find in files | Ctrl+Shift+G |
+| Compare branches | Ctrl+Shift+D |
 | Find next or previous match | F3, Shift+F3 or Enter, Shift+Enter in Find |
 | Next or previous change | F7, Shift+F7 |
 | Pick a changed line, move between lines or switch sides | Space, ↑/↓, ←/→ |
+| Discard changes or delete the selected files | Delete, on macOS also ⌘⌫ |
 | Open a context menu | Shift+F10 or the menu key |
 | Commit or stash | Ctrl+Enter, Ctrl+Shift+S |
 | Cherry-pick | Ctrl+Shift+C |

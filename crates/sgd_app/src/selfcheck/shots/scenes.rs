@@ -234,6 +234,7 @@ pub fn of_area(area: &str) -> Vec<Scene> {
         "changes" => {
             let mut scenes: Vec<Scene> =
                 ["confirm", "confirm-destructive", "message", "error"].into_iter().map(dialog).collect();
+            scenes.extend(["discard", "discard-long", "discard-many", "discard-refused"].into_iter().map(dialog));
             scenes.push(Scene {
                 name: "orchard",
                 fixture: Some(FixtureKind::Orchard),

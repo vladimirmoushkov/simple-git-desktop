@@ -5,7 +5,8 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, IntoElement, KeyDownEvent, SharedString, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, SharedString, Window, div,
+    prelude::*, px,
 };
 use sgd_core::{DiffRequest, Git, RepositoryLocation};
 use sgd_workspace::file_view::{FileRequest, FileState, FileView, FileViewEvent, mark_columns};
@@ -24,6 +25,8 @@ pub struct FileHead {
     pub back: &'static str,
     /// As of when ("as of a1b2c3d · subject").
     pub as_of: SharedString,
+    /// Where the keyboard goes when the view closes. None: to the comparison beneath, which is then drawn again.
+    pub keyboard: Option<FocusHandle>,
 }
 
 /// The file and commit a comparison is of.
@@ -124,13 +127,17 @@ impl ComparisonPane {
         self.file_diff.update(cx, |diff, cx| diff.set_highlights(marks, cx));
     }
 
-    /// Back to the comparison.
+    /// Back to the comparison, or to what the view was opened from.
     pub fn close_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_mode.is_some() {
+        if let Some(mode) = &self.file_mode {
+            let keyboard = mode.head.keyboard.clone();
             let held = self.file_diff.read(cx).focus_handle(cx).is_focused(window);
             self.drop_file(cx);
             if held || window.focused(cx).is_none() {
-                self.focus(window, cx);
+                match keyboard {
+                    Some(home) => window.focus(&home, cx),
+                    None => self.focus(window, cx),
+                }
             }
         }
     }

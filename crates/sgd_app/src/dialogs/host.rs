@@ -309,7 +309,7 @@ fn reveal_end(scroll: ScrollHandle, host: EntityId) -> impl IntoElement {
 }
 
 impl Render for DialogHost {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(dialog) = self.shown.clone() else {
             return div().into_any_element();
         };
@@ -336,6 +336,11 @@ impl Render for DialogHost {
             )
         };
         let can_accept = dialog.can_accept(cx);
+        // A Cancel button that went while the dialog was open (a question that became a refusal) had the focus:
+        // without this, no key would reach the dialog.
+        if cancel_text.is_none() && self.cancel_button.is_focused(window) {
+            cx.defer_in(window, |this, window, cx| focus_with_ring(&this.primary_button, window, cx));
+        }
         let scrolled = self.scroll.offset().y.abs() > px(0.5);
         let body = self.bodies.get(&dialog.entity_id()).map(|(_, body)| body.view.clone());
         let status = self.footer_status(&palette, busy, busy_text, loading_text, error);

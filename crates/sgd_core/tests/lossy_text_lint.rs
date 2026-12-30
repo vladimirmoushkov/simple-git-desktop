@@ -209,6 +209,7 @@ const LOSSY: &[Place] = &[
     ("native_write/config_text.rs", "begin_file", 2, SHOWN),
     ("native_write/config_text.rs", "remove", 1, SHOWN),
     ("native_write/config_text.rs", "take_back_whole", 1, SHOWN),
+    ("native_write/discard.rs", "refuse_in_the_index", 1, SHOWN),
     ("native_write/guards.rs", "folder_of", 1, SHOWN),
     (
         "native_write/guards.rs",

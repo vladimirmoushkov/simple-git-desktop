@@ -22,7 +22,7 @@ mod stands;
 mod writes;
 
 use common::{Sandbox, native, run};
-use sgd_core::{Cancel, CherryPickOptions, Git, RepositoryLocation};
+use sgd_core::{Cancel, CherryPickOptions, DiscardList, Git, Keep, RepositoryLocation};
 use stands::Looks;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void};
@@ -417,7 +417,9 @@ fn with_each_file_failing(name: &str) -> Vec<String> {
             let second = Looks::read(&output, "SECOND");
             wrong.extend(second.is_wrong(&before, &after));
             let stands = second.is(&before, &after);
-            let is_done = stands == "as after" && (again.starts_with("ok") || name.ends_with("with a conflict"));
+            // (not by the words: a discard with its Undo ends as it began)
+            let is_after = second.stands == after.stands || has_one_copy_more(name, &second.stands, &after.stands);
+            let is_done = is_after && (again.starts_with("ok") || name.ends_with("with a conflict"));
             if !is_done && !NEXT_TRY.iter().any(|(write, words)| *write == name && again.contains(words)) {
                 wrong.push("the next try does not end it".to_string());
             }
@@ -450,7 +452,30 @@ const NEXT_TRY: &[(&str, &str)] = &[
     // (as with Git, whose lock with a cut-off reason stays)
     ("lock a worktree", "is already locked"),
     ("lock_worktree", "is already locked"),
+    // (the file is chosen as the list had it before. How it goes on with the list as it is then:
+    // `a_stopped_discard_names_the_step_that_ends_it`)
+    ("discard", "src/code.txt changed since it was read; nothing was changed"),
+    // (begins with the discard)
+    ("undo_discard", "src/code.txt changed since it was read; nothing was changed"),
 ];
+
+/// The write whose copy stays in the stash list when it stopped halfway: the next try makes one of its own, and an Undo takes
+/// only its own away.
+const LEAVES_A_COPY: (&str, &str) = ("undo_discard", "On main: Discarded: src/code.txt ");
+
+/// `second` is `after` with that copy as one stash more, and with nothing else.
+fn has_one_copy_more(name: &str, second: &str, after: &str) -> bool {
+    // (a stash more changes the number of the others, and what `refs/stash` is)
+    fn bare(stands: &str) -> Vec<&str> {
+        let lines = stands.lines().filter(|line| !line.starts_with("refs/stash "));
+        lines
+            .map(|line| line.strip_prefix("stash@{").and_then(|line| line.split_once("} ")).map_or(line, |it| it.1))
+            .collect()
+    }
+    let (mut second, after) = (bare(second), bare(after));
+    let copy = second.iter().position(|line| line.starts_with(LEAVES_A_COPY.1));
+    copy.map(|at| second.remove(at)).is_some() && name == LEAVES_A_COPY.0 && second == after
+}
 
 /// Whichever file it is: the reason is told, the repository is whole, nothing that a person had is gone, no lock and no
 /// half-written file stays, and the same write once more does it all.
@@ -652,4 +677,159 @@ fn a_local_clone_with_an_object_that_is_cut_off_fails_or_copies_it_again() {
     outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     println!("refused {refused}, copied again {again}");
     assert!(refused > 0 && again > 0, "both ways were taken: {refused}, {again}");
+}
+
+/// Discards those of the `chosen` files that `list` still shows, with the list as it is now; `None` where it shows none.
+fn discard_shown(
+    git: &Git,
+    checkout: &Path,
+    list: DiscardList,
+    chosen: &[&str],
+) -> anyhow::Result<Option<sgd_core::Discarded>> {
+    let place = open(git, checkout);
+    let mut rows = git.status(&place)?.changes.to_vec();
+    rows.retain(|row| {
+        let code = if list == DiscardList::Staged { row.index_code } else { row.worktree_code };
+        code != '.' && chosen.contains(&row.path.as_str())
+    });
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let seen = git.discard_preview(&place, &rows, list)?;
+    git.discard(&place, &seen, &Keep::AsStash("Discarded".to_string()), None, &Cancel::new()).map(Some)
+}
+
+const NEXT_STEP: &str = "Fix that, then discard again those of the chosen files that the list still shows.";
+
+/// A discard and its Undo that the full disk stopped halfway, from both lists, with a file that is staged and changed again:
+/// the copy has all of it, and the step that the answer names is the one that leads to the end.
+#[test]
+fn a_stopped_discard_names_the_step_that_ends_it() {
+    const HEAD: &str = "one and more\n";
+    const STAGED: &str = "staged for the next commit\n";
+    const LAST: &str = "what the person wrote last\n";
+    let _turn = turn();
+    let sandbox = Sandbox::new("close-errors-discard");
+    let checkout = repository(&sandbox);
+    sandbox.write(&checkout, "a.txt", STAGED);
+    run(&checkout, &["add", "a.txt"]);
+    sandbox.write(&checkout, "a.txt", LAST);
+    let kept = Sandbox::new("close-errors-discard-kept");
+    let kept = kept.path(&["scene"]);
+    stands::copy(&sandbox.root, &kept);
+    let git = engine();
+    let place = open(&git, &checkout);
+    let on_disk = || std::fs::read_to_string(checkout.join("a.txt")).unwrap_or_else(|_| "gone".to_string());
+    let content = |name: &str| run(&checkout, &["cat-file", "blob", name]);
+    let discard = |list| discard_shown(&git, &checkout, list, &["a.txt"]);
+    for (list, wanted) in [(DiscardList::Unstaged, STAGED), (DiscardList::Staged, HEAD)] {
+        for is_undo in [false, true] {
+            let mut halfway = Vec::new();
+            for fails in 0.. {
+                stands::copy(&kept, &sandbox.root);
+                let done = is_undo.then(|| discard(list).unwrap().unwrap());
+                let act = || match &done {
+                    Some(done) => said(git.undo_discard(&place, done, None, &Cancel::new())),
+                    None => said(discard(list)),
+                };
+                let (answer, failed) = with_failing(&checkout, fails, act);
+                let Some(failed) = failed else { break };
+                let what = format!("{list:?}, Undo {is_undo}, {}: {answer}", failed.display());
+                if !answer.contains("stopped halfway") {
+                    if answer.starts_with("error") {
+                        assert_eq!(on_disk(), if is_undo { wanted } else { LAST }, "{what}");
+                        assert!(act().starts_with("ok"), "{what}");
+                    }
+                    assert_eq!(on_disk(), if is_undo { LAST } else { wanted }, "{what}");
+                    continue;
+                }
+                let copy = git.stashes(&place).unwrap()[0].clone();
+                assert_eq!(content(&format!("{}:a.txt", copy.id)), LAST, "{what}");
+                assert!(answer.contains("The copy is in the stash list"), "{what}");
+                assert_eq!(answer.contains(NEXT_STEP), !is_undo, "{what}");
+                if is_undo {
+                    assert!(answer.contains("from where you can apply it."), "{what}");
+                } else {
+                    let again = said(discard(list));
+                    assert!(again.starts_with("ok"), "{what}\n{again}");
+                    assert_eq!((on_disk().as_str(), content(":a.txt").as_str()), (wanted, wanted), "{what}");
+                }
+                // (a second copy can be above it by now)
+                let copy = git.stashes(&place).unwrap().into_iter().find(|entry| entry.id == copy.id).unwrap();
+                let applied = said(git.apply_stash(&place, &copy, true, &Cancel::new()));
+                assert!(applied.starts_with("ok") && applied.contains("conflicts: []"), "{what}\n{applied}");
+                assert_eq!((on_disk().as_str(), content(":a.txt").as_str()), (LAST, STAGED), "{what}\n{applied}");
+                halfway.push(failed.file_name().unwrap().to_string_lossy().into_owned());
+            }
+            let is_index = |name: &String| name.starts_with("index.");
+            assert!(halfway.iter().any(|name| name == "a.txt") && halfway.iter().any(is_index), "{halfway:?}");
+        }
+    }
+}
+
+/// Three of ten changed files are discarded, and the disk is full at the first, the second or the third: the named step, with
+/// the chosen ones that are still shown, leads to the end, and the other seven are as they were.
+#[test]
+fn the_named_step_leaves_the_files_that_were_not_chosen() {
+    const CHOSEN: [&str; 3] = ["f1.txt", "f4.txt", "f8.txt"];
+    let _turn = turn();
+    let sandbox = Sandbox::new("close-errors-chosen");
+    let checkout = repository(&sandbox);
+    let names: Vec<String> = (0..10).map(|at| format!("f{at}.txt")).collect();
+    let write = |names: &[String], state: &str| {
+        for name in names {
+            sandbox.write(&checkout, name, &format!("{name} as {state}\n"));
+        }
+    };
+    write(&names, "committed");
+    sandbox.commit(&checkout, "ten files");
+    write(&names[6..8], "staged");
+    run(&checkout, &["add", "-A"]);
+    write(&names, "changed");
+    let kept = Sandbox::new("close-errors-chosen-kept");
+    let kept = kept.path(&["scene"]);
+    stands::copy(&sandbox.root, &kept);
+    let git = engine();
+    let is_chosen = |name: &str| CHOSEN.contains(&name);
+    // (their bytes, and what is staged of them)
+    let others = || -> Vec<(Vec<u8>, String)> {
+        let others = names.iter().filter(|name| !is_chosen(name));
+        others
+            .map(|name| (std::fs::read(checkout.join(name)).unwrap(), run(&checkout, &["ls-files", "--stage", name])))
+            .collect()
+    };
+    let shown = || {
+        let rows = git.status(&open(&git, &checkout)).unwrap().changes.to_vec();
+        rows.iter().filter(|row| is_chosen(&row.path)).count()
+    };
+    let before = others();
+    assert_eq!(before.len(), 7);
+    let mut left = Vec::new();
+    for fails in 0.. {
+        stands::copy(&kept, &sandbox.root);
+        let discard = || said(discard_shown(&git, &checkout, DiscardList::Unstaged, &CHOSEN));
+        let (answer, failed) = with_failing(&checkout, fails, discard);
+        let Some(failed) = failed else { break };
+        if !failed.file_name().is_some_and(|name| is_chosen(&name.to_string_lossy())) {
+            continue;
+        }
+        let what = format!("{}: {answer}", failed.display());
+        assert!(answer.contains("stopped halfway") && answer.contains(NEXT_STEP), "{what}");
+        assert!(others() == before, "{what}");
+        left.push(shown());
+        let copy = git.stashes(&open(&git, &checkout)).unwrap()[0].id.clone();
+        for name in CHOSEN {
+            assert_eq!(run(&checkout, &["show", &format!("{copy}:{name}")]), format!("{name} as changed\n"), "{what}");
+        }
+        let again = discard();
+        assert!(again.starts_with("ok"), "{what}\n{again}");
+        assert_eq!(shown(), 0, "{what}\n{again}");
+        for name in CHOSEN {
+            let now = std::fs::read_to_string(checkout.join(name)).unwrap();
+            assert_eq!(now, format!("{name} as committed\n"), "{what}\n{again}");
+        }
+        assert!(others() == before, "{what}\n{again}");
+    }
+    // (whichever is written first: at the second one of them is done, at the third two)
+    assert!(left.len() == 3 && left[1] < 3 && left[2] == 1, "{left:?}");
 }

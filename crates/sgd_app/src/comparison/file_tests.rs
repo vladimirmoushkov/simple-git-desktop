@@ -29,7 +29,7 @@ fn show(view: &mut ViewHarness, pane: &Entity<ComparisonPane>, path: &str, commi
     let (git, location, _) =
         pane.read_with(&view.cx, |pane, cx| pane.workflow().read(cx).source()).expect("a comparison was shown");
     let request = FileRequest { path: path.to_string(), commit: commit.map(str::to_string), line };
-    let head = FileHead { back: "Back to History", as_of: "as of then".into() };
+    let head = FileHead { back: "Back to History", as_of: "as of then".into(), keyboard: None };
     view.cx.update(|window, cx| {
         pane.update(cx, |pane, cx| pane.show_file(git, location, request, head, window, cx));
     });

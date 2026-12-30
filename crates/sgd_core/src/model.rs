@@ -151,6 +151,37 @@ impl Default for RepositoryStatus {
     }
 }
 
+/// Where `Git::push_to_noticing` pushes a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushTarget<'a> {
+    /// To the upstream; a branch without one goes under its own name to `first_remote`, which it follows from then on.
+    Usual { first_remote: Option<&'a str> },
+    /// To the upstream that the person was shown: the remote and the reference there. Refused when the branch follows
+    /// another one by now, with nothing sent.
+    Shown { remote: &'a str, reference: &'a str },
+    /// Under its own name to `remote`; `follow`: the branch follows it from then on (`git push -u`).
+    Named { remote: &'a str, follow: bool },
+}
+
+/// What `Git::push_plan` says about a push of a branch before it is made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushPlan {
+    /// The push must not be made without asking: the upstream is not what a person would expect from the branch's name.
+    pub ask: Option<PushQuestion>,
+    /// The configured remote that `branch.<name>.pushRemote` or `remote.pushDefault` names.
+    pub preferred_remote: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushQuestion {
+    /// The upstream: its remote and the reference it follows there.
+    pub remote: String,
+    pub reference: String,
+    /// Where the settings send pushes, when that is another place than the upstream's remote, and whether it is a
+    /// configured remote (it may be an address).
+    pub settings_remote: Option<(String, bool)>,
+}
+
 /// What `Git::merge_branch` merges into the checked-out branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeSource<'a> {

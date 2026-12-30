@@ -102,6 +102,7 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "push",
     "push_with_progress",
     "push_noticing",
+    "push_to_noticing",
     "rewrite_remote",
     "rewrite_remote_noticing",
     "squash_commits",
@@ -129,6 +130,8 @@ const PROVEN_WITH_SHA256: &[&str] = &[
     "apply_stash",
     "apply_stash_with_progress",
     "drop_stash",
+    "discard",
+    "undo_discard",
     "take_conflict_side",
     "take_conflict_side_noticing",
     "take_conflict_side_with_progress",
@@ -195,6 +198,10 @@ fn reads() -> Vec<Row> {
         row("stopped_switch", |git, on| done(git.stopped_switch(&on.side, &Cancel::new()))),
         row("read_merge_message", |git, on| done(git.read_merge_message(&on.stopped))),
         row("merge_to_abort", |git, on| done(git.merge_to_abort(&on.side))),
+        row("discard_preview", |git, on| {
+            let files = [change("src/code.txt", '.', 'M')];
+            done(git.discard_preview(&on.repo, &files, sgd_core::DiscardList::Unstaged))
+        }),
         row("count_lost_with_merge", |git, on| done(git.count_lost_with_merge(&on.side))),
         row("list_missing_commits", |git, on| {
             done(git.list_missing_commits(&on.repo, Some(&on.id("main")), &on.id("side"), &Cancel::new()))
@@ -289,6 +296,7 @@ fn reads() -> Vec<Row> {
             Ok(())
         }),
         row("list_remotes", |git, on| done(git.list_remotes(&on.repo))),
+        row("push_plan", |git, on| done(git.push_plan(&on.repo, "main"))),
         row("unusable_remotes", |git, on| done(git.unusable_remotes(&on.repo))),
         row("get_remote_page", |git, on| done(git.get_remote_page(&on.repo, Some("main")))),
         row("get_remote_page_for", |git, on| done(git.get_remote_page_for(&on.repo, "origin"))),
@@ -1055,6 +1063,7 @@ const GIT_REFUSES: &[&str] = &[
     "push",
     "push_with_progress",
     "push_noticing",
+    "push_to_noticing",
     "squash_commits",
     "squash_commits_with",
 ];
@@ -1124,7 +1133,7 @@ fn typed(name: &str) -> Option<fn(&Plain, &Scene) -> anyhow::Result<()>> {
         "pull" | "pull_with_progress" | "pull_noticing" => {
             |plain, on| git(plain, &on.fixture.repo, &["pull", "--ff-only"])
         }
-        "push" | "push_with_progress" | "push_noticing" => {
+        "push" | "push_with_progress" | "push_noticing" | "push_to_noticing" => {
             |plain, on| git(plain, &on.fixture.repo, &["push", "origin", "main"])
         }
         "rewrite_remote" | "rewrite_remote_noticing" => |plain, on| {

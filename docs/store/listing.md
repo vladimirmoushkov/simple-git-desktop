@@ -35,6 +35,10 @@ License, version 3 or later.
 - No Git installation is needed: the app has its own engine.
 - Stage or unstage single lines: click a changed line number, or pick several.
 - Find in the comparison (Ctrl+F), select and copy text from it, and copy a file's path relative to the repository.
+- Find in files (Ctrl+Shift+G): search the contents of all your files.
+- Blame: who last changed each line. History of this file: the commits that changed it.
+- Compare branches: what one branch has that another lacks.
+- Delete file and Discard changes: the app asks first, and Undo brings the files back where a copy can be kept.
 - Syntax colors for about 100 languages.
 - Git LFS without the git-lfs program: large files are downloaded and uploaded by the app.
 - A merge that stopped can be finished or aborted in the app; before aborting, it lists what would be lost.
@@ -49,14 +53,15 @@ Speed: to be filled in after the measurements.
 
 1. Repository, worktree and branch selectors in the title bar: switch checkouts in one click.
 2. Add, move, lock, unlock and delete worktrees; a worktree with changes is never deleted without a question.
-3. Stage and unstage files, hunks and single lines; commit to the branch named on the button.
+3. Stage and unstage files, hunks and single lines; commit to the branch named on the button; discard changes, with Undo.
 4. Unified, side-by-side and stacked diffs with syntax colors, word-level marks and Find.
 5. Stashes: stash and switch branches, see a stash's files and diffs, apply or delete it.
 6. History with search by commit ID or message, a file filter, merge comparison, cherry-pick and squash.
-7. One sync button for the next step (fetch, pull or push), with the commits it will move.
-8. Sign-in per remote: a password or token, an SSH key or agent, or the Windows account.
-9. Light and dark themes, keyboard access, and screen reader names on controls.
-10. Built-in Git engine; no account, no telemetry.
+7. Find in files, Blame, the history of one file, and a comparison of two branches.
+8. One sync button for the next step (fetch, pull or push), with the commits it will move.
+9. Sign-in per remote: a password or token, an SSH key or agent, or the Windows account.
+10. Light and dark themes, keyboard access, and screen reader names on controls.
+11. Built-in Git engine; no account, no telemetry.
 
 ## Additional system requirements
 

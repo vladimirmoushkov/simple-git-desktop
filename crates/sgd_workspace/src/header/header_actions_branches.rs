@@ -10,6 +10,7 @@ use sgd_core::merge_cancelled_before_commit;
 
 use super::header_actions::{CHECKOUT_CHANGED, HeaderActions, parts};
 use super::header_dialogs::NewBranchDialog;
+use super::sync_rules::n0;
 use crate::operations::{Beside, Download, OperationOptions};
 use crate::selectors::BranchItem;
 use crate::workflow::{WorkspaceSession, group};
@@ -49,10 +50,13 @@ fn diverged_question(current: &str, upstream: &str, ahead: u32, behind: u32) -> 
     let ours = if ahead == 1 {
         format!("1 commit that isn't on {upstream}")
     } else {
-        format!("{ahead} commits that aren't on {upstream}")
+        format!("{} commits that aren't on {upstream}", n0(ahead))
     };
-    let theirs =
-        if behind == 1 { format!("1 that isn't in {current}") } else { format!("{behind} that aren't in {current}") };
+    let theirs = if behind == 1 {
+        format!("1 that isn't in {current}")
+    } else {
+        format!("{} that aren't in {current}", n0(behind))
+    };
     format!(
         "{current} has {ours}, and {upstream} has {theirs}. A merge commit joins them; after it you can push. \
          If there are conflicts, the merge stops for you to resolve them."
@@ -454,5 +458,14 @@ mod notice_tests {
         assert!(text.starts_with("Switched to dev. f1 was left as it is. f2 was left as it is."), "{text}");
         assert!(text.ends_with("f5 was left as it is. And 3 more."), "{text}");
         assert_eq!(switch_notice("dev", &["It stopped.".to_string()]), "Switched to dev. It stopped.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_counts_of_a_diverged_branch_are_written_as_on_the_button() {
+        let said = super::diverged_question("topic", "origin/main", 1234, 2056);
+        assert!(said.contains("1,234 commits") && said.contains("has 2,056 that aren't"), "{said}");
     }
 }

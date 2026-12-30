@@ -536,7 +536,8 @@ fn a_large_push_does_not_meet_a_connection_that_is_about_to_end() {
         if asks {
             place.sign_in(PASSWORD);
         }
-        place.push().unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        let asked = || (place.served(), proxy.as_ref().map(Server::log_lines));
+        place.push().unwrap_or_else(|error| panic!("{what}: {error:#}\n{:?}", asked()));
         assert!(place.arrived(), "{what}");
         let wanted = if asks { "ask 401, ask+ 200, chunked+ 200" } else { "ask 200, chunked 200" };
         assert_eq!(place.story(), wanted, "{what}");

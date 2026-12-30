@@ -36,6 +36,7 @@ pub mod config_text;
 mod core_fsync;
 mod cut_off;
 pub(crate) mod declined;
+pub(crate) mod discard;
 pub(crate) mod first_hooks;
 pub mod flush;
 pub mod guards;

@@ -8,6 +8,9 @@ pub const STAGE_ALL: &str = "changes.stageAll";
 pub const UNSTAGE_ALL: &str = "changes.unstageAll";
 pub const STAGE_SELECTED: &str = "changes.stageSelected";
 pub const UNSTAGE_SELECTED: &str = "changes.unstageSelected";
+/// "Delete file…" for new files, "Discard changes…" otherwise: asks, keeps a copy in the stash list and offers Undo.
+/// The Delete key in the lists runs it.
+pub const DISCARD_SELECTED: &str = "changes.discardSelected";
 /// The row's own button: stages that one file.
 pub const STAGE_FILE: &str = "changes.stageFile";
 /// The row's own button: unstages that one file.
@@ -64,6 +67,14 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .icon("IconMinus")
             .flags(write | CommandFlags::STAGES)
             .access_key('U')
+            .access_scope("changes-menu"),
+    )?;
+    registry.register(
+        CommandSpec::new(DISCARD_SELECTED, "Discard changes…")
+            .description("Throw the selected changes away (asks first)")
+            .icon("IconDelete")
+            .flags(write)
+            .access_key('D')
             .access_scope("changes-menu"),
     )?;
     registry.register(

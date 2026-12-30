@@ -14702,6 +14702,7 @@ sent.
 - A large one is not kept, and the reason can be lost: then the error of the connection is told.
 - What is collected for a chunk goes out only when more follows. So the checksum a pack ends with is never in a chunk that fails
   while the pack is still being written.
+  (That is not enough since libgit2 hands on more than 4096 bytes in one write: patch 143.)
 
 Compiled, and not run on Windows yet. Test there: `native_push_connection` (`sign_in`).
 
@@ -32046,6 +32047,85 @@ bases or none every object is what Git reads.
  } git_pack_cache;
  
  /* Simple Git Desktop: what all packs have borrowed now; and other limits, for a test */
+```
+
+### 143. transports/winhttp.c (a long write of a push keeps its last byte, on Windows)
+
+A push that breaks off is told as "nothing arrived" when the server can't have all of it, and else as one that may have arrived. For
+a push in chunks `winhttp.c` took each write that failed before libgit2 asked for the answer for the first case, because the checksum
+that a pack ends with came in a write of its own, was collected, and went out later (patch 68). That is not so since the parts of a
+pack are put together (`write_joined` in `pack-objects.c`, patch 31): the checksum comes with up to 64 KB before it. A write of more
+than 4096 bytes is not collected. It went out at once, and the end of the push with it.
+
+With 65,530 bytes in that last part, or one less, WinHTTP was given all of the part first, and the end of the chunk in another write.
+The server has the whole push then. When it reset the connection before the second write, the application said that the push had failed,
+as if the remote were as before. A list of deletions without a pack, which the application never sends, is the same. (With other
+lengths the last bytes of the part and the end of its chunk are one write. Whether WinHTTP can tell that as failed after the server
+had all of it is not known, and does not matter any more.)
+
+- A long write goes out but for its last byte. That is collected, like a short write, and goes out with what follows, or when libgit2
+  asks for the answer. So whatever fails before, the server lacks a byte of the checksum, or of the list, and takes nothing.
+- A failure from there on is told as "it may have arrived", as before. So are a cancel and the time limit from the first byte of
+  the push on: that says too much, and never too little.
+- `http.c` is as it was: no write that fails takes back there that something is out, only an answer does.
+
+Tests, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: `cargo test -p sgd_core --test native_push_connection last_part` (pushes of the
+application of more than 1 MB, whose last part has a length around 4096 and 65,530 bytes; the server resets the connection at each of
+the last bytes, and the next write waits for that) and `--test native_push_end` (deletions, and tags with an empty pack).
+
+Run on Windows (GitHub Actions, run 52676769887). Before: with 65,530 bytes over http and https, and with 65,529, a push that had
+arrived was told as failed, each time in five runs. With this patch, in one run: never. 100 MB by turns, medians of ten, in seconds:
+
+| | before (98 chunks) | after (193 chunks) |
+|---|---|---|
+| http, until the server had it all | 2.109 | 2.101 |
+| https, until the server had it all | 2.125 | 2.141 |
+| http, with the answer | 5.745 | 5.722 |
+| https, with the answer | 5.733 | 5.726 |
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index a38a3ea5..e4b5c198 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -2476,11 +2476,19 @@ static int winhttp_stream_write_chunked(
+ 			s->chunk_buffer_len = 0;
+ 		}
+ 
+-		/* Write chunk directly */
+-		if ((error = write_chunk(s, buffer, len)) < 0)
++		/*
++		 * Write chunk directly. Simple Git Desktop: all but its last byte
++		 * (README.md, patch 143), so what is written here is never the end
++		 * of a push, either.
++		 */
++		if ((error = write_chunk(s, buffer, len - 1)) < 0)
+ 			return error;
++
++		buffer += len - 1;
++		len = 1;
+ 	}
+-	else {
++
++	if (len > 0) {
+ 		/* Append as much to the buffer as we can */
+ 		int count = (int)min(CACHED_POST_BODY_BUF_SIZE - s->chunk_buffer_len, len);
+ 
+@@ -2599,9 +2607,11 @@ static int push_ask(winhttp_stream *s)
+ }
+ 
+ /*
+- * Simple Git Desktop: a pack ends with its checksum, which is written by itself
+- * and goes out in winhttp_stream_read. So whatever fails here, the server has no
+- * whole pack. (A deletion has none, and is so short that it goes out there, too.)
++ * Simple Git Desktop: the last byte of a push goes out in winhttp_stream_read. A
++ * short write is collected, and goes out here only when more follows; a long one
++ * keeps its last byte (README.md, patch 143). So whatever fails here, the server
++ * lacks a byte of the checksum that a pack ends with (which comes in one write
++ * with up to 64 KB before it), or of a list without a pack, and takes nothing.
+  */
+ static int push_write_chunked(
+ 	git_smart_subtransport_stream *stream,
 ```
 
 ## Upgrading libgit2-sys

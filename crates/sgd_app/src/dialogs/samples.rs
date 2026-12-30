@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Entity};
-use sgd_core::{BranchReference, Commit, Worktree};
-use sgd_workspace::dialogs::{ConfirmationDialog, DialogService, MessageDialog};
+use sgd_core::{BranchReference, Change, Commit, Worktree};
+use sgd_workspace::dialogs::{ConfirmationDialog, DialogModel, DialogService, MessageDialog};
 use sgd_workspace::header::{
     CloneDialog, DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
     PublishDialog, RemoveLeftDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
@@ -25,7 +25,8 @@ use sgd_workspace::signin::{
     UnknownHostPrompt, WindowsAccountDialog, WindowsAccountPrompt,
 };
 use sgd_workspace::workflow::{
-    CherryPickDialog, CherryPickPlan, CommitEditorDialog, SquashDialog, SquashPlan, StashDialog, UndoCommitDialog,
+    ChangeSection, CherryPickDialog, CherryPickPlan, CommitEditorDialog, SquashDialog, SquashPlan, StashDialog,
+    UndoCommitDialog, discard_question_sample,
 };
 
 /// The names `show` knows.
@@ -44,6 +45,11 @@ pub const NAMES: &[&str] = &[
     "stash",
     "confirm",
     "confirm-destructive",
+    "discard",
+    "discard-long",
+    "discard-many",
+    "discard-refused",
+    "push-elsewhere",
     "message",
     "error",
     "commit-editor",
@@ -119,6 +125,26 @@ fn sample_commits() -> Vec<Commit> {
             &["b2c3d4e5f60718293a4b5c6d7e8f901234567890"],
         ),
     ]
+}
+
+/// Rows of a list of changes, each with its index and worktree codes.
+fn rows(files: &[(&str, char, char)]) -> Vec<Change> {
+    files
+        .iter()
+        .map(|(path, index, worktree)| Change {
+            path: (*path).into(),
+            old_path: None,
+            index_code: *index,
+            worktree_code: *worktree,
+            is_untracked: *index == '?',
+            is_unmerged: false,
+            is_submodule: false,
+            changed_inside: false,
+            commit_moved: false,
+            head_object: None,
+            index_object: None,
+        })
+        .collect()
 }
 
 /// Opens the sample `name` over whatever is open; false for an unknown name.
@@ -199,6 +225,36 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
             });
             service.update(cx, |service, cx| service.show_over(dialog, cx));
         }
+        "discard" => {
+            over!(discard_question_sample(
+                ChangeSection::Unstaged,
+                rows(&[("src/orchard/Schedule.cs", '.', 'M')]),
+                None
+            ))
+        }
+        "discard-long" => over!(discard_question_sample(
+            ChangeSection::Unstaged,
+            rows(&[(
+                "src/orchard/irrigation/schedules/adaptive/soil_moisture_driven_valve_schedule_with_backoff.rs",
+                '?',
+                '?'
+            )]),
+            None,
+        )),
+        "discard-many" => {
+            let paths: Vec<String> = (1..=16).map(|n| format!("src/orchard/blocks/valve_schedule_{n}.rs")).collect();
+            let mut files: Vec<(&str, char, char)> = paths.iter().map(|path| (path.as_str(), '.', 'M')).collect();
+            files.push(("docs/notes.txt", '?', '?'));
+            over!(discard_question_sample(ChangeSection::Unstaged, rows(&files), None))
+        }
+        "discard-refused" => over!(discard_question_sample(
+            ChangeSection::Unstaged,
+            rows(&[("docs/notes.txt", '.', 'A')]),
+            Some(
+                "docs/notes.txt was added with intent to add, and its content is in no commit and no index; nothing was \
+                 changed"
+            ),
+        )),
         "confirm-destructive" => {
             let dialog = cx.new(|_| {
                 ConfirmationDialog::new(
@@ -208,6 +264,26 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                     "Discard all",
                     true,
                 )
+            });
+            service.update(cx, |service, cx| service.show_over(dialog, cx));
+        }
+        "push-elsewhere" => {
+            let dialog = cx.new(|_| {
+                let mut dialog = ConfirmationDialog::new(
+                    format!("Push \"{long_branch}\" to origin/main?"),
+                    format!(
+                        "This branch follows origin/main, which has another name. Your 2 commits go to origin/main. \
+                         Publishing makes origin/{long_branch} and follows it."
+                    ),
+                    None,
+                    "Push to the upstream",
+                    false,
+                );
+                let state = DialogModel::dialog_mut(&mut dialog);
+                state.width = 560.0;
+                state.secondary_text = Some("Publish under its own name".into());
+                state.initial_focus_cancel = true;
+                dialog
             });
             service.update(cx, |service, cx| service.show_over(dialog, cx));
         }

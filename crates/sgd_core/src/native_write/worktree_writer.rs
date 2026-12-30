@@ -123,6 +123,25 @@ pub(super) fn see_with_metadata(path: &Path) -> (Seen, Option<std::fs::Metadata>
 
 // --------------------------------------------------------------------------------- one open: look, replace, delete
 
+/// A digest of a file's bytes, or of a link's target, read in pieces.
+pub(super) fn digest(path: &Path, kind: Kind) -> std::io::Result<u64> {
+    use std::hash::Hasher;
+    use std::io::Read;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if kind == Kind::Link {
+        hasher.write(std::fs::read_link(path)?.as_os_str().as_encoded_bytes());
+        return Ok(hasher.finish());
+    }
+    let mut file = crate::plain_file::open(path)?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer)? {
+            0 => return Ok(hasher.finish()),
+            count => hasher.write(&buffer[..count]),
+        }
+    }
+}
+
 /// What one look at a path found: what is there, the metadata it was made from, and whether it could be removed now.
 pub(super) struct Looked {
     pub seen: Seen,
@@ -537,6 +556,10 @@ pub(super) struct Prepared {
     /// Files that the stopped switch before this one had written and the person has changed since: they stay, and the
     /// entry is the target's.
     pub edited: HashSet<String>,
+    /// The folders that the removals leave empty stay (see [`Token::keeping_emptied_folders`]).
+    pub keeps_emptied_folders: bool,
+    /// See [`Token::knowing`].
+    pub digests: HashMap<String, u64>,
 }
 
 impl Prepared {
@@ -571,6 +594,36 @@ impl Token {
     /// The move takes back what a stopped switch wrote.
     pub(crate) fn of_way_back(mut self) -> Self {
         self.0.told = Told::Back;
+        self
+    }
+
+    /// The folders that the move's removals leave empty stay, as with `git clean -f -- <files>`.
+    pub(crate) fn keeping_emptied_folders(mut self) -> Self {
+        self.0.keeps_emptied_folders = true;
+        self
+    }
+
+    /// The [`digest`]s of files that were written so shortly before the proof that a second write may leave the same size and
+    /// times: the second look reads them. (Work that is thrown away on purpose is worth it.)
+    pub(super) fn knowing(mut self, digests: HashMap<String, u64>) -> Self {
+        self.0.digests = digests;
+        self
+    }
+
+    /// The move also deletes these files, which [`look_once`] saw so and whose content is nowhere else: the person was told.
+    /// Each goes only while it is what was seen, by its size and its times. `nothing` is an id that no object has: there is
+    /// no content to compare with, so a file with another change time stays.
+    pub(super) fn deleting(mut self, files: Vec<(String, Seen)>, nothing: Oid) -> Self {
+        self.0.jobs.extend(files.into_iter().map(|(path, seen)| Job {
+            path,
+            old: Some((nothing, 0o100_644)),
+            new: None,
+            seen,
+            plan: None,
+            size: 0,
+            already: false,
+            lfs: None,
+        }));
         self
     }
 
@@ -1700,8 +1753,12 @@ impl<'a> Worker<'a> {
         if now != &job.seen {
             return false;
         }
-        let (Some(then), Some(stamp)) = (job.seen.stamp, now.stamp) else { return true };
-        then == stamp || self.holds_what_was_proved(job, path) && second_look(path).0.stamp == Some(stamp)
+        let is_known = || {
+            let known = self.prepared.digests.get(&job.path);
+            known.is_none_or(|known| digest(path, now.kind).is_ok_and(|digest| digest == *known))
+        };
+        let (Some(then), Some(stamp)) = (job.seen.stamp, now.stamp) else { return is_known() };
+        then == stamp && is_known() || self.holds_what_was_proved(job, path) && second_look(path).0.stamp == Some(stamp)
     }
 
     /// Whether the file has the content the index has for it (or, already written, the target's).
@@ -2947,7 +3004,7 @@ fn apply_counting(
     }
     // the folders the removals left empty
     let mut folders: Vec<String> = Vec::new();
-    for path in &removed_paths {
+    for path in removed_paths.iter().filter(|_| !prepared.keeps_emptied_folders) {
         let mut end = path.len();
         while let Some(at) = path[..end].rfind('/') {
             folders.push(path[..at].to_string());

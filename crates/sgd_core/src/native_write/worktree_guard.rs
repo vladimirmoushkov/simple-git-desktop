@@ -1062,6 +1062,18 @@ impl<'a> AsWritten<'a> {
         operation: &str,
         cancel: &crate::Cancel,
     ) -> Result<Self> {
+        AsWritten::by(ReadOrder::FileThenIndex, git, repo, index, operation, cancel)
+    }
+
+    /// The same by the rules in this order: a checkout asks the index first.
+    pub(super) fn by(
+        order: ReadOrder,
+        git: &Git,
+        repo: &'a Repository,
+        index: &'a Index,
+        operation: &str,
+        cancel: &crate::Cancel,
+    ) -> Result<Self> {
         let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| super::fatal(&e))?;
         let refused =
             |reason: String| unsupported_error(operation.to_string(), format!("{reason}; nothing was changed"));
@@ -1070,7 +1082,7 @@ impl<'a> AsWritten<'a> {
             workdir: repo.workdir().ok_or_else(|| refused("the repository has no working folder".to_string()))?,
             converter: Converter::from_config(&config).map_err(|reason| refused(reason.to_string()))?,
             symlinks: Settings::of(&config).symlinks,
-            rules: FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?,
+            rules: FilterCheck::new(git, repo, operation, order)?,
             view: IndexView::new(repo, index),
             lfs_is_ours: crate::lfs::settings::foreign(&config).is_none(),
             reading: Reading::new(cancel),
@@ -1104,6 +1116,26 @@ impl<'a> AsWritten<'a> {
                 && self.lfs_is_ours
                 && worktree_lfs::is_pointer(&self.odb, id)
                 && worktree_lfs::holds(&self.odb, &self.converter, &full, id, Plan::UNTOUCHED, &self.reading));
+        self.reading.check()?;
+        Ok(is)
+    }
+
+    /// Whether the file is what a checkout by these rules writes for the entry. Unlike [`AsWritten::holds`], the stored text
+    /// does not count where the rules convert it. (A pointer of Git LFS does, in the place of its content.)
+    pub(super) fn is_exactly(&self, path: &str, (id, mode): (Oid, u32)) -> Result<bool> {
+        if mode == GITLINK {
+            return Ok(false);
+        }
+        let Ok(resolved) = self.rules.resolve(path, &self.view) else { return Ok(false) };
+        let (resolved, is_large) = worktree_lfs::without_lfs(resolved, self.lfs_is_ours);
+        let Ok(plan) = self.converter.plan(&resolved) else { return Ok(false) };
+        let full = self.workdir.join(path);
+        let is = if mode != SYMLINK && is_large && worktree_lfs::is_pointer(&self.odb, id) {
+            worktree_lfs::holds(&self.odb, &self.converter, &full, id, plan, &self.reading)
+        } else {
+            expected_bytes(&self.odb, &self.converter, plan, id, mode)
+                .is_some_and(|bytes| disk_holds(self.workdir, path, &bytes, self.symlinks, mode))
+        };
         self.reading.check()?;
         Ok(is)
     }
@@ -2158,6 +2190,8 @@ pub(crate) fn prove_move_with(
         told: writer::Told::Other,
         outside: Vec::new(),
         edited,
+        keeps_emptied_folders: false,
+        digests: HashMap::new(),
     }))
 }
 
@@ -2411,6 +2445,8 @@ pub(crate) fn prove_first_checkout(
         told: writer::Told::Other,
         outside: Vec::new(),
         edited: HashSet::new(),
+        keeps_emptied_folders: false,
+        digests: HashMap::new(),
     });
     Ok(FirstCheckout { token, stored, undecided })
 }

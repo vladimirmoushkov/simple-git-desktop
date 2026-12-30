@@ -218,7 +218,7 @@ fn step(name: &str) -> Result<()> {
 
 /// The commit message line Git builds: "<branch>: <abbreviated HEAD> <subject>" (the subject is the first paragraph of
 /// HEAD's message, in one line).
-fn subject_of(message: &str) -> String {
+pub(crate) fn subject_of(message: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for line in message.lines() {
         // Git trims the end of each line only (the start keeps its spaces), and a line of white space is blank
@@ -242,7 +242,7 @@ pub(crate) fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Resul
 }
 
 /// The index entry for a path of a tree that `Index::add` takes: the id and mode, no stat.
-fn entry_of(path: &str, id: Oid, mode: u32) -> IndexEntry {
+pub(crate) fn entry_of(path: &str, id: Oid, mode: u32) -> IndexEntry {
     IndexEntry {
         ctime: IndexTime::new(0, 0),
         mtime: IndexTime::new(0, 0),

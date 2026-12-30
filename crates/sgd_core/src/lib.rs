@@ -212,15 +212,16 @@ pub use inside::{AtPath, Stands, look_inside, stands_at};
 pub use native_ignore::IgnoreAnswer;
 pub use native_incremental::WatchJournal;
 pub use native_write::abort::MergeToAbort;
+pub use native_write::discard::{COPY_LIMIT, CannotKeep, DiscardList, DiscardPreview, Discarded, Keep};
 pub use native_write::half_made::{HalfMadeKind, HalfMadeRefusal, HalfMadeWorktree, half_made_refusal};
 pub use native_write::interrupted_merge::{
     InterruptedMerge, InterruptedMergeChanged, InterruptedMergeState, interrupted_merge_changed,
 };
 pub use native_write::lfs_contents::LargeFilesDownloaded;
-pub use native_write::merge_cancelled_before_commit;
 pub use native_write::rewrite::{UndoLeavesOut, undo_leaves_out};
 pub use native_write::staging::{StageDeletes, stage_deletes};
 pub use native_write::stopped_switch::StoppedSwitch;
+pub use native_write::{merge_cancelled_before_commit, partial_write};
 pub use network::address_with_a_secret;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, SigningPassphrases, SigningQuestion,
@@ -239,6 +240,8 @@ pub use network_error::{
 pub use network_sign_in_scope::{RepositorySignIn, repository_key};
 #[doc(hidden)]
 pub use network_ssh_address::arguments_for_ssh;
+#[doc(hidden)]
+pub use network_wait::server_wait_answer_for_tests;
 pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
 pub use progress::Progress;
 pub use reads::status_arguments;

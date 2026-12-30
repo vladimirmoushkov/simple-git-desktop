@@ -74,7 +74,6 @@ fn assert_same(built_in: &Git, repo: &Path, what: &str) -> Vec<Row> {
         first == want && later == want,
         "{what}\ngit status:        {want:?}\nbuilt in, first:   {first:?}\nbuilt in, later:   {later:?}"
     );
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     want
 }
 
@@ -250,7 +249,6 @@ fn two_tracked_names_for_one_file_are_named_and_the_rest_is_shown() {
             }
         }
     }
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// Just over what 32 bits hold, so that the size in the index is a small number.

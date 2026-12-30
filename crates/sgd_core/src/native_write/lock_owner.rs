@@ -565,7 +565,7 @@ impl SwitchOwner {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
-                    return Err(crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128));
+                    return Err(crate::errors::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128));
                 }
             }
             Self::recover(git_dir, &path, operation)?;
@@ -639,18 +639,18 @@ impl SwitchOwner {
             crate::written::finish(file, format!("sgd-nonce {}\n", self.owner.nonce).as_bytes(), lock)
         });
         if let Err(error) = wrote {
-            return Err(crate::process::git_error(format!("fatal: cannot write HEAD.lock: {error}"), 128));
+            return Err(crate::errors::git_error(format!("fatal: cannot write HEAD.lock: {error}"), 128));
         }
         self.owner.head_lock = file_identity(lock);
         self.save(HEAD_LOCK)
-            .map_err(|error| crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128))
+            .map_err(|error| crate::errors::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128))
     }
 
     /// `index.lock` was just made by this switch: its identity goes into the owner file.
     pub(crate) fn locked_index(&mut self, lock: &Path) -> Result<()> {
         self.owner.index_lock = file_identity(lock);
         self.save(INDEX_LOCK)
-            .map_err(|error| crate::process::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128))
+            .map_err(|error| crate::errors::git_error(format!("fatal: cannot write {OWNER}: {error}"), 128))
     }
 }
 

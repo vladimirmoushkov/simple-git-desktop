@@ -97,7 +97,7 @@ impl crate::Git {
         name: &'a str,
         is_stored: impl Fn(&Repository, &str) -> bool,
     ) -> std::borrow::Cow<'a, str> {
-        if name.is_ascii() || !both_accents() || !self.is_native() {
+        if name.is_ascii() || !both_accents() {
             return name.into();
         }
         let Ok(repo) = crate::network_native::open_repository(self, location) else { return name.into() };
@@ -382,7 +382,7 @@ fn first_pair(
 
 /// The refusal where the engine's own writer cannot write such a tree either, because of `name`.
 pub(crate) fn refused(operation: &str, (one, other): &(String, String), name: &str) -> anyhow::Error {
-    crate::process::unsupported_error(
+    crate::errors::unsupported_error(
         operation,
         format!(
             "'{one}' and '{other}' are the same name on this disk, and the engine cannot write such a tree when it also has \

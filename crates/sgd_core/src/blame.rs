@@ -7,9 +7,9 @@ mod mailmap;
 mod settings;
 mod walk;
 
+use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
 use crate::native;
-use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
 
@@ -167,7 +167,7 @@ impl Git {
         if request.path.is_empty() || request.path.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err(git_error(format!("fatal: '{}' is outside repository", request.path), 128));
         }
-        crate::held_file::one_answer(self, location, "who changed the lines", || {
+        crate::held_file::one_answer(location, "who changed the lines", || {
             self.blame_once(location, request, &mut *found, cancel)
         })
     }

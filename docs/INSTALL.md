@@ -133,8 +133,8 @@ Nothing here has to be installed to use the app. Some things in a repository or 
 - **Your own SSH program** is used where your settings ask for it (`core.sshCommand`, `GIT_SSH_COMMAND`, or SSH
   settings such as `ProxyJump`).
 
-Git's other credential helpers and filter programs (`filter` in `.gitattributes`, other than Git LFS) are not run. The
-app asks you to sign in instead, or says what it cannot do. The git-lfs program is not needed, except where a hook of
+Git's credential helpers and filter programs (`filter` in `.gitattributes`, other than Git LFS) are not run. The app asks
+you to sign in instead, or says what it cannot do. The git-lfs program is not needed, except where a hook of
 your repository calls it.
 
 The terminal buttons take Windows Terminal, else PowerShell 7, Windows PowerShell or `cmd`; on a Mac iTerm or Terminal;

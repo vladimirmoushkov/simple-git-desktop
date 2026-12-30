@@ -30,7 +30,7 @@ fn in_the_words_of(git: &Outcome, native: Outcome) -> Outcome {
     Outcome::Git { code: *code, message }
 }
 
-/// What a call did, in terms that two routes can be compared by.
+/// What a call did, in terms that Git and the engine can be compared by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Done,
@@ -155,7 +155,7 @@ impl Rig {
         (git, native)
     }
 
-    /// Stages `paths` with both routes and asserts they did and left the same. Returns the common outcome.
+    /// Stages `paths` with Git and with the engine and asserts they did and left the same. Returns the common outcome.
     pub fn stage(&self, what: &str, paths: &[&str]) -> Outcome {
         let files = self.changes(paths);
         let before = worktree_files(&self.pair.native);
@@ -171,7 +171,7 @@ impl Rig {
     }
 
     fn finish(&self, what: &str, git: Outcome, native: Outcome, before: &str) -> Outcome {
-        assert_eq!(git, native, "{what}: the two routes ended differently");
+        assert_eq!(git, native, "{what}: Git and the engine ended differently");
         assert_eq!(before, worktree_files(&self.pair.native), "{what}: a working file changed");
         assert_same_state(&self.pair, what);
         git

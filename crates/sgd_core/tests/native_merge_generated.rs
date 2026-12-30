@@ -1105,9 +1105,6 @@ fn end_to_end(
     );
     let mut keys = Vec::new();
     let mut violations = Vec::new();
-    if !native_git.cli_attempts().is_empty() {
-        violations.push(say(format!("the engine asked for a Git program: {:?}", native_git.cli_attempts())));
-    }
     let kind = match &git_result {
         Ok(()) => "git merges".to_string(),
         Err(e) if e.to_string().contains("Automatic merge failed") => "git stops on conflicts".to_string(),

@@ -129,17 +129,6 @@ pub trait ShellLauncher: Send + Sync {
 
     /// Opens an http(s) link in the default browser (C#: `OpenUriAsync(Uri)`; the text is parsed by the launcher).
     fn open_uri(&self, uri: &str) -> Result<(), ShellLaunchError>;
-
-    /// The launcher can run a command in a new terminal window (`run_in_terminal`).
-    fn can_run_in_terminal(&self) -> bool {
-        false
-    }
-
-    /// Runs `program` with `arguments` in a new terminal window that stays open, with `directory` as its working
-    /// directory (R32's "Show commit in Terminal").
-    fn run_in_terminal(&self, _directory: &str, _program: &str, _arguments: &[String]) -> Result<(), ShellLaunchError> {
-        Err(ShellLaunchError::new("Running a command in a terminal is not supported on this system."))
-    }
 }
 
 /// A file type filter for the pickers: a name and glob patterns such as `*.exe`. C#: `FileFilter`.
@@ -227,33 +216,5 @@ mod tests {
         let text = result.unwrap_err().to_string();
         assert!(text.contains("the launcher failed") && text.contains("opened"), "{text}");
         assert!(!text.contains("would have shown") && !text.contains("Nothing was changed"), "{text}");
-    }
-
-    struct Minimal;
-
-    impl ShellLauncher for Minimal {
-        fn open_folder(&self, _: &str) -> Result<(), ShellLaunchError> {
-            Ok(())
-        }
-        fn reveal_file(&self, _: &str) -> Result<(), ShellLaunchError> {
-            Ok(())
-        }
-        fn open_terminal(&self, _: &str) -> Result<(), ShellLaunchError> {
-            Ok(())
-        }
-        fn open_file(&self, _: &str) -> Result<(), ShellLaunchError> {
-            Ok(())
-        }
-        fn open_uri(&self, _: &str) -> Result<(), ShellLaunchError> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_launcher_without_terminal_commands_says_so() {
-        let launcher = Minimal;
-        assert!(!launcher.can_run_in_terminal());
-        let error = launcher.run_in_terminal("/x", "git", &[]).unwrap_err();
-        assert_eq!(error.message(), "Running a command in a terminal is not supported on this system.");
     }
 }

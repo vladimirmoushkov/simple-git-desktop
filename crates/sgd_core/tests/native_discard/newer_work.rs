@@ -246,7 +246,7 @@ fn the_next_step_is_named_only_where_the_reason_tells_it() {
                 cancel.cancel();
                 None
             },
-            "it was cancelled",
+            "halfway. It was cancelled",
             false,
         ),
         (

@@ -5,10 +5,10 @@
 use super::checkout_guards::Change;
 use crate::Git;
 use crate::attribute_lines::AttributeLines;
+use crate::errors::{Decline, git_error, unsupported_error};
 use crate::native::SMALL_WORKING_FILE_LIMIT;
 use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, ReadOrder, Setting, Sources};
 use crate::native_patch::convert;
-use crate::process::{Decline, git_error, unsupported_error};
 use crate::ref_store::own_names::OneBranch;
 use crate::{config_value, filter_commands};
 use anyhow::Result;

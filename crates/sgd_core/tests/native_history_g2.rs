@@ -110,13 +110,11 @@ fn d10_commits_in_other_encodings_are_listed_as_git_lists_them() {
     let got = pages(&built_in, &path, None);
     assert_eq!(want, got);
     assert!(got.contains("Café au lait") && got.contains("José"), "{got}");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
     for query in ["café", "quoted", "au lait", "stray", "José"] {
         let want = gits_pages(&path, Some(query));
         assert!(!want.is_empty(), "Git finds nothing for {query:?}");
         assert_eq!(want, pages(&built_in, &path, Some(query)), "the search {query:?}");
     }
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// D9/D10: a commit in an encoding the built-in engine cannot convert (Git uses iconv) does not refuse the page: it
@@ -148,7 +146,6 @@ fn d10_an_encoding_it_cannot_convert_is_shown_with_a_note_and_not_searched() {
         .history_search_page(&location, run(&path, &["rev-parse", "main"]).trim(), "sign", 0, 50)
         .expect_err("a search over text that is not converted is refused");
     assert!(format!("{error:#}").contains("encoding") || format!("{error:#}").contains("character set"), "{error:#}");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 fn remote_tracking(sandbox: &Sandbox) -> PathBuf {
@@ -175,7 +172,6 @@ fn d12_a_dangling_remote_head_does_not_refuse_the_unpublished_commits() {
     let got = format!("{range:?}");
     assert_eq!(want, got);
     assert!(got.contains("second, not published") && !got.contains("first"), "{got}");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// Git stops with an error where a commit is missing. History ended there without a word, and the files of the commit above

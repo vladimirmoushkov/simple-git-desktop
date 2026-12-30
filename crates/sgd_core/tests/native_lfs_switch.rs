@@ -147,7 +147,6 @@ fn a_switch_writes_the_content_as_git_with_git_lfs_does() {
         case.assert_clean();
     }
     assert_eq!(std::fs::read(case.seed.join("a.bin")).unwrap(), big(4, 600_000));
-    assert!(git.cli_attempts().is_empty());
 }
 
 #[test]

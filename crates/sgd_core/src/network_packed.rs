@@ -7,9 +7,9 @@
 //! changed ones replaced or added in byte order of their names, and `packed-refs.new` renamed over the file. An annotated tag in
 //! `refs/tags/` gets its `^` line. What a line says that this module does not understand stays as it is.
 
+use crate::errors::git_error;
 use crate::native_write::path_rules::{self, System};
 use crate::object_id::Format;
-use crate::process::git_error;
 use crate::ref_store::refs::{lock_packed, rewrite_packed};
 use anyhow::Result;
 use git2::{ObjectType, Oid, Repository};

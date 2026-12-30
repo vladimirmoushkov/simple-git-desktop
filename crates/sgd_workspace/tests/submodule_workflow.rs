@@ -64,11 +64,6 @@ impl Header {
         let folder = Sandbox::new("submodule-settings");
         let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
         settings.load();
-        // Git's speed-ups start file monitor daemons: off.
-        settings.update(|settings| {
-            settings.speed_up_git = Some(false);
-            settings.speed_up_git_offered = true;
-        });
         let shell = cx.new(|cx| {
             ShellViewModel::new(
                 ShellOptions {

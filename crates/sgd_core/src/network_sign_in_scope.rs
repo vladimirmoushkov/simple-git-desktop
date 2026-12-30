@@ -4,6 +4,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose as _};
+use crate::errors::git_error;
 use crate::lfs::endpoint::Endpoint;
 use crate::model::RepositoryLocation;
 use crate::native_write::config_text;
@@ -12,7 +13,6 @@ use crate::network_auth::service_of;
 use crate::network_native::instead_of;
 use crate::network_policy::asks_for_the_path;
 use crate::network_policy::helpers::Helpers;
-use crate::process::git_error;
 use crate::write_guard::WriteKind;
 use anyhow::Result;
 use git2::{Config, Repository};

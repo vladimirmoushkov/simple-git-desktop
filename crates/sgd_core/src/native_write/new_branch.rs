@@ -7,8 +7,8 @@
 
 use super::remote_rules::{Mapped, sources_of};
 use crate::config_value::{Choose, Setting, all, any_of};
+use crate::errors::{git_error, unsupported_error};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Config;
 

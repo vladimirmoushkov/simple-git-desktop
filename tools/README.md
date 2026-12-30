@@ -1,34 +1,17 @@
 # Performance tools
 
-Two projects, built outside `SimpleGit.sln`:
+One .NET project (the speed harness):
 
 | Project | What it is |
 | --- | --- |
 | `SimpleGit.Bench` (`simplegit-bench`, net10.0 console, cross-platform) | Fixture generator, benchmark runner, report and compare. Windows-only code (private desktop, job object, CPU accounting) sits behind `OperatingSystem.IsWindows()`. |
-| `SimpleGit.WpfProbe` (net10.0-windows) | `DOTNET_STARTUP_HOOKS` assembly for the unmodified WPF package (R32). Drives the app by control name and writes trace contract v1. Inactive unless `SIMPLE_GIT_DESKTOP_BENCH_TRACE` is set. |
 
-Build both into a private artifacts folder so the output never collides with a build of `src/`:
+Build it into a private artifacts folder:
 
 ```powershell
 dotnet build tools/Tools.slnx -c Release --artifacts-path artifacts/build/bench
 $bench = "artifacts/build/bench/bin/SimpleGit.Bench/release/simplegit-bench.exe"
 ```
-
-The runner finds the probe at `artifacts/build/bench/bin/SimpleGit.WpfProbe/release/SimpleGit.WpfProbe.dll` (or pass `--hook`).
-
-## Core micro-benchmark (`simplegit-corebench`)
-
-`SimpleGit.CoreBench` times `SimpleGit.Core` operations in-process, R32's Core (compiled from commit da97bb0 under the name `SimpleGit.Core.Baseline` by `Baseline/*.csproj`, which runs `git archive` at build time) against the current Core, interleaved round by round. Results and method: `docs/perf/CORE.md`.
-
-```powershell
-dotnet build tools/SimpleGit.CoreBench -c Release --artifacts-path artifacts/build/core
-$core = "artifacts/build/core/bin/SimpleGit.CoreBench/release/simplegit-corebench.exe"
-& $core core --n 20 --repo ref=C:\dev\reference-repo --repo large=artifacts\fixtures\large\repo [--ops status,files,...] --out r.json --md r.md
-& $core synth artifacts\fixtures\synth\s8000 8000         # synthetic checkout with N tracked files (status crossover)
-& $core patch-probe <repo> <commits>                      # libgit2 patch text vs `git diff`, read-only
-```
-
-Operations: `open`, `reopen`, `status`, `history`, `files`, `patch-small`, `patch-large`, `side`, `worktree-patch`, `inventory`, `stamp`. Every repository is only read.
 
 ## Fixtures
 
@@ -86,19 +69,6 @@ Each run is a fresh process. On Windows the runner creates a desktop with `Creat
 | `writes` | `write.stage`, `write.unstage`, `write.commit`, `write.push`, `write.fetch`, `write.branch` | `switchBranch` (`bench/other`) |
 
 Every scenario first records the startup milestones. Between actions the driver waits until the app is quiet (no read, write, diff load, syntax highlighting, warm-up, pending focus refresh or debounce timer) for 300 ms.
-
-### Sampled profiles
-
-`--env` values may contain `{run}` and `{runDir}`. To record an EventPipe CPU sample profile of every run and digest the UI thread inside trace intervals:
-
-```powershell
-& $bench run ... --env DOTNET_EnableEventPipe=1 --env "DOTNET_EventPipeOutputPath={runDir}\profile.nettrace" `
-    --env "DOTNET_EventPipeConfig=Microsoft-DotNETCore-SampleProfiler:0:5,Microsoft-Windows-DotNETRuntime:0x4c14fccbd:5"
-dotnet build tools/SimpleGit.ProfileDigest -c Release --artifacts-path artifacts/build/bench
-artifacts/build/bench/bin/SimpleGit.ProfileDigest/release/simplegit-profile-digest.exe <out>/run-01 <out>/run-02 --action history.enter --milestone first
-```
-
-`simplegit-profile-digest` aligns samples to the trace by absolute time, picks the thread that runs the dispatcher loop, and classifies each ~1 ms sample (WPF render pass: layout vs render/commit, XAML load, window show, app code by outermost app method, idle waiting for messages, runtime start). Profiled runs are slower; use them for attribution, not for the baseline numbers.
 
 ## Results
 
@@ -159,11 +129,3 @@ for like.
   until the render thread has picked it up. `@commit` therefore still contains that wait when something else (an
   animation, a previous frame) keeps the pipeline full.
 
-### How the WPF probe measures
-
-- **Rendered frame.** `Dispatcher.Hooks` reports every dispatcher operation. A frame is the completion of a `MediaContext.RenderMessageHandler` / `AnimatedRenderMessageHandler` operation, which runs layout and commits the frame to WPF's render thread. A milestone resolves at the end of the first such operation that *started after the action* and whose end state satisfies the condition: AvalonEdit `TextView.VisualLinesValid` with visual lines in every visible diff pane and a presented page (or the diff view's message for binary/empty diffs); list rows: the item container exists, is visible and has been laid out. The probe cannot observe DWM presentation (the private desktop is never composed), so "rendered" means committed by WPF's UI thread.
-- **Input.** Tabs and list rows through `SelectionItem.Select` on automation peers (the same `SelectJustThisItem` path a click uses); buttons through `ButtonAutomationPeer.Invoke` (queued at input priority like a click); ComboBox items by opening the drop-down (`ExpandCollapse`, not timed), selecting the item peer and closing as `ComboBox` does after a click; text through `ValuePattern.SetValue`; F5/Enter as routed `PreviewKeyDown`/`KeyDown` events (KeyBindings fire through `CommandManager`); menu items by raising `MenuItem.ClickEvent`; scrolling with `ScrollToVerticalOffset`/`ScrollToHorizontalOffset`. No private method is called.
-- **State.** In-flight work is read (never written) from private fields of `MainWindow` and `PatchView` by reflection (`_openRead`, `_refreshRead`, `_inventoryRead`, `_historyStart`, `_filesRead`, `_historyPaging`, `_writing`, `_reading`, `_highlighting`, ...). Missing fields are listed in the `env` event.
-- **Stalls.** A background thread posts an input-priority operation, records how long it waited, sleeps ~4 ms (high-resolution waitable timer) and repeats; waits over 50 ms are stalls (±5 ms).
-- **Git processes.** R32 strips `GIT_TRACE*` from its children, so the runner observes them from outside: the job object's completion port reports every new process in the tree; the runner opens it immediately and reads its command line (`NtQueryInformationProcess`), parent, and kernel creation/exit times and exit code (`GetProcessTimes`, `GetExitCodeProcess`). Git for Windows' `cmd\git.exe` wrapper appears as a top-level process with a nested `git.exe` child.
-- **Overhead.** Hook callbacks, the 4 ms heartbeat and the driver's quiet polling used 0.9-1.8 % of wall-clock time on the UI thread in trial runs (`busy.probe`, excluded from the other categories). The app's synchronous handlers for an injected input run inside the driver's dispatcher operation; the analysis moves that time (`input.utc - action.utc`) to "input handler". The probe loads before `Main`; its assembly load is part of `startup.hook`.

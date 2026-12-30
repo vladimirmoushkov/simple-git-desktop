@@ -2,7 +2,7 @@
 //! Git, converted as `git add` does (`text`, `eol`, `crlf`, `ident`, `core.autocrlf`) and compared with the
 //! entry's blob. libgit2 decides with its own reading of those attributes, which differs from Git's, so the built-in
 //! status answers this question itself (`native_stale`, with the shared converter) and names what it cannot do. What it
-//! lists must equal `git status --porcelain=v2 --untracked-files=all` through the command Git (the oracle).
+//! lists must equal `git status --porcelain=v2 --untracked-files=all` of the installed Git (the oracle).
 
 mod common;
 
@@ -29,7 +29,6 @@ fn read(checkout: &Path) -> (RepositoryStatus, RepositoryStatus) {
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got = built_in.status(&location).unwrap_or_else(|error| panic!("the built-in status failed: {error:#}"));
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
     (want, got)
 }
 

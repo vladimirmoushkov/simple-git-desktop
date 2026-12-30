@@ -221,7 +221,6 @@ fn the_engine_opens_every_kind_and_changes_nothing() {
             let status = git.status(&location).unwrap_or_else(|error| panic!("{}: {error:#}", folder.display()));
             let expected = formats::status(folder).lines().filter(|line| !line.starts_with('#')).count();
             assert_eq!(status.changes.len(), expected, "{}", folder.display());
-            assert!(git.cli_attempts().is_empty(), "{kind:?}: {:?}", git.cli_attempts());
         }
         assert!(formats::snapshot(&fixture.sandbox.root) == before, "{kind:?}: something in the repository changed");
     }

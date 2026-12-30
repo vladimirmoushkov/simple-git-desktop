@@ -138,7 +138,6 @@ fn turn_off_leaves_the_configuration_file_as_git_config_unset_leaves_it() {
             NativeRefreshState::default(),
             "{name}: nothing is on afterwards"
         );
-        assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
     }
 }
 

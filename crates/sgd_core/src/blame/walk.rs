@@ -12,6 +12,7 @@ use super::{
     BlameIgnoredShown, BlamePrevious, BlameRequest, OPERATION,
 };
 use crate::commit_graph::CommitGraph;
+use crate::errors::{Decline, git_error, unsupported_error};
 use crate::index::IndexFile;
 use crate::model::RepositoryLocation;
 use crate::native::{Charset, charset_named, decode_text, not_converted};
@@ -19,7 +20,6 @@ use crate::native_diff_drivers::{ContentRule, DiffDrivers};
 use crate::native_patch::attributes::{Attributes, IndexFallback, NoIndex, Sources};
 use crate::native_renames::{Candidate, Files, pair_renames};
 use crate::object_id::Format;
-use crate::process::{Decline, git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Config, Delta, DiffOptions, ObjectType, Odb, OdbObject, Oid, Patch, Repository};

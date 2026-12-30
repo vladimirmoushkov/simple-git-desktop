@@ -6,7 +6,7 @@
 
 .DESCRIPTION
   Reads version, commit and commit time from the portable package's .manifest.json (next to -Archive), checks the
-  archive against it, fills in packaging/linux/nfpm.yaml once per format and runs packaging/linux/build-packages.sh
+  archive against it, fills in packaging/rust/nfpm.yaml once per format and runs packaging/linux/build-packages.sh
   in the simplegit-nfpm image (packaging/docker/nfpm.Dockerfile, built on first use). The packages install exactly the
   archive's files:
 
@@ -77,8 +77,9 @@ if ($source.package.file -ne (Split-Path $Archive -Leaf)) { throw "$sourceManife
 $problems = Test-PackageAgainstManifest -Package $Archive -ManifestPath $sourceManifestPath
 if ($problems.Count) { throw "$(Split-Path $Archive -Leaf) does not match its manifest: $($problems -join '; ')" }
 $root = ($source.executable -split '/')[0]   # the archive's root folder
-# "rust" for the GPUI edition (packaging/build.ps1 -Edition rust); older manifests have no edition and are the C# app.
-$edition = $source.PSObject.Properties['edition']?.Value ?? 'csharp'
+# packaging/build.ps1 writes "rust"; a manifest without it is of the .NET app, which is not packaged from here.
+$edition = $source.PSObject.Properties['edition']?.Value
+if ($edition -ne 'rust') { throw "$sourceManifestPath is not a manifest of this app (no edition 'rust')" }
 $paths = @($source.files | ForEach-Object { $_.path })
 foreach ($required in 'app/SimpleGitDesktop', 'simple-git-desktop', 'share/applications/simple-git-desktop.desktop') {
     if ("$root/$required" -notin $paths) { throw "The archive has no $root/$required" }
@@ -148,22 +149,12 @@ $body = @(
     'Simple Git Desktop is a desktop app for everyday Git work across multiple'
     'checkouts (worktrees) of the same repository: stage and review changes with'
     'unified or side-by-side diffs, browse and search the history, and create,'
-    'switch and remove worktrees and branches. It uses the installed Git.'
+    'switch and remove worktrees and branches. It reads and writes repositories'
+    'itself and needs no Git installation.'
     ''
-    'The app is self-contained (it includes the .NET runtime) and is installed in'
-    '/opt/simple-git-desktop. It is an X11 client; on Wayland it runs through'
-    'Xwayland.'
+    'The app is one native executable, installed in /opt/simple-git-desktop. It'
+    'draws on the GPU (Vulkan) and runs natively on Wayland and X11.'
 )
-if ($edition -eq 'rust') {
-    $body = @(
-        $body[0..2]
-        'switch and remove worktrees and branches. It reads and writes repositories'
-        'itself and needs no Git installation.'
-        ''
-        'The app is one native executable, installed in /opt/simple-git-desktop. It'
-        'draws on the GPU (Vulkan) and runs natively on Wayland and X11.'
-    )
-}
 function Format-YamlBlock([string[]] $Lines) { ($Lines | ForEach-Object { if ($_) { "  $_" } else { '' } }) -join "`n" }
 function ConvertTo-YamlString([string] $Value) { $Value | ConvertTo-Json -Compress }
 
@@ -220,7 +211,7 @@ if ($LicenseFile) {
     $licenceLines += Get-LicenceContent '/work/gen/LICENSE' 'LICENSE'
 }
 
-$template = Join-Path $packaging $(if ($edition -eq 'rust') { 'rust/nfpm.yaml' } else { 'linux/nfpm.yaml' })
+$template = Join-Path $packaging 'rust/nfpm.yaml'
 foreach ($format in $Formats) {
     $target = $targets[$format]
     $description = switch ($format) {
@@ -273,7 +264,7 @@ $licenceSection = "Licence: $License"
 if ($licenceTexts.Contains('NOTICE')) { $licenceSection += "`n`n$($licenceTexts['NOTICE'])" }
 $licenceSection += if ($projectLicence) { "`n`n$projectLicence" } else { "`n`nSee $Homepage for the licence text." }
 $thirdPartyNames = @($licenceTexts.Keys | Where-Object { $_ -notin $projectNames })
-# The Rust edition's THIRD-PARTY-LICENSES.txt (every crate with its licence text, about 1 MB) is named with its
+# THIRD-PARTY-LICENSES.txt (every crate with its licence text, about 1 MB) is named with its
 # installed path instead of being copied into this file; the small texts are inlined.
 $largeLicences = @('THIRD-PARTY-LICENSES.txt')
 $thirdPartyList = ($thirdPartyNames | ForEach-Object { if ($_ -in $largeLicences) { "  $_ (in full: /opt/simple-git-desktop/app/licenses/$_)" } else { "  $_" } }) -join "`n"
@@ -342,8 +333,6 @@ $built = foreach ($format in $Formats) {
         buildHost = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
         builtWith = "nFPM $nfpmVersion in Docker ($Image, packaging/docker/nfpm.Dockerfile)"
         source = [ordered]@{ file = $source.package.file; size = $source.package.size; sha256 = $source.package.sha256 }
-        dotnetRuntimeVersion = $source.PSObject.Properties['dotnetRuntimeVersion']?.Value
-        avaloniaVersion = $source.PSObject.Properties['avaloniaVersion']?.Value
         edition = $edition
         glibcFloor = $glibc
         license = $License
@@ -355,8 +344,6 @@ $built = foreach ($format in $Formats) {
         unpackedSize = [long](($entries | ForEach-Object { $_.size } | Measure-Object -Sum).Sum)
         files = '__FILES__'
     }
-    # The .NET facts exist only for the C# edition.
-    foreach ($key in 'dotnetRuntimeVersion', 'avaloniaVersion') { if ($null -eq $header[$key]) { $header.Remove($key) } }
     $lines = foreach ($item in $entries) { '    ' + ($item | ConvertTo-Json -Compress) }
     $json = ($header | ConvertTo-Json -Depth 6).Replace('"__FILES__"', "[`n" + ($lines -join ",`n") + "`n  ]")
     $manifest = Get-ManifestPath $out $target.File

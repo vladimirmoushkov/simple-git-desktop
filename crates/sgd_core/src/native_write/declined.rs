@@ -1,6 +1,7 @@
 //! What the person reads when a merge, a cherry-pick or a stash apply is declined: what is not done, why, that nothing was
 //! changed, and what they can do.
 
+use super::merge_compute::LOOK_FOR_DAMAGE;
 use crate::Unsupported;
 
 /// The words around the reason: what the app cannot do ("can't {operation} yet") and the way out.
@@ -25,12 +26,13 @@ const UNCHANGED: &str = "Nothing was changed";
 
 /// `error` in these words, when it says that the engine declines; any other error as it is. That nothing was changed is said
 /// only when the engine said so, and only then is the way out named: on top of a half-done change, starting again with Git
-/// would be the wrong advice. A reason with advice of its own keeps that.
+/// would be the wrong advice. So it would where Git can't read the repository either. A reason with advice of its own keeps that.
 pub(crate) fn in_words(error: anyhow::Error, words: Words) -> anyhow::Error {
     let Some(declined) = error.downcast_ref::<Unsupported>() else { return error };
     let said = declined.requirement.trim_end_matches('.');
     // (written with a semicolon where nothing follows it; with advice after it, it is a sentence)
     let said = &said.replace("; nothing was changed. ", ". Nothing was changed. ");
+    let way_out = if declined.is_unreadable { LOOK_FOR_DAMAGE } else { words.way_out };
     let requirement = if said.contains(&format!("{UNCHANGED}. ")) {
         said.to_string()
     } else {
@@ -38,11 +40,12 @@ pub(crate) fn in_words(error: anyhow::Error, words: Words) -> anyhow::Error {
             .iter()
             .find_map(|tail| said.strip_suffix(tail.as_str()).map(str::to_string));
         match unchanged {
-            Some(why) => format!("{why}. {UNCHANGED}. {}", words.way_out),
+            Some(why) => format!("{why}. {UNCHANGED}. {way_out}"),
             None => said.to_string(),
         }
     };
-    anyhow::Error::new(Unsupported { operation: words.operation.to_string(), requirement })
+    let is_unreadable = declined.is_unreadable;
+    anyhow::Error::new(Unsupported { operation: words.operation.to_string(), requirement, is_unreadable })
 }
 
 /// A refusal of something asked before the first write, which says so (for the checks every kind of write shares, whose own
@@ -66,7 +69,7 @@ mod tests {
     #[test]
     fn a_declined_merge_says_why_that_nothing_changed_and_what_to_do() {
         let said = |requirement: &str| {
-            let error = crate::process::unsupported_error("merge", requirement);
+            let error = crate::errors::unsupported_error("merge", requirement);
             in_words(error, MERGE).to_string()
         };
         assert_eq!(
@@ -101,8 +104,7 @@ mod tests {
             "Simple Git Desktop can't merge these branches yet: a file is open. Nothing was changed. Close the program \
              and try again."
         );
-        let error =
-            before_any_change::<()>(Err(crate::process::unsupported_error("merge", "a setting is unreadable.")));
+        let error = before_any_change::<()>(Err(crate::errors::unsupported_error("merge", "a setting is unreadable.")));
         assert_eq!(
             in_words(error.unwrap_err(), PICK_ON).to_string(),
             "Simple Git Desktop can't continue this cherry-pick yet: a setting is unreadable. Nothing was changed. You \
@@ -110,5 +112,16 @@ mod tests {
         );
         let other = anyhow::anyhow!("fatal: no; nothing was changed");
         assert_eq!(in_words(other, MERGE).to_string(), "fatal: no; nothing was changed");
+    }
+
+    /// No version of the app reads it, and Git doesn't either.
+    #[test]
+    fn a_damaged_object_is_no_matter_of_yet_nor_of_git_in_a_terminal() {
+        let why = "the file of an object the move needs is damaged (objects/ab/cd): a.txt; nothing was changed";
+        assert_eq!(
+            in_words(crate::errors::unreadable_error("merge", why), MERGE).to_string(),
+            "Simple Git Desktop can't merge these branches: the file of an object the move needs is damaged \
+             (objects/ab/cd): a.txt. Nothing was changed. 'git fsck' in a terminal shows whether the repository is damaged."
+        );
     }
 }

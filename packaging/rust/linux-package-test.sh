@@ -22,7 +22,7 @@ info "system: ${PRETTY_NAME:-unknown}, $(uname -m); package: $package"
 
 # Container images leave documentation (the man page) out of what a package installs: Ubuntu's and Debian's through
 # dpkg's path-exclude, Fedora's through tsflags=nodocs, Arch's through NoExtract. A desktop system installs it, so the
-# test undoes that first (as packaging/linux/package-test.sh does).
+# test undoes that first.
 case "$format" in
   deb) for f in $(grep -l '^path-exclude' /etc/dpkg/dpkg.cfg.d/* 2>/dev/null); do mv "$f" /tmp/; info "dpkg exclusion removed: $f"; done ;;
   rpm) for f in /etc/dnf/dnf.conf /etc/dnf/libdnf5.conf.d/*.conf /usr/share/dnf5/libdnf.conf.d/*.conf; do

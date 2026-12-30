@@ -25,6 +25,7 @@
 //! byte or above 16 MiB (Git skips a large one with a warning), `core.excludesFile` in a form Git resolves elsewhere.
 
 use crate::Git;
+use crate::errors::Decline;
 use crate::ignore_lines::IgnoreRules;
 use crate::index::{IndexEntry, IndexFile};
 use crate::inside::Stands;
@@ -33,7 +34,6 @@ use crate::native_patch::attributes::named_file;
 use crate::native_stale::{Stale, StatRules};
 use crate::other_repository;
 use crate::path_rule::Asked;
-use crate::process::Decline;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1115,7 +1115,7 @@ pub(crate) struct IgnoreSetup {
 
 impl IgnoreSetup {
     pub(crate) fn new(git: &Git, location: &RepositoryLocation) -> Result<IgnoreSetup, Decline> {
-        use crate::process::OrDecline;
+        use crate::errors::OrDecline;
         git.standard_attribute_files_reason()?;
         let worktree = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
         let lease = git.engine().open(git, worktree, location).or_decline("the repository cannot be opened")?;
@@ -1128,7 +1128,7 @@ impl IgnoreSetup {
         location: &RepositoryLocation,
         repo: &git2::Repository,
     ) -> Result<IgnoreSetup, Decline> {
-        use crate::process::OrDecline;
+        use crate::errors::OrDecline;
         git.standard_attribute_files_reason()?;
         let worktree = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
         let config = repo.config().or_decline("the configuration cannot be read")?;

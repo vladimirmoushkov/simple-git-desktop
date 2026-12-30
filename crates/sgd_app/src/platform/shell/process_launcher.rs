@@ -31,9 +31,9 @@ pub trait StepRunner: Send + Sync {
     /// Starts a program and waits up to `timeout` for its exit code (`None` when it is still running).
     fn start_and_wait(&self, file_name: &str, arguments: &[String], timeout: Duration) -> io::Result<Option<i32>>;
 
-    /// Opens a document, folder or URL with the OS default handler (Windows ShellExecute); with `parameters`, runs a
-    /// program with them in its own window.
-    fn shell_open(&self, target: &str, parameters: Option<&str>, working_directory: Option<&str>) -> io::Result<()>;
+    /// Opens a document, folder or URL with the OS default handler (Windows ShellExecute); a console program gets
+    /// its own window.
+    fn shell_open(&self, target: &str, working_directory: Option<&str>) -> io::Result<()>;
 }
 
 /// The runner for this machine.
@@ -91,8 +91,8 @@ impl StepRunner for OsStepRunner {
         }
     }
 
-    fn shell_open(&self, target: &str, parameters: Option<&str>, working_directory: Option<&str>) -> io::Result<()> {
-        shell_execute(target, parameters, working_directory)
+    fn shell_open(&self, target: &str, working_directory: Option<&str>) -> io::Result<()> {
+        shell_execute(target, working_directory)
     }
 }
 
@@ -126,7 +126,7 @@ fn hide_window(command: &mut Command) {
 fn hide_window(_command: &mut Command) {}
 
 #[cfg(windows)]
-fn shell_execute(target: &str, parameters: Option<&str>, working_directory: Option<&str>) -> io::Result<()> {
+fn shell_execute(target: &str, working_directory: Option<&str>) -> io::Result<()> {
     use std::ffi::c_void;
 
     #[link(name = "shell32")]
@@ -155,7 +155,6 @@ fn shell_execute(target: &str, parameters: Option<&str>, working_directory: Opti
     const SW_SHOWNORMAL: i32 = 1;
 
     let file = wide(target);
-    let parameters = parameters.map(wide);
     let directory = working_directory.map(wide);
     // SAFETY: every pointer is NUL-terminated UTF-16 that lives through the call (or null). Shell extensions behind
     // ShellExecute may need a COM apartment, so this thread joins one for the call and leaves it afterwards (when the
@@ -166,7 +165,7 @@ fn shell_execute(target: &str, parameters: Option<&str>, working_directory: Opti
             std::ptr::null_mut(),
             std::ptr::null(),
             file.as_ptr(),
-            parameters.as_ref().map_or(std::ptr::null(), |text| text.as_ptr()),
+            std::ptr::null(),
             directory.as_ref().map_or(std::ptr::null(), |text| text.as_ptr()),
             SW_SHOWNORMAL,
         );
@@ -180,7 +179,7 @@ fn shell_execute(target: &str, parameters: Option<&str>, working_directory: Opti
 }
 
 #[cfg(not(windows))]
-fn shell_execute(_target: &str, _parameters: Option<&str>, _working_directory: Option<&str>) -> io::Result<()> {
+fn shell_execute(_target: &str, _working_directory: Option<&str>) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Opening through the shell is a Windows feature."))
 }
 

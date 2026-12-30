@@ -109,10 +109,9 @@ fn say(topic: &str, text: impl std::fmt::Display) {
     eprintln!("RVS {topic}: {text}");
 }
 
-/// Both sides ended the same way, left the same repository, and this engine started no Git program.
-fn judge(what: &str, git_ok: bool, ours_ok: bool, s: &Sides, attempts: usize) {
+/// Both sides ended the same way and left the same repository.
+fn judge(what: &str, git_ok: bool, ours_ok: bool, s: &Sides) {
     assert_eq!(git_ok, ours_ok, "{what}: Git ok {git_ok}, ours ok {ours_ok}");
-    assert_eq!(attempts, 0, "{what}: started a Git program");
     assert_eq!(compare(s), "SAME", "{what}");
 }
 
@@ -121,11 +120,8 @@ fn push_pair(label: &str, setup: &dyn Fn(&Path), message: Option<&str>, untracke
     let e = oracle(T0 + 600).stash(&location(&s.command), message, untracked, &Cancel::new());
     let ours_git = native_dated(T0 + 600);
     let a = ours_git.stash(&location(&s.native), message, untracked, &Cancel::new());
-    say(
-        &format!("push {label}"),
-        format!("git {} | ours {} | attempts {:?}", shown(&e), shown(&a), ours_git.cli_attempts()),
-    );
-    judge(&format!("push {label}"), e.is_ok(), a.is_ok(), &s, ours_git.cli_attempts().len());
+    say(&format!("push {label}"), format!("git {} | ours {}", shown(&e), shown(&a)));
+    judge(&format!("push {label}"), e.is_ok(), a.is_ok(), &s);
     s
 }
 
@@ -148,11 +144,8 @@ fn apply_pair(label: &str, setup: &dyn Fn(&Path), drop: bool) -> Sides {
     let e = oracle(T0 + 900).apply_stash(&location(&s.command), &ce, drop, &Cancel::new());
     let ours = native_dated(T0 + 900);
     let a = ours.apply_stash(&location(&s.native), &ne, drop, &Cancel::new());
-    say(
-        &format!("apply {label}"),
-        format!("git {} | ours {} | attempts {:?}", shown(&e), shown(&a), ours.cli_attempts()),
-    );
-    judge(&format!("apply {label}"), e.is_ok(), a.is_ok(), &s, ours.cli_attempts().len());
+    say(&format!("apply {label}"), format!("git {} | ours {}", shown(&e), shown(&a)));
+    judge(&format!("apply {label}"), e.is_ok(), a.is_ok(), &s);
     s
 }
 
@@ -180,11 +173,8 @@ fn take_pair(label: &str, setup: &dyn Fn(&Path), path: &str, side: ConflictSide)
     let e = oracle(T0 + 800).take_conflict_side(&location(&s.command), path, side, &Cancel::new());
     let ours = native_dated(T0 + 800);
     let a = ours.take_conflict_side(&location(&s.native), path, side, &Cancel::new());
-    say(
-        &format!("take {label} {side:?}"),
-        format!("git {} | ours {} | attempts {:?}", shown(&e), shown(&a), ours.cli_attempts()),
-    );
-    judge(&format!("take {label} {side:?}"), e.is_ok(), a.is_ok(), &s, ours.cli_attempts().len());
+    say(&format!("take {label} {side:?}"), format!("git {} | ours {}", shown(&e), shown(&a)));
+    judge(&format!("take {label} {side:?}"), e.is_ok(), a.is_ok(), &s);
     s
 }
 
@@ -253,7 +243,6 @@ fn s2_a_stash_list_line_with_a_carriage_return_does_not_stop_later_pushes_and_dr
     assert_eq!(listed.len(), 2);
     ours.drop_stash(&location, &listed[1], &Cancel::new()).unwrap();
     assert_eq!(ours.stashes(&location).unwrap().len(), 1);
-    assert!(ours.cli_attempts().is_empty());
 }
 
 // ------------------------------------------------------------------------------------------------------------- S3

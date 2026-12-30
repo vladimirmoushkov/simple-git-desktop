@@ -544,7 +544,7 @@ fn a_linked_worktree_reads_its_own_attributes() {
     committed(&linked, "info/attributes of the common folder", &request(DiffKind::Commit), Expect::Match);
     std::fs::remove_file(main_root.join(".git").join("info").join("attributes")).expect("remove");
     // A file that exists only in the index: Git reads it for `git diff` and `diff --cached`, and for a comparison of
-    // two trees it depends on the command (and the version): the in-process route declines that one.
+    // two trees it depends on the command (and the version): the engine declines that one.
     std::fs::write(linked.root.join(".gitattributes"), "*.png -diff\n").expect("write");
     linked.run(&["add", ".gitattributes"]);
     std::fs::remove_file(linked.root.join(".gitattributes")).expect("remove");
@@ -686,13 +686,13 @@ fn a_multi_pack_index_that_changes_the_length_refuses_an_export() {
     let mut request = repo.request(DiffKind::Commit, "f0.txt");
     request.commit = Some(repo.run(&["rev-parse", "HEAD"]).trim().to_string());
     let location = repo.location();
-    let preview = try_small_commit_patch(&repo.git, &location, &request, &Purpose::display(&repo.git));
+    let preview = try_small_commit_patch(&repo.git, &location, &request, &Purpose::display());
     assert!(preview.is_ok(), "a preview may answer: {preview:?}");
-    let export = try_small_commit_patch(&repo.git, &location, &request, &Purpose::export(&repo.git));
+    let export = try_small_commit_patch(&repo.git, &location, &request, &Purpose::export());
     assert!(matches!(&export, Err(Stop::Unsupported(reason)) if reason.contains("multi-pack")), "{export:?}");
     // core.abbrev names the length: nothing is uncertain.
     repo.config("core.abbrev", "9");
-    let export = try_small_commit_patch(&repo.git, &repo.location(), &request, &Purpose::export(&repo.git));
+    let export = try_small_commit_patch(&repo.git, &repo.location(), &request, &Purpose::export());
     assert!(export.is_ok(), "{export:?}");
 }
 
@@ -730,7 +730,7 @@ fn a_file_below_a_symbolic_link_is_shown_as_deleted_like_git_does() {
     }
     let request = repo.request(DiffKind::Worktree, "s/x.txt");
     unstaged(&repo, "a file below a symbolic link", &request, Expect::Match);
-    let git_text = String::from_utf8_lossy(&repo.command_route(&request)).into_owned();
+    let git_text = String::from_utf8_lossy(&repo.gits_patch(&request)).into_owned();
     assert!(git_text.contains("deleted file") && !git_text.contains("outside content"), "{git_text}");
     // the text of the new side for syntax colouring reads nothing through the link either
     assert!(repo.git.side_text(&repo.location(), &request, true).unwrap().is_none());

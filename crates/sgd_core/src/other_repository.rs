@@ -13,8 +13,9 @@
 //! repository under another one's lock, where `write_guard` does not see it.
 
 use crate::Cancel;
+use crate::errors::{git_error, unsupported_error};
 use crate::object_id::Format;
-use crate::process::{full_path, git_error, unsupported_error};
+use crate::paths::full_path;
 use crate::state::Formats;
 use git2::Repository;
 use std::path::{Path, PathBuf};

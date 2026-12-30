@@ -1,7 +1,7 @@
 //! Cancellation shared by the UI and the Git work it starts. C#: `CancellationTokenSource` / `CancellationToken`
 //! (one type here: whoever holds a clone may cancel), and `OperationCanceledException` (`Cancelled`).
 //!
-//! The process runner registers with `on_cancel` to kill the Git process tree (C#: `ProcessTree`); long operations
+//! What waits for a program (a hook, the signing program, ssh) registers with `on_cancel` to end it; long operations
 //! check `is_cancelled` between steps and return `Err(Cancelled.into())`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

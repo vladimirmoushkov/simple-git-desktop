@@ -48,8 +48,7 @@ fn a_global_file_with_any_name_is_read_in_place_of_the_home_files() {
     assert_eq!(author.name_scope.as_deref(), Some("local"));
     // Settings' global identity: the named file only.
     assert_eq!(git.configured_identity(None).unwrap().name, "Named Elsewhere");
-    assert!(git.cli_attempts().is_empty());
-    let files = git.locations().current().unwrap();
+    let files = git.configuration_files_for_tests();
     assert_eq!(files.config_global, [file]);
     assert!(files.config_system.is_none());
 }

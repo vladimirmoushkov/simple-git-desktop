@@ -7,6 +7,7 @@ use super::guards::FilterCheck;
 use super::worktree_writer::{Job, Kind, SYMLINK, parallel_lent, parallel_with};
 use super::{flush, worktree_guard};
 use crate::Git;
+use crate::errors::unsupported_error;
 use crate::lfs::fetch::Missing;
 use crate::lfs::leaving::{self, State};
 use crate::lfs::left_out::{self, LeftOut};
@@ -16,7 +17,6 @@ use crate::lfs::store::{Reading, Store, named};
 use crate::lfs::{pointer, settings, space};
 use crate::native_patch::attributes::{IndexBlob, IndexBlobs, ReadOrder, Resolved, Setting};
 use crate::native_patch::convert::{Converter, Plan};
-use crate::process::unsupported_error;
 use anyhow::Result;
 use git2::{Oid, Repository};
 use std::path::Path;
@@ -356,7 +356,7 @@ struct PickRules<'a> {
 }
 
 impl IndexBlobs for PickRules<'_> {
-    fn attribute_blob(&self, path: &str) -> std::result::Result<IndexBlob, crate::Decline> {
+    fn attribute_blob(&self, path: &str) -> std::result::Result<IndexBlob, crate::errors::Decline> {
         let found = self.tree.attribute_blob(path)?;
         let is_untracked = || {
             let file = self.repo.workdir()?.join(path);

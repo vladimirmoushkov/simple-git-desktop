@@ -442,7 +442,6 @@ fn a_push_uploads_what_git_lfs_uploads() {
         assert_eq!(asked.is_empty(), matches!(name, "nothing-new" | "no-large-file"), "{name}: the premise");
         assert_eq!(names_of(&ours), names_of(&theirs), "{name}");
     }
-    assert!(git.cli_attempts().is_empty());
 }
 
 fn names_of(place: &Place) -> String {

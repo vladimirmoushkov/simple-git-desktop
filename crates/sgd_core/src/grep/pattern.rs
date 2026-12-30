@@ -10,7 +10,7 @@
 //! matcher's, which can be stopped.
 //! What Git does is pinned by `tests/native_grep.rs`.
 
-use crate::process::unsupported_error;
+use crate::errors::unsupported_error;
 use anyhow::Result;
 use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, HirKind};

@@ -6,11 +6,12 @@
 use crate::Git;
 use crate::ancestry::Ancestry;
 use crate::cancel::Cancel;
+use crate::errors::unsupported_error;
 use crate::model::*;
 use crate::native;
 use crate::object_id::Format;
-use crate::parse::{ensure_object_id, is_object_id, lines};
-use crate::process::{RunOptions, full_path};
+use crate::parse::{ensure_object_id, is_object_id};
+use crate::paths::full_path;
 use crate::submodule_folder::{Stands, SubmoduleFolder};
 use crate::submodules::{Gitlink, read_trimmed, submodule_git_directory, submodule_stamp, trim_separator};
 use anyhow::Result;
@@ -97,35 +98,16 @@ impl Git {
         if let Some(text) = read_gitmodules_natively(&worktree.join(".gitmodules")) {
             return Ok(parse_declarations(&text));
         }
-        self.no_command_route("read .gitmodules", || {
-            ".gitmodules could not be read as a configuration file".to_string()
-        })?;
-        let result = self.run_cancellable(
-            worktree,
-            &["config", "--file", ".gitmodules", "--null", "--get-regexp", r"^submodule\."],
-            Some(cancel),
-        )?;
-        cancel.check()?;
-        result.ensure_success(&[1])?;
-        Ok(parse_declarations(&result.output))
+        Err(unsupported_error("read .gitmodules", ".gitmodules could not be read as a configuration file"))
     }
 
-    /// How many changes the submodule's checkout has (`SUBMODULE_STATUS_ARGUMENTS`: modified, staged, deleted and
-    /// untracked entries, an untracked folder counting once), up to `limit`. Git collects the whole status before it
-    /// prints any of it, so counting costs what the yes-or-no answer costs; Git is stopped once `limit` entries
-    /// arrived. C#: `CountChangesInsideAsync`.
+    /// How many changes the submodule's checkout has (modified, staged, deleted and untracked entries, an untracked folder
+    /// counting once), up to `limit`. The whole status is read for it, so counting costs what the yes-or-no answer costs.
+    /// C#: `CountChangesInsideAsync`.
     pub fn count_changes_inside(&self, submodule: &SubmoduleCheckout, limit: usize, cancel: &Cancel) -> Result<usize> {
         // a named step where a test makes the read fail or panic (`native_write::set_failpoint`)
         crate::native_write::failpoint("read:submodule-count")?;
-        if self.is_native() {
-            return Ok(self.native_changes_inside(submodule, cancel)?.min(limit));
-        }
-        let mut count = 0;
-        self.stream_submodule_status(submodule, cancel, &mut |_| {
-            count += 1;
-            count < limit
-        })?;
-        Ok(count)
+        Ok(self.native_changes_inside(submodule, cancel)?.min(limit))
     }
 
     /// The number of changes inside a submodule, read in-process.
@@ -134,7 +116,7 @@ impl Git {
         let counted = native::count_changes_inside(self, &submodule.directory);
         cancel.check()?;
         counted.map_err(|decline| {
-            crate::process::unsupported_error("read the changes inside a submodule", decline.reason().to_string())
+            crate::errors::unsupported_error("read the changes inside a submodule", decline.reason().to_string())
         })
     }
 
@@ -152,110 +134,13 @@ impl Git {
         ensure_object_id(from)?;
         ensure_object_id(to)?;
         cancel.check()?;
-        let empty = |from: Option<Commit>, to: Option<Commit>, from_missing, to_missing| SubmoduleCommits {
-            from,
-            to,
-            ahead: 0,
-            behind: 0,
-            ahead_commits: Vec::new(),
-            behind_commits: Vec::new(),
-            from_missing,
-            to_missing,
-            to_on_remote: None,
-        };
         if let Some(found) = self.try_compare_native(directory, from, to, limit, cancel) {
             return found;
         }
-        self.no_command_route("compare the commits of a submodule", || {
-            "the commits could not be read here (a replaced or grafted commit, or a message in another encoding)"
-                .to_string()
-        })?;
-        if from.eq_ignore_ascii_case(to) {
-            // At the recorded commit: its subject is all there is to read.
-            let same = self.read_commits(directory, &["--no-walk", to], cancel)?;
-            return Ok(match same.and_then(|commits| commits.into_iter().next()) {
-                Some(commit) => empty(Some(commit.clone()), Some(commit), false, false),
-                None => empty(None, None, true, true),
-            });
-        }
-        let range = format!("{from}...{to}");
-        // The two reads are independent: they run side by side, as in C#.
-        let (found, counted) = std::thread::scope(|scope| {
-            let endpoints = scope.spawn(|| self.read_commits(directory, &["--no-walk=unsorted", from, to], cancel));
-            let counts =
-                self.run_cancellable(directory, &["rev-list", "--left-right", "--count", &range, "--"], Some(cancel));
-            (endpoints.join().expect("the read does not panic"), counts)
-        });
-        let found = found?;
-        let counted = counted?;
-        cancel.check()?;
-        let Some(found) = found.filter(|_| counted.exit_code == 0) else {
-            // One of them is not in the submodule's repository (not fetched there): say which.
-            let check = self.run_with(
-                directory,
-                &["cat-file".to_string(), "--batch-check=%(objectname) %(objecttype)".to_string()],
-                &RunOptions { input: Some(format!("{from}\n{to}\n").into_bytes()), ..Default::default() },
-            )?;
-            check.ensure_success(&[])?;
-            let present: Vec<String> = lines(&check.output)
-                .into_iter()
-                .filter(|line| line.ends_with(" commit"))
-                .filter_map(|line| line.find(' ').map(|space| line[..space].to_ascii_lowercase()))
-                .collect();
-            let has = |id: &str| present.contains(&id.to_ascii_lowercase());
-            let mut existing: Vec<&str> = Vec::new();
-            for id in [from, to] {
-                if has(id) && !existing.iter().any(|known| known.eq_ignore_ascii_case(id)) {
-                    existing.push(id);
-                }
-            }
-            let known = if existing.is_empty() {
-                Vec::new()
-            } else {
-                let mut range = vec!["--no-walk=unsorted"];
-                range.extend(existing);
-                self.read_commits(directory, &range, cancel)?.unwrap_or_default()
-            };
-            return Ok(empty(find_commit(&known, from), find_commit(&known, to), !has(from), !has(to)));
-        };
-        let parts: Vec<&str> = counted.output.trim().split(['\t', ' ']).collect();
-        let count = |index: usize| if parts.len() == 2 { parts[index].parse::<usize>().unwrap_or(0) } else { 0 };
-        let (behind, ahead) = (count(0), count(1));
-        let maximum = format!("--max-count={limit}");
-        // "rev-list -n 1 <to> --not --remotes" prints <to> when no remote-tracking branch contains it (asked only when
-        // <to> has commits of its own: otherwise the recorded commit's history holds it).
-        let (ahead_commits, behind_commits, remote) = std::thread::scope(|scope| {
-            let ahead_read = (ahead > 0)
-                .then(|| scope.spawn(|| self.read_commits(directory, &[&maximum, to, "--not", from], cancel)));
-            let behind_read = (behind > 0)
-                .then(|| scope.spawn(|| self.read_commits(directory, &[&maximum, from, "--not", to], cancel)));
-            let remote = (ahead > 0).then(|| {
-                self.run_cancellable(
-                    directory,
-                    &["rev-list", "--max-count=1", to, "--not", "--remotes", "--"],
-                    Some(cancel),
-                )
-            });
-            let join = |handle: Option<std::thread::ScopedJoinHandle<'_, Result<Option<Vec<Commit>>>>>| {
-                handle.map(|handle| handle.join().expect("the read does not panic"))
-            };
-            (join(ahead_read), join(behind_read), remote)
-        });
-        let ahead_commits = ahead_commits.transpose()?.flatten().unwrap_or_default();
-        let behind_commits = behind_commits.transpose()?.flatten().unwrap_or_default();
-        let remote = remote.transpose()?;
-        cancel.check()?;
-        Ok(SubmoduleCommits {
-            from: find_commit(&found, from),
-            to: find_commit(&found, to),
-            ahead,
-            behind,
-            ahead_commits,
-            behind_commits,
-            from_missing: false,
-            to_missing: false,
-            to_on_remote: remote.filter(|result| result.exit_code == 0).map(|result| result.output.trim().is_empty()),
-        })
+        Err(unsupported_error(
+            "compare the commits of a submodule",
+            "the commits could not be read here (a replaced or grafted commit, or a message in another encoding)",
+        ))
     }
 
     /// `compare_submodule_commits` in-process. None where this read cannot answer.
@@ -361,56 +246,7 @@ impl Git {
             }
             cancel.check()?;
         }
-        self.no_command_route("compare the commits of a submodule", || {
-            "the commits could not be read here".to_string()
-        })?;
-        let counted = self.run_cancellable(
-            directory,
-            &["rev-list", "--left-right", "--count", &format!("{from}...{to}"), "--"],
-            Some(cancel),
-        )?;
-        cancel.check()?;
-        if counted.exit_code != 0 {
-            return Ok(None);
-        }
-        let parts: Vec<&str> = counted.output.trim().split(['\t', ' ']).collect();
-        Ok(match parts.as_slice() {
-            [behind, ahead] => match (behind.parse::<usize>(), ahead.parse::<usize>()) {
-                (Ok(behind), Ok(ahead)) => Some((ahead, behind)),
-                _ => None,
-            },
-            _ => None,
-        })
-    }
-
-    /// One `git log` in `directory`; `None` when Git refuses (an unknown commit). C#: `ReadCommitsAsync`.
-    fn read_commits(&self, directory: &Path, range: &[&str], cancel: &Cancel) -> Result<Option<Vec<Commit>>> {
-        let mut args: Vec<String> =
-            ["log", "-z", "--no-notes", "--format=%H%x00%P%x00%an%x00%aI%x00%s", "--encoding=UTF-8"]
-                .iter()
-                .map(|argument| argument.to_string())
-                .collect();
-        args.extend(range.iter().map(|argument| argument.to_string()));
-        args.push("--".to_string());
-        let options = RunOptions { cancel: Some(cancel.clone()), ..Default::default() };
-        let result = self.run_with(directory, &args, &options)?;
-        if result.exit_code != 0 {
-            return Ok(None);
-        }
-        let fields: Vec<&str> = result.output.split('\0').collect();
-        let mut commits = Vec::new();
-        let mut index = 0;
-        while index + 4 < fields.len() {
-            commits.push(Commit {
-                id: fields[index].trim_matches('\n').to_string(),
-                parents: fields[index + 1].split(' ').filter(|parent| !parent.is_empty()).map(str::to_string).collect(),
-                author: fields[index + 2].to_string(),
-                date: fields[index + 3].to_string(),
-                subject: fields[index + 4].to_string(),
-            });
-            index += 5;
-        }
-        Ok(Some(commits))
+        Err(unsupported_error("compare the commits of a submodule", "the commits could not be read here"))
     }
 
     /// The commits a detached submodule checkout would leave behind if it moved: those reachable from its HEAD and
@@ -426,19 +262,7 @@ impl Git {
             // An unborn or unreadable HEAD is "could not answer", never "none would be lost".
             return Ok(native::count_unreferenced(lease.repository()));
         }
-        self.no_command_route("count the commits a submodule would lose", || {
-            "the submodule could not be read here".to_string()
-        })?;
-        let result = self.run_cancellable(
-            &submodule.directory,
-            &["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes", "--"],
-            Some(cancel),
-        )?;
-        cancel.check()?;
-        if result.exit_code != 0 {
-            return Ok(None);
-        }
-        Ok(result.output.trim().parse::<usize>().ok())
+        Err(unsupported_error("count the commits a submodule would lose", "the submodule could not be read here"))
     }
 
     /// The superproject whose index records `worktree` as a submodule, from files only: the nearest folder above it
@@ -486,10 +310,6 @@ impl Git {
         }
         None
     }
-}
-
-fn find_commit(commits: &[Commit], id: &str) -> Option<Commit> {
-    commits.iter().find(|commit| commit.id.eq_ignore_ascii_case(id)).cloned()
 }
 
 /// The commit a submodule's HEAD names, and its branch, from its files: HEAD, then a loose reference or

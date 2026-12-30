@@ -260,19 +260,6 @@ impl IndexFile {
     }
 }
 
-/// Version and entry count from the 12-byte header of `.git/index` (C#: `GitIndexFile.ReadHeader`).
-pub(crate) fn read_index_header(path: &Path) -> Option<(u32, usize)> {
-    let mut file = crate::held_file::open(path).ok()?;
-    let mut header = [0u8; 12];
-    file.read_exact(&mut header).ok()?;
-    if &header[..4] != b"DIRC" {
-        return None;
-    }
-    let version = u32::from_be_bytes(header[4..8].try_into().unwrap());
-    let count = u32::from_be_bytes(header[8..12].try_into().unwrap());
-    ((2..=4).contains(&version) && count <= i32::MAX as u32).then_some((version, count as usize))
-}
-
 /// What one state of the index file is told from another by. Length and write time are not enough: two writes within one tick of
 /// the file system's clock have the same time, and staging one file and unstaging another leaves the same length. The checksum
 /// at the end of the file is another one after every write, but `index.skipHash` leaves zeros there.

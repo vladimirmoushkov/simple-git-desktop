@@ -68,7 +68,6 @@ fn check(dir: &Path, git: &Git, location: &RepositoryLocation, label: &str, expe
     let behind: usize = git_ok(dir, &["rev-list", "--count", "HEAD..origin/main"]).trim().parse().unwrap();
     assert_eq!(incoming.count, behind, "{label}: incoming count");
     git_ok(dir, &["update-ref", "refs/remotes/origin/main", "c3"]);
-    assert!(git.cli_attempts().is_empty(), "{label}: a Git program was asked for");
     let used = commit_graph_uses_for_tests() - before;
     if expect_graph {
         assert!(used >= 3, "{label}: the commit-graph was used only {used} times");

@@ -71,9 +71,9 @@ fn recorded(before: &RawIndex, after: &RawIndex) -> Vec<String> {
     names.into_iter().cloned().collect()
 }
 
-/// Stages with both routes. A call that stages only a part of what it names first says which part, in a sentence of its own
-/// that Git does not have: it is checked here, by what changed in the index, and taken off, so that the rest is compared
-/// with Git's words.
+/// Stages with Git and with the engine. A call that stages only a part of what it names first says which part, in a
+/// sentence of its own that Git does not have: it is checked here, by what changed in the index, and taken off, so
+/// that the rest is compared with Git's words.
 fn run_stage(rig: &Rig, files: &[Change]) -> (Outcome, Outcome) {
     let index = || RawIndex::read(&git_dir(&rig.pair.native).join("index")).unwrap();
     let before = index();
@@ -106,7 +106,7 @@ fn unstage(rig: &Rig, what: &str, files: &[Change]) -> Outcome {
 }
 
 fn finish(rig: &Rig, what: &str, git: Outcome, native: Outcome, before: &str) -> Outcome {
-    assert_eq!(git, native, "{what}: the two routes ended differently");
+    assert_eq!(git, native, "{what}: Git and the engine ended differently");
     assert_eq!(before, worktree_files(&rig.pair.native), "{what}: a working file changed");
     assert_same_entries(rig, what);
     assert_same_state(&rig.pair, what);
@@ -1173,7 +1173,7 @@ fn generated_writes_in_a_sparse_checkout_end_as_gits() {
                 refused += 1;
                 break;
             }
-            assert_eq!(git, native, "{what}: the two routes ended differently");
+            assert_eq!(git, native, "{what}: Git and the engine ended differently");
             with_list += usize::from(matches!(git, Outcome::Git { code: 1, .. }));
             assert_eq!(before.1, worktree_files(&rig.pair.native), "{what}: a working file changed");
             assert_same_entries(&rig, &what);

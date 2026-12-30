@@ -31,9 +31,9 @@ use super::worktree_guard::{self, MoveRequest, Wording};
 use super::{rewrite, worktree_writer};
 use crate::ancestry::leads_to;
 use crate::config_value::{self, Choose as _};
+use crate::errors::{git_error, unsupported_error};
 use crate::lfs::bring;
 use crate::model::{MergeSource, RepositoryLocation};
-use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git};
 use anyhow::Result;
@@ -421,8 +421,8 @@ pub(super) fn land(
         if error.downcast_ref::<crate::Unsupported>().is_some() {
             return error;
         }
-        unsupported_error(
-            operation.to_string(),
+        crate::errors::unreadable_error(
+            operation,
             format!(
                 "a folder of the result cannot be read ({}). Nothing was changed. {}",
                 error.to_string().trim_start_matches("fatal: "),
@@ -434,7 +434,7 @@ pub(super) fn land(
     if auto_merge.is_some()
         && let Some(refusal) = super::merge_compute::case_clash(repo, &to, &changes)?
     {
-        return Err(unsupported_error(operation.to_string(), refusal.to_string()));
+        return Err(refusal.into_error(operation));
     }
     drop((from, to));
     land_changes(
@@ -917,7 +917,7 @@ fn merge_branch_run(
     super::commit::check_cleanup_value(&config_value::as_they_are(&repo)?)?;
     // so it does an unknown `diff.algorithm`
     if let Err(refusal) = super::merge_compute::Algorithm::of_merges(&repo.config()?) {
-        return Err(unsupported_error(OP.to_string(), refusal.to_string()));
+        return Err(refusal.into_error(OP));
     }
     let their_ref = match source {
         MergeSource::Branch(name) => format!("refs/heads/{name}"),
@@ -1048,7 +1048,7 @@ fn merge_branch_run(
         Err(refusal) if refusal.reason == "unrelated" => {
             return Err(git_error("fatal: refusing to merge unrelated histories", 128));
         }
-        Err(refusal) => return Err(unsupported_error(OP.to_string(), refusal.to_string())),
+        Err(refusal) => return Err(refusal.into_error(OP)),
     };
     let rerere = if computed.is_clean() { None } else { Some(merge_state::conflict_settings(&repo, OP)?) };
     let style = merge_state::conflict_style(&repo);
@@ -1293,7 +1293,7 @@ fn staged_only(git_dir: &std::path::Path, error: &anyhow::Error, next: &str) -> 
     };
     let detail = staged_text(git_dir, &why, &advice, next);
     if crate::is_cancelled(error) && git_dir.join("MERGE_HEAD").exists() {
-        let partial = super::PartialWrite { operation: "merge".to_string(), detail };
+        let partial = super::PartialWrite::new("merge", &detail);
         return anyhow::Error::new(super::MergeCancelled(partial));
     }
     super::partial_error("merge", detail)

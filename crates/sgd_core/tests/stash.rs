@@ -82,7 +82,7 @@ fn stashes_list_newest_first_with_branch_message_and_time() {
 
 #[test]
 fn the_stash_list_is_the_one_git_lists() {
-    let sandbox = Sandbox::new("the_native_and_the_command_route_list_the_same_stashes");
+    let sandbox = Sandbox::new("git_and_the_engine_list_the_same_stashes");
     let repo = sandbox.init("repo");
     sandbox.write(&repo, "a.txt", "a\n");
     sandbox.commit(&repo, "Base");
@@ -96,10 +96,6 @@ fn the_stash_list_is_the_one_git_lists() {
         stashes.iter().map(|e| (e.id.clone(), e.subject.clone(), e.created)).collect();
     assert_eq!(read, common::oracle::stashes(&repo));
     assert_eq!(stashes.len(), 3);
-    // Windows reads the reflog in-process; elsewhere the route depends on Git's locations, so only the answers must agree.
-    if cfg!(windows) {
-        assert_eq!(git.last_route("stash"), Some("native"));
-    }
 }
 
 #[test]

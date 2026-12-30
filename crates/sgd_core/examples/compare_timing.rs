@@ -84,7 +84,6 @@ fn main() {
         let (git, location) = engine();
         ours(&git, &location, what, one, two);
         cold.push(started.elapsed().as_secs_f64() * 1000.0);
-        assert!(git.cli_attempts().is_empty());
 
         let started = Instant::now();
         command(&program, &checkout, what, one, two);

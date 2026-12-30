@@ -1,64 +1,10 @@
-//! The built-in engine (`Git::native`) starts nothing: every way to run a Git program records the attempt and fails
-//! with `Unsupported`, and the other questions a command Git answers with a process are answered without one.
+//! The errors that the engine tells apart (not supported, busy, Git's own words), and that its configuration is the test's.
 
 use super::*;
+use crate::errors::{busy_error, git_error, unsupported_error};
 
 fn folder() -> PathBuf {
     std::env::temp_dir()
-}
-
-#[test]
-fn a_native_git_has_no_program_and_says_so() {
-    let git = Git::native(Vec::new());
-    assert!(git.is_native());
-    assert!(git.executable().is_none());
-    assert!(git.cli_attempts().is_empty());
-}
-
-#[test]
-fn every_way_to_run_git_is_refused_and_recorded() {
-    let git = Git::native(Vec::new());
-    let before = Git::cli_attempts_total();
-    let args = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
-
-    let run = git.run(&folder(), &["status", "--porcelain"]).unwrap_err();
-    let owned = git
-        .run_with(&folder(), &args(&["-c", "core.quotepath=false", "log", "-n", "1"]), &RunOptions::default())
-        .unwrap_err();
-    let stream = git
-        .inner
-        .process
-        .run_owned(&folder(), &args(&["fetch", "origin"]), &RunOptions { interactive: true, ..Default::default() })
-        .unwrap_err();
-
-    for (error, operation) in [(&run, "status"), (&owned, "log"), (&stream, "fetch")] {
-        let found = unsupported(error).unwrap_or_else(|| panic!("{error:#} is not Unsupported"));
-        assert_eq!(found.operation, format!("do \"{operation}\""));
-        assert!(!error.to_string().contains("Git program"), "{error}");
-        assert!(error.to_string().starts_with(&format!("Simple Git Desktop can't do \"{operation}\" yet: ")));
-    }
-    assert_eq!(git.cli_attempts(), ["status", "log", "fetch"]);
-    assert!(Git::cli_attempts_total() >= before + 3);
-}
-
-#[test]
-fn the_attempt_list_is_bounded_but_the_count_is_not() {
-    let git = Git::native(Vec::new());
-    for _ in 0..100 {
-        let _ = git.run(&folder(), &["status"]);
-    }
-    assert_eq!(git.cli_attempts().len(), 64);
-}
-
-#[test]
-fn locations_and_version_start_nothing() {
-    let git = Git::native(Vec::new());
-    assert!(git.version().is_none());
-    let locations = git.locations().current().expect("the built-in engine knows its locations at once");
-    assert!(locations.git_version.is_none());
-    assert!(git.locations().confirmed().is_some());
-    assert!(git.local_client_path().is_none());
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 #[test]
@@ -94,7 +40,7 @@ fn busy_is_its_own_error_never_unsupported() {
 
 #[test]
 fn a_transient_decline_is_retried_then_returned_and_others_are_not() {
-    use crate::process::Decline;
+    use crate::errors::Decline;
     let pause = std::time::Duration::from_millis(1);
     // Two races, then a read: three calls, the answer.
     let mut calls = 0;
@@ -167,30 +113,4 @@ fn the_built_in_engines_configuration_context_never_reads_the_owners_home() {
         found.iter().any(|file| file.to_string_lossy().contains("simplegit-core-tests")),
         "the context reads {found:?}, not the private test home"
     );
-}
-
-#[test]
-fn a_command_gits_alignment_works_after_the_built_in_engine_took_the_search_paths() {
-    // It claims a configuration of its own, not the one the unit tests share: in a process of its own.
-    crate::network_stage::in_own_process(
-        "native_mode_tests::a_command_gits_alignment_works_after_the_built_in_engine_took_the_search_paths",
-        alignment_after_the_built_in_claim,
-    );
-}
-
-fn alignment_after_the_built_in_claim() {
-    // The built-in engine's own global, XDG and program-data folders (the test home's), with the system folder of the
-    // test's Git: where that is (Git for Windows' etc under Program Files, a portable Git elsewhere, /etc on Linux) is
-    // not the engine's choice to make in a test, and a different one would make every later alignment in this process
-    // (the parity tests') refuse, whichever test came first.
-    let engine = Git::native(Vec::new());
-    let Some(mut claimed) = engine.config_context().search_paths() else {
-        return; // an unsupported variable in this environment: nothing is claimed
-    };
-    let git = crate::index_tests::common::git();
-    let locations = git.locations().current().expect("known locations");
-    let system = locations.config_system.as_deref().and_then(Path::parent).expect("the system file's folder");
-    claimed.system = Some(system.to_path_buf());
-    crate::config_context::set_search_paths(claimed, crate::config_context::Owner::Native).expect("the engine claims");
-    crate::native::align_search_paths(&locations).expect("the same folders are the same configuration");
 }

@@ -1,5 +1,5 @@
 # nFPM configuration for the Linux installer packages (.deb, .rpm, Arch .pkg.tar.zst) of the Rust edition, one for all
-# three formats. It is packaging/linux/nfpm.yaml with the Rust edition's dependencies (the C# edition needs .NET's).
+# three formats.
 # packaging/installers/linux.ps1 fills in the tokens in double braces once per format and runs nFPM in the simplegit-nfpm
 # image (packaging/linux/build-packages.sh). Paths under /work are inside that container:
 #   /work/payload      the portable package (SimpleGitDesktop-<version>-linux-x64.tar.gz) unpacked, root folder removed

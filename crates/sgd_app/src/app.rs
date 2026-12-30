@@ -140,8 +140,7 @@ pub fn build_shell(
     build_shell_with_git(settings, startup, git, cx)
 }
 
-/// The shell over `git`: the app's own (`Git::native`), or, for the renders of scenes that need a command Git for their
-/// fixtures, a test-tooling one.
+/// The shell over `git`: the app's own (`Git::native`), or the one that a scene's fixture was made with.
 pub(crate) fn build_shell_with_git(
     settings: SettingsStore,
     startup: Option<Arc<StartupRead>>,

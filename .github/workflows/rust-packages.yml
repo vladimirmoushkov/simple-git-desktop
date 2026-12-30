@@ -1,7 +1,7 @@
 # Builds the release packages of the Rust (GPUI) edition on Windows x64, Linux x64 and macOS on Apple silicon, checks
 # them, and uploads them as artifacts: zip, MSI and MSIX; tar.gz, .deb, .rpm and Arch package; zip and DMG.
 # What each job runs is `pwsh packaging/build.ps1 -Edition rust` and the smoke test of packaging/smoke-*.{ps1,sh}
-# (docs/PACKAGING.md, "The Rust edition"). Nothing is published: a release is made by hand from these artifacts, and
+# (docs/PACKAGING.md, "What ships"). Nothing is published: a release is made by hand from these artifacts, and
 # release-smoke.yml tests the published files.
 #
 # A dist build (thin LTO, one code generation unit) takes 20 to 40 minutes per system, so this workflow does not run on
@@ -85,7 +85,7 @@ jobs:
         shell: pwsh
         run: |
           $zip = Get-ChildItem artifacts/packages -Recurse -Filter 'SimpleGitDesktop-*-win-x64.zip' | Select-Object -First 1
-          pwsh -NoProfile -File packaging/smoke-windows.ps1 $zip.FullName -Edition rust -WorkDir (Join-Path $env:RUNNER_TEMP 'smoke')
+          pwsh -NoProfile -File packaging/smoke-windows.ps1 $zip.FullName -WorkDir (Join-Path $env:RUNNER_TEMP 'smoke')
           exit $LASTEXITCODE
 
       - name: Upload packages
@@ -165,7 +165,7 @@ jobs:
           libs=$(sed -n 's/^ubuntu-24.04: //p' packaging/rust/runtime-packages.txt)
           sudo apt-get install -y -qq xvfb $libs
           tar=$(ls artifacts/packages/*/SimpleGitDesktop-*-linux-x64.tar.gz)
-          sh packaging/smoke-linux.sh "$tar" --edition rust --display xvfb --work "$RUNNER_TEMP/smoke"
+          sh packaging/smoke-linux.sh "$tar" --display xvfb --work "$RUNNER_TEMP/smoke"
 
       - name: Upload packages
         if: ${{ !cancelled() }}
@@ -215,12 +215,12 @@ jobs:
       - name: Zip (packaging/smoke-macos.sh)
         run: |
           zip=$(ls artifacts/packages/*/SimpleGitDesktop-*-osx-arm64.zip)
-          sh packaging/smoke-macos.sh "$zip" --edition rust --work "$RUNNER_TEMP/smoke-zip"
+          sh packaging/smoke-macos.sh "$zip" --work "$RUNNER_TEMP/smoke-zip"
 
       - name: DMG (packaging/smoke-macos.sh)
         run: |
           dmg=$(ls artifacts/packages/*/SimpleGitDesktop-*-osx-arm64.dmg)
-          sh packaging/smoke-macos.sh "$dmg" --edition rust --work "$RUNNER_TEMP/smoke-dmg"
+          sh packaging/smoke-macos.sh "$dmg" --work "$RUNNER_TEMP/smoke-dmg"
 
       # packaging/release.ps1 searches the packages for private text before they are published. It runs on Windows and
       # cannot open a DMG, so the two app bundles must be the same, file for file: then the zip's search covers both.

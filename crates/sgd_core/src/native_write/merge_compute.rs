@@ -85,6 +85,16 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+impl Refusal {
+    /// As the error of `operation`.
+    pub(crate) fn into_error(self, operation: &str) -> anyhow::Error {
+        match self.advice {
+            Some(LOOK_FOR_DAMAGE) => crate::errors::unreadable_error(operation, self.to_string()),
+            _ => crate::errors::unsupported_error(operation, self.to_string()),
+        }
+    }
+}
+
 fn refuse<T>(reason: &'static str, detail: impl Into<String>) -> std::result::Result<T, Refusal> {
     Err(Refusal { reason, detail: detail.into(), advice: None })
 }

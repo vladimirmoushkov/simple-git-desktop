@@ -1,7 +1,7 @@
 //! What the settings dialogs take from the shell: the part of C#'s `SettingsFeature` they call (`Settings`,
 //! `Dialogs`, `Operations`, `Updates`, `Theme`, `Files`, `Shell`, `Os`, `Time`, `Discovery`, `GitPath`, `Tools`,
 //! `GitAsync`, `GlobalIdentityAsync`, `CreateAuthenticationFields`), plus the shell's own side as a trait
-//! (`SettingsShell`: the open checkout, `UseGit`, `RepositorySaved`, the speed-up operations).
+//! (`SettingsShell`: the open checkout, `UseGit`, `RepositorySaved`).
 //!
 //! `SettingsFeature` itself (its commands, `OpenSettingsAsync` and the other openers, Copy diagnostics'
 //! orchestration, `UseGit`, `RepositorySaved`, the prewarm) is left to the lead, who owns the shell it wires to; a
@@ -19,7 +19,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::{LocalBoxFuture, Shared};
 use gpui::{App, AppContext as _, Entity, EventEmitter};
-use sgd_core::{Cancel, Git, GitSpeedUpState, RepositoryLocation};
+use sgd_core::{Git, RepositoryLocation};
 
 use super::{AuthenticationFields, GitIdentity, SettingsStore, UpdateCheck};
 use crate::dialogs::DialogService;
@@ -57,24 +57,6 @@ pub trait SettingsShell {
     /// A repository's settings were saved: re-read its remotes and refresh the open checkout if it is that
     /// repository and idle (C#: `RepositorySaved`).
     fn repository_saved(&self, common_directory: &str, cx: &mut App);
-
-    /// Turns "Speed up Git" on (`on`) or off for a repository after Save, as a tracked operation (C#:
-    /// `SpeedUpFeature.TurnOnAsync` and `TurnOffAsync`). Called once the dialog has closed.
-    fn apply_speed_up(&self, on: bool, git: Git, location: RepositoryLocation, caption: String, cx: &mut App);
-}
-
-/// The Git read the Repository settings checkbox shows (tests replace it). C#: `ISpeedUpGit.ReadAsync`.
-pub trait SpeedUpRead: Send + Sync {
-    fn read(&self, git: &Git, location: &RepositoryLocation, cancel: &Cancel) -> anyhow::Result<GitSpeedUpState>;
-}
-
-/// Core's read. C#: `CoreSpeedUpGit`.
-pub struct CoreSpeedUpRead;
-
-impl SpeedUpRead for CoreSpeedUpRead {
-    fn read(&self, git: &Git, location: &RepositoryLocation, cancel: &Cancel) -> anyhow::Result<GitSpeedUpState> {
-        git.read_speed_up(location, cancel)
-    }
 }
 
 /// Raised once Copy diagnostics put its text on the clipboard (the open Settings says so).
@@ -101,7 +83,6 @@ pub struct SettingsHost {
     /// The built-in Git engine, for settings work when no checkout is open.
     engine: Git,
     pub shell: Rc<dyn SettingsShell>,
-    pub speed_up_read: Arc<dyn SpeedUpRead>,
     pub diagnostics: Entity<DiagnosticsSignal>,
     tools: Rc<RefCell<Option<SharedFuture<ToolCatalog>>>>,
     sign_in_engines: Rc<RefCell<SignInEngines>>,
@@ -135,7 +116,6 @@ impl SettingsHost {
             clock,
             engine,
             shell,
-            speed_up_read: Arc::new(CoreSpeedUpRead),
             diagnostics: cx.new(|_| DiagnosticsSignal),
             tools: Rc::new(RefCell::new(None)),
             sign_in_engines: Rc::new(RefCell::new(Rc::new(adapter::engine_for))),
@@ -227,15 +207,6 @@ impl SettingsHost {
             Some(session) => session.git,
             None => self.engine.clone(),
         })
-    }
-
-    /// Whether the app's engine is the built-in one, which has no Git program to turn Git's file monitor and
-    /// untracked-files cache on in: Speed up Git is then not offered anywhere (owner decision 3).
-    pub fn engine_is_builtin(&self, cx: &App) -> bool {
-        match self.shell.session(cx) {
-            Some(session) => session.git.is_native(),
-            None => self.engine.is_native(),
-        }
     }
 
     /// The global Git identity (3 s limit; `None` when unset or unreadable), read once per Git. C#:

@@ -62,7 +62,6 @@ fn a_commit_with_nothing_staged_lists_what_git_lists() {
             let failed = error.downcast_ref::<sgd_core::GitError>().expect("a Git error");
             assert_eq!(failed.message.trim(), oracle.stdout.trim(), "{rules:?}, changed {changed}, new {new}");
             assert_eq!(failed.exit_code, 1);
-            assert_eq!(git.cli_attempts(), Vec::<String>::new());
         }
     }
 }
@@ -104,7 +103,6 @@ fn a_stash_leaves_the_folders_git_leaves() {
             assert_eq!(folders(&pair.native), folders(&pair.git), "{what}");
             let status = |d: &Path| git_ok(d, &["status", "--porcelain", "--untracked-files=all"]);
             assert_eq!(status(&pair.native), status(&pair.git), "{what}");
-            assert_eq!(git.cli_attempts(), Vec::<String>::new());
         }
     }
 }
@@ -140,7 +138,6 @@ fn a_folder_that_is_staged_takes_the_files_git_takes() {
             assert_eq!(result.is_ok(), oracle.ok(), "{what} {result:?}");
             let index = |d: &Path| git_ok(d, &["ls-files", "--stage"]);
             assert_eq!(index(&pair.native), index(&pair.git), "{what}");
-            assert_eq!(git.cli_attempts(), Vec::<String>::new());
         }
     }
 }

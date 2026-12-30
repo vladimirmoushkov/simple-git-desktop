@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Runs the Avalonia prototype's in-app bench scenario N times on a private Win32 desktop.
+  Runs the app's in-app bench scenario N times on a private Win32 desktop.
 
 .DESCRIPTION
   Each run creates a new desktop (CreateDesktop) and starts the app with STARTUPINFO.lpDesktop set to it,
@@ -8,8 +8,8 @@
   interactive desktop and focus is never taken. Each run writes one trace contract v1 JSONL file.
 
 .EXAMPLE
-  ./Run-PrivateDesktop.ps1 -Exe artifacts/prototype/win-x64/SimpleGit.Desktop.exe `
-      -Repo C:\dev\reference-repo -Scenario cold-first-diff -Runs 10 -Out artifacts/prototype/runs/win
+  ./Run-PrivateDesktop.ps1 -Exe target/dist/simple-git-desktop.exe `
+      -Repo C:\dev\reference-repo -Scenario cold-first-diff -Runs 10 -Out artifacts/bench/runs/win
 #>
 param(
     [Parameter(Mandatory)] [string] $Exe,

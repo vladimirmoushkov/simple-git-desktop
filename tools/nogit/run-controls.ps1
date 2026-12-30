@@ -176,7 +176,7 @@ if ($ConfigProbe) {
 }
 
 # A6: the seeded lane. The seeds (GitPath in settings.json, SIMPLE_GIT_DESKTOP_GIT, locations cache, ProgramData) are only
-# useful if the app reads them. Measured on the baseline: its start-up finds Git through PATH only (Git::find); a saved GitPath is
+# useful if the app reads them. Measured on the baseline: its start-up finds Git through PATH only; a saved GitPath is
 # read and kept (settings.json is rewritten with it) but is used for credential and SSH tool lookups, not to start. So with no
 # Git on PATH the baseline starts nothing: the control records that fact (job and tripwire see nothing, settings.json still
 # carries the seed) instead of pretending the seed launches Git. A candidate that starts to read a Git from those seeds is caught

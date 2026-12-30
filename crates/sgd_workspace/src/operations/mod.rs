@@ -148,7 +148,7 @@ pub enum Beside {
     Fetch,
 }
 
-/// A quiet text button after a notice in the status row ("Undo", "Speed up"). Running it clears the notice first.
+/// A quiet text button after a notice in the status row ("Show", "Download"). Running it clears the notice first.
 /// At most two per notice.
 #[derive(Clone)]
 pub struct NoticeAction {

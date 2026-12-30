@@ -15,11 +15,12 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose as _, Unusable};
+use crate::errors::git_error;
 use crate::model::RepositoryLocation;
 use crate::native_write::config::{ConfigScope, set_config};
 use crate::native_write::hooks::HookSet;
 use crate::other_repository::{self, NotOpened};
-use crate::process::{full_path, git_error};
+use crate::paths::full_path;
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place};
 use crate::submodule_config::{
@@ -95,8 +96,8 @@ enum Moving {
 /// An error that Git reports for one submodule and goes on past (`git submodule update` ends with exit code 1 after the
 /// others were done), as opposed to a fatal one (128: a missing commit, a lock) that stops it.
 fn keeps_going(error: &anyhow::Error) -> bool {
-    crate::process::unsupported(error).is_some()
-        || error.downcast_ref::<crate::process::GitError>().is_some_and(|git| git.exit_code == 1)
+    crate::errors::unsupported(error).is_some()
+        || error.downcast_ref::<crate::errors::GitError>().is_some_and(|git| git.exit_code == 1)
 }
 
 /// The errors of the submodules that failed, as one: the single one as it is, several as the lines of exit code 1.
@@ -122,7 +123,7 @@ fn in_conflict() -> anyhow::Error {
 /// named by the path from the repository above, since the person sees only the topmost one. Every other error goes on as
 /// it is.
 fn seen_from_above(error: anyhow::Error, path: &str) -> anyhow::Error {
-    let Some(git) = error.downcast_ref::<crate::process::GitError>() else { return error };
+    let Some(git) = error.downcast_ref::<crate::errors::GitError>() else { return error };
     let said = if let Some(rest) = git.message.strip_prefix(IN_CONFLICT_INSIDE) {
         format!("{IN_CONFLICT_INSIDE}{path}/{rest}")
     } else if let Some(rest) = git.message.strip_prefix(IN_CONFLICT) {
@@ -139,14 +140,14 @@ fn seen_from_above(error: anyhow::Error, path: &str) -> anyhow::Error {
 /// is `path/x`, and a last line says that the update could not recurse into `path` (Git's `Failed to recurse into
 /// submodule path`). A cancellation, a refusal of the engine and an error of a hook go on as they are.
 fn recursing_from(error: anyhow::Error, path: &str) -> anyhow::Error {
-    if crate::process::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
+    if crate::errors::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
         return error;
     }
-    let Some(git) = error.downcast_ref::<crate::process::GitError>() else { return error };
+    let Some(git) = error.downcast_ref::<crate::errors::GitError>() else { return error };
     let code = git.exit_code;
     if crate::native_write::hook_failed(&error).is_some() {
         let said = format!("fatal: Failed to recurse into submodule path '{path}'");
-        return error.context(crate::process::GitError { message: said, exit_code: code });
+        return error.context(crate::errors::GitError { message: said, exit_code: code });
     }
     const MARK: &str = "submodule path '";
     let mut out = String::new();
@@ -166,14 +167,14 @@ fn recursing_from(error: anyhow::Error, path: &str) -> anyhow::Error {
 /// The failed checkout of `commit` in the submodule at `path`, with the line `git submodule update` adds.
 pub(crate) fn unable_to_check_out(error: anyhow::Error, commit: Oid, path: &str) -> anyhow::Error {
     // (the server of the large files asks who the person is, or whether they trust it)
-    if crate::process::unsupported(&error).is_some() || crate::lfs::bring::is_a_question(&error) {
+    if crate::errors::unsupported(&error).is_some() || crate::lfs::bring::is_a_question(&error) {
         return error;
     }
     let said = format!("fatal: Unable to checkout '{commit}' in submodule path '{path}'");
     // Git's checkout dies (128) when a hook refuses the move of HEAD, and the update stops there; the error stays what it
     // was underneath, so a caller can still tell it is the hook
     if crate::native_write::hook_failed(&error).is_some() {
-        return error.context(crate::process::GitError { message: said, exit_code: 128 });
+        return error.context(crate::errors::GitError { message: said, exit_code: 128 });
     }
     git_error(format!("{error:#}\n{said}"), 1)
 }
@@ -231,7 +232,7 @@ impl Git {
     pub(crate) fn open_for_submodules(&self, location: &RepositoryLocation) -> Result<Repository> {
         self.config_context()
             .activate()
-            .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
+            .map_err(|reason| crate::errors::unsupported_error("update submodules", reason.reason().to_string()))?;
         // by the resolved folder: see `network_native::open_repository`
         other_repository::open(&crate::native_write::resolved_folder(location.command_directory()))
             .map_err(|error| error.into_error("update submodules", &named(location.command_directory())))
@@ -245,7 +246,7 @@ impl Git {
         folder.check()?;
         self.config_context()
             .activate()
-            .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
+            .map_err(|reason| crate::errors::unsupported_error("update submodules", reason.reason().to_string()))?;
         let repo = other_repository::open(&crate::native_write::resolved_folder(folder))
             .map_err(|error| error.into_error("update submodules", &named(folder)))?;
         // what is done in it moves its files and HEAD by the commits it has
@@ -623,7 +624,7 @@ impl Git {
                 location
                     .worktree_path
                     .as_ref()
-                    .map(|path| crate::process::full_path(path).to_string_lossy().replace('\\', "/"))
+                    .map(|path| crate::paths::full_path(path).to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default()
             }
         };
@@ -1074,7 +1075,7 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
                         .map_err(|error| seen_from_above(error, &link.path))?
                 }
                 Err(error)
-                    if crate::process::unsupported(&error).is_some()
+                    if crate::errors::unsupported(&error).is_some()
                         || other_repository::open(&folder).is_ok_and(|repo| !Self::works_in(&repo, &folder)) =>
                 {
                     return Err(error);

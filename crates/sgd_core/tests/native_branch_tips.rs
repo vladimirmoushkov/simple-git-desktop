@@ -41,5 +41,4 @@ fn branch_tips_branches_and_worktrees_equal_gits_answers() {
 
     assert_eq!(built_in.branches(&location).expect("branches"), common::oracle::branches(&path));
     assert_eq!(built_in.worktrees(&location).expect("worktrees"), common::oracle::worktrees(&path));
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }

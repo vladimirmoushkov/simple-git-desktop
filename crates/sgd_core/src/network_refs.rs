@@ -392,7 +392,7 @@ pub(crate) fn stale(
 pub(crate) use crate::ref_store::is_a_name;
 
 pub(crate) fn bad_name(name: &str) -> anyhow::Error {
-    crate::process::git_error(format!("error: refusing to update ref with bad name '{}'", name.escape_debug()), 1)
+    crate::errors::git_error(format!("error: refusing to update ref with bad name '{}'", name.escape_debug()), 1)
 }
 
 /// What Git says for those that are not; its transaction ends without a change then.
@@ -402,7 +402,7 @@ pub(crate) fn bad_names(updates: &[Update]) -> Option<anyhow::Error> {
         .filter(|update| !is_a_name(&update.local))
         .map(|update| bad_name(&update.local).to_string())
         .collect();
-    (!bad.is_empty()).then(|| crate::process::git_error(bad.join("\n"), 1))
+    (!bad.is_empty()).then(|| crate::errors::git_error(bad.join("\n"), 1))
 }
 
 /// How one reference changes.
@@ -434,7 +434,7 @@ pub(crate) fn classify(
         return Ok(Ok(Change::Unchanged));
     }
     if !forward.is_here(old) {
-        return Err(crate::process::git_error(format!("error: {} does not point to a valid object!", update.local), 1));
+        return Err(crate::errors::git_error(format!("error: {} does not point to a valid object!", update.local), 1));
     }
     let refusal = if update.local.starts_with("refs/tags/") {
         Refusal::ClobbersTag
@@ -659,7 +659,7 @@ fn known_names(repo: &Repository, updates: &[Update], folds: bool) -> Result<Has
             name.starts_with(&within) || within.starts_with(&name)
         };
         if let Some(update) = updates.iter().find(|update| is_near(&update.local)) {
-            return Err(crate::process::git_error(
+            return Err(crate::errors::git_error(
                 format!(
                     "fatal: {} cannot be written: the folder {folder} cannot be opened, and this disk can have one file \
                      for two names. No reference was changed.",
@@ -839,7 +839,7 @@ pub(crate) fn apply(
         packed::is_not_a_file_name(name) || (confusable(name) && packed::loose_file(&common, name) != Some(true))
     });
     let signature = committer(repo)
-        .map_err(|error| crate::process::git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
+        .map_err(|error| crate::errors::git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
     let mut deletion = lock_pruned(repo, &loose, &packed_only, &pruned.were)?;
     let mut forward = Forward::new(repo, cancel);
     let mut refused = Vec::new();
@@ -955,7 +955,7 @@ pub(crate) fn write_first(repo: &Repository, updates: &[Update]) -> Result<Optio
     for name in updates.iter().map(|update| update.local.as_str()) {
         // (no file system and no libgit2 looks at the names here)
         if !is_a_name(name) {
-            return Err(crate::process::git_error(
+            return Err(crate::errors::git_error(
                 format!("fatal: cannot write the references: '{}' is not a valid name", name.escape_debug()),
                 128,
             ));
@@ -988,7 +988,7 @@ fn half_done(repo: &Repository, error: anyhow::Error, wanted: &[(&str, Oid)], de
         Ok(here) => here,
         Err(unread) => {
             let text = format!("{error:#}\nWhat was written cannot be told: {unread:#}\nFetch again to finish.");
-            return crate::process::git_error(text, 1);
+            return crate::errors::git_error(text, 1);
         }
     };
     let list = |names: &[&str]| match names.len() {
@@ -1002,7 +1002,7 @@ fn half_done(repo: &Repository, error: anyhow::Error, wanted: &[(&str, Oid)], de
     // (what cannot be read may be there)
     let left: Vec<&str> =
         deletes.iter().map(String::as_str).filter(|name| here.id(name).map_or(true, |now| now.is_some())).collect();
-    crate::process::git_error(
+    crate::errors::git_error(
         format!(
             "{error:#}\nThe references that are up to date: {}.\nThe references not written: {}.\nThe references to prune that are \
              still there: {}.\nFetch again to finish.",
@@ -1073,14 +1073,14 @@ fn lock(
         },
     };
     let text = format!("error: cannot lock ref '{name}': {why}");
-    if leave_out { Ok(Some(text)) } else { Err(crate::process::git_error(text, 1)) }
+    if leave_out { Ok(Some(text)) } else { Err(crate::errors::git_error(text, 1)) }
 }
 
 /// What Git says when some references are not updated: `refused` by the rules, `left_out` because they could not be locked.
 fn rejected(refused: &[(&Update, Refusal)], left_out: &[String]) -> anyhow::Error {
     let mut text = left_out.join("\n");
     if refused.is_empty() {
-        return crate::process::git_error(text, 1);
+        return crate::errors::git_error(text, 1);
     }
     if !text.is_empty() {
         text.push('\n');
@@ -1095,7 +1095,7 @@ fn rejected(refused: &[(&Update, Refusal)], left_out: &[String]) -> anyhow::Erro
     text.push_str(
         "error: some local refs could not be updated; try running\n 'git remote prune' to remove any old, conflicting branches",
     );
-    crate::process::git_error(text, 1)
+    crate::errors::git_error(text, 1)
 }
 
 /// What a plain fetch fails with after it wrote the others: `stop`, and what else was not updated.
@@ -1106,7 +1106,7 @@ fn and_rejected(
 ) -> Option<anyhow::Error> {
     let others = (!refused.is_empty() || !left_out.is_empty()).then(|| rejected(refused, left_out));
     match (stop, others) {
-        (Some(stop), Some(others)) => Some(crate::process::git_error(format!("{stop}\n{others}"), 1)),
+        (Some(stop), Some(others)) => Some(crate::errors::git_error(format!("{stop}\n{others}"), 1)),
         (stop, others) => stop.or(others),
     }
 }
@@ -1124,11 +1124,11 @@ pub(crate) fn moved(name: &str, now: Option<Oid>, expected: Option<Oid>) -> Stri
 
 /// (a test changes here what the references are read from)
 fn locks_are_held() -> Result<()> {
-    crate::native_write::failpoint("fetch:locked").map_err(|e| crate::process::git_error(format!("fatal: {e}"), 128))
+    crate::native_write::failpoint("fetch:locked").map_err(|e| crate::errors::git_error(format!("fatal: {e}"), 128))
 }
 
 fn lock_error(error: git2::Error) -> anyhow::Error {
-    crate::process::git_error(
+    crate::errors::git_error(
         format!(
             "error: cannot update the references: {}\nhint: a stale branch may be in the way; try pruning.",
             crate::config_value::said(&error)
@@ -1256,7 +1256,7 @@ pub(crate) fn apply_with_hooks(
     let deletes = &deletes[..];
     let note = without.note();
     let signature = committer(repo).map_err(|error| {
-        stop(crate::process::git_error(format!("fatal: {}", crate::config_value::said(&error)), 128), 0)
+        stop(crate::errors::git_error(format!("fatal: {}", crate::config_value::said(&error)), 128), 0)
     })?;
     // what each reference is now, and what would change
     let mut refused = Vec::new();
@@ -1318,7 +1318,7 @@ pub(crate) fn apply_with_hooks(
             } else if leave_out {
                 left_out.push(moved(&update.local, now, *old));
             } else {
-                return Err(crate::process::git_error(moved(&update.local, now, *old), 1));
+                return Err(crate::errors::git_error(moved(&update.local, now, *old), 1));
             }
         }
         for index in kept {
@@ -1571,7 +1571,7 @@ pub(crate) fn follow_remote_head(
     let old = repo.refname_to_id(&name).ok();
     let written =
         repo.reference_symbolic(&name, target, true, "fetch: the remote's HEAD").map(|_| ()).map_err(|error| {
-            crate::process::git_error(format!("error: cannot update {name}: {}", crate::config_value::said(&error)), 1)
+            crate::errors::git_error(format!("error: cannot update {name}: {}", crate::config_value::said(&error)), 1)
         });
     if written.is_ok() {
         log_followed_head(repo, &name, old);

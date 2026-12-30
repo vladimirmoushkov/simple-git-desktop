@@ -18,9 +18,9 @@ use super::stand::Digest;
 use super::tree_paths::TreePaths;
 use super::{lock_error, lock_owner};
 use crate::ancestry::leads_to;
+use crate::errors::git_error;
 use crate::links::is_link;
 use crate::object_id::Format;
-use crate::process::git_error;
 use crate::{Cancel, Git, RepositoryLocation, WriteKind};
 use anyhow::Result;
 use git2::{Index, Oid, Repository, Tree};
@@ -751,7 +751,7 @@ pub(crate) fn at_stake_in(folder: &Path) -> Option<InterruptedMerge> {
 
 impl Git {
     /// The merge of this checkout that was interrupted before it was recorded as in progress, or None. Reads only; without
-    /// a note it costs one look for a file. (The Git edition makes no such note.)
+    /// a note it costs one look for a file.
     pub fn interrupted_merge(&self, location: &RepositoryLocation) -> Result<Option<InterruptedMerge>> {
         if std::fs::symlink_metadata(location.git_directory.join(NOTE)).is_err() {
             return Ok(None);

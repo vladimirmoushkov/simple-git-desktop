@@ -834,7 +834,7 @@ mod tests {
                 *position = journal.now;
                 let status = git.status_since(&location, &journal).expect("the status reads");
                 let paths: Vec<String> = status.changes.into_iter().map(|change| change.path).collect();
-                (paths, git.last_route("status").unwrap_or("none"))
+                (paths, git.last_status_route().unwrap_or("none"))
             };
             let go = if point == Point::BeforeTheFirstRead {
                 let (arrived, go) = hold(root, point);
@@ -954,7 +954,7 @@ mod tests {
                 let journal = watch.journal_since(&location, *position);
                 *position = journal.now;
                 let status = git.status_since(&location, &journal).expect("the status reads");
-                (status, git.last_route("status"))
+                (status, git.last_status_route())
             };
             status(&mut position);
             let mut incremental = 0;

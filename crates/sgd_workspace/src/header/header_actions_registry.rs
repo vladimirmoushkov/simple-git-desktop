@@ -11,7 +11,7 @@ use anyhow::anyhow;
 use gpui::{AppContext as _, Context, SharedString};
 use sgd_core::{Cancel, GitAuthenticationKind};
 
-use super::header_actions::{BLOCKED_BY_WRITE, HeaderActions, SpeedUpAfterOpen};
+use super::header_actions::{BLOCKED_BY_WRITE, HeaderActions};
 use super::header_dialogs::{CloneDialog, FolderPathDialog};
 use super::repository_registry::RepositoryRegistry;
 use crate::dialogs::DialogModel;
@@ -22,9 +22,7 @@ use crate::settings::{
 };
 
 impl HeaderActions {
-    /// "Add existing…": a folder picker starting in the open checkout (R32 "Open"). It has no confirmation step, so a
-    /// repository new to the list gets Git's speed-ups silently (when the remembered answer is yes), with Undo in the
-    /// notice.
+    /// "Add existing…": a folder picker starting in the open checkout (R32 "Open").
     pub fn add_existing(&mut self, cx: &mut Context<Self>) {
         self.close_flyouts(cx);
         let start = self.session(cx).map(|session| session.checkout_path());
@@ -32,7 +30,7 @@ impl HeaderActions {
         self.with_folder(picked, ("Add existing repository", "Add"), Self::open_added, cx);
     }
 
-    /// "Initialize…": a folder; one that already has `.git` is just opened (R32). Speed-ups as Add existing.
+    /// "Initialize…": a folder; one that already has `.git` is just opened (R32).
     pub fn initialize(&mut self, cx: &mut Context<Self>) {
         self.close_flyouts(cx);
         let picked = self.files.pick_folder("Choose a folder for the Git repository", None, cx);
@@ -73,7 +71,7 @@ impl HeaderActions {
     }
 
     fn open_added(&mut self, folder: String, cx: &mut Context<Self>) {
-        self.open_after_add(&folder, None, SpeedUpAfterOpen::Silent, cx);
+        self.open_after_add(&folder, None, cx);
     }
 
     fn initialize_folder(&mut self, folder: String, cx: &mut Context<Self>) {
@@ -94,7 +92,7 @@ impl HeaderActions {
             };
             let path_text = path.to_string_lossy().into_owned();
             if existing {
-                this.update(cx, |this, cx| this.open_after_add(&path_text, None, SpeedUpAfterOpen::Silent, cx)).ok();
+                this.update(cx, |this, cx| this.open_after_add(&path_text, None, cx)).ok();
                 return;
             }
             let Ok(git) = this.update(cx, |this, cx| this.workspace.read(cx).git()) else {
@@ -117,12 +115,7 @@ impl HeaderActions {
                 cx.spawn(async move |this, cx| {
                     if run.await.is_some() {
                         this.update(cx, |this, cx| {
-                            this.open_after_add(
-                                &path_text,
-                                Some("Repository initialized".into()),
-                                SpeedUpAfterOpen::Silent,
-                                cx,
-                            )
+                            this.open_after_add(&path_text, Some("Repository initialized".into()), cx)
                         })
                         .ok();
                     }
@@ -134,8 +127,7 @@ impl HeaderActions {
         .detach();
     }
 
-    /// "Clone…": the dialog runs the clone with progress and Cancel, then the clone opens (R32 §1). Its "Speed up Git
-    /// for this repository" box starts with the remembered answer; a finished clone remembers the new one.
+    /// "Clone…": the dialog runs the clone with progress and Cancel, then the clone opens (R32 §1).
     pub fn clone_repository(&mut self, cx: &mut Context<Self>) {
         self.close_flyouts(cx);
         let recent = self
@@ -151,16 +143,10 @@ impl HeaderActions {
         let parent = recent.and_then(|recent| {
             Path::new(recent.trim_end_matches(['/', '\\'])).parent().map(|parent| parent.to_string_lossy().into_owned())
         });
-        let speed_up = self.settings.read(cx).current().speed_up_git.unwrap_or(true);
-        let built_in = self.workspace.read(cx).git().is_native();
         let authentication = self.hooks.clone_authentication(cx);
-        let os = self.os;
         let actions = cx.weak_entity();
         let dialog = cx.new(|cx| {
-            let mut dialog = CloneDialog::new(parent.clone(), authentication, speed_up, os, cx);
-            if built_in {
-                dialog.hide_speed_up();
-            }
+            let mut dialog = CloneDialog::new(parent.clone(), authentication, cx);
             dialog.run = Some(Rc::new(move |dialog, cancel, cx| Self::run_clone(actions.clone(), dialog, cancel, cx)));
             dialog
         });
@@ -184,23 +170,11 @@ impl HeaderActions {
             if !shown.await {
                 return;
             }
-            let (cloned, notice, checked, offered) = dialog.read_with(cx, |dialog, _| {
-                let (cloned, notice) = (dialog.cloned_path.clone(), dialog.cloned_notice.clone());
-                (cloned, notice, dialog.speed_up_checked(), dialog.speed_up_offered())
-            });
+            let (cloned, notice) =
+                dialog.read_with(cx, |dialog, _| (dialog.cloned_path.clone(), dialog.cloned_notice.clone()));
             let Some(cloned) = cloned else { return };
             this.update(cx, |this, cx| {
-                // Not offered (the built-in engine): the remembered answer stays as it is.
-                if offered {
-                    this.settings
-                        .update(cx, |store, cx| store.update_in(cx, |settings| settings.speed_up_git = Some(checked)));
-                }
-                this.open_after_add(
-                    &cloned,
-                    notice,
-                    if checked { SpeedUpAfterOpen::Chosen } else { SpeedUpAfterOpen::None },
-                    cx,
-                );
+                this.open_after_add(&cloned, notice, cx);
             })
             .ok();
         })

@@ -18,7 +18,9 @@ mod common;
 mod support;
 
 use cells::*;
-use sgd_core::{Cancel, Git, GrepContent, GrepLimits, GrepPlace, GrepRequest, PatternKind, RepositoryLocation};
+use sgd_core::{
+    Cancel, Git, GrepContent, GrepFile, GrepLimits, GrepPlace, GrepRequest, PatternKind, RepositoryLocation,
+};
 use std::path::PathBuf;
 use support::*;
 
@@ -32,7 +34,11 @@ struct Search {
     /// The commit that is searched; None for the checkout.
     commit: Option<String>,
     engine: Option<(Git, RepositoryLocation)>,
+    /// What Git printed, read into lines only when the two are compared (that reading is not Git's time).
+    printed: Vec<u8>,
     git: Vec<Found>,
+    /// What the engine told, made into `ours` when the two are compared.
+    told: Vec<GrepFile>,
     ours: Vec<Found>,
 }
 
@@ -46,17 +52,7 @@ impl Case for Search {
     fn git(&mut self, _pair: usize) {
         let mut args = vec!["grep", "-n", "--column", "-z", "--color=never", "-F", "-e", WORDS];
         args.extend(self.commit.as_deref());
-        let printed = git_read(&self.repo, T0, &args, None);
-        let before = self.commit.as_ref().map(|id| format!("{id}:")).unwrap_or_default();
-        self.git = String::from_utf8_lossy(&printed)
-            .lines()
-            .map(|line| {
-                let mut fields = line.split('\0');
-                let path = fields.next().and_then(|path| path.strip_prefix(&before)).expect("a path").to_string();
-                let mut number = || fields.next().and_then(|field| field.parse().ok()).expect("a number");
-                (path, number(), number())
-            })
-            .collect();
+        self.printed = git_read(&self.repo, T0, &args, None);
     }
 
     fn ours(&mut self, _pair: usize) {
@@ -73,18 +69,29 @@ impl Case for Search {
             paths: Vec::new(),
             limits: GrepLimits { lines: usize::MAX, lines_per_file: usize::MAX, line_bytes: usize::MAX },
         };
-        let mut found = Vec::new();
-        git.grep(location, &request, &Cancel::new(), &mut |file| {
-            if let GrepContent::Lines(lines) = file.content {
-                found.extend(lines.into_iter().map(|line| (file.path.clone(), line.number, line.column)));
-            }
-        })
-        .expect("search");
-        self.ours = found;
+        let mut told = Vec::new();
+        git.grep(location, &request, &Cancel::new(), &mut |file| told.push(file)).expect("search");
+        self.told = told;
     }
 
     fn check(&mut self, _pair: usize) {
+        let before = self.commit.as_ref().map(|id| format!("{id}:")).unwrap_or_default();
+        self.git = String::from_utf8_lossy(&self.printed)
+            .lines()
+            .map(|line| {
+                let mut fields = line.split('\0');
+                let path = fields.next().and_then(|path| path.strip_prefix(&before)).expect("a path").to_string();
+                let mut number = || fields.next().and_then(|field| field.parse().ok()).expect("a number");
+                (path, number(), number())
+            })
+            .collect();
         assert!(!self.git.is_empty());
+        self.ours = Vec::new();
+        for file in std::mem::take(&mut self.told) {
+            if let GrepContent::Lines(lines) = file.content {
+                self.ours.extend(lines.into_iter().map(|line| (file.path.clone(), line.number, line.column)));
+            }
+        }
         self.ours.sort();
         self.git.sort();
         assert!(self.git == self.ours, "Git found {} lines, ours {}", self.git.len(), self.ours.len());
@@ -101,7 +108,15 @@ fn finding_in_files_against_git() {
         build_repository(&repo, files, 50);
         let old = git_ok(&repo, &["rev-parse", "HEAD~50"]).trim().to_string();
         for (place, commit) in [("checkout", None), ("old-commit", Some(old.clone()))] {
-            let mut search = Search { repo: repo.clone(), commit, engine: None, git: Vec::new(), ours: Vec::new() };
+            let mut search = Search {
+                repo: repo.clone(),
+                commit,
+                engine: None,
+                printed: Vec::new(),
+                git: Vec::new(),
+                told: Vec::new(),
+                ours: Vec::new(),
+            };
             ratios.push(measure("find-in-files", &format!("files={files} place={place}"), &mut search));
         }
     }

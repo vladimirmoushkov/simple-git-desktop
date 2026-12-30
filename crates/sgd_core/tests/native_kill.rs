@@ -11,6 +11,7 @@ mod stands;
 #[path = "common/writes.rs"]
 mod writes;
 
+use common::every_step::{EveryStep, Run};
 use common::{native, run};
 use formats::Kind;
 use sgd_core::Cancel;
@@ -173,18 +174,16 @@ fn killed_merge(scene: &Scene) {
 fn does_one_write() {
     let Ok(task) = std::env::var(TASK) else { return };
     let parts: Vec<&str> = task.split('\n').collect();
-    let (name, at, folder) = (parts[0], parts[1].to_string(), Path::new(parts[2]));
+    let (name, this, folder) = (parts[0], Run::of(parts[1]), Path::new(parts[2]));
     let scene = std::mem::ManuallyDrop::new(Scene::there(Kind::FilesSha1, folder));
     let row = rows().into_iter().find(|row| row.name == name).unwrap();
-    let mut count = 0;
     let hook = move |step: &str| {
         println!("STEP|{step}");
-        if step == at || count.to_string() == at {
+        if this.is_at(step) {
             // SAFETY: a signal to this process
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
             unreachable!("killed");
         }
-        count += 1;
         None
     };
     let git = native(dated());
@@ -201,7 +200,7 @@ fn said(result: &anyhow::Result<()>) -> String {
     }
 }
 
-/// `at`: the number or the name of the step it is killed at.
+/// `at`: the step it is killed at, the first one with this name or [`Run::text`].
 fn in_a_process(name: &str, at: &str, folder: &Path) -> Output {
     stands::in_a_process("does_one_write", TASK, &format!("{name}\n{at}\n{}", folder.display()))
 }
@@ -339,11 +338,12 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
     let (had, before) = (belongings(&scene), standing(&scene));
     let whole = in_a_process(name, "", &folder);
     let steps = lines_of(&whole, "STEP|");
-    // (how many there are of a kind, and in which order, can differ a little from run to run: the name is the child's)
-    let every = std::env::var_os("SGD_KILL_ALL").is_some();
-    let kind = |step: &str| step.rsplit_once(':').map_or(step, |(kind, _)| kind).to_string();
-    let mut kinds = BTreeSet::new();
-    let chosen: Vec<usize> = (0..steps.len()).filter(|at| kinds.insert(kind(&steps[*at])) || every).collect();
+    let mut every = match std::env::var_os("SGD_KILL_ALL") {
+        Some(_) => EveryStep::default(),
+        None => EveryStep::of_each_kind(),
+    };
+    let first = every.next().unwrap();
+    steps.iter().for_each(|step| assert!(!first.is_at(step)));
     let mut report = Vec::new();
     if lines_of(&whole, "ANSWER|") != ["done"] {
         return vec![format!("! {name}: the write itself: {whole:?}")];
@@ -355,24 +355,19 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
         let mark = if steps.is_empty() == is_known { " " } else { "!" };
         report.push(format!("{mark} {name}: {} steps, and in the list of those without any: {is_known}", steps.len()));
     }
-    // A run can have a step less than the one before (a file that is as new as the index is read again, and the clock decides which
-    // are). One that ended before the number came is made again: killed at the first step of that kind, where it had one.
-    let killed_at = |first: usize| {
-        let (wanted, mut at) = (kind(&steps[first]), first);
-        for _ in 0..5 {
-            copy(&kept, &folder);
-            let output = in_a_process(name, &at.to_string(), &folder);
-            let had = lines_of(&output, "STEP|");
-            match had.iter().position(|step| kind(step) == wanted) {
-                Some(there) if output.status.success() && lines_of(&output, "ANSWER|") == ["done"] => at = there,
-                _ => return output,
-            }
+    if steps.is_empty() {
+        return report;
+    }
+    for run in every {
+        copy(&kept, &folder);
+        let output = in_a_process(name, &run.text(), &folder);
+        for step in lines_of(&output, "STEP|") {
+            run.is_at(&step);
         }
-        panic!("{name}: no run stops at {wanted}");
-    };
-    for at in chosen {
-        let output = killed_at(at);
-        let step = lines_of(&output, "STEP|").pop().unwrap_or_default();
+        let Some(step) = run.reached().map(|step| step.name) else {
+            assert_eq!(lines_of(&output, "ANSWER|"), ["done"], "{name}: {output:?}");
+            continue;
+        };
         assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{name} at {step}: {output:?}");
         let locked = locks(&folder);
         let now = standing(&scene);

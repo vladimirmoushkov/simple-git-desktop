@@ -219,6 +219,10 @@ const UNIX_KINDS: &[(&str, Make)] = {
             repository(n);
             rights(&n.join(".git/HEAD"), 0);
         }),
+        ("a repository that is closed", |n, _| {
+            repository(n);
+            rights(&n.join(".git"), 0);
+        }),
         ("objects: a link to a folder", |n, _| {
             without(n, "objects");
             link(Path::new("refs"), &n.join(".git"), "objects");
@@ -300,7 +304,7 @@ fn beside(d: &Path) -> PathBuf {
 /// So that the sandbox can be deleted.
 fn open_again(d: &Path) {
     #[cfg(unix)]
-    for name in ["n/.git/HEAD", "n/.git/objects"] {
+    for name in ["n/.git", "n/.git/HEAD", "n/.git/objects"] {
         if d.join(name).symlink_metadata().is_ok_and(|found| !found.is_symlink()) {
             let _ = std::fs::set_permissions(d.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755));
         }

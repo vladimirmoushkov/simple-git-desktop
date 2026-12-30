@@ -5,6 +5,7 @@
 
 use super::git_does::{Plain, Writes};
 use super::support::*;
+use crate::common::every_step::{EveryStep, Run};
 use sgd_core::native_write::{CommitRequest, commit as native_commit, set_failpoint};
 use sgd_core::{Cancel, CherryPickOptions, CherryPickResult, CherryPickState, Identity, RepositoryLocation};
 use std::path::Path;
@@ -2501,54 +2502,50 @@ fn a_cancel_between_two_picks_leaves_the_first_and_continue_picks_the_rest() {
 /// picks or of three, never a mixture. Git goes on from it once the lock is away.
 #[test]
 fn a_pick_killed_at_any_step_of_the_third_leaves_two_picks_or_three() {
-    let run = |at: usize| -> (Sandbox, Pair, usize) {
-        let sb = Sandbox::new(&format!("t5dp_killed_{at}"));
+    let run = |of: &Run| -> (Sandbox, Pair) {
+        let sb = Sandbox::new("t5dp_killed");
         let pair = history(&sb, false);
         let ids: Vec<String> =
             ["side~2", "side~1", "side"].map(|name| git_ok(&pair.git, &["rev-parse", name]).trim().to_string()).into();
-        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
-        let (d, count) = (pair.native.clone(), seen.clone());
+        let (d, this) = (pair.native.clone(), of.clone());
         let (mut last, mut moves) = (tip(&d), 0);
-        set_failpoint(Some(Box::new(move |_| {
+        set_failpoint(Some(Box::new(move |step| {
             let now = tip(&d);
             if now != last {
                 (last, moves) = (now, moves + 1);
             }
-            if moves < 2 {
-                return None;
-            }
-            count.set(count.get() + 1);
-            (count.get() == at).then_some(true)
+            (moves >= 2 && this.is_at(step)).then_some(true)
         })));
         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             native_dated(T0 + 300).cherry_pick(&pair.location(), &ids, &options(false), None, &Cancel::new())
         }));
         set_failpoint(None);
-        // (which files are read because of their second differs from run to run, and with it the number of steps)
-        assert_eq!(ended.is_err(), at > 0 && seen.get() >= at, "{at}: {ended:?}");
+        assert_eq!(ended.is_err(), of.reached().is_some(), "{:?}: {ended:?}", of.reached());
         git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", &ids[0], &ids[1]]);
-        (sb, pair, seen.get())
+        (sb, pair)
     };
-    let (_sb, pair, steps) = run(0);
-    assert!(steps > 5, "{steps} steps after the second pick");
+    let mut every = EveryStep::default();
+    let (_sb, pair) = run(&every.next().unwrap());
     let state = |d: &Path| (staged(d), git_ok(d, &["write-tree"]));
     let two = (head_id(&pair.git), state(&pair.git));
     git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", "side"]);
     let three = (head_id(&pair.git), state(&pair.git));
     assert_eq!((head_id(&pair.native), state(&pair.native)), three);
-    for at in 1..=steps {
-        let (_sb, pair, _) = run(at);
+    for of in every.by_ref() {
+        let (_sb, pair) = run(&of);
+        let Some(at) = of.reached() else { continue };
         let d = &pair.native;
         for lock in lock_files(d) {
             std::fs::remove_file(git_dir(d).join(lock)).unwrap();
         }
         let head = head_id(d);
-        assert!(head == two.0 || head == three.0, "{at}: {head}");
+        assert!(head == two.0 || head == three.0, "{at:?}: {head}");
         let index = state(d);
-        assert!(index == two.1 || index == three.1, "{at}: {index:?}");
-        assert!(head == two.0 || index == three.1, "{at}: the commit is there before the index");
+        assert!(index == two.1 || index == three.1, "{at:?}: {index:?}");
+        assert!(head == two.0 || index == three.1, "{at:?}: the commit is there before the index");
         git_ok(d, &["reset", "-q", "--hard"]);
-        assert_eq!(git_ok(d, &["status", "--porcelain", "--untracked-files=no"]), "", "{at}");
+        assert_eq!(git_ok(d, &["status", "--porcelain", "--untracked-files=no"]), "", "{at:?}");
         git_ok(d, &["fsck", "--strict", "--no-dangling"]);
     }
+    assert!(every.had.len() > 5, "the steps after the second pick: {:?}", every.had);
 }

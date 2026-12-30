@@ -354,7 +354,9 @@ fn table(cancel_it: bool) {
         // (a push that is cut off while it sends may have reached the server: a type of its own)
         let end = push_unsure(&error).map(|unsure| &unsure.end);
         let right = if cancel_after.is_some() {
-            (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < Duration::from_secs(1)
+            // (a clone says so when its folder is gone: 3 ms, but in 12 of 260 on Windows the system took 0.1 to 0.5 s to remove it)
+            let at_once = Duration::from_secs(if row.operation == "clone" { 3 } else { 1 });
+            (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < at_once
         } else {
             // (one limit, not one for each step that waits)
             (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..))))

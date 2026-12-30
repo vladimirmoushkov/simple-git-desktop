@@ -7,6 +7,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use common::every_step::{EveryStep, Run};
 use sgd_core::native_write::{delete_branch, rename_branch, set_failpoint};
 use sgd_core::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -232,41 +233,33 @@ fn a_rename_that_stops_leaves_head_as_with_the_stored_name() {
     rows(|kept, there| {
         let mut wrong = Vec::new();
         for what in ["rename", "rename below itself", "rename to other capitals"] {
-            let run = |name: &str, stop_at: usize| {
+            let stopped = |name: &str, run: &Run| {
                 let sb = Sandbox::new("used_killed");
                 let (dir, at) = make(&sb, kept, there);
                 let commits = head(&at);
                 point_head(&dir, &at, name);
                 let before = head(&at);
-                let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                let steps = seen.clone();
+                let this = run.clone();
                 set_failpoint(Some(Box::new(move |step| {
                     // (the one step that only a HEAD in other capitals has)
-                    if step == "rename:stored-name" {
-                        return None;
-                    }
-                    let mut steps = steps.lock().unwrap();
-                    // (files that are written beside their place have a number of their own)
-                    steps.push(step.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-').to_string());
-                    (steps.len() == stop_at).then_some(true)
+                    (step != "rename:stored-name" && this.is_at(step)).then_some(true)
                 })));
                 let ended = catch_unwind(AssertUnwindSafe(|| act(&native_dated(T0 + 100), &sb, &dir, what)));
                 set_failpoint(None);
-                let step = seen.lock().unwrap().get(stop_at - 1).cloned();
                 let now = head(&at);
                 // (where the branch is only packed, a HEAD that says `topic` leads nowhere from the start)
                 let is_left = now == commits || before.is_none() && now == before;
-                (step, ended.is_err(), now == commits, is_left)
+                (run.reached(), ended.is_err(), now == commits, is_left)
             };
-            for stop_at in 1.. {
-                let (typed, stored) = (run("topic", stop_at), run("Topic", stop_at));
-                let Some(step) = &stored.0 else { break };
+            for run in EveryStep::default() {
+                let (typed, stored) = (stopped("topic", &run.once_more()), stopped("Topic", &run));
+                let Some(step) = &stored.0 else { continue };
                 println!(
-                    "KILLED {what}, {kept:?}, {there}, at {step}: HEAD leads to the commit {} (stored name {})",
+                    "KILLED {what}, {kept:?}, {there}, at {step:?}: HEAD leads to the commit {} (stored name {})",
                     typed.2, stored.2
                 );
                 if (&typed.0, typed.1) != (&stored.0, stored.1) || stored.2 && !typed.3 {
-                    wrong.push(format!("{what}, {kept:?}, {there}, at {step}: {typed:?}, stored {stored:?}"));
+                    wrong.push(format!("{what}, {kept:?}, {there}, at {step:?}: {typed:?}, stored {stored:?}"));
                 }
             }
         }

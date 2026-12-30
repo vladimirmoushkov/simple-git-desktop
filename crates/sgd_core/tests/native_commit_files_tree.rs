@@ -462,6 +462,73 @@ fn a_legacy_file_mode_is_read_as_git_reads_it() {
     assert!(ours.is_empty(), "{:?}", shown(&ours));
 }
 
+/// Trees whose entries are not in Git's order, as other programs have written them: Git lists such a commit all the same. One
+/// that has a name twice is refused, and the refusal names it.
+///
+/// Known: where a changed folder stands far from its place in one of the two trees, Git lists its files twice, as deleted and as
+/// added. Here a file that both commits have is a modified one.
+#[test]
+fn trees_out_of_order_are_listed_as_git_lists_them() {
+    let sb = Sandbox::new("cft_out_of_order");
+    let dir = repository(&sb, "repo");
+    let object = |kind: &str, content: &[u8]| {
+        git_input(&dir, &["hash-object", "-w", "-t", kind, "--literally", "--stdin"], content)
+    };
+    let tree = |entries: &[(&str, &str, &str)]| {
+        let mut content = Vec::new();
+        for (mode, name, id) in entries {
+            content.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            content.extend((0..id.len()).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()));
+        }
+        object("tree", &content)
+    };
+    let (one, two) = (object("blob", b"one\n"), object("blob", b"two\n"));
+    let (one, two) = (one.as_str(), two.as_str());
+    let (before, after) = (tree(&[("100644", "f", one)]), tree(&[("100644", "f", two)]));
+    let (before, after) = (before.as_str(), after.as_str());
+    const FILE: &str = "100644";
+    const FOLDER: &str = "40000";
+    let commits = |old: &[(&str, &str, &str)], new: &[(&str, &str, &str)]| {
+        let first = commit_tree(&dir, &tree(old), None, T0);
+        let second = commit_tree(&dir, &tree(new), Some(&first), T0 + 60);
+        (first, second)
+    };
+    let in_order = [(FILE, "a", one), (FILE, "a-b", one), (FILE, "d", one)];
+    let turned = [(FILE, "d", two), (FILE, "a-b", one), (FILE, "a", one)];
+    let like_files = [(FOLDER, "a", before), (FILE, "a-b", one), (FILE, "b", one)];
+    let like_files_too = [(FOLDER, "a", after), (FILE, "a-b", one), (FILE, "b", two)];
+    for (old, new, count, shape) in [
+        (&in_order[..], &turned[..], 1, "only the new tree is out of order"),
+        (&turned[..], &in_order[..], 1, "only the old tree is out of order"),
+        (&turned[..], &[(FILE, "d", one), turned[1], turned[2]][..], 1, "both are, in the same way"),
+        (&like_files[..], &like_files_too[..], 2, "a folder in the place of a file with its name"),
+        (
+            &[(FILE, "a.txt", one), (FOLDER, "a", before)][..],
+            &[(FILE, "a.txt", one), (FOLDER, "a", after)][..],
+            1,
+            "in order",
+        ),
+    ] {
+        let (first, second) = commits(old, new);
+        assert_like_git(&dir, &second, None, shape);
+        assert_like_git(&dir, &first, Some(&second), shape);
+        assert_eq!(native().commit_files(&location(&dir), &second, None).unwrap().len(), count, "{shape}");
+    }
+    let far = [(FILE, "d", one), (FOLDER, "c", after), (FILE, "a-b", one), (FILE, "a", one)];
+    let (_, second) = commits(&[(FILE, "a", one), (FILE, "a-b", one), (FOLDER, "c", before), (FILE, "d", one)], &far);
+    assert_eq!(shown(&oracle::commit_files(&dir, &second, None).unwrap()), ["D c/f None", "A c/f None"]);
+    assert_eq!(shown(&native().commit_files(&location(&dir), &second, None).unwrap()), ["M c/f None"]);
+    for twice in [
+        &[(FILE, "a", one), (FILE, "a", two)][..],
+        &[(FILE, "a", one), (FILE, "a-b", one), (FOLDER, "a", before)][..],
+        &[(FILE, "a", two), (FILE, "b", one), (FILE, "a", one)][..],
+    ] {
+        let (_, second) = commits(&[(FILE, "a", one)], twice);
+        let error = native().commit_files(&location(&dir), &second, None).unwrap_err().to_string();
+        assert!(error.contains(&tree(twice)) && error.contains("duplicate entries"), "{error}");
+    }
+}
+
 /// H4: an object that cannot be read is named, and is not blamed on renames or a setting.
 #[test]
 fn a_missing_object_is_named_and_is_not_blamed_on_renames() {

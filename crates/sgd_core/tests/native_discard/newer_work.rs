@@ -2,9 +2,8 @@
 //! moment; and what the discard took is on the disk or in the stash list, whatever goes wrong.
 
 use super::*;
-use std::cell::RefCell;
+use crate::common::every_step::{EveryStep, same_times, settle};
 use std::path::PathBuf;
-use std::rc::Rc;
 
 /// Runs `work` with `at` called at every named step (it says what becomes of the step).
 fn with_steps<T>(at: impl FnMut(&str) -> Option<bool> + 'static, work: impl FnOnce() -> T) -> T {
@@ -98,11 +97,18 @@ fn with_other_line_ends(dir: &Path) {
     write(dir, "b.txt", "changed bee\n");
 }
 
-fn prepared(sb: &Sandbox, setup: fn(&Path)) -> PathBuf {
-    let dir = sb.path("engine");
-    fixture(&dir);
-    setup(&dir);
-    dir
+/// The scene, with files that are older than the index. Once (it takes its time) also with files that are as new as the index:
+/// they are read again for it, which makes more steps.
+fn prepared(sb: &Sandbox, setup: fn(&Path), is_first: bool) -> Vec<PathBuf> {
+    let ages: &[bool] = if is_first { &[false, true] } else { &[false] };
+    let scene = |is_young: &bool| {
+        let dir = sb.path(&format!("engine, young {is_young}"));
+        fixture(&dir);
+        setup(&dir);
+        settle(&dir, *is_young);
+        dir
+    };
+    ages.iter().map(scene).collect()
 }
 
 /// Not for a save in place while the app writes this very file, from its creation to its last byte: both write into one file
@@ -117,32 +123,29 @@ fn a_save_at_any_step_of_the_discard_is_never_lost() {
     for (name, setup, list, chosen, saved) in CASES {
         for how in [Save::InPlace, Save::Renamed, Save::SameSizeAndTime] {
             let sb = Sandbox::new(name);
-            let first = prepared(&sb, *setup);
-            for step in 0.. {
-                let dir = sb.path(&format!("step {step}"));
-                copy_folder(&first, &dir);
+            let scenes = prepared(&sb, *setup, *name == CASES[0].0 && matches!(how, Save::InPlace));
+            let runs = scenes.iter().flat_map(|scene| EveryStep::default().map(move |run| (scene, run)));
+            for (number, (scene, run)) in runs.enumerate() {
+                let dir = sb.path(&format!("run {number}"));
+                copy_folder(scene, &dir);
+                same_times(scene, &dir);
                 // (a stash has the text with Git's line ends)
                 let was = read(&dir, saved).replace("\r\n", "\n");
                 let git = engine();
                 let seen = preview(&git, &dir, *list, chosen).unwrap();
-                let (count, reached) = (Rc::new(RefCell::new(0)), Rc::new(RefCell::new(None)));
-                let (at, name_of_step, folder) = (count.clone(), reached.clone(), dir.clone());
-                let hook = move |step_name: &str| {
-                    let now = at.replace_with(|now| *now + 1) - 1;
-                    if now == step {
-                        *name_of_step.borrow_mut() = Some(step_name.to_string());
-                        if !is_within_the_write(how, step_name, saved) {
-                            save(how, &folder, saved);
-                        }
+                let (this, folder) = (run.clone(), dir.clone());
+                let hook = move |step: &str| {
+                    if this.is_at(step) && !is_within_the_write(how, step, saved) {
+                        save(how, &folder, saved);
                     }
                     None
                 };
                 let done = with_steps(hook, || git.discard(&location(&dir), &seen, &keep(), None, &Cancel::new()));
-                let Some(reached) = reached.borrow().clone() else { break };
-                if is_within_the_write(how, &reached, saved) {
+                let Some(reached) = run.reached() else { continue };
+                if is_within_the_write(how, &reached.name, saved) {
                     continue;
                 }
-                let told = format!("{name}, {how:?} at {step} ({reached}): {done:?}");
+                let told = format!("{name}, {how:?} at {reached:?}: {done:?}");
                 assert_eq!(read(&dir, saved), NEWER, "the newer work is gone: {told}");
                 let Ok(done) = done else {
                     assert_eq!(stash_list(&dir), "", "{told}");
@@ -165,32 +168,29 @@ fn a_save_at_any_step_of_undo_is_never_lost() {
     for (name, setup, list, chosen, saved) in CASES {
         for how in [Save::InPlace, Save::Renamed, Save::SameSizeAndTime] {
             let sb = Sandbox::new(name);
-            let first = prepared(&sb, *setup);
-            for step in 0.. {
-                let dir = sb.path(&format!("step {step}"));
-                copy_folder(&first, &dir);
+            let scenes = prepared(&sb, *setup, *name == CASES[0].0 && matches!(how, Save::InPlace));
+            let runs = scenes.iter().flat_map(|scene| EveryStep::default().map(move |run| (scene, run)));
+            for (number, (scene, run)) in runs.enumerate() {
+                let dir = sb.path(&format!("run {number}"));
+                copy_folder(scene, &dir);
+                same_times(scene, &dir);
                 // (a stash has the text with Git's line ends)
                 let was = read(&dir, saved).replace("\r\n", "\n");
                 let git = engine();
                 let done = discard(&git, &dir, *list, chosen).unwrap();
-                let (count, reached) = (Rc::new(RefCell::new(0)), Rc::new(RefCell::new(None)));
-                let (at, name_of_step, folder) = (count.clone(), reached.clone(), dir.clone());
-                let hook = move |step_name: &str| {
-                    let now = at.replace_with(|now| *now + 1) - 1;
-                    if now == step {
-                        *name_of_step.borrow_mut() = Some(step_name.to_string());
-                        if !is_within_the_write(how, step_name, saved) {
-                            save(how, &folder, saved);
-                        }
+                let (this, folder) = (run.clone(), dir.clone());
+                let hook = move |step: &str| {
+                    if this.is_at(step) && !is_within_the_write(how, step, saved) {
+                        save(how, &folder, saved);
                     }
                     None
                 };
                 let undone = with_steps(hook, || git.undo_discard(&location(&dir), &done, None, &Cancel::new()));
-                let Some(reached) = reached.borrow().clone() else { break };
-                if is_within_the_write(how, &reached, saved) {
+                let Some(reached) = run.reached() else { continue };
+                if is_within_the_write(how, &reached.name, saved) {
                     continue;
                 }
-                let told = format!("{name}, {how:?} at {step} ({reached}): {undone:?}");
+                let told = format!("{name}, {how:?} at {reached:?}: {undone:?}");
                 assert_eq!(read(&dir, saved), NEWER, "the newer work is gone: {told}");
                 // (saved after Undo had put the file back: then the person saw it, and wrote over it)
                 let was_back = matches!(&undone, Ok(notices) if notices.is_empty());

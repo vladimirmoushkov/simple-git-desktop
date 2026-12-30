@@ -18,6 +18,7 @@ use crate::object_id::{Format, IdSet};
 use crate::parse::{InProgress, in_progress};
 use crate::paths::full_path;
 use crate::submodule_folder::{Stands, SubmoduleFolder};
+use crate::tree_deltas::tree_deltas;
 use git2::{Delta, Oid, Repository, StatusOptions};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -3473,107 +3474,6 @@ pub(crate) fn check_tree_depth(depth: usize) -> Result<(), String> {
         return Err(format!("exceeded maximum allowed tree depth ({MAX_TREE_DEPTH} folders)"));
     }
     Ok(())
-}
-
-/// The changed files between two trees (`before` None: an empty one), sorted by path, as libgit2's tree comparison with
-/// type changes lists them, but opening only the folders whose tree id differs: a commit that touches one file of a
-/// tree with a hundred thousand reads the trees on the way to it, not all of them. A name that is not text is shown with
-/// the replacement character, as it was before (`TreeDelta::text`). Modes are read as Git reads them
-/// (`a_mode_is_taken_as_git_takes_it`: a
-/// regular file is 100644 or 100755, whatever bits an old Git stored). The folders are walked with a list of pending
-/// pairs, not by recursion: a tree a thousand folders deep must not use the thread's stack (History runs on a pool thread
-/// with 1 MiB). Err is what could not be read, named.
-pub(crate) fn tree_deltas(
-    repo: &Repository,
-    before: Option<Oid>,
-    after: Oid,
-    stop: &dyn Fn() -> bool,
-) -> Result<Vec<TreeDelta>, String> {
-    use std::collections::BTreeMap;
-    type Entries = BTreeMap<Vec<u8>, (Oid, u32)>;
-    const TREE: u32 = 0o040_000;
-    const KIND: u32 = 0o170_000;
-    fn entries(repo: &Repository, id: Option<Oid>) -> Result<Entries, String> {
-        let mut out = Entries::new();
-        let Some(id) = id else { return Ok(out) };
-        let tree = repo.find_tree(id).map_err(|e| format!("the tree {id} could not be read: {}", e.message()))?;
-        for entry in tree.iter() {
-            out.insert(
-                entry.name_bytes().to_vec(),
-                (entry.id(), crate::file_mode::recorded(entry.filemode_raw() as u32)),
-            );
-        }
-        Ok(out)
-    }
-    fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
-        if prefix.is_empty() { name.to_vec() } else { [prefix, b"/", name].concat() }
-    }
-    // pending pairs of folders: where they are, the old tree, the new tree, how deep
-    struct Pair {
-        prefix: Vec<u8>,
-        old: Option<Oid>,
-        new: Option<Oid>,
-        depth: usize,
-    }
-    // a folder that exists on one side only: everything in it is added or deleted
-    fn one_sided(
-        pending: &mut Vec<Pair>,
-        depth: usize,
-        out: &mut Vec<TreeDelta>,
-        path: Vec<u8>,
-        (id, mode): (Oid, u32),
-        added: bool,
-    ) {
-        if mode & KIND == TREE {
-            let (old, new) = if added { (None, Some(id)) } else { (Some(id), None) };
-            pending.push(Pair { prefix: path, old, new, depth: depth + 1 });
-        } else {
-            let status = if added { Delta::Added } else { Delta::Deleted };
-            let (old, new) = if added { (None, Some((id, mode))) } else { (Some((id, mode)), None) };
-            out.push(TreeDelta { status, path, old, new });
-        }
-    }
-    let mut out: Vec<TreeDelta> = Vec::new();
-    let mut pending: Vec<Pair> = Vec::new();
-    if before != Some(after) {
-        pending.push(Pair { prefix: Vec::new(), old: before, new: Some(after), depth: 0 });
-    }
-    while let Some(Pair { prefix, old, new, depth }) = pending.pop() {
-        // (the caller knows why it stopped and says so in its own words)
-        if stop() {
-            return Err("the read was stopped".to_string());
-        }
-        check_tree_depth(depth).map_err(|error| format!("fatal: {error}"))?;
-        let (before, after) = (entries(repo, old)?, entries(repo, new)?);
-        for name in before.keys().chain(after.keys().filter(|name| !before.contains_key(*name))) {
-            let path = join(&prefix, name);
-            match (before.get(name).copied(), after.get(name).copied()) {
-                (Some(a), Some(b)) => match (a.1 & KIND == TREE, b.1 & KIND == TREE) {
-                    (true, true) => {
-                        if a.0 != b.0 {
-                            pending.push(Pair { prefix: path, old: Some(a.0), new: Some(b.0), depth: depth + 1 });
-                        }
-                    }
-                    (false, false) => {
-                        if a == b {
-                            continue;
-                        }
-                        let status = if a.1 & KIND != b.1 & KIND { Delta::Typechange } else { Delta::Modified };
-                        out.push(TreeDelta { status, path, old: Some(a), new: Some(b) });
-                    }
-                    _ => {
-                        one_sided(&mut pending, depth, &mut out, path.clone(), a, false);
-                        one_sided(&mut pending, depth, &mut out, path, b, true);
-                    }
-                },
-                (Some(a), None) => one_sided(&mut pending, depth, &mut out, path, a, false),
-                (None, Some(b)) => one_sided(&mut pending, depth, &mut out, path, b, true),
-                (None, None) => {}
-            }
-        }
-    }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
 }
 
 /// Why [`can_read_objects`] says no, where the person can do something about it.

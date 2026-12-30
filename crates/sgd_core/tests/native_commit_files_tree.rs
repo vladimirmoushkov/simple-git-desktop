@@ -89,7 +89,6 @@ fn the_files_of_a_commit_are_the_files_git_lists() {
     let against_root = ours.commit_files(&location(&dir), &second, Some(&root)).unwrap();
     let git_against_root = oracle::commit_files(&dir, &second, Some(&root)).unwrap();
     assert_eq!(shown(&against_root), shown(&git_against_root));
-    assert!(ours.cli_attempts().is_empty(), "started a Git program: {:?}", ours.cli_attempts());
 }
 
 /// The cost: a folder the commit did not touch is not opened. Its tree object is deleted after the oracle has listed
@@ -139,7 +138,6 @@ fn a_folder_that_the_commit_did_not_touch_is_not_read() {
     let ours = native();
     let files = ours.commit_files(&location(&dir), &head, None).expect("the untouched folders are not read");
     assert_eq!(shown(&files), shown(&expected));
-    assert!(ours.cli_attempts().is_empty());
 }
 
 fn commit_index(dir: &Path, time: i64, message: &str) -> String {

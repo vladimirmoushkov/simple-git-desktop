@@ -3,7 +3,7 @@
 //! No program here writes such a file, and none can tell which of its lines are meant. So it is not rewritten: the lines stay as
 //! they are, no reference changes, and the person hears which lines they are.
 
-use crate::process::git_error;
+use crate::errors::git_error;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;

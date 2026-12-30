@@ -1,4 +1,4 @@
-//! Stage all with 5,000 and 50,000 files: both routes timed, equal results, and a cancelled call that leaves nothing.
+//! Stage all with 5,000 and 50,000 files: Git and the engine timed, equal results, and a cancelled call that leaves nothing.
 //! The big ones are `#[ignore]` (run them with `--ignored`; the evidence run does).
 
 use crate::compare::*;
@@ -264,8 +264,9 @@ fn a_pass_over_the_bound_is_repeated_and_three_of_them_fail() {
     assert_eq!([run(0), run(1), run(2), run(3)], [(1, true), (2, true), (3, true), (3, false)]);
 }
 
-/// Unstage all of `count` added and `count` modified files (HEAD has the modified ones): both routes timed, interleaved,
-/// equal results. The review found the engine's unstaging quadratic (19.8 s against Git's 3.5 s for 5,000 + 5,000).
+/// Unstage all of `count` added and `count` modified files (HEAD has the modified ones): Git and the engine timed,
+/// interleaved, equal results. The review found the engine's unstaging quadratic (19.8 s against Git's 3.5 s for 5,000
+/// + 5,000).
 fn measure_unstage(count: usize) {
     measure_unstage_with(count, false, false);
 }
@@ -306,7 +307,7 @@ fn measure_unstage_with(count: usize, packed: bool, cold: bool) {
     // tree lookups took 28 s the first time and 1.4 s the second), and the first route to read would pay for it.
     rig.both(|d| {
         if cold {
-            // The trees are read (the cost of reading a loose tree for the first time is the same for both routes and
+            // The trees are read (the cost of reading a loose tree for the first time is the same for both and
             // would hide what is measured), the blobs are not: the lookup of each restored blob is what the engine must
             // not pay for.
             let repo = git2::Repository::open(d).unwrap();
@@ -559,7 +560,7 @@ fn unstage_5000_modified_files_read_for_the_first_time() {
 }
 
 /// The realistic racy case: the app's own switch of `count` files writes them all in a few seconds and the index at the
-/// end, so the last files are racy, and a stage and a commit follow at once. Both routes are timed after the same switch.
+/// end, so the last files are racy, and a stage and a commit follow at once. Both are timed after the same switch.
 fn measure_after_a_switch(count: usize) {
     within_the_bound(|number| after_a_switch(count, number));
 }

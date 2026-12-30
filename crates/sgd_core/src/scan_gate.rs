@@ -12,8 +12,8 @@
 //! libgit2's own status walk cannot be interrupted, so a scan stops before it starts, between its phases and inside the
 //! loops over its entries and over an LFS file's bytes, not in the middle of that walk.
 
+use crate::errors::Decline;
 use crate::model::RepositoryStatus;
-use crate::process::Decline;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 

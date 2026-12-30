@@ -18,14 +18,14 @@ the comparison with 0.34.3 and GitHub Desktop. Follow [AGENTS.md](../AGENTS.md),
 
 | Crate | Holds | Depends on GPUI |
 | --- | --- | --- |
-| `sgd_core` | Git: process runner, reads, writes, transport, helpers, in-process libgit2 routes. Port of `src/SimpleGit.Core`. | no |
+| `sgd_core` | The Git engine: reads, writes, transport, hooks and signing with libgit2 and our own code. It starts no Git program. Port of `src/SimpleGit.Core`. | no |
 | `sgd_model` | Comparison documents: alignment, rows, inline changes. Port of `Workspace/Comparison`. | no |
 | `sgd_workspace` | Application logic without rendering: settings, commands, rules, formatting, the operation tracker, dialogs' models, workflows and view models as GPUI entities. Port of `src/SimpleGit.Workspace`. | yes, without views |
 | `sgd_app` | The binary: views and elements, theme, platform implementations, bench driver, self-checks. Port of `src/SimpleGit.Desktop`. | yes |
 | `sgd_trace` | Bench trace (contract v1, `tools/README.md`). | yes |
 
 Rules of thumb: a type that a view only displays lives in `sgd_workspace`; anything that draws lives in `sgd_app`;
-anything that runs Git lives in `sgd_core`. `sgd_workspace` never has a `Render` impl or anything that draws.
+everything about a repository lives in `sgd_core`. `sgd_workspace` never has a `Render` impl or anything that draws.
 
 The crates' version (`[workspace.package] version` in `Cargo.toml`) is the product version: the update check, About,
 Copy diagnostics and the packages read it (`CARGO_PKG_VERSION`). The Rust edition is version 1.0 (pre-releases
@@ -34,18 +34,18 @@ them); the C# app stays at 0.34.3 and gets no further release.
 
 ## Porting
 
-- Port faithfully: the same behaviour, Git arguments, messages, limits, guards and order of steps as the C# file.
+- Port faithfully: the same behaviour, messages, limits, guards and order of steps as the C# file.
   When you deviate, say why in a comment and in your report. Keep the C# names (snake_case), so `HistoryWorkflow.cs`
   becomes `history_workflow.rs` and `ReadPreviewDiffLinesAsync` becomes `read_preview_diff_lines`.
 - Every Rust module starts with a doc comment naming the C# file(s) it ports.
 - `sgd_core`: blocking functions, called from GPUI background threads. A long operation takes `&Cancel` (a cloneable
-  token; cancelling kills the Git process tree, as `ProcessTree.cs`) and reports progress through
+  token; cancelling ends a hook, a signing or an ssh program that it waits for) and reports progress through
   `&dyn Fn(Progress)`. Errors are `anyhow::Result` with `GitError` (message, exit code) as the source, matching the
   C# error text. `impl Git` is split across modules by topic (`stash.rs`, `cherry_pick.rs`, ...); shared model types
   go in `model.rs`.
-- Line staging (`sgd_core/src/line_staging.rs`) writes the index only with `git apply --cached`. For an untracked
-  file, first check its exact path with `git ls-files --others --exclude-standard -z`, then cut a creation patch
-  from `git diff --no-index` against `/dev/null`. Rolling back an intent-to-add could remove another client's staged file.
+- Line staging (`sgd_core/src/line_staging.rs`) writes only the index, as `git apply --cached` does. For an
+  untracked file, first check that exactly this path is still untracked and not ignored, then cut a creation patch.
+  Rolling back an intent-to-add could remove another client's staged file.
 - `sgd_workspace`: C# view models become GPUI entities (`Entity<T>`, `cx.notify()`, `EventEmitter`). C#
   `Task.Run` becomes `cx.background_spawn`; "the latest request wins" is a stored `Task<()>` that is replaced
   (dropping cancels) plus a generation number; a result is applied in `this.update(cx, ...)` right after
@@ -58,11 +58,10 @@ them); the C# app stays at 0.34.3 and gets no further release.
 - Architecture rules from AGENTS.md carry over unchanged: nothing blocks the UI thread; caches are bounded; writes go
   through the operation tracker and re-check `same_checkout` / `can_still_write` after a dialog; dialogs open in the
   same frame (load behind them); commands carry a label, tooltip and gesture; OS code sits behind traits; the update
-  check is the only network access and never runs in tests or in the Store edition.
-- Clone with progress transfers into a private folder with `git clone --no-checkout --no-hardlinks`. Core can clean
-  up that transfer without changing a local source's object permissions. The dialog never empties the destination.
-  At Finishing, Core rechecks the destination, moves only `.git` and runs `git checkout --no-overwrite-ignore HEAD --`
-  there if HEAD names a commit. Cancel ends with the transfer. A checkout failure leaves the repository in place.
+  check is the only network access besides the servers of the repositories, and never runs in tests or in the Store edition.
+- Clone with progress fetches into a private folder (`network_stage.rs`). Core can clean up that transfer without
+  changing a local source's object permissions. The dialog never empties the destination. At Finishing, Core rechecks
+  the destination, moves only `.git` and writes the files there if HEAD names a commit. Cancel ends with the transfer. A checkout failure leaves the repository in place.
 - Settings use the same JSON file and folder as the C# app (`SimpleGitDesktop`, `SIMPLE_GIT_DESKTOP_SETTINGS_PATH`),
   so users keep their settings.
 - Views take every colour from `sgd_app::palette::Palette` (`Palette::get(cx)`), never a literal. `palette.rs` is
@@ -254,7 +253,7 @@ that is locked, changing or unreadable is `Busy` or an I/O error with the real r
 is answered: text up to 4 MiB per side for the preview and for an export (cold preview of a 4 MiB lock-file-like text
 about 180 ms, a complete rewrite 200 ms), binary files of any size (only their first 8000 bytes are read, a working
 file is hashed as a stream), a submodule's pointer in a commit or the staged changes, empty renamed files, and text that is
-not UTF-8 (a preview shows what the command route's parser showed, invalid bytes as U+FFFD; an export is Git's bytes).
+not UTF-8 (a preview shows invalid bytes as U+FFFD; an export is Git's bytes).
 Attributes are read per path and per name by one matcher that answers as Git for every file (`native_attributes.rs`,
 checked against `git check-attr -a` on generated files, `native_patch_recheck_tests.rs`): quoted patterns, lines Git
 ignores (a leading `!`, an invalid attribute name), `**`, brackets, `core.ignorecase`, macros where Git accepts them,
@@ -281,8 +280,8 @@ objects twice and print one more digit of an abbreviation (a preview may answer;
 nothing, and the text is shown all the same, because its row is.
 
 Set `SIMPLE_GIT_DESKTOP_COMPARISON_TIMINGS` to a file name to record one JSON line per comparison event (`read`,
-`rows`, `colour`; see `sgd_workspace::comparison::timings`): kind, a size bucket, cache status, the worker's onset, the
-patch and document times, and how many Git programs the comparison started. It holds no path, content, commit id or
+`rows`, `colour`; see `sgd_workspace::comparison::timings`): kind, a size bucket, cache status, the worker's onset, and
+the patch and document times. It holds no path, content, commit id or
 URL, and it is off unless the variable is set.
 
 ### Large comparisons
@@ -290,7 +289,7 @@ URL, and it is off unless the variable is set.
 A document indexes collapsed bands and long Unicode lines during its background build. A checkpoint every 256
 characters lets selection and drawing map columns to UTF-8 byte offsets independently of wide glyph widths. The
 document cache accounts for this storage. Line writes snapshot source IDs, selection words or a hunk range.
-The operation tracker runs text collection and Git on the worker. Measure lookup costs with
+The operation tracker runs text collection and the write on the worker. Measure lookup costs with
 `cargo run --profile dev-opt -p sgd_workspace --example diff_timing`.
 Perl, SCSS, Less, Fish, Vim, CSV and LaTeX use small lexical highlighters, with the same source and line limits
 as the parser path. Complex language constructs may be approximate.
@@ -420,8 +419,7 @@ has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identi
   settings (`CheckForUpdates` off), a private Git configuration (`Isolation`, which reuses `views::test_support::common`),
   no HTTP client. **No Git program is started and none is needed:** the repositories are made, changed and read by
   `views::minigit` (a subset of Git's commands over libgit2, in a module that is only compiled for tests and the
-  `selfcheck` feature), and the runner fails a check during which the engine was asked for a Git program
-  (`Git::cli_attempts_total`, 0 per check). `cargo test -p sgd_app minigit_leaves` (`views/minigit_parity.rs`, needs Git)
+  `selfcheck` feature). `cargo test -p sgd_app minigit_leaves` (`views/minigit_parity.rs`, needs Git)
   runs one scenario through Git and through `minigit` and fails when what they leave differs (status, index, trees, subjects,
   stash, worktrees, configuration, conflict files). The checks are
   the view tests: a test is written `#[sgd_selfcheck_macros::view_test]` instead of `#[gpui::test]`, which is
@@ -430,7 +428,7 @@ has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identi
   tests with `view_test`; the module of the test file chooses the area (`registry::areas_of`: `title_bar` is `header`,
   `changes`, `stash` and `comparison` are `changes`, `history` and `cherry_pick_banner` are `history` (cherry-pick ones
   also `cherrypick`), `settings_views_tests` is `settings`, `submodules`; everything else, `selfcheck::package`'s checks
-  of the executable's own assets, version and Git discovery included, is `shell`). A module with view tests must be
+  of the executable's own assets and version and of the private Git configuration included, is `shell`). A module with view tests must be
   compiled for `any(test, feature = "selfcheck")`. `--list` prints an area's checks, `--filter <text>` runs those whose name
   contains it. `--area all` runs `shell`, `header`, `changes`, `settings`, `history` and `submodules` each in a child
   process (20 minutes each at most) and prints `PASS|FAIL  <area>  exit <code>  <s> s` lines; `--repo` and `--large` are
@@ -453,9 +451,8 @@ has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identi
 
 ### Running the no-Git self-checks and the suites
 
-On the no-Git branches (`nogit/*`) `--selfcheck` opens only built-in engines. After `Package identity: ...` it prints
-`Git: none needed (the built-in engine; the checks start no Git program)` and the runner fails a check during which the
-engine was asked for a Git program (`Git::cli_attempts_total`, 0 per check). The checks build their repositories with
+`--selfcheck` works with the built-in engine only. After `Package identity: ...` it prints
+`Git: none needed (the built-in engine; the checks start no Git program)`. The checks build their repositories with
 `views::minigit`, so the run needs no Git installation. Run one area on its own:
 `simple-git-desktop --selfcheck --area changes` (on Windows through `Start-Process -Wait -PassThru -NoNewWindow
 -RedirectStandardOutput <file>`, because the executable is a GUI-subsystem program), with a temporary `HOME`,
@@ -506,8 +503,8 @@ WinHTTP on Windows, SecureTransport on macOS, OpenSSL on Linux, and libssh2 with
 
 `.github/workflows/rust.yml` runs the format check, then clippy and the tests of the whole workspace (`--locked
 --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
-a dependency change commits the lock file with it. Linux and macOS are one job each. Windows is split into jobs that run
-side by side: clippy, three shares of `sgd_core`'s test programs, and the other packages with the self-check.
+a dependency change commits the lock file with it. Linux is one job. Windows and macOS are split into jobs that run side by
+side: shares of `sgd_core`'s test programs, the other packages with the self-check, and on Windows clippy by itself.
 `tools/ci/test-parts.py` takes the programs from `cargo metadata`, so a new one lands in a share by itself, and the
 `Every test program in one part` job fails when a program is in no part or in two. A part's log ends with the failed
 tests and the 20 slowest programs, also when its test step was cut off.
@@ -521,14 +518,14 @@ saved sign-ins of their own, so no store of the system is read. macOS also clone
 The
 `tripwire` job (Linux) puts a `git` that records every call and fails first on `PATH`, sets no `SIMPLE_GIT_DESKTOP_*`
 override for the app, runs all tests (the network ones with the fixture servers) and the `shell` and `history` self-checks, and fails when the tripwire was called once. The
-tests that use Git as the oracle, and the self-check fixtures, get the real Git by its full path in
-`SIMPLE_GIT_DESKTOP_TEST_GIT`, a variable of the tests only. A test therefore never starts `git` by name, nor does a hook
+tests that compare with Git get the real one by its full path in `SIMPLE_GIT_DESKTOP_TEST_GIT`, a variable of the tests
+only; the self-checks need none. A test therefore never starts `git` by name, nor does a hook
 script it writes (`common::git_in_sh`). Neither job could be run when it was written (no actionlint
 and no Linux or macOS machine there): the first run on GitHub is its test.
 
 ### Repeated launches
 
-`sgd_app/src/platform/instance` claims a window key before starting Git or loading settings. The key
+`sgd_app/src/platform/instance` claims a window key before a repository is read or the settings are loaded. The key
 uses the settings file and an optional normalized checkout directory. The default window has no
 directory in its key. Command-line information modes, renders, self-checks and benchmark runs bypass it.
 Windows uses a session-local mutex and a window property. Unix uses an owner-only local datagram

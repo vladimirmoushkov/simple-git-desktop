@@ -1,5 +1,5 @@
-//! Rewriting local history without a Git program: undo the last commit and squash consecutive commits. The result is
-//! what the Git command line version of the app leaves (`revisions.rs`), and the tests compare the two.
+//! Rewriting local history: undo the last commit and squash consecutive commits. The result is what the plain Git commands
+//! leave (`tests/common/git_does.rs` has them); `tests/native_local_writes/t5d_rewrite.rs` compares the two.
 //!
 //! **Undo** moves the branch to the commit's first parent (a root commit leaves the branch unborn: its ref and reflog
 //! go) and writes `ORIG_HEAD`. The index is left alone when it already differs from the undone commit (staged work is
@@ -33,10 +33,10 @@ use super::signing::{self, NewCommit, NotSigned, Signer, Waiting};
 use super::sparse::Rules;
 use super::sparse_move::{self, SKIP_WORKTREE};
 use crate::ancestry::leads_to;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::{Identity, RepositoryLocation, UndoCommitResult};
 use crate::object_id::{Format, zero_beside};
 use crate::parse::{ensure_object_id, operation};
-use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git};
 use anyhow::Result;

@@ -110,7 +110,7 @@ run_lane() {
     export PATH="$lane_path" HOME="$work/home" GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_TERMINAL_PROMPT=0
     export SGD_TRIPWIRE_LOG="$run/tripwire.log" SIMPLE_GIT_DESKTOP_SETTINGS_PATH="$work/settings.json"
     unset GIT_DIR GIT_WORK_TREE
-    # The tripwire is also seeded through a saved GitPath and SIMPLE_GIT_DESKTOP_GIT (the other ways the app finds a Git).
+    # The tripwire is also seeded through a saved GitPath and SIMPLE_GIT_DESKTOP_GIT (the app once found Git by them).
     if [ "$lane_name" = tripwire ]; then
       printf '{"CheckForUpdates":false,"GitPath":"%s"}' "$work/tripwire/git" > "$work/settings.json"
       export SIMPLE_GIT_DESKTOP_GIT="$work/tripwire/git"

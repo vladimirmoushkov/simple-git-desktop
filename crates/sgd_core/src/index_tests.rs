@@ -4,7 +4,7 @@
 #[path = "../tests/common/mod.rs"]
 pub(crate) mod common;
 
-use crate::index::{BYTES_FOR_A_THREAD, IndexCache, read_index, read_index_header, read_index_unless};
+use crate::index::{BYTES_FOR_A_THREAD, IndexCache, read_index, read_index_unless};
 use crate::object_id::Format;
 use common::{Sandbox, run};
 
@@ -63,7 +63,6 @@ fn entries_match_ls_files_in(version: u32, ids: Format) {
     assert_eq!(executable.path, "dir0/sub 0/file-0000.txt");
     assert_eq!(executable.mode, 0o100755);
     assert!(parsed.find("dir0/missing.txt").is_none());
-    assert_eq!(read_index_header(&path).map(|(_, count)| count), Some(parsed.entries.len()));
 }
 
 #[test]

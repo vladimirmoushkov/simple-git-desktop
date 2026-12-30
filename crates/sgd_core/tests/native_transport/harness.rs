@@ -12,7 +12,7 @@
 //! (`count_launches`). On macOS the system tells through a `kqueue` of every `fork` and `posix_spawn` of this process
 //! (`NOTE_FORK`): nothing is sampled, so one that ends at once is seen too, but several count as one. A grandchild needs
 //! a child, so it cannot be missed. On other systems the counter is not implemented, and the tests that need it fail
-//! instead of passing silently. Everywhere `Git::cli_attempts_total` is checked beside it.
+//! instead of passing silently.
 //!
 //! An engine of these tests is made with `harness::git`: its saved sign-ins are an empty store, so that no test reads
 //! Windows Credential Manager, the macOS Keychain or a password store of the desktop. A test that wants a sign-in sets

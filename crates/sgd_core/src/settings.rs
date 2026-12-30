@@ -1,46 +1,16 @@
-//! Git's version, the configured identity, remotes' configuration and the History search arguments. Port of
+//! The configured identity, the remotes' configuration and what counts as a commit ID in a History search. Port of
 //! `GitRepository.Settings.cs`.
 //!
-//! `check_remote` (C#: `CheckRemoteAsync`) is here too: the built-in engine connects and reads the references itself;
-//! the Git program's `ls-remote` is used only where one is selected.
+//! `check_remote` (C#: `CheckRemoteAsync`) is here too: it connects and reads the references, as `git ls-remote` does.
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::*;
-use crate::process::{git_error, unsupported_error};
 use crate::write_guard::WriteKind;
 use anyhow::Result;
-use std::path::PathBuf;
-
-fn current_directory() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
-}
-
-/// The first line `git --version` prints ("git version 2.47.1.windows.1"), when it is one.
-fn version_line(output: &str) -> Option<String> {
-    let line = output.trim().split('\n').next().unwrap_or("").trim();
-    line.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("git version ")).then(|| line.to_string())
-}
 
 impl Git {
-    /// The first line `git --version` prints ("git version 2.47.1.windows.1"), for diagnostics. Fails when Git fails
-    /// or prints no version. C#: `ReadVersionAsync`.
-    pub fn read_version(&self) -> Result<String> {
-        let result = self.run(&current_directory(), &["--version"])?;
-        result.ensure_success(&[])?;
-        version_line(&result.output).ok_or_else(|| git_error("The selected program did not report a Git version.", 1))
-    }
-
-    /// Checks that the selected program is Git. C#: `ValidateExecutableAsync`.
-    pub fn validate_executable(&self) -> Result<()> {
-        let result = self.run(&current_directory(), &["--version"])?;
-        result.ensure_success(&[])?;
-        if version_line(&result.output).is_none() {
-            return Err(git_error("Choose a Git executable. The selected program did not report a Git version.", 1));
-        }
-        Ok(())
-    }
-
     /// C#: `GetConfiguredIdentityAsync`.
     pub fn configured_identity(&self, location: Option<&RepositoryLocation>) -> Result<Identity> {
         Ok(self.configured_author(location)?.identity)
@@ -74,37 +44,7 @@ impl Git {
 
     /// C#: `ReadConfiguredAuthorAsync`.
     fn read_configured_author(&self, location: Option<&RepositoryLocation>) -> Result<ConfiguredAuthor> {
-        if self.is_native() {
-            return self.read_configured_author_native(location);
-        }
-        let mut args = vec!["config"];
-        if location.is_none() {
-            args.push("--global");
-        }
-        args.extend(["--includes", "--null", "--show-scope", "--get-regexp", "^user\\.(name|email)$"]);
-        let directory = location.map(|l| l.command_directory().clone()).unwrap_or_else(current_directory);
-        let result = self.run(&directory, &args)?;
-        result.ensure_success(&[1])?;
-        let (mut name, mut email) = (String::new(), String::new());
-        let (mut email_scope, mut name_scope) = (None, None);
-        let fields: Vec<&str> = result.output.split('\0').collect();
-        let mut index = 0;
-        while index + 1 < fields.len() && !fields[index].is_empty() {
-            let mut value = fields[index + 1].splitn(2, '\n');
-            match (value.next(), value.next()) {
-                (Some("user.name"), Some(text)) => {
-                    name = text.to_string();
-                    name_scope = Some(fields[index].to_string());
-                }
-                (Some("user.email"), Some(text)) => {
-                    email = text.to_string();
-                    email_scope = Some(fields[index].to_string());
-                }
-                _ => {}
-            }
-            index += 2;
-        }
-        Ok(ConfiguredAuthor { identity: Identity { name, email }, email_scope, name_scope })
+        self.read_configured_author_native(location)
     }
 
     /// `user.name` and `user.email` as libgit2 reads the configuration files Git reads (`config_context`): the
@@ -174,22 +114,13 @@ impl Git {
 
     /// A remote's URL (without credentials) and the account an HTTP(S) URL names. C#: `GetRemoteAsync`.
     pub fn get_remote(&self, location: &RepositoryLocation, name: &str) -> Result<Remote> {
-        let key = format!("remote.{name}.url");
-        let native_url;
-        let raw = if self.is_native() {
-            native_url = crate::native_picks::remote_url(self, location, name)
-                .map_err(|decline| crate::process::unsupported_error("read a remote", decline.to_string()))?
-                .ok_or_else(|| {
-                    let name = crate::config_value::shown_address(name);
-                    git_error(format!("error: No such remote '{name}'"), 1)
-                })?;
-            native_url.as_str()
-        } else {
-            let result = self.run(location.command_directory(), &["config", "--null", "--get-all", &key])?;
-            result.ensure_success(&[])?;
-            native_url = result.output.split('\0').next().unwrap_or("").to_string();
-            native_url.as_str()
-        };
+        let native_url = crate::native_picks::remote_url(self, location, name)
+            .map_err(|decline| crate::errors::unsupported_error("read a remote", decline.to_string()))?
+            .ok_or_else(|| {
+                let name = crate::config_value::shown_address(name);
+                git_error(format!("error: No such remote '{name}'"), 1)
+            })?;
+        let raw = native_url.as_str();
         let Some(url) = HttpUrl::parse(raw) else {
             return Ok(Remote { name: name.to_string(), url: raw.to_string(), account: String::new() });
         };
@@ -204,21 +135,10 @@ impl Git {
             anyhow::bail!("A remote name and URL are required.");
         }
         let url = remote_url_with_account(&remote.url, &remote.account)?;
-        if self.is_native() {
-            let name = self.remote_name(location, &remote.name, add);
-            return self.in_write_lock(location, WriteKind::SaveRemote, &Cancel::new(), None, || {
-                crate::native_remote_config::save_remote(self, location, &name, &url, add)
-            });
-        }
-        let args = ["remote", if add { "add" } else { "set-url" }, "--", &remote.name, &url];
-        self.mutate(
-            location,
-            WriteKind::SaveRemote,
-            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            false,
-            false,
-            None,
-        )
+        let name = self.remote_name(location, &remote.name, add);
+        self.in_write_lock(location, WriteKind::SaveRemote, &Cancel::new(), None, || {
+            crate::native_remote_config::save_remote(self, location, &name, &url, add)
+        })
     }
 
     /// Connects to a remote and reads the references it advertises (`git ls-remote -- <name> HEAD` with a Git
@@ -233,52 +153,7 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&crate::GitAuthentication>,
     ) -> Result<()> {
-        if self.is_native() {
-            return self.native_check_remote(location, name, cancel, authentication);
-        }
-        let args: Vec<String> = ["ls-remote", "--", name, "HEAD"].map(String::from).into();
-        let result =
-            self.run_transport(location.command_directory(), &args, Some(cancel), authentication, true, false, None)?;
-        result.ensure_success(&[])
-    }
-
-    /// The `git log` selection of the History search: the tip alone, a commit ID, or the terms as `--grep`
-    /// patterns (each also matching one typo). C#: `HistoryArgumentsAsync`.
-    pub fn history_arguments(
-        &self,
-        location: &RepositoryLocation,
-        tip: &str,
-        search: Option<&str>,
-    ) -> Result<Vec<String>> {
-        let Some(search) = search.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(vec![tip.to_string()]) };
-        if looks_like_commit_id(search) {
-            let spec = format!("{search}^{{commit}}");
-            let matched = self.run(location.command_directory(), &["rev-parse", "--verify", "--quiet", &spec])?;
-            if matched.exit_code == 0 {
-                return Ok(vec!["--max-count=1".to_string(), matched.output.trim().to_string()]);
-            }
-        }
-        let mut terms: Vec<&str> = Vec::new();
-        for term in search.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|t| !t.is_empty()) {
-            if !terms.iter().any(|seen| seen.to_lowercase() == term.to_lowercase()) {
-                terms.push(term);
-            }
-            if terms.len() == 12 {
-                break;
-            }
-        }
-        if terms.is_empty() {
-            return Ok(vec![
-                "--fixed-strings".into(),
-                "--regexp-ignore-case".into(),
-                format!("--grep={search}"),
-                tip.to_string(),
-            ]);
-        }
-        let mut args = vec!["--extended-regexp".to_string(), "--regexp-ignore-case".into(), "--all-match".into()];
-        args.extend(terms.iter().map(|term| format!("--grep={}", fuzzy_term(term))));
-        args.push(tip.to_string());
-        Ok(args)
+        self.native_check_remote(location, name, cancel, authentication)
     }
 }
 
@@ -287,32 +162,6 @@ pub fn looks_like_commit_id(search: &str) -> bool {
     (4..=64).contains(&search.chars().count())
         && search.chars().all(|c| c.is_ascii_hexdigit())
         && (search.len() >= 7 || search.chars().any(|c| c.is_ascii_alphabetic()))
-}
-
-/// A pattern that matches `term` and the words one typing mistake away from it (a letter changed, dropped, added or
-/// swapped) for terms of 4 to 24 letters. C#: `FuzzyTerm`.
-fn fuzzy_term(term: &str) -> String {
-    let chars: Vec<char> = term.chars().collect();
-    if !(4..=24).contains(&chars.len()) || !chars.iter().all(|c| c.is_ascii_alphabetic()) {
-        return term.to_string();
-    }
-    let mut variants: Vec<String> = Vec::new();
-    let mut add = |variant: String| {
-        if !variants.contains(&variant) {
-            variants.push(variant);
-        }
-    };
-    let letter = "[[:alpha:]]";
-    let part = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
-    for index in 0..chars.len() {
-        add(format!("{}{letter}?{}", part(0, index), part(index + 1, chars.len())));
-        add(format!("{}{letter}{}", part(0, index), part(index, chars.len())));
-        if index + 1 < chars.len() {
-            add(format!("{}{}{}{}", part(0, index), chars[index + 1], chars[index], part(index + 2, chars.len())));
-        }
-    }
-    add(format!("{term}{letter}"));
-    format!("({term}|(^|[^[:alnum:]_])({})([^[:alnum:]_]|$))", variants.join("|"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -457,18 +306,6 @@ mod tests {
             "Leave the password out of the address. The app asks for it when the server does."
         );
         assert_eq!(said("https://example.com/r.git?y=1"), "Leave everything from \"?\" on out of the address.");
-    }
-
-    #[test]
-    fn fuzzy_terms_match_one_typing_mistake() {
-        assert_eq!(fuzzy_term("ab"), "ab");
-        assert_eq!(fuzzy_term("a1bc"), "a1bc");
-        let pattern = fuzzy_term("fix");
-        assert_eq!(pattern, "fix");
-        let pattern = fuzzy_term("fixes");
-        assert!(pattern.starts_with("(fixes|(^|[^[:alnum:]_])([[:alpha:]]?ixes|"));
-        assert!(pattern.contains("|ifxes|"));
-        assert!(pattern.ends_with("|fixes[[:alpha:]])([^[:alnum:]_]|$))"));
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! The seams to the settings feature (`SettingsFeature`): what `HeaderActions` asks of it.
 //!
-//! C#: `HeaderActions` holds the `SettingsFeature` and calls `SpeedUp.AfterAddedAsync`, `ForgetRepository`,
-//! `AuthenticationFor`, and the title bar's `AuthenticationChoice` slot (`IAuthenticationChoice`). The Rust header
+//! C#: `HeaderActions` holds the `SettingsFeature` and calls `ForgetRepository`, `AuthenticationFor`,
+//! and the title bar's `AuthenticationChoice` slot (`IAuthenticationChoice`). The Rust header
 //! owns what it can do from the settings file itself (the saved authentication per remote through
-//! `RemoteAuthenticationStore`, the remembered speed-up answer, the registry entries); everything else is a method
+//! `RemoteAuthenticationStore`, the registry entries); everything else is a method
 //! here with a default that does nothing, so the header works without a settings feature. `SettingsFeature`
 //! implements `HeaderHooks`; `ShellViewModel::attach_settings` hands it to `attach_header_actions`.
 
@@ -11,15 +11,9 @@ use gpui::{App, Entity};
 use sgd_core::{GitAuthentication, GitAuthenticationKind};
 
 use crate::settings::{AuthenticationFields, RecentRepository};
-use crate::workflow::WorkspaceSession;
 
 /// What the header asks of the settings feature. Every method has the behaviour of "no settings feature yet".
 pub trait HeaderHooks {
-    /// After a repository was added: Git's speed-ups (`silent`: Add existing and Initialize, which offer Undo in the
-    /// notice and apply only when the remembered answer is yes; otherwise the Clone box was ticked). C#:
-    /// `SpeedUp.AfterAddedAsync`.
-    fn speed_up_after_added(&self, _session: &WorkspaceSession, _silent: bool, _cx: &mut App) {}
-
     /// A repository was removed from the list: forget its saved identity (the registry entry and the saved
     /// authentication are forgotten by the header). C#: `SettingsFeature.ForgetRepository` (identity part).
     fn forget_repository(&self, _common_directory: &str, _cx: &mut App) {}

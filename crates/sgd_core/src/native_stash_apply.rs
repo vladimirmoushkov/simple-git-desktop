@@ -11,7 +11,7 @@
 //! one of them does not apply there, none is. Without them the index stays as it was, with the files the stash adds
 //! staged. An untracked file that is there is never written over (`<path> already exists, no checkout`). Apart from
 //! what is refused by name below, results and refusals are those of `git stash apply`
-//! (tests/native_stash_conflict_parity.rs: `applying_a_stash_matches_the_command_route`).
+//! (tests/native_stash_conflict_parity.rs: `applying_a_stash_matches_git`).
 //!
 //! **A merge that conflicts** is laid out as a branch's ([`worked_tree`]), between `Updated upstream` and `Stashed changes`:
 //! the conflicting files have markers and their three stages, and everything else the merge made is staged and stays so.
@@ -40,6 +40,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose};
+use crate::errors::{git_error, unsupported_error};
 use crate::lfs::bring;
 use crate::links::is_link;
 use crate::model::{RepositoryLocation, StashApplyResult, StashEntry};
@@ -59,7 +60,6 @@ use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_acros
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{IndexEntry, IndexTime, ObjectType, Oid, Repository, Signature, Time, TreeWalkMode, TreeWalkResult};
 use std::borrow::Cow;
@@ -161,7 +161,7 @@ fn head_tree_of(repo: &Repository) -> Option<Oid> {
 
 /// Git says so after any failed merge of an apply with `--index`.
 fn with_index_note(error: anyhow::Error) -> anyhow::Error {
-    match error.downcast_ref::<crate::process::GitError>() {
+    match error.downcast_ref::<crate::errors::GitError>() {
         Some(e) if e.exit_code == 1 && e.message.contains("would be overwritten") => {
             git_error(format!("{}\nIndex was not unstashed.", e.message), 1)
         }
@@ -1041,7 +1041,7 @@ pub(crate) fn apply_commit(
     let computed = match merge_compute::compute_with_base(&txn.repo, parents[0], ours, work_id) {
         Ok(Ok(computed)) => computed,
         Ok(Err(refusal)) => {
-            return Err(unsupported_error(OP, refusal.to_string()));
+            return Err(refusal.into_error(OP));
         }
         Err(error) => return Err(error),
     };
@@ -1086,7 +1086,7 @@ pub(crate) fn apply_commit(
     let to = txn.repo.find_tree(merged).map_err(|e| native_write::fatal(&e))?;
     let mut moves: Vec<Change> = checkout_guards::changes_for(&txn.repo, Some(&from), &to, OP)?;
     if let Some(refusal) = merge_compute::case_clash(&txn.repo, &to, &moves)? {
-        return Err(unsupported_error(OP, refusal.to_string()));
+        return Err(refusal.into_error(OP));
     }
     std::mem::drop((from, to));
     // (a folder of tracked files that the merge removes makes room for the file; whatever else is in it, the proof finds)
@@ -1338,7 +1338,8 @@ pub(crate) fn apply_commit(
             sparse_move::remove_empty_folders(&workdir, staged_again.filter(is_left_out), &[]);
         }
         if !conflicting {
-            txn.write_tree().map_err(|e| e.message().to_string())?;
+            // (nothing is staged by most of them, and then it is that tree)
+            txn.write_tree_known_as(c_tree).map_err(|e| e.message().to_string())?;
         }
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
     });

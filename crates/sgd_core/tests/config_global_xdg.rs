@@ -62,7 +62,6 @@ fn the_xdg_ignore_and_attributes_files_still_apply_under_git_config_global() {
     // With the XDG files Git ignores `debug.log` and sees the CRLF file as unchanged text.
     assert_eq!(theirs, ["?? note.md"], "Git's own answer");
     assert_eq!(ours, theirs, "the built-in engine reads the XDG ignore and attributes files too");
-    assert!(native.cli_attempts().is_empty());
 
     // Without them the answers differ, so the check above does test the files (Git is the judge again).
     std::fs::remove_file(folder.join("ignore")).unwrap();

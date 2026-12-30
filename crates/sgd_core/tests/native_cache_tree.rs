@@ -450,6 +450,55 @@ fn with_sha256_names() {
     common::these_with_sha256_names(&["every_write_leaves", "a_wrong_node", "a_shown_status"], &[]);
 }
 
+/// How many objects of files `work` looks for once it has come to `step`. `fails`: from there on no tree can be remembered.
+fn objects_after(step: &'static str, fails: bool, work: impl FnOnce()) -> usize {
+    let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+    let count = std::rc::Rc::clone(&seen);
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == step {
+            count.set(Some(0));
+        }
+        let looks = count.get()?;
+        count.set(Some(looks + usize::from(at == "tree:object")));
+        (fails && at == "index:remember").then_some(false)
+    })));
+    work();
+    sgd_core::native_write::set_failpoint(None);
+    seen.get().expect("the step was reached")
+}
+
+/// After a stash the index is HEAD's again, and after its way back it is the one from before. So the object of each file is not
+/// looked for once more, which in a folder of 100,000 files was a tenth of a second. Where the tree can't be remembered they
+/// are looked for as before, and nothing else is different.
+#[test]
+fn a_stash_and_its_way_back_know_the_tree_of_the_index_again() {
+    const WIDE: usize = 300;
+    let left = [false, true].map(|fails| {
+        let rig = Rig::new(&format!("cache_tree_known_{fails}"));
+        for n in 0..WIDE {
+            write(&rig.dir, &format!("wide/f{n}"), &format!("{n}\n"));
+        }
+        commit_all(&rig.dir, T0 + 40, "wide");
+        write(&rig.dir, "wide/f7", "changed\n");
+        write(&rig.dir, "wide/new", "new\n");
+        // (the tree above it can't be remembered then either, so the files beside the folder are looked for too)
+        let beside = git_ok(&rig.dir, &["ls-tree", "HEAD"]).lines().filter(|line| line.contains(" blob ")).count();
+        let state = || {
+            let valid = cache_tree::assert_right(&rig.dir);
+            (valid, git_ok(&rig.dir, &["ls-files", "-s"]), git_ok(&rig.dir, &["status", "--porcelain"]))
+        };
+        let looked = [
+            objects_after("stash:index", fails, || rig.stash(true)),
+            objects_after("stash-apply:index", fails, || rig.take_back(false)),
+        ];
+        assert_eq!(looked, if fails { [WIDE + beside; 2] } else { [0; 2] }, "{fails}");
+        assert_eq!(state().2, " M wide/f7\n?? wide/new\n", "{fails}");
+        assert_eq!((read(&rig.dir, "wide/f7"), read(&rig.dir, "wide/new")), ("changed\n".into(), "new\n".into()));
+        state()
+    });
+    assert_eq!(left[0], left[1]);
+}
+
 /// The check itself: it sees a node of an older state, and one with another count, and takes Git's own for right.
 #[test]
 fn a_wrong_node_is_seen() {

@@ -213,7 +213,6 @@ fn a_removed_submodule_leaves_what_git_leaves() {
             let engine = native();
             let notes = remove(&engine, &t.ours, path).unwrap_or_else(|error| panic!("{label}: {error:#}"));
             assert_eq!(notes.len(), usize::from(label == "no .gitmodules"), "{label}: {notes:?}");
-            assert_eq!(engine.processes_started(), 0, "{label}: a Git program was started");
             assert_lines(&state(&t.ours, &t.ours.join(".git")), &state(&t.git, &t.git.join(".git")), label);
             git_ok(&t.ours, &["fsck", "--strict"]);
         };

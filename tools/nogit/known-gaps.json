@@ -1,5 +1,5 @@
 {
-  "about": "Failing self-checks that need engine work not built yet. Reported by run-gate.ps1 as 'failing, known gap'; the verdict stays FAIL. A check leaves this list only when it passes with no Git program and an empty cli_attempts().",
+  "about": "Failing self-checks that need engine work not built yet. Reported by run-gate.ps1 as 'failing, known gap'; the verdict stays FAIL. A check leaves this list only when it passes with no Git program.",
   "checks": {
     "views::stash::apply_apply_and_delete_and_delete_work_from_the_stash_pane": {
       "gap": "apply_stash: verify_stash/has_staged_changes ask `rev-parse`, apply asks `stash apply`",
@@ -22,7 +22,7 @@
       "closedBy": null
     },
     "views::submodules::the_list_shows_rows_by_attention_and_the_detail_follows_the_selection": {
-      "gap": "the native status answers with submodule_content=true where the command route does not, so the submodule scan is skipped (sgd_workspace submodule_scan.rs:151) and the row shows '1 changed inside' (the flag) where the count is 2 (Git::count_changes_inside answers 2, also from 8 threads). The native status must report submodule_content the way the command route does (restores BUILD004)",
+      "gap": "the native status answers with submodule_content=true where it should not, so the submodule scan is skipped (sgd_workspace submodule_scan.rs:151) and the row shows '1 changed inside' (the flag) where the count is 2 (Git::count_changes_inside answers 2, also from 8 threads). The native status must report submodule_content only where a rule asks for it (restores BUILD004)",
       "owner": "lane A, status read (on nogit/boundary)",
       "closedBy": null
     },

@@ -1,6 +1,5 @@
 //! The configuration context of the built-in Git engine: where it reads the system, XDG and global configuration, and
-//! which environment it cannot honour. It replaces `git var -l` and `git-locations-v1.json` (`locations.rs`), which
-//! ask an installed Git, in native mode.
+//! which environment it cannot honour. No installed Git is asked for it.
 //!
 //! Built from the process environment (and the variables a `Git` instance carries): `HOME` (Windows: `HOME`, then
 //! `HOMEDRIVE` + `HOMEPATH`, then `USERPROFILE`, as Git for Windows does), `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`,
@@ -19,7 +18,7 @@
 //! live, whatever its name.
 
 use crate::config_value::{boolean, shown};
-use crate::process::Decline;
+use crate::errors::Decline;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -34,8 +33,8 @@ pub(crate) struct SearchPaths {
 
 /// Environment that changes what Git reads and that libgit2 cannot honour. A read that depends on configuration
 /// declines, naming the variable. (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`,
-/// `GIT_OBJECT_DIRECTORY` and the like are not here: the command route removed them from Git's environment, so the app
-/// never honoured them, and libgit2 only reads them when asked to open from the environment, which it is not.)
+/// `GIT_OBJECT_DIRECTORY` and the like are not here: the app never honoured
+/// them, and libgit2 only reads them when asked to open from the environment, which it is not.)
 const CHANGING: [&str; 10] = [
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
@@ -57,6 +56,15 @@ const REFERENCE_STORES: [&str; 2] = ["GIT_REFERENCE_BACKEND", "GIT_REF_STORAGE_F
 /// The folder name under the temporary folder for generated include files.
 const GENERATED: &str = "SimpleGitDesktop-config";
 
+/// The files that configuration and attributes are read from. C#: `GitLocations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitLocations {
+    pub attributes_system: Option<PathBuf>,
+    pub attributes_global: Option<PathBuf>,
+    pub config_system: Option<PathBuf>,
+    pub config_global: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfigContext {
     search: Result<SearchPaths, Decline>,
@@ -67,7 +75,7 @@ pub struct ConfigContext {
     attribute_system: Option<PathBuf>,
     attribute_global: Option<PathBuf>,
     ceilings: Vec<PathBuf>,
-    /// A variable that keeps configuration-dependent reads from being answered in-process, with the reason.
+    /// A variable that keeps configuration-dependent reads from being answered, with the reason.
     blocked: Option<Decline>,
     /// Those of [`REFERENCE_STORES`] that are set, with their values.
     reference_stores: Vec<(&'static str, String)>,
@@ -354,14 +362,13 @@ impl ConfigContext {
         ))
     }
 
-    /// What `GitLocationResolver::fixed` answers in native mode: the files configuration and attributes come from.
-    pub(crate) fn locations(&self) -> crate::locations::GitLocations {
-        crate::locations::GitLocations {
+    /// The files configuration and attributes come from.
+    pub(crate) fn locations(&self) -> GitLocations {
+        GitLocations {
             attributes_system: self.attribute_system.clone(),
             attributes_global: self.attribute_global.clone(),
             config_system: self.config_system.clone(),
             config_global: self.config_global.clone(),
-            git_version: None,
         }
     }
 
@@ -369,12 +376,6 @@ impl ConfigContext {
     #[cfg(test)]
     pub(crate) fn blocked(&self) -> Option<&Decline> {
         self.blocked.as_ref()
-    }
-
-    /// The search paths this context would set (tests: so a test can claim them with one level replaced).
-    #[cfg(test)]
-    pub(crate) fn search_paths(&self) -> Option<SearchPaths> {
-        self.search.clone().ok()
     }
 
     /// `/etc/gitattributes` (Unix) and `<xdg>/git/attributes`.
@@ -403,7 +404,7 @@ impl ConfigContext {
             return Err(blocked.clone());
         }
         let wanted = self.search.clone()?;
-        set_search_paths(wanted, Owner::Native)?;
+        set_search_paths(wanted)?;
         let system = self.attribute_system.iter().map(|file| (file.clone(), false));
         let own = self.attribute_global.iter().map(|file| (file.clone(), true));
         *ATTRIBUTES.lock().unwrap() = system.chain(own).collect();
@@ -413,55 +414,27 @@ impl ConfigContext {
     /// Whether libgit2 reads the configuration of this context, so that [`ConfigContext::locations`] names all its files.
     pub(crate) fn is_active(&self) -> bool {
         let active = ACTIVE.lock().unwrap();
-        self.blocked.is_none()
-            && self.search.as_ref().is_ok_and(|own| active.as_ref().is_some_and(|(paths, _)| paths == own))
+        self.blocked.is_none() && self.search.as_ref().is_ok_and(|own| active.as_ref() == Some(own))
     }
 }
 
-/// Who set libgit2's process-wide search paths. The built-in engine owns them: its context is built from the
-/// environment, not from a Git installation. A command Git's alignment (tests and tooling only) sets them only
-/// while no built-in engine has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Owner {
-    Native,
-    Command,
-}
+/// libgit2's process-wide search paths, once the engine has set them.
+static ACTIVE: Mutex<Option<SearchPaths>> = Mutex::new(None);
 
-static ACTIVE: Mutex<Option<(SearchPaths, Owner)>> = Mutex::new(None);
-
-/// What to do with `wanted` from `owner` when `active` is in place.
+/// What to do with `wanted` when `active` is in place.
 #[derive(Debug, PartialEq, Eq)]
 enum Plan {
     /// Already in place.
     Keep,
-    /// Set them (first use, or the built-in engine taking them over).
+    /// Set them (first use).
     Set,
     Refuse(&'static str),
 }
 
-/// Every level `wanted` names is the same in `current` (a level it leaves out, `None`, is not compared).
-fn covers(current: &SearchPaths, wanted: &SearchPaths) -> bool {
-    let same = |have: &Option<PathBuf>, want: &Option<PathBuf>| want.is_none() || have == want;
-    same(&current.system, &wanted.system)
-        && same(&current.global, &wanted.global)
-        && same(&current.xdg, &wanted.xdg)
-        && same(&current.programdata, &wanted.programdata)
-}
-
-fn plan(active: Option<&(SearchPaths, Owner)>, wanted: &SearchPaths, owner: Owner) -> Plan {
+fn plan(active: Option<&SearchPaths>, wanted: &SearchPaths) -> Plan {
     match active {
         None => Plan::Set,
-        Some((current, _)) if current == wanted => Plan::Keep,
-        // A command Git's alignment names three levels and leaves the program-data one alone (None); the built-in engine
-        // points that one at nothing. The same three folders are the same configuration, whoever set them first.
-        Some((current, _)) if owner == Owner::Command && covers(current, wanted) => Plan::Keep,
-        // The built-in engine's configuration is the app's: it replaces what a command Git's alignment set, so it never
-        // fails because a command Git ran first in the same process.
-        Some((_, Owner::Command)) if owner == Owner::Native => Plan::Set,
-        // And a command Git's alignment never replaces it: the command route asks Git itself instead.
-        Some((_, Owner::Native)) if owner == Owner::Command => {
-            Plan::Refuse("Simple Git Desktop owns libgit2's search paths in this process")
-        }
+        Some(current) if current == wanted => Plan::Keep,
         Some(_) => Plan::Refuse(
             "libgit2 was already set up for another configuration in this process (search paths are process-wide)",
         ),
@@ -492,10 +465,10 @@ pub(crate) fn unit_test_git() -> crate::Git {
 }
 
 /// Sets the paths for the process; Ok when they are in place (now or before), refused when they cannot be (see
-/// [`plan`]). The command route's alignment (`native::align_search_paths`) goes through here too, as `Owner::Command`.
-pub(crate) fn set_search_paths(wanted: SearchPaths, owner: Owner) -> Result<(), Decline> {
+/// [`plan`]).
+fn set_search_paths(wanted: SearchPaths) -> Result<(), Decline> {
     let mut active = ACTIVE.lock().unwrap();
-    match plan(active.as_ref(), &wanted, owner) {
+    match plan(active.as_ref(), &wanted) {
         Plan::Keep => return Ok(()),
         Plan::Refuse(reason) => return Err(Decline::new(reason)),
         Plan::Set => {}
@@ -520,7 +493,7 @@ pub(crate) fn set_search_paths(wanted: SearchPaths, owner: Owner) -> Result<(), 
     if !set {
         return Err(Decline::new("libgit2 refused the configuration search paths".to_string()));
     }
-    *active = Some((wanted, owner));
+    *active = Some(wanted);
     Ok(())
 }
 
@@ -716,36 +689,12 @@ mod tests {
     }
 
     #[test]
-    fn a_command_gits_alignment_agrees_with_the_built_in_engines_paths_that_name_the_same_folders() {
-        // The built-in engine points the program-data level at nothing; a command Git's alignment names three levels
-        // and leaves that one out. Before, those two were "other paths" and every parity read after a built-in engine's
-        // first use in the same process declined with "configuration folders differ" (12 tests, in a parallel run).
-        let engine = SearchPaths {
-            system: Some(PathBuf::from("sys")),
-            global: Some(PathBuf::from("home")),
-            xdg: Some(PathBuf::from("xdg")),
-            programdata: Some(PathBuf::from("nothing")),
-        };
-        let command = SearchPaths { programdata: None, ..engine.clone() };
-        assert_eq!(plan(Some(&(engine.clone(), Owner::Native)), &command, Owner::Command), Plan::Keep);
-        // A named level that differs is still refused.
-        let other = SearchPaths { xdg: Some(PathBuf::from("elsewhere")), ..command };
-        assert!(matches!(plan(Some(&(engine, Owner::Native)), &other, Owner::Command), Plan::Refuse(_)));
-    }
-
-    #[test]
-    fn the_built_in_engine_owns_the_search_paths_and_a_command_gits_alignment_never_displaces_it() {
+    fn the_first_configuration_keeps_the_search_paths_and_another_one_is_refused() {
         let (first, second) = (paths("one"), paths("two"));
         // First use sets them; the same again is already in place.
-        assert_eq!(plan(None, &first, Owner::Command), Plan::Set);
-        assert_eq!(plan(Some(&(first.clone(), Owner::Command)), &first, Owner::Native), Plan::Keep);
-        // The built-in engine replaces what a command Git's alignment set, whichever ran first.
-        assert_eq!(plan(Some(&(first.clone(), Owner::Command)), &second, Owner::Native), Plan::Set);
-        // The alignment never replaces the built-in engine's: the command route asks Git itself.
-        assert!(matches!(plan(Some(&(first.clone(), Owner::Native)), &second, Owner::Command), Plan::Refuse(_)));
-        // Two different contexts of one kind are refused, as before.
-        assert!(matches!(plan(Some(&(first.clone(), Owner::Native)), &second, Owner::Native), Plan::Refuse(_)));
-        assert!(matches!(plan(Some(&(first, Owner::Command)), &second, Owner::Command), Plan::Refuse(_)));
+        assert_eq!(plan(None, &first), Plan::Set);
+        assert_eq!(plan(Some(&first), &first), Plan::Keep);
+        assert!(matches!(plan(Some(&first), &second), Plan::Refuse(_)));
     }
 
     #[test]

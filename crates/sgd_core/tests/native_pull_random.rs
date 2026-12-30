@@ -588,11 +588,7 @@ fn one(
     let before_without_orig_head = repository_state(&ours, false);
     let (worked, said) = git_pull(&oracle);
     let location = git.open(&ours).unwrap();
-    let attempts = Git::cli_attempts_total();
     let outcome = git.pull_with_progress(&location, None, &Cancel::new(), None);
-    if Git::cli_attempts_total() != attempts || git.processes_started() != 0 {
-        violations.push(format!("{label}: the engine started a Git program"));
-    }
     let engine_said = match &outcome {
         Ok(()) => String::new(),
         Err(error) => format!("{error:#}"),

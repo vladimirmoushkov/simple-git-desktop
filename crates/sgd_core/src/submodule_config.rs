@@ -8,8 +8,8 @@
 //! - `update = !command` in `.gitmodules` is fatal, as is any other unknown value;
 //! - a relative address is resolved against the remote of the superproject, as Git does (git-submodule(1), `add`).
 
+use crate::errors::{git_error, unsupported_error};
 use crate::ignored_submodules::Ignore;
-use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Config, ErrorCode, Oid, Repository};
 use std::path::Path;

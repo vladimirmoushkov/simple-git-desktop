@@ -144,9 +144,9 @@ pub fn apply_autostash(git: &Git, location: &RepositoryLocation, id: &str) -> Re
 }
 
 use crate::Git;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Repository;
 use std::rc::Rc;
@@ -457,8 +457,17 @@ pub(crate) fn size_in_the_index(length: u64) -> u32 {
 pub struct PartialWrite {
     /// What was asked ("switch branches").
     pub operation: String,
-    /// What happened and what state the repository is in, in words for the user.
+    /// What happened and what state the repository is in, in words for the user: sentences of their own.
     pub detail: String,
+}
+
+impl PartialWrite {
+    /// `detail` follows a full stop, so its first letter is a capital one, and the mark before Git's words goes. (It begins
+    /// with words of ours, never with the name of a file.)
+    pub(crate) fn new(operation: &str, detail: &str) -> PartialWrite {
+        let detail = crate::lfs::http::capital(detail.strip_prefix("fatal: ").unwrap_or(detail));
+        PartialWrite { operation: operation.to_string(), detail }
+    }
 }
 
 impl std::fmt::Display for PartialWrite {
@@ -496,7 +505,7 @@ pub fn partial_write(error: &anyhow::Error) -> Option<&PartialWrite> {
 }
 
 pub(crate) fn partial_error(operation: &str, detail: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(PartialWrite { operation: operation.to_string(), detail: detail.into() })
+    anyhow::Error::new(PartialWrite::new(operation, &detail.into()))
 }
 
 pub(crate) fn lock_error(operation: &str, lock: impl Into<String>) -> anyhow::Error {
@@ -562,6 +571,23 @@ pub(crate) fn failpoint(name: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_follows_stopped_halfway_is_a_sentence() {
+        for (cause, said) in [
+            (
+                "the disk is full (no space left). The copy is kept.",
+                "The disk is full (no space left). The copy is kept.",
+            ),
+            ("fatal: cannot write HEAD", "Cannot write HEAD"),
+            ("Some files were written.", "Some files were written."),
+            ("'a.txt' is gone", "'a.txt' is gone"),
+            ("", ""),
+        ] {
+            let error = partial_error("merge", cause);
+            assert_eq!(error.to_string(), format!("The attempt to merge stopped halfway. {said}"));
+        }
+    }
 
     /// What the threads say of an object is what the repository says: there, missing, or of another kind.
     #[test]

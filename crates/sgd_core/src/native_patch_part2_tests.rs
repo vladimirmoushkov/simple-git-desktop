@@ -1,4 +1,4 @@
-//! What `BUILD004` answered and the in-process routes declined: binary files of any size, submodule pointers, renamed
+//! What `BUILD004` answered and the engine once declined: binary files of any size, submodule pointers, renamed
 //! empty files, text that is not UTF-8, Git LFS pointers. Each against real Git. Included from the parity tests.
 
 use super::*;
@@ -24,8 +24,6 @@ fn binary_bytes(len: usize, seed: u64) -> Vec<u8> {
 #[test]
 fn binary_files_of_any_size_are_printed_as_binary() {
     let repo = Repo::new("binary-sizes");
-    // The files are "large" for a display limit of 512 KiB (the default, 4 MiB, is covered where text is).
-    repo.display_limit(512 * 1024);
     repo.keep_line_endings();
     let big = 3 * 1024 * 1024;
     repo.write("seed.txt", b"seed\n");
@@ -94,10 +92,10 @@ fn a_submodule_pointer_is_shown_in_commits_and_staged_changes() {
     // A repository that ignores submodule changes prints nothing for them. The lists of the working folder show the row
     // all the same, so it has its text (the other words, and Git beside them: tests/native_ignored_submodules.rs).
     let request = repo.request(DiffKind::Index, "libs/sub");
-    let text = || try_staged_patch(&repo.git, &repo.location(), &request, &Purpose::display(&repo.git)).unwrap();
+    let text = || try_staged_patch(&repo.git, &repo.location(), &request, &Purpose::display()).unwrap();
     let before = text();
     repo.config("diff.ignoreSubmodules", "all");
-    assert!(repo.command_route(&request).is_empty());
+    assert!(repo.gits_patch(&request).is_empty());
     assert!(!before.is_empty() && text() == before);
 }
 
@@ -125,8 +123,8 @@ fn a_renamed_empty_file_is_a_rename() {
 }
 
 // @@section P4
-/// Text that is not UTF-8 (Windows-1252, Shift-JIS, a stray byte): Git's bytes are the answer; the preview shows what
-/// the command route's parser showed (invalid bytes as U+FFFD), and an export has Git's exact bytes.
+/// Text that is not UTF-8 (Windows-1252, Shift-JIS, a stray byte): Git's bytes are the answer; the preview shows
+/// invalid bytes as U+FFFD, and an export has Git's exact bytes.
 #[test]
 fn text_that_is_not_utf8_is_answered_with_git_bytes() {
     let repo = Repo::new("non-utf8");
@@ -154,7 +152,7 @@ fn text_that_is_not_utf8_is_answered_with_git_bytes() {
     }
     // The export is Git's exact bytes, and the preview text is their lossy decoding.
     let request = repo.request(DiffKind::Index, "latin1.txt");
-    let git_bytes = repo.command_route(&request);
+    let git_bytes = repo.gits_patch(&request);
     let exported = try_export_patch(&repo.git, &repo.location(), &request).expect("export");
     assert_eq!(exported, git_bytes, "an export of non-UTF-8 text is Git's bytes");
     assert!(std::str::from_utf8(&exported).is_err());
@@ -287,7 +285,7 @@ fn an_lfs_file_needs_no_installed_program_and_another_program_is_declined() {
     repo.write("art.psd", pointer.as_bytes());
     repo.commit_all();
     let request = repo.request(DiffKind::Worktree, "art.psd");
-    let ask = || try_small_working_patch(&repo.git, &repo.location(), &request, &Purpose::display(&repo.git));
+    let ask = || try_small_working_patch(&repo.git, &repo.location(), &request, &Purpose::display());
     repo.write("art.psd", &content);
     assert!(ask().unwrap().is_empty(), "the content of the pointer is no change");
     repo.write("art.psd", b"other");
@@ -331,7 +329,6 @@ fn core_big_file_threshold_is_the_limit_of_the_built_in_engine() {
     let repo = Repo::new("big-file-threshold");
     repo.keep_line_endings();
     repo.config("core.bigFileThreshold", "1000");
-    repo.display_limit(1);
     let sized = |size: usize, last: &str| -> Vec<u8> {
         let mut text = "line\n".repeat(size / 5);
         text.truncate(size - last.len());
@@ -363,7 +360,7 @@ fn core_big_file_threshold_is_the_limit_of_the_built_in_engine() {
         &repo.git,
         &repo.location(),
         &repo.request(DiffKind::Worktree, "shown.dat"),
-        &Purpose::display(&repo.git),
+        &Purpose::display(),
     );
     assert!(matches!(&declined, Err(Stop::Unsupported(reason)) if reason.contains("larger than")), "{declined:?}");
     repo.run(&["add", "-A"]);

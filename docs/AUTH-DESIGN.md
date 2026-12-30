@@ -14,7 +14,7 @@ The repository pencil opens one dialog for the alias, repository commit identity
 
 ## Remote authentication
 
-The built-in engine runs no SSH client program, no Plink and no Git Credential Manager: it speaks HTTPS and SSH itself through libgit2 and reads and writes the system's credential store itself. A remote has one of four modes.
+The built-in engine runs no Git Credential Manager and, by itself, no SSH client program: it speaks HTTPS and SSH itself through libgit2 and reads and writes the system's credential store itself. It starts the person's own SSH program only where the settings name one or ask for what only OpenSSH can do. A remote has one of four modes.
 
 | Choice | How it runs |
 |---|---|

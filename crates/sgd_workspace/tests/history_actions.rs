@@ -45,7 +45,6 @@ impl ClipboardService for FakeClipboard {
 #[derive(Default)]
 struct FakeShell {
     calls: Mutex<Vec<String>>,
-    terminal: bool,
     fail: bool,
 }
 
@@ -75,14 +74,6 @@ impl ShellLauncher for FakeShell {
 
     fn open_uri(&self, uri: &str) -> Result<(), ShellLaunchError> {
         self.record(format!("open_uri {uri}"))
-    }
-
-    fn can_run_in_terminal(&self) -> bool {
-        self.terminal
-    }
-
-    fn run_in_terminal(&self, directory: &str, program: &str, arguments: &[String]) -> Result<(), ShellLaunchError> {
-        self.record(format!("run_in_terminal {directory} | {program} | {}", arguments.join(" ")))
     }
 }
 
@@ -148,10 +139,10 @@ struct Fakes {
     files: Rc<FakeFiles>,
 }
 
-fn install(h: &Harness, cx: &mut TestAppContext, terminal: bool, answer: Option<PathBuf>) -> Fakes {
+fn install(h: &Harness, cx: &mut TestAppContext, answer: Option<PathBuf>) -> Fakes {
     let fakes = Fakes {
         clipboard: Rc::new(FakeClipboard::default()),
-        shell: Arc::new(FakeShell { terminal, ..FakeShell::default() }),
+        shell: Arc::new(FakeShell::default()),
         editor: Arc::new(FakeEditor::default()),
         files: Rc::new(FakeFiles {
             unavailable: Default::default(),
@@ -480,7 +471,7 @@ fn copy_messages_are_read_in_history_order(cx: &mut TestAppContext) {
     sandbox.write(&repo, "a.txt", "2\n");
     sandbox.commit(&repo, "second");
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     h.enter_history(cx);
 
     // Clicked oldest first: the list order still wins.
@@ -515,7 +506,7 @@ fn copying_ids_names_the_count_and_a_failure_shows_in_the_status_row(cx: &mut Te
     let sandbox = Sandbox::new("copy_ids");
     let (repo, ids) = linear(&sandbox, "repo", 3);
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     h.enter_history(cx);
 
     select(&h, cx, &["commit 3"]);
@@ -543,7 +534,7 @@ fn the_shown_commit_is_the_compare_pages_while_it_covers_history(cx: &mut TestAp
     let (repo, ids) = linear(&sandbox, "repo", 3);
     run(&repo, &["branch", "base", &ids[1]]);
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     h.enter_history(cx);
     select(&h, cx, &["commit 1"]);
 
@@ -567,8 +558,8 @@ fn the_file_commands_of_the_compare_page_are_off_in_a_bare_repository(cx: &mut T
     run(&source, &["branch", "base", &ids[1]]);
     let bare = sandbox.path(&["bare.git"]);
     run(&source, &["clone", "--quiet", "--bare", source.to_str().unwrap(), bare.to_str().unwrap()]);
-    let (h, _git) = Harness::open_native(cx, &bare);
-    install(&h, cx, true, None);
+    let h = Harness::open(cx, &bare);
+    install(&h, cx, None);
     let base = CompareSide::Branch("refs/heads/base".into());
     h.controller.update(cx, |controller, cx| controller.open_compare(Some(base), cx));
     let comparison = h.controller.read_with(cx, |controller, cx| controller.active_comparison(cx));
@@ -721,7 +712,7 @@ fn the_file_commands_act_on_the_file_the_compare_page_shows(cx: &mut TestAppCont
     let sandbox = Sandbox::new("files_compared");
     let repo = two_branches(&sandbox);
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     let acts_on = |cx: &mut TestAppContext, path: &str, place: &str| {
         shows(&h, cx, path, place);
         let file = path.split('/').fold(repo.clone(), |folder, name| folder.join(name));
@@ -794,7 +785,7 @@ fn the_file_commands_follow_the_compare_page_after_a_refresh(cx: &mut TestAppCon
     let sandbox = Sandbox::new("files_compared_again");
     let repo = two_branches(&sandbox);
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     h.enter_history(cx);
     let base = CompareSide::Branch("refs/heads/base".into());
     h.controller.update(cx, |controller, cx| controller.open_compare(Some(base), cx));
@@ -826,7 +817,7 @@ fn a_binary_file_can_be_opened_from_every_comparison(cx: &mut TestAppContext) {
     let repo = two_branches(&sandbox);
     sandbox.write(&repo, "logo.bin", "\0three");
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     let file = canonical(&repo.join("logo.bin").display().to_string());
     let opens = |cx: &mut TestAppContext, place: &str| {
         shows(&h, cx, "logo.bin", place);
@@ -870,7 +861,7 @@ fn no_selection_disables_the_selection_commands_with_a_reason(cx: &mut TestAppCo
     let sandbox = Sandbox::new("no_selection");
     let (repo, _) = linear(&sandbox, "repo", 2);
     let h = Harness::open(cx, &repo);
-    install(&h, cx, true, None);
+    install(&h, cx, None);
     h.enter_history(cx);
     h.history.update(cx, |history, cx| history.set_selection(Vec::new(), None, cx));
     for id in [
@@ -895,7 +886,7 @@ fn copy_commit_details_copies_the_commit_and_names_why_it_cannot(cx: &mut TestAp
     h.enter_history(cx);
     select(&h, cx, &["commit 2"]);
 
-    let fakes = install(&h, cx, false, None);
+    let fakes = install(&h, cx, None);
     assert!(can_execute(&h, cx, history_commands::COPY_COMMIT_DETAILS));
     select(&h, cx, &["commit 2", "commit 1"]);
     assert!(!can_execute(&h, cx, history_commands::COPY_COMMIT_DETAILS));
@@ -909,7 +900,7 @@ fn copy_commit_details_copies_the_commit_and_names_why_it_cannot(cx: &mut TestAp
     assert!(texts[0].contains("\nAuthor: "), "{}", texts[0]);
     assert!(texts[0].contains("\nDate:   "), "{}", texts[0]);
     assert!(texts[0].trim_end().ends_with("commit 2"), "{}", texts[0]);
-    // Nothing was launched: there is no terminal command any more.
+    // Nothing was launched.
     assert!(fakes.shell.calls.lock().unwrap().is_empty());
 }
 
@@ -918,7 +909,7 @@ fn a_clipboard_that_fails_reports_under_the_commands_label(cx: &mut TestAppConte
     let sandbox = Sandbox::new("details_fails");
     let (repo, _) = linear(&sandbox, "repo", 1);
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, false, None);
+    let fakes = install(&h, cx, None);
     *fakes.clipboard.fail.borrow_mut() = true;
     h.enter_history(cx);
     select(&h, cx, &["commit 1"]);
@@ -958,7 +949,7 @@ fn the_file_commands_follow_the_visible_comparison(cx: &mut TestAppContext) {
     // No launcher yet: the commands wait for the platform.
     assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::COPY_PATH)));
     assert!(!can_execute(&h, cx, history_commands::OPEN_IN_EDITOR));
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::OPEN_IN_EDITOR)));
     for id in [
         history_commands::REVEAL_FILE,
@@ -1053,7 +1044,7 @@ fn the_file_commands_show_a_link_and_look_at_a_full_path_only_by_a_click(cx: &mu
         link(goal, &format!("new-{name}")).unwrap();
     }
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     let mut wrong = Vec::new();
     for place in ["Changes", "History"] {
         if place == "History" {
@@ -1118,10 +1109,10 @@ fn the_history_of_a_bare_repository_shows_the_lines_and_offers_no_files(cx: &mut
     std::fs::write(bare.join("hooks/pre-commit"), "the repository's own\n").unwrap();
     std::fs::write(bare.join("image.bin"), "the repository's own\n").unwrap();
 
-    let (h, git) = Harness::open_native(cx, &bare);
+    let h = Harness::open(cx, &bare);
     assert!(h.controller.read_with(cx, |c, _| c.session().unwrap().location.is_bare));
     let patch = sandbox.path(&["saved.patch"]);
-    let fakes = install(&h, cx, true, Some(patch.clone()));
+    let fakes = install(&h, cx, Some(patch.clone()));
     h.enter_history(cx);
     let comparison = h.history.read_with(cx, |history, _| history.comparison().clone());
     let shown = |cx: &mut TestAppContext, path: &str| {
@@ -1182,7 +1173,6 @@ fn the_history_of_a_bare_repository_shows_the_lines_and_offers_no_files(cx: &mut
     let (error, rows, _) = shown(cx, "HEAD");
     assert_eq!(error, None);
     assert!(rows >= 1);
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 #[gpui::test]
@@ -1191,7 +1181,7 @@ fn a_deleted_file_reveals_its_nearest_existing_folder_and_cannot_open(cx: &mut T
     let repo = sandbox.repository("repo", &[("gone/deep/a.txt", "one\n"), ("keep.txt", "keep\n")]);
     std::fs::remove_dir_all(repo.join("gone")).unwrap();
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     let item = h.unstaged(cx, "gone/deep/a.txt");
     h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
     assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::REVEAL_FILE)));
@@ -1217,7 +1207,7 @@ fn exporting_a_patch_saves_git_s_patch_and_opens_it(cx: &mut TestAppContext) {
     let target = sandbox.path(&["out", "a.txt.patch"]);
     std::fs::create_dir_all(target.parent().unwrap()).unwrap();
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, Some(target.clone()));
+    let fakes = install(&h, cx, Some(target.clone()));
     let item = h.unstaged(cx, "a.txt");
     h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
     assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::EXPORT_PATCH)));
@@ -1249,7 +1239,7 @@ fn a_typed_patch_path_never_replaces_a_file_without_asking(cx: &mut TestAppConte
     let repo = sandbox.repository("repo", &[("a.txt", "one\n")]);
     sandbox.write(&repo, "a.txt", "one\ntwo\n");
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     fakes.files.unavailable.set(true);
     let item = h.unstaged(cx, "a.txt");
     h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
@@ -1303,7 +1293,7 @@ fn cancelling_the_save_dialog_exports_nothing(cx: &mut TestAppContext) {
     let repo = sandbox.repository("repo", &[("a.txt", "one\n")]);
     sandbox.write(&repo, "a.txt", "one\ntwo\n");
     let h = Harness::open(cx, &repo);
-    let fakes = install(&h, cx, true, None);
+    let fakes = install(&h, cx, None);
     let item = h.unstaged(cx, "a.txt");
     h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
     assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::EXPORT_PATCH)));
@@ -1396,7 +1386,7 @@ fn a_squash_that_waits_for_the_signing_program_is_cancelled(cx: &mut TestAppCont
     run(&repo, &["config", "commit.gpgsign", "true"]);
     run(&repo, &["config", "gpg.program", &signer.to_string_lossy()]);
     let before = head(&repo);
-    let (h, _git) = Harness::open_native(cx, &repo);
+    let h = Harness::open(cx, &repo);
     h.enter_history(cx);
     select(&h, cx, &["commit 3", "commit 2"]);
     assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));

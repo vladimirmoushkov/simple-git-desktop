@@ -193,7 +193,6 @@ impl Bench {
         let location = git.open(&self.repo).unwrap();
         let (ours, outcome) = self.went(|| git.fetch(&location, &Cancel::new(), None));
         assert_eq!(ours, case.ours, "{}: where the engine went ({outcome:?})", case.show());
-        assert_eq!(git.processes_started(), 0);
         outcome.err()
     }
 }

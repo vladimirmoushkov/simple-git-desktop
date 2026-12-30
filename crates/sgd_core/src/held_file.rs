@@ -320,14 +320,10 @@ fn held_branches(name: &str) -> anyhow::Error {
 /// [`one_read`] of the built-in engine for what is no list of branches: `Busy` when it failed while a file that names a commit is
 /// held. `what`: in words that a person reads ("the history").
 pub(crate) fn one_answer<T>(
-    git: &crate::Git,
     location: &RepositoryLocation,
     what: &str,
-    mut ask: impl FnMut() -> anyhow::Result<T>,
+    ask: impl FnMut() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    if !git.is_native() {
-        return ask();
-    }
     one_read(|| Some(location.clone()), ask).map_err(|error| {
         let error = crate::partial_clone::told_read(location, what, error);
         let held =

@@ -1,9 +1,9 @@
 //! A file as it stands, in the working folder or in a commit, for a view of the whole of it. The bytes are the
 //! file's own: nothing is converted and no program is run.
 
+use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
 use crate::native;
-use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::ObjectType;
@@ -57,7 +57,7 @@ impl Git {
         if commit.is_some_and(|id| !crate::parse::is_object_id(id)) {
             return Err(crate::cancel::invalid_argument("a full commit id is needed"));
         }
-        crate::held_file::one_answer(self, location, "the file", || {
+        crate::held_file::one_answer(location, "the file", || {
             let Some(lease) = native::history_reader(self, location) else {
                 return Err(unsupported_error(
                     OPERATION,

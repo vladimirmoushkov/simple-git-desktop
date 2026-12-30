@@ -19,13 +19,12 @@
 //!   `read_async`.
 //! - Saved authentication that Core cannot run (a mode this version does not know) stops the transport with the error
 //!   before it starts; C# fails when Core builds the SSH command.
-//! - The speed-up, forgetting a repository's identity, the clone dialog's authentication fields and "Add remote…" are
+//! - Forgetting a repository's identity, the clone dialog's authentication fields and "Add remote…" are
 //!   the settings feature's: they go through `HeaderHooks`.
 //!
 //! UI thread.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -64,20 +63,9 @@ pub enum RowTarget {
     Branch(Arc<BranchItem>),
 }
 
-/// What happens once a checkout a registry action asked for has opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SpeedUpAfterOpen {
-    None,
-    Silent,
-    Chosen,
-}
-
-/// `known`: the common directories in the list when the open was asked for (a speed-up applies only to a new one).
 pub(super) struct PendingOpen {
     pub(super) path: String,
     pub(super) notice: Option<String>,
-    pub(super) speed_up: SpeedUpAfterOpen,
-    pub(super) known: HashSet<String>,
 }
 
 /// What runs once a write succeeded, instead of the re-read of the checkout.
@@ -593,31 +581,12 @@ impl HeaderActions {
 
     /// Opens `path` and shows `notice` once it is open (R32 footer after routing).
     pub fn open_with_notice(&mut self, path: &str, notice: &str, cx: &mut Context<Self>) {
-        self.open_after_add(path, Some(notice.to_string()), SpeedUpAfterOpen::None, cx);
+        self.open_after_add(path, Some(notice.to_string()), cx);
     }
 
-    /// Opens `path`; once it is open shows `notice` and, when its repository was not in the list yet, speeds up Git
-    /// for it: `Silent` (Add existing, Initialize) with the remembered answer and Undo in the notice, `Chosen` (Clone)
-    /// as its checkbox said.
-    pub(super) fn open_after_add(
-        &mut self,
-        path: &str,
-        notice: Option<String>,
-        speed_up: SpeedUpAfterOpen,
-        cx: &mut Context<Self>,
-    ) {
-        let known = if speed_up == SpeedUpAfterOpen::None {
-            HashSet::new()
-        } else {
-            self.settings
-                .read(cx)
-                .current()
-                .recent
-                .iter()
-                .map(|entry| PathKeys::normalize(&entry.common_directory))
-                .collect()
-        };
-        self.pending_open = Some(PendingOpen { path: path.to_string(), notice, speed_up, known });
+    /// Opens `path`; once it is open shows `notice`.
+    pub(super) fn open_after_add(&mut self, path: &str, notice: Option<String>, cx: &mut Context<Self>) {
+        self.pending_open = Some(PendingOpen { path: path.to_string(), notice });
         self.workspace.update(cx, |workspace, cx| workspace.open(Path::new(path), cx));
     }
 
@@ -641,10 +610,6 @@ impl HeaderActions {
         }
         if let Some(notice) = &pending.notice {
             self.show_notice(notice, cx);
-        }
-        let common = session.location.common_directory.to_string_lossy().into_owned();
-        if pending.speed_up != SpeedUpAfterOpen::None && !pending.known.contains(&PathKeys::normalize(&common)) {
-            self.hooks.speed_up_after_added(&session, pending.speed_up == SpeedUpAfterOpen::Silent, cx);
         }
     }
 

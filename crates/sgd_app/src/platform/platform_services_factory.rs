@@ -41,7 +41,6 @@ mod tests {
         let services = cx.update(|cx| create(ThemePreference::Dark, cx));
         assert!(services.theme.read_with(cx, |theme, _| theme.is_dark()));
         assert_eq!(services.theme.read_with(cx, |theme, _| theme.preference()), ThemePreference::Dark);
-        assert!(services.shell.can_run_in_terminal());
         cx.update(|cx| services.clipboard.set_text("copied", cx)).unwrap();
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("copied"));
     }

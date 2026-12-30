@@ -1,10 +1,7 @@
-//! Which files hold the references: what a fingerprint of the repository looks at, and the locks a stopped Git could
-//! leave there.
+//! Which files hold the references: what a fingerprint of the repository looks at, and the lock of HEAD.
 
 use std::path::{Path, PathBuf};
 
-/// The lock of `packed-refs`, in the common folder.
-pub(crate) const PACKED_LOCK: &str = "packed-refs.lock";
 /// The lock of HEAD, in the folder of each worktree.
 pub(crate) const HEAD_LOCK: &str = "HEAD.lock";
 
@@ -59,23 +56,4 @@ pub(crate) fn stash_stamp_files(common: &Path) -> [PathBuf; 4] {
         // The reftable backend keeps references and logs in tables; its table list changes with every update.
         table_list(common),
     ]
-}
-
-/// Every `*.lock` under the `refs` folder of `root` (the common folder, or a linked worktree's), and those of its
-/// tables: the list's and each table's.
-pub(crate) fn loose_locks(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut pending = vec![root.join("refs"), root.join("reftable")];
-    while let Some(directory) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "lock") {
-                found.push(path);
-            }
-        }
-    }
-    found
 }

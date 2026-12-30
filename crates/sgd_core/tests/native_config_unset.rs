@@ -1,4 +1,4 @@
-//! Removing settings and sections: the engine leaves a configuration file byte for byte as the command Git does
+//! Removing settings and sections: the engine leaves a configuration file byte for byte as Git does
 //! (`git config --unset`, `git branch -D`, `git branch -m`). libgit2's own removal leaves an empty section header
 //! where Git removes the section.
 

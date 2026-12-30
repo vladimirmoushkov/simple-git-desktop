@@ -1,5 +1,4 @@
 //! Errors of the Git engine: what a failed or refused read says, and what a read that cannot be done here is called.
-//! (Moved out of `process.rs`, which the shipped build no longer needs: nothing here starts a program.)
 
 use anyhow::Result;
 
@@ -22,21 +21,24 @@ pub(crate) fn git_error(message: impl Into<String>, exit_code: i32) -> anyhow::E
     anyhow::Error::new(GitError { message: message.into(), exit_code })
 }
 
-/// A read or write the built-in Git engine cannot do yet. It is the error of every operation that would need a Git
-/// program when none is used (`Git::native`), and of an in-process read that declines in that mode: the app shows it
-/// as it shows any error, never as "Git was not found" and never as an answer (a clean checkout) that was not read.
+/// A read or write the built-in Git engine cannot do yet, or not exactly as Git would: the app shows it as it shows any
+/// error, never as an answer (a clean checkout) that was not read.
 /// [`unsupported`] finds it in an `anyhow::Error`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported {
     /// What was asked, as a phrase that follows "can't" ("read the status", "read the history", "do \"fetch\"").
     pub operation: String,
-    /// What is missing, or why the in-process read declined ("the index has more than 12000 entries").
+    /// What is missing, or why the read declined ("the index has more than 12000 entries").
     pub requirement: String,
+    /// The repository's own data are missing, damaged or closed to this user. No version of the app reads them, so the text has
+    /// no "yet".
+    pub is_unreadable: bool,
 }
 
 impl std::fmt::Display for Unsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Simple Git Desktop can't {} yet: {}.", self.operation, self.requirement)
+        let yet = if self.is_unreadable { "" } else { " yet" };
+        write!(f, "Simple Git Desktop can't {}{yet}: {}.", self.operation, self.requirement)
     }
 }
 
@@ -48,7 +50,14 @@ pub fn unsupported(error: &anyhow::Error) -> Option<&Unsupported> {
 }
 
 pub(crate) fn unsupported_error(operation: impl Into<String>, requirement: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(Unsupported { operation: operation.into(), requirement: requirement.into() })
+    let (operation, requirement) = (operation.into(), requirement.into());
+    anyhow::Error::new(Unsupported { operation, requirement, is_unreadable: false })
+}
+
+/// [`unsupported_error`] where the repository's own data stand in the way ([`Unsupported::is_unreadable`]).
+pub(crate) fn unreadable_error(operation: impl Into<String>, requirement: impl Into<String>) -> anyhow::Error {
+    let (operation, requirement) = (operation.into(), requirement.into());
+    anyhow::Error::new(Unsupported { operation, requirement, is_unreadable: true })
 }
 
 /// What is said when a pattern match of the repository is given up at its bound.
@@ -106,8 +115,8 @@ pub(crate) fn busy_error(operation: impl Into<String>, reason: impl Into<String>
     anyhow::Error::new(Busy { operation: operation.into(), reason: reason.into() })
 }
 
-/// Why an in-process read declined (the reason `Unsupported` carries in native mode; the command route ignores it).
-/// A transient decline (a race with another writer) is `Busy` in native mode, never `Unsupported`.
+/// Why a read declined (the reason `Unsupported` carries). A transient decline (a race with another writer) is `Busy`, never
+/// `Unsupported`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Decline {
     reason: String,
@@ -154,37 +163,4 @@ impl<T, E> OrDecline<T> for Result<T, E> {
     fn or_decline(self, reason: &str) -> Result<T, Decline> {
         self.map_err(|_| Decline::new(reason))
     }
-}
-
-/// Removes the user info from URLs in an error message (C#: `GitProcess.SafeError`, `(?i)(https?://)[^\s/@]+@`).
-pub(crate) fn safe_error(message: &str) -> String {
-    let lower = message.to_ascii_lowercase();
-    let mut result = String::with_capacity(message.len());
-    let mut position = 0;
-    while position < message.len() {
-        let rest = &lower[position..];
-        let scheme = if rest.starts_with("https://") {
-            Some(8)
-        } else if rest.starts_with("http://") {
-            Some(7)
-        } else {
-            None
-        };
-        if let Some(length) = scheme {
-            let after = position + length;
-            let tail = &message[after..];
-            let user_end = tail.find(|c: char| c.is_whitespace() || c == '/' || c == '@').unwrap_or(tail.len());
-            result.push_str(&message[position..after]);
-            if user_end > 0 && tail[user_end..].starts_with('@') {
-                position = after + user_end + 1;
-            } else {
-                position = after;
-            }
-            continue;
-        }
-        let ch = message[position..].chars().next().unwrap();
-        result.push(ch);
-        position += ch.len_utf8();
-    }
-    result
 }

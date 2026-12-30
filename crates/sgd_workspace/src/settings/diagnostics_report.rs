@@ -36,7 +36,8 @@ pub struct DiagnosticsFacts {
     pub runtime: String,
     pub process_architecture: String,
     pub os_architecture: String,
-    /// The Git engine: "Built-in (libgit2 1.9.8)". No Git program is involved, so there is no path or version of one.
+    /// The Git engine with the version of libgit2 (`sgd_core::engine_description`). No Git program is involved, so there
+    /// is no path or version of one.
     pub git_engine: String,
     pub ui_scale: f64,
     pub theme: ThemePreference,

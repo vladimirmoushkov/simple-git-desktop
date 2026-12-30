@@ -1,7 +1,6 @@
 //! The commits card's reads must equal Git: `read_sync_tips` equals `git rev-parse --verify HEAD^{commit}` and
 //! `@{upstream}^{commit}`, and the ranges equal `git log HEAD..@{upstream}`, `git log @{upstream}..HEAD`
-//! and `git log HEAD --not --remotes`. Port of `SyncCommitsTests.cs` (the Git 2.39 `is_missing_upstream` cases are a
-//! unit test in `src/sync_commits.rs`).
+//! and `git log HEAD --not --remotes`. Port of `SyncCommitsTests.cs`.
 
 mod common;
 

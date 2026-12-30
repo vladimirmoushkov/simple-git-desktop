@@ -473,7 +473,7 @@ fn primary_enter_commits_from_the_message_box_and_undo_returns_the_message(cx: &
 }
 
 /// The same keyboard commit over the built-in engine: a hook that refuses keeps the message and the staged file and
-/// says why; the retry makes the commit, with no Git program asked for.
+/// says why; the retry makes the commit.
 #[sgd_selfcheck_macros::view_test]
 fn primary_enter_commits_in_process_and_a_refusing_hook_keeps_the_message(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_commit_native");
@@ -493,7 +493,7 @@ fn primary_enter_commits_in_process_and_a_refusing_hook_keeps_the_message(cx: &m
     let _ = hook;
     sandbox.write(&checkout, ".git/refuse", "");
     let before = common::run(&checkout, &["rev-parse", "HEAD"]);
-    let mut view = ViewHarness::open_native(cx, &checkout);
+    let mut view = ViewHarness::open(cx, &checkout);
     let composer_model = composer(&mut view);
     let ready = composer_model.clone();
     assert!(common::pump(&mut view.cx, move |cx| ready.read_with(cx, |composer, _| composer.has_identity())));
@@ -537,13 +537,11 @@ fn primary_enter_commits_in_process_and_a_refusing_hook_keeps_the_message(cx: &m
             "Committed in process"
         );
         assert_eq!(staged(&mut view).len(), 1, "the file is still staged");
-        assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
         return;
     }
     assert_eq!(common::run(&checkout, &["log", "-1", "--format=%s"]).trim(), "Committed in process");
     assert_eq!(composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()), "");
     assert!(staged(&mut view).is_empty());
-    assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -896,7 +894,7 @@ fn native_rapid_selection_ends_on_the_latest_document_and_f5_keeps_the_viewport(
     sandbox.write(&checkout, "Large.cs", &edited);
     sandbox.write(&checkout, "b.txt", "two\n");
     sandbox.write(&checkout, "c.txt", "three\n");
-    let mut view = ViewHarness::open_native(cx, &checkout);
+    let mut view = ViewHarness::open(cx, &checkout);
     let at = |view: &mut ViewHarness, path: &str| unstaged(view).iter().position(|item| item.path == path).unwrap();
     let pane = view.read(|workspace, _| workspace.changes_comparison().unwrap().clone());
     // Every document the comparison shows, in order: none of the earlier selections may ever appear.
@@ -964,7 +962,6 @@ fn native_rapid_selection_ends_on_the_latest_document_and_f5_keeps_the_viewport(
     let kept = pane.read_with(&view.cx, |pane, cx| pane.probe(cx).view.offset.1);
     assert!((kept - offset).abs() < 1., "the viewport moved from {offset} to {kept}");
     assert_eq!(selection(&mut view).2.as_deref(), Some("Large.cs"));
-    assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
 #[sgd_selfcheck_macros::view_test]

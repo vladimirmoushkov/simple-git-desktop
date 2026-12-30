@@ -1121,6 +1121,10 @@ impl Session {
             assert!(Instant::now() < until, "the program made no master connection");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // (OpenSSH listens before the file has its name: one at which nobody does was left by an ssh that ended before)
+        if let Err(error) = std::os::unix::net::UnixStream::connect(socket) {
+            panic!("the file of a socket is there, and nobody listens: {error}");
+        }
         let mut child = std::process::Command::new(program)
             .args(["-o", "ControlMaster=no", "git@127.0.0.1", &format!("git-upload-pack '/{repository}.git'")])
             .stdin(std::process::Stdio::piped())
@@ -1188,6 +1192,7 @@ fn an_ssh_that_other_sessions_go_through_is_left_to_them() {
         assert!(is_running(process), "{what}: the ssh of the other session was ended");
         assert!(other.end(), "{what}: the other session lost its connection");
         assert!(all_end(&[process]), "{what}: the ssh stays without a session");
+        assert!(!socket.exists(), "{what}: the ssh has ended, and the file of its socket is still there");
         // (its number is given back too: nobody would wait for it otherwise)
         let until = Instant::now() + Duration::from_secs(10);
         while state_of(process).is_some() {
@@ -1276,6 +1281,101 @@ fn an_ssh_that_other_sessions_go_through_is_left_to_them() {
     std::fs::remove_file(&hold).unwrap();
     assert!(is_cancelled(&error), "{error:#}");
     assert!(all_end(&client.started()[before..]), "a master without other sessions stays");
+    assert!(!socket.exists(), "a master without other sessions has ended, and the file of its socket is still there");
+}
+
+/// An `ssh` with `ControlMaster yes` at its end, as OpenSSH comes to it once its input is closed and its last session is over: it
+/// stops listening at its control socket first and removes the file later (here: a second later). `$WAY` is `ends` for that,
+/// `stays` for one that hangs, beside a file at which nobody listened before it either. `serves` goes on for other sessions until
+/// it is asked to end, and its `-G` takes longer than the app waits; `deaf` is the same and takes no notice of being asked. With
+/// `$ANSWERS` the server has said something by then.
+const MASTER: &str = r#"
+import os, signal, socket, sys, time
+path, way = os.environ["SOCKET"], os.environ["WAY"]
+if "-G" in sys.argv:
+    if way in ("serves", "deaf"):
+        time.sleep(10)
+    print("controlmaster yes\ncontrolpath " + path)
+    sys.exit()
+if "-V" in sys.argv:
+    sys.exit("OpenSSH_9.9")
+with open(path + ".pid", "w") as file:
+    file.write(str(os.getpid()))
+master = socket.socket(socket.AF_UNIX)
+if way != "stays":
+    master.bind(path + ".new")
+    master.listen()
+    os.link(path + ".new", path)
+    os.unlink(path + ".new")
+if os.environ.get("ANSWERS"):
+    os.write(1, b"00")
+open(path + ".runs", "w").close()
+if way in ("serves", "deaf"):
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+while os.read(0, 65536):
+    pass
+if way == "serves":
+    signal.sigwait([signal.SIGTERM])
+if way == "deaf":
+    time.sleep(120)
+master.close()
+if way == "stays":
+    time.sleep(120)
+if way == "ends":
+    time.sleep(1)
+os.unlink(path)
+open(path + ".ended", "w").close()
+"#;
+
+/// A Cancel while the ssh ends by itself lets it: killed in that moment it would leave the file of its socket, and OpenSSH shares
+/// no connection any more where such a file is (`ControlMaster yes`), until somebody removes it. One that has to go is asked to.
+#[test]
+fn a_master_that_is_ending_removes_the_file_of_its_socket() {
+    gated!();
+    for (way, answers) in [("ends", false), ("ends", true), ("stays", false), ("serves", true), ("deaf", true)] {
+        let what = format!("it {way}, the server has answered: {answers}");
+        // (a socket's path has little room)
+        let scratch = Scratch::new(&format!("ssh_ending_{way}_{answers}"));
+        let socket = scratch.path("m");
+        let beside = |more: &str| PathBuf::from(format!("{}.{more}", socket.display()));
+        let work = scratch.work("work");
+        run_git(&work, &["remote", "add", "origin", PLAIN]);
+        std::fs::write(scratch.path("master.py"), MASTER).unwrap();
+        let text = format!("#!/bin/sh\nexec '{}' -I '{}' \"$@\"\n", init().python, scratch.path("master.py").display());
+        let program = script(&scratch.path("ssh"), &text);
+        if way == "stays" {
+            drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        }
+        let mut variables =
+            vec![("GIT_SSH", program.to_str().unwrap()), ("SOCKET", socket.to_str().unwrap()), ("WAY", way)];
+        variables.extend(answers.then_some(("ANSWERS", "1")));
+        let git = engine(&variables);
+        let cancel = Cancel::new();
+        let stop = cancel.clone();
+        let runs = beside("runs");
+        let waiting = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !runs.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // (what it says has to get to the app)
+            std::thread::sleep(Duration::from_millis(200));
+            stop.cancel();
+        });
+        let error = git.fetch(&git.open(&work).unwrap(), &cancel, None).unwrap_err();
+        let since = Instant::now();
+        waiting.join().unwrap();
+        assert!(is_cancelled(&error), "{what}: {error:#}");
+        let process: u32 = std::fs::read_to_string(beside("pid")).unwrap().parse().unwrap();
+        let _leftover = Leftover(process);
+        while is_running(process) {
+            assert!(since.elapsed() < Duration::from_secs(10), "{what}: it still runs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let is_in_order = way == "ends" || way == "serves";
+        assert_eq!(beside("ended").exists(), is_in_order, "{what}: whether it put its things in order");
+        assert_eq!(socket.exists(), !is_in_order, "{what}: the file of its socket");
+    }
 }
 
 const SHARED_APP: &str = "SGD_SSH_SHARED_APP";
@@ -1311,6 +1411,32 @@ fn an_ssh_that_was_left_to_other_sessions_outlives_the_app() {
     assert!(is_running(process), "the ssh of the other session was ended with the app");
     assert!(other.end(), "the other session lost its connection");
     assert!(all_end(&[process]), "the ssh stays without a session");
+    assert!(!socket.exists(), "the ssh has ended, and the file of its socket is still there");
+}
+
+/// OpenSSH shares no connection any more where the file of such a socket was left (`ControlMaster yes`).
+#[test]
+fn an_ssh_that_ends_with_the_app_removes_the_file_of_its_socket() {
+    gated!();
+    let scratch = Scratch::new("ssh_ends_with");
+    let socket = scratch.path("m");
+    let client =
+        Client::new(&scratch.dir, &format!("Host *\n  ControlMaster yes\n  ControlPath \"{}\"\n", socket.display()));
+    let (_, _, address) = served(&scratch, "program-ends-with");
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", &address]);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "shared_app_child", "--nocapture"])
+        .env(SHARED_APP, &work)
+        .env("GO", &socket)
+        .env("CLOSED_IN_THE_FETCH", "1")
+        .env("GIT_SSH", &client.program)
+        .env(harness::no_ssh::KEEP_VARIABLES, "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(9), "{output:?}");
+    assert!(all_end(&client.started()[..1]), "the ssh stays without the app");
+    assert!(!socket.exists(), "the ssh has ended, and the file of its socket is still there");
 }
 
 /// Fetches, waits meanwhile until the other session is open, and is closed.
@@ -1324,6 +1450,9 @@ fn shared_app_child() {
     let wait = |progress: sgd_core::Progress| {
         while progress.phase != sgd_core::Progress::CONNECTING && !go.exists() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if progress.phase != sgd_core::Progress::CONNECTING && std::env::var_os("CLOSED_IN_THE_FETCH").is_some() {
+            std::process::exit(if go.exists() { 9 } else { 10 });
         }
     };
     let result = git.fetch_with_progress(&git.open(&work).unwrap(), Some(&wait), &Cancel::new(), None);
@@ -1619,8 +1748,9 @@ fn a_helper_that_does_not_start_is_not_given_to_ssh() {
         let error = fetch();
         assert!(sgd_core::ssh_question(&error).is_some(), "{what}: {error:#}");
     };
-    let starts = scratch.path("starts");
-    let count = || std::fs::read_to_string(&starts).unwrap_or_default().lines().count();
+    let (starts, others) = (scratch.path("starts"), scratch.path("others"));
+    let lines = |file: &Path| std::fs::read_to_string(file).unwrap_or_default().lines().count();
+    let count = || lines(&starts);
     let real = std::env::current_exe().unwrap();
     let working = format!(
         "#!/bin/sh\n[ \"$SIMPLE_GIT_DESKTOP_ASKPASS\" = check-1 ] && echo >> '{}'\nexec '{}' \"$@\"\n",
@@ -1634,8 +1764,10 @@ fn a_helper_that_does_not_start_is_not_given_to_ssh() {
     stays_quiet("it fails");
     script(&helper, "#!/bin/sh\necho 0123\n");
     stays_quiet("it says something else");
-    script(&helper, &working);
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
+    // (a new file may not run at any moment. Every connection also tries the helper beside its other work, and nobody waits
+    // for that: a late try of the step before would start this one)
+    std::fs::remove_file(&helper).unwrap();
+    std::fs::write(&helper, &working).unwrap();
     stays_quiet("it may not run");
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(count(), 0);
@@ -1643,10 +1775,17 @@ fn a_helper_that_does_not_start_is_not_given_to_ssh() {
     asks("the same again");
     assert_eq!(count(), 1, "it is tried once");
     // an update of the app while it runs
+    script(&helper, &format!("#!/bin/sh\necho >> '{}'\nexit 1 # another program\n", others.display()));
+    stays_quiet("replaced");
+    // (both tries have started it before there is another file: one that had only looked at it would start the next helper, and
+    // the next step would try that one again)
+    let until = Instant::now() + Duration::from_secs(20);
+    while lines(&others) < 2 {
+        assert!(Instant::now() < until, "it was tried {} times", lines(&others));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     std::fs::remove_file(&helper).unwrap();
     stays_quiet("removed");
-    script(&helper, "#!/bin/sh\nexit 1 # another program\n");
-    stays_quiet("replaced");
     script(&helper, &working);
     asks("a new one that works");
     assert_eq!(count(), 2);

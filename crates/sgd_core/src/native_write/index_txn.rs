@@ -29,9 +29,9 @@
 use super::capitals::Capitals;
 use super::marks::{self, mark};
 use super::worktree_writer::{self, Applied, MadeList, Stopped, Token};
+use crate::errors::unsupported_error;
 use crate::file_mode;
 use crate::object_id::Format;
-use crate::process::unsupported_error;
 use anyhow::Result;
 use git2::{Error, ErrorClass, ErrorCode, Index, IndexEntry, IndexTime, Oid, Repository};
 use std::cell::RefCell;
@@ -435,7 +435,7 @@ fn read_whole(target: &Path, ids: Format, operation: &str) -> Result<Option<(Vec
             Ok(Some((bytes, index)))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(crate::process::git_error(format!("fatal: {e}"), 128)),
+        Err(e) => Err(crate::errors::git_error(format!("fatal: {e}"), 128)),
     }
 }
 
@@ -451,7 +451,7 @@ impl IndexTxn {
         // libgit2's own lock files the same.
         let dir = super::resolved_folder(dir);
         let repo =
-            Repository::open(&dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
+            Repository::open(&dir).map_err(|e| crate::errors::git_error(format!("fatal: {}", e.message()), 128))?;
         IndexTxn::begin_with(Rc::new(repo), operation, None, FirstCopy::Made)
     }
 
@@ -498,7 +498,7 @@ impl IndexTxn {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(super::lock_error_in(&git_dir, operation, "index.lock"));
             }
-            Err(e) => return Err(crate::process::git_error(format!("fatal: unable to create index.lock: {e}"), 128)),
+            Err(e) => return Err(crate::errors::git_error(format!("fatal: unable to create index.lock: {e}"), 128)),
         }
         let work = git_dir.join(format!(
             "index.sgd-{}-{}",
@@ -671,7 +671,7 @@ impl IndexTxn {
         cancel: &crate::Cancel,
     ) -> anyhow::Result<()> {
         let workdir = self.repo.workdir().map(super::resolved_folder).ok_or_else(|| {
-            crate::process::unsupported_error(operation.to_string(), "the repository has no working folder".to_string())
+            crate::errors::unsupported_error(operation.to_string(), "the repository has no working folder".to_string())
         })?;
         super::staging::check_files(self, git, operation, &workdir, paths, rules, cancel)
     }
@@ -688,7 +688,7 @@ impl IndexTxn {
         cancel: &crate::Cancel,
     ) -> anyhow::Result<()> {
         let workdir = self.repo.workdir().map(super::resolved_folder).ok_or_else(|| {
-            crate::process::unsupported_error(operation.to_string(), "the repository has no working folder".to_string())
+            crate::errors::unsupported_error(operation.to_string(), "the repository has no working folder".to_string())
         })?;
         super::staging::stage_files(self, git, operation, &workdir, paths, rules, storing, cancel)
     }
@@ -1071,6 +1071,7 @@ impl IndexTxn {
             cause: format!("the index could not be used ({})", error.message()),
             changed,
             cancelled: false,
+            disk_full: false,
             created: done.created,
             created_folders: done.created_folders,
             written: Box::default(),
@@ -1206,17 +1207,32 @@ impl IndexTxn {
         }
     }
 
+    /// [`IndexTxn::write_tree`] where the index is probably the tree `known` again, as after a stash and after its way back:
+    /// the folders that hold what that tree does are remembered first, and the objects of their files are not looked for one
+    /// by one. When that fails the tree is written as without it.
+    pub(crate) fn write_tree_known_as(&mut self, known: git2::Oid) -> Result<git2::Oid, Error> {
+        self.remember_trees_in(known);
+        self.write_tree()
+    }
+
     /// After a move to the tree of `commit`: the index remembers the trees of the folders that hold what that tree does, as
     /// after a switch by Git (test `a_switch_leaves_the_trees_in_the_index_that_git_does`), so that the next commit does not make
     /// them again. Without an answer the index is as good as before, and the commit makes them.
     pub(super) fn remember_trees_of(&mut self, commit: git2::Oid) {
+        let tree = self.repo.find_commit(commit).map(|commit| commit.tree_id());
+        if let Ok(tree) = tree {
+            self.remember_trees_in(tree);
+        }
+    }
+
+    fn remember_trees_in(&mut self, tree: git2::Oid) {
         let done = (|| {
+            super::failpoint("index:remember").map_err(|e| Error::from_str(&e.to_string()))?;
             if !self.trees_proved {
                 super::index_tree::forget_if_wrong(&self.repo, &mut self.index)?;
                 self.trees_proved = true;
             }
             mark("old trees proved");
-            let tree = self.repo.find_commit(commit)?.tree_id();
             super::index_tree::remember(&self.repo, &mut self.index, tree)
         })();
         mark("new trees remembered");
@@ -1530,7 +1546,7 @@ fn open_itself(path: &Path) -> Option<(Option<std::fs::File>, std::fs::Metadata)
 }
 
 fn io_anyhow(error: &std::io::Error) -> anyhow::Error {
-    crate::process::git_error(format!("fatal: {error}"), 128)
+    crate::errors::git_error(format!("fatal: {error}"), 128)
 }
 
 /// `rename` retried for `budget` when Windows reports a sharing violation (somebody has the file open without delete

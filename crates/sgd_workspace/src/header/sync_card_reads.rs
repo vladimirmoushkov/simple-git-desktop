@@ -1,5 +1,5 @@
 //! Port of `Header/SyncCardReads.cs`: the commits card's reads, cached by repository and the commit IDs of HEAD and
-//! its upstream. Opening the card first resolves the two IDs in-process (`Git::read_sync_tips`, no Git process); a
+//! its upstream. Opening the card first resolves the two IDs in-process (`Git::read_sync_tips`); a
 //! side whose range is cached for them is not read again, so reopening the card over an unchanged branch starts no
 //! Git process. A range is stored under the IDs Core read it between, never under IDs resolved earlier. The commits no
 //! remote has depend on every remote-tracking branch, so they are cached only until the next status refresh
@@ -94,7 +94,7 @@ impl SyncCardReads {
             Ok(Some(read_range))
         };
 
-        // A diverged branch reads both sides at once (two processes in parallel).
+        // A diverged branch reads both sides at once, in parallel.
         let limit = SyncCardRules::ROW_LIMIT;
         let (outgoing, incoming) = std::thread::scope(|scope| {
             let outgoing = scope.spawn(|| {

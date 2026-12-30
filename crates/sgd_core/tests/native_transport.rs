@@ -1,7 +1,7 @@
 //! The built-in network engine (`Git::native`) over real transports: libgit2's own HTTP, HTTPS (WinHTTP on Windows,
 //! SecureTransport on macOS, OpenSSL on Linux) and SSH (libssh2), against disposable servers on 127.0.0.1 and the
 //! installed Git as the oracle. Every operation of the engine runs inside `no_launch`: it must start no process (Windows
-//! job-object count) and try no command-line Git (`Git::cli_attempts_total`).
+//! job-object count).
 //!
 //! The servers are the harness side (`native_transport/*.py`: Git's `http-backend` behind a small HTTP server with
 //! optional TLS and Basic authentication, a paramiko SSH server, a logging proxy). They listen on 127.0.0.1 only and end
@@ -48,12 +48,10 @@ fn engine() -> Git {
     harness::git(harness::engine_variables())
 }
 
-/// Runs the engine's `body`: no process may start and no command-line Git may be tried meanwhile.
+/// Runs the engine's `body`: no process may start meanwhile.
 fn no_launch<T>(body: impl FnOnce() -> T) -> T {
-    let attempts = Git::cli_attempts_total();
     let (value, launched) = count_launches(body);
     assert_eq!(launched, 0, "the engine started a process");
-    assert_eq!(Git::cli_attempts_total(), attempts, "the engine tried the command line");
     value
 }
 

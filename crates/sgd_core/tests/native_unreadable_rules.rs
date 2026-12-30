@@ -43,7 +43,6 @@ fn an_ignore_file_that_cannot_be_read_is_passed_over_as_git_passes_it() {
     let mut options = git2::DiffOptions::new();
     options.include_untracked(true).recurse_untracked_dirs(true);
     repository.diff_index_to_workdir(None, Some(&mut options)).expect("the walk goes on");
-    assert!(git.cli_attempts().is_empty());
 }
 
 /// A tracked `.gitattributes` that cannot be read counts as the index has it, as one that is not there does.
@@ -107,7 +106,6 @@ fn a_tracked_attributes_file_that_cannot_be_read_counts_as_the_index_has_it() {
         assert!(git.stash(&location, None, false, &Cancel::new()).is_err(), "{rule:?}");
         assert_eq!(rows(&ours), rows(&theirs), "{rule:?}");
         assert_eq!(run(&ours, &["stash", "list"]), "", "{rule:?}");
-        assert!(git.cli_attempts().is_empty());
     }
 }
 

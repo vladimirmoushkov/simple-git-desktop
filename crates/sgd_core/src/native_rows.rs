@@ -10,9 +10,9 @@ use std::path::Path;
 use git2::{Delta, DiffOptions, Oid, Repository, Status};
 
 use crate::cache_tree::{Node, Nodes};
+use crate::errors::{Decline, OrDecline};
 use crate::index::{IndexEntry, IndexFile};
 use crate::native_incremental::Scope;
-use crate::process::{Decline, OrDecline};
 
 /// A path that differs between HEAD's tree and the index.
 #[derive(Debug, Clone, Copy)]

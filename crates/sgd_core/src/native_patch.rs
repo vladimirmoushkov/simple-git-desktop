@@ -4,6 +4,7 @@
 //! person reads is true of this file (a file that is busy or cannot be read is `Busy` or `Failed`, never "not supported").
 
 use crate::Git;
+use crate::errors::Decline;
 use crate::ignored_submodules::{self, Ignore};
 use crate::index::IndexFile;
 use crate::index::index_stamp;
@@ -12,16 +13,16 @@ use crate::native::*;
 use crate::native_diff_drivers::{ContentRule, DiffDrivers};
 use crate::object_id::{Format, zero_beside};
 use crate::patchformat as format;
-use crate::process::{Decline, full_path};
+use crate::paths::full_path;
 use crate::submodule_folder::{Stands, SubmoduleFolder};
 use git2::{DiffOptions, Oid, Repository};
 use std::path::{Path, PathBuf};
 
-/// Why an in-process route did not answer. Every guard names its own reason: the words reach the person that sees "Simple
+/// Why a read did not answer. Every guard names its own reason: the words reach the person that sees "Simple
 /// Git Desktop can't read the patch of a file yet: ...", so they must be true for this file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// Not reproduced in-process. A command Git is asked instead.
+    /// Not reproduced exactly as Git does it.
     Unsupported(String),
     /// A file, the index or the repository was changing or held by another program: a retry can pass.
     Busy(String),
@@ -106,12 +107,6 @@ pub(crate) fn with_retries<T>(mut route: impl FnMut() -> Route<T>) -> Route<T> {
 /// Git's default `core.bigFileThreshold`: a side above it is printed as binary.
 const DEFAULT_BIG_FILE_THRESHOLD: u64 = 512 * 1024 * 1024;
 
-/// Largest text blob or working file (each side) whose patch is computed in-process by default. Measured cold (a new
-/// engine, open and read and parse, a lock-file-like text with three edited lines; a complete rewrite in brackets;
-/// medians of 10 reads on a busy machine): 1 MiB 71 ms, 2 MiB 118 ms, 4 MiB 183 ms (202 ms); a new `git diff` process
-/// took 700 to 900 ms for the same reads. Binary files of any size are answered too (only their first 8000 bytes are
-/// read), a larger text file goes to Git (`tools/nogit/README.md`, "Timing the comparison reads").
-pub const NATIVE_PATCH_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
 const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
 
 /// Why the configuration changes what `git diff` prints in a way the in-process patch does not reproduce (None: it
@@ -838,7 +833,6 @@ fn prepare<'a>(
         return unsupported("the file is in another checkout than the one that was opened");
     }
     let attribute_locations = git.standard_attribute_locations()?;
-    let limit = purpose.limit;
     let file = request_file(request).or_stop("the file's name is not a path inside the checkout")?;
     let index_path = location.git_directory.join("index");
     let index_before = index_stamp(&index_path);
@@ -920,10 +914,9 @@ fn prepare<'a>(
     let order = if is_checkout { sources.order } else { attributes::ReadOrder::Nowhere };
     let attributes = attributes::Attributes::new(sources.with_order(order));
     let abbreviation_uncertain = doubling && abbrev_setting(&config, ids)?.is_none();
-    // Without a Git program a larger text file has nowhere else to go: it is read and compared here, up to the size from which Git
-    // itself prints a file as binary (`core.bigFileThreshold`, 512 MiB by default). With one, the limit is the speed budget.
-    let limit =
-        if git.is_native() { limit.max(big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD)) } else { limit };
+    // A large text file is read and compared here, too, up to the size from which Git itself prints a file as binary
+    // (`core.bigFileThreshold`, 512 MiB by default).
+    let limit = big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD);
     Ok(Prepared {
         git,
         lease,
@@ -1393,9 +1386,9 @@ pub(crate) fn try_untracked_patch(
 }
 
 /// The patch of one file for any kind of request, in-process.
-/// Text that is not UTF-8 is decoded the way the command route's output is (invalid bytes become U+FFFD).
+/// Text that is not UTF-8 is decoded for the display (invalid bytes become U+FFFD).
 pub(crate) fn try_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<String> {
-    let purpose = Purpose::display(git);
+    let purpose = Purpose::display();
     let bytes = with_retries(|| route(git, location, request, &purpose))?;
     Ok(match String::from_utf8(bytes) {
         Ok(text) => text,
@@ -1403,25 +1396,20 @@ pub(crate) fn try_patch(git: &Git, location: &RepositoryLocation, request: &Diff
     })
 }
 
-/// What one in-process read of a patch is for: the preview (up to the fast-path limit, `diff.suppressBlankEmpty` forced
-/// off as the command route forces it) or an export (Git's own bytes, user setting kept, a larger limit).
+/// What one in-process read of a patch is for: the preview (`diff.suppressBlankEmpty` forced off) or an export (Git's own
+/// bytes, the user's setting kept).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Purpose {
-    pub limit: u64,
     pub export: bool,
 }
 
-/// Largest file (each side) an export makes in-process (the display limit is the same now). An export writes as it
-/// goes and is cancelled between chunks, so it has no first-rows budget to protect.
-pub const EXPORT_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
-
 impl Purpose {
-    pub(crate) fn display(git: &Git) -> Purpose {
-        Purpose { limit: git.read_options().native_patch_byte_limit, export: false }
+    pub(crate) fn display() -> Purpose {
+        Purpose { export: false }
     }
 
-    pub(crate) fn export(git: &Git) -> Purpose {
-        Purpose { limit: git.read_options().native_patch_byte_limit.max(EXPORT_BYTE_LIMIT), export: true }
+    pub(crate) fn export() -> Purpose {
+        Purpose { export: true }
     }
 }
 
@@ -1435,10 +1423,9 @@ fn route(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpos
     }
 }
 
-/// The text `git diff` writes for `request` (the arguments of `patch_arguments`, the user's configuration kept), made
-/// in-process.
+/// The text `git diff` writes for `request`, the user's configuration kept.
 pub(crate) fn try_export_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<Vec<u8>> {
-    let purpose = Purpose::export(git);
+    let purpose = Purpose::export();
     let text = with_retries(|| route(git, location, request, &purpose))?;
     let suppress = {
         let lease = git
@@ -1504,7 +1491,7 @@ pub(crate) fn explain_side_decline(git: &Git, location: &RepositoryLocation, req
     explained.unwrap_or_else(|| "the commit or the file's object could not be read".to_string())
 }
 
-/// The text of a blob side, in-process (C#: the cat-file helper's `ReadBlobAsync`). Outer None: ask Git; Some(None): the
+/// The text of a blob side, in-process (C#: the cat-file helper's `ReadBlobAsync`). Outer None: it declines; Some(None): the
 /// side has no text (missing, binary or over the limit). `revision` is "" for the index, else "HEAD" or a commit ID.
 pub(crate) fn try_blob_side(
     git: &Git,

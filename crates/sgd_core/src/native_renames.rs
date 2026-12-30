@@ -12,11 +12,11 @@
 //! by one. The deleted files are turned into a register, "which files have this piece, and how much of it", and one walk
 //! over a created file's pieces adds up what it shares with all of them. Files with nothing in common cost nothing.
 
+use crate::errors::Decline;
 use crate::native_diff_drivers::ContentRule;
 use crate::native_patch::similarity::{
     ByClass, Content, MAX_SCORE, MINIMUM_SCORE, Stock, for_each_piece, score_of_shared, sizes_allow_a_rename,
 };
-use crate::process::Decline;
 use git2::Oid;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};

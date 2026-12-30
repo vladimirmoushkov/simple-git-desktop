@@ -61,10 +61,10 @@ Each run has three lanes and all must pass.
   `mingw64\bin\git.exe`, `etc\gitconfig`) is prepended to the `PATH` of the launched program. The tripwire logs the
   command line, parent PID and time to `tripwire.log` and exits 1.
 * **seeded** (Git only through the seeds): `PATH` has no Git (as in `absent`), and the tripwire is reachable only the
-  other ways the app finds a Git: a saved `GitPath` in the private `settings.json`, `SIMPLE_GIT_DESKTOP_GIT`, a
-  `git-locations-v1.json` beside the settings (an entry keyed like `locations.rs` keys it, naming the fake system
+  other ways the app once found a Git: a saved `GitPath` in the private `settings.json`, `SIMPLE_GIT_DESKTOP_GIT`, a
+  `git-locations-v1.json` beside the settings (an entry as the .NET edition writes it, naming the fake system
   configuration with the marker) and a `ProgramData` override whose `Git\config` is **harmless**: `%ProgramData%\Git\config` is the legitimate Windows system scope (contract section 4), a correct candidate reads and applies it, so a marker there would fail the right behaviour. The marker sits only where a correct candidate must never read: the PATH git's `etc\gitconfig`, the saved `GitPath`, `git-locations-v1.json` and `SIMPLE_GIT_DESKTOP_GIT`. Control A6 records what the
-  baseline does with them: its start-up finds Git through `PATH` only (`Git::find`), so with no Git on `PATH` it starts nothing and
+  baseline (a build that still had a Git program) does with them: its start-up finds Git through `PATH` only, so with no Git on `PATH` it starts nothing and
   the seeds are inert there (the saved `GitPath` is read and kept; it serves credential and SSH tool lookups). The lane
   exists for the candidate: a build that starts to follow a seed reaches the tripwire here. (The registry stays untouched: a launch of the real
   Git it points to is caught by the job; `GIT_EXEC_PATH` does not matter to the app.)
@@ -129,10 +129,10 @@ that prepares the fixture) always runs with it set.
 
 The job object is honest about one blind spot: **a launch that never happened leaves no process, so it cannot be seen.**
 What catches such an attempt: the **tripwire log of the Git-present run** (the same call reaches the tripwire there), the
-**in-app attempt counter** of lane A's candidate (not in the baseline), and on Linux `strace` itself (it logs a failed `execve`).
+source scan below, and on Linux `strace` itself (it logs a failed `execve`).
 File and registry lookups (a search of `PATH` folders for `git.exe`, the Git for Windows registry key) are not launches
-and cannot be seen by this gate at all. They are covered by a source-level test (no production call of `Git::find`
-or `existing_executables`) and by the in-app counter. The gate's verdict is therefore "no Git launched", not "Git was never looked for".
+and cannot be seen by this gate at all. They are covered by a source-level test (`sgd_core/tests/no_git_lookup.rs`:
+no production code looks for or starts Git). The gate's verdict is therefore "no Git launched", not "Git was never looked for".
 
 `run-controls.ps1` runs the controls and prints the table. Its last result is kept in the lane's report
 (`artifacts/nogit/proof/report-wave1.md`).
@@ -160,24 +160,22 @@ A launch made by another program with its own `PATH` and its own job never enter
 sees it. The README of the first version said such a child "would show as other children"; that was wrong for these:
 
 * COM / `DelegateExecute` `ShellExecute` (the Shell starts the target, not the app);
-* `wt.exe` handing a new tab to a Windows Terminal that is already running (the tab's shell is a child of that terminal,
-  which is how the history command's `git show` runs);
+* `wt.exe` handing a new tab to a Windows Terminal that is already running (the tab's shell is a child of that terminal);
 * services, WMI and Task Scheduler;
 * MSIX activation (the package runs under the Store's own host).
 
 The mitigation is `scan-launch-plans.ps1`: no launch plan or argument list in `crates/` may name Git. The scan reads every production file, skipping only the item that follows `#[cfg(test)]` or `#[test]` (brace-matched, aware of
 strings and comments), and finds names in one literal (`"cmd /c git status"`, `"git --no-pager show"`) and launches whose argument is a
 variable named for git. `-SelfTest` proves it on planted launches. It is a tripwire
-for the code review, not a proof (a command built from pieces escapes it); `scan-allow.txt` is the inventory of what still
-names Git and must be empty when the migration is complete. Run the scan together with the gate.
+for the code review, not a proof (a command built from pieces escapes it); `scan-allow.txt` lists the lines
+that name Git and start nothing (a folder, an address scheme, text for the person). Run the scan together with the gate.
 
 ## Limits
 
 * Idle work that starts late (the 1.5 s helper warm-up, the 2 s tool discovery) is not covered by `startup`, which ends
   shortly after the first diff. Use `idle`, which requires at least 10 s after `usable`.
 * No Settings scenario exists in the driver (see above).
-* Hooks, filters and signing programs launched by Git itself are grandchildren of a Git process; once no Git process exists
-  they cannot occur. The gate cannot tell whether a native write ignored a hook it should have run: the write lanes need parity tests.
+* Hooks and signing programs are started by the app itself where a write needs them, and are other children then. The gate cannot tell whether a native write ignored a hook it should have run: the write lanes need parity tests.
 * The child list includes `conhost.exe` for console programs. The controls pass `-AllowChild conhost.exe`; the app has no
   console.
 * `explorer.exe`, a terminal or an editor started by a menu command would show as other children: the scenarios do not

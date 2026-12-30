@@ -5,9 +5,9 @@
 //! An address is `ssh://<name>/<path>` with encoded characters, or `<name>:<path>` as it stands. The name is the host with
 //! whatever goes with it: a user, a port, brackets.
 
+use crate::errors::git_error;
 use crate::network_error::refused;
 use crate::network_ssh_choice::Variant;
-use crate::process::git_error;
 use anyhow::Result;
 use std::ffi::OsString;
 

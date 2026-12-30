@@ -189,8 +189,8 @@ function Publish-RustApp([string] $Rid, [string] $Publish, [string] $Log) {
         Set-Item -Path "Env:$cflagsName" -Value $cflags
         Push-Location $root
         try {
-            # The shipped build starts no Git program: sgd_core's command-git feature (tests only) must be off.
-            Invoke-Native 'bash' @('tools/nogit/check-command-git-off.sh') $Log
+            # The shipped build has no test code: sgd_core's pattern-probe feature must be off.
+            Invoke-Native 'bash' @('tools/nogit/check-test-features-off.sh') $Log
             Invoke-Native 'cargo' @('build', '--profile', 'dist', '--locked', '-p', 'sgd_app') $Log
         }
         finally { Pop-Location; Remove-Item Env:SGD_COMMIT, Env:CARGO_ENCODED_RUSTFLAGS, "Env:$cflagsName" -ErrorAction SilentlyContinue }

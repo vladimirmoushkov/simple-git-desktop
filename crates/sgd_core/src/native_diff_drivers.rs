@@ -3,8 +3,8 @@
 //! `native_rename_scores` shows them, and `the_driver_of_a_file_decides_what_its_patch_shows` of the library's tests.
 
 use crate::config_value::{Setting as Value, settings_below};
+use crate::errors::Decline;
 use crate::native_patch::attributes::Setting;
-use crate::process::Decline;
 use std::collections::HashMap;
 
 /// How the content of a file is taken.

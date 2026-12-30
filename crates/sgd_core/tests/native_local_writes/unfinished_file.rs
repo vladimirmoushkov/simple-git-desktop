@@ -173,7 +173,8 @@ fn a_move_whose_write_failed_goes_through_the_next_time() {
                 let git = native_dated(T0 + 100);
                 let mut note = |text: String| wrong.push(format!("{name}, {step}: {text}"));
                 let said = with_full_disk(&git, &d, &step, *operation);
-                if !said.contains("the disk is full") {
+                // (as a sentence of its own, or after "Cause: ")
+                if !said.contains("halfway. The disk is full") && !said.contains(": the disk is full") {
                     note(format!("the cause is not told: {said}"));
                 }
                 // (of two files of one name the close of the first one met fails)

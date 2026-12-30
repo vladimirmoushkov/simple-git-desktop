@@ -2,7 +2,7 @@
 //! nor libgit2 shows them, so that it looks like the first commit of the repository to whoever asks for parents alone. A write
 //! that goes by "there is nothing before it" asks here; what it must not do then is in `tests/native_cut_history.rs`.
 
-use crate::process::unsupported_error;
+use crate::errors::unsupported_error;
 use anyhow::Result;
 use git2::Commit;
 

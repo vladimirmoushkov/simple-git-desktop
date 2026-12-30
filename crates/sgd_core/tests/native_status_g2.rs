@@ -1,5 +1,5 @@
 //! The G2 review's findings on the built-in status (`review-g2.md`, D1-D14): what it answers must equal
-//! `git status --porcelain=v2 --branch --untracked-files=all` read through the command Git (the oracle), and what it
+//! `git status --porcelain=v2 --branch --untracked-files=all` read with the installed Git (the oracle), and what it
 //! declines it declines for the file concerned, with a reason. The built-in engine never starts a program.
 
 mod common;
@@ -32,7 +32,6 @@ fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     let got =
         built_in.status(&location).unwrap_or_else(|error| panic!("{what}: the built-in status failed: {error:#}"));
     assert_eq!(describe(&want), describe(&got), "{what}");
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     got
 }
 
@@ -82,7 +81,6 @@ fn assert_same_but(checkout: &Path, unread: &[&str], what: &str) -> RepositorySt
     assert_eq!(named, expected, "{what}: the paths named as unread");
     assert!(got.unread.iter().all(|path| !path.reason.is_empty()), "{what}: {:?}", got.unread);
     assert!(got.changes.iter().all(|change| !unread.contains(&change.path.as_str())), "{what}: no row for them");
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     got
 }
 
@@ -187,7 +185,6 @@ fn d5_an_index_path_that_is_not_text_is_refused_for_that_file_only() {
     assert!(got.changes.iter().any(|c| c.path == "a.txt"), "{got:?}");
     assert_eq!(got.unread.len(), 1, "{got:?}");
     assert!(got.unread[0].path.contains("odd-"), "{got:?}");
-    assert!(built_in.cli_attempts().is_empty());
 }
 
 //@@ D2
@@ -246,7 +243,6 @@ fn d8_a_replace_ref_refuses_the_status() {
     let error = built_in.status(&location).expect_err("a replace ref");
     let found = sgd_core::unsupported(&error).unwrap_or_else(|| panic!("not Unsupported: {error:#}"));
     assert!(found.requirement.contains("replace"), "{found:?}");
-    assert!(built_in.cli_attempts().is_empty());
 }
 
 //@@ D7
@@ -415,7 +411,6 @@ fn d1_a_refused_status_still_gives_head_and_the_branch() {
     assert_eq!(got.head.as_deref(), Some(run(&path, &["rev-parse", "HEAD"]).trim()));
     assert!(got.changes.is_empty() && got.unread.is_empty());
     assert!(got.refused.as_deref().is_some_and(|reason| reason.contains("split")), "{got:?}");
-    assert!(built_in.cli_attempts().is_empty());
 }
 
 //@@ D6
@@ -594,7 +589,6 @@ fn compare_random_cases(part: u64, cases: usize) {
         let location = built_in.open(&root).expect("open");
         let got = built_in.commit_files(&location, &tip, None).unwrap_or_else(|e| panic!("{what}: {e:#}"));
         assert_eq!(format!("{want:#?}"), format!("{got:#?}"), "{what}: the files of the commit");
-        assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
         sgd_core_cleanup(&root);
     }
     assert!(compared > 0, "no case committed a file");
@@ -723,7 +717,6 @@ fn d6_a_commit_with_501_added_files_and_one_deleted_has_its_files() {
     let built_in = native();
     let got = built_in.commit_files(&built_in.open(&path).unwrap(), &tip, None).expect("the files of the commit");
     assert_eq!(format!("{want:?}"), format!("{got:?}"));
-    assert!(built_in.cli_attempts().is_empty());
 }
 
 //@@ D14

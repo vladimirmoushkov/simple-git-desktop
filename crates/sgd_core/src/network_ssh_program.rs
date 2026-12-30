@@ -789,6 +789,16 @@ impl Process {
             if process.ended_within(Duration::ZERO).is_none() {
                 if is_master(process.has_answered.load(Ordering::Relaxed)) { process.leave() } else { process.end() }
             }
+            let watched = process.clone();
+            std::thread::spawn(move || {
+                let since = Instant::now();
+                while watched.ended_within(Duration::ZERO).is_none() && since.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let ended = watched.ended_within(Duration::ZERO);
+                let ended = ended.map_or("still runs".to_string(), |status| status.to_string());
+                eprintln!("SSHASK | the ssh ended | {ended} | ssh {}", watched.id);
+            });
             ASKED.lock().unwrap().retain(|other| !Arc::ptr_eq(other, &process));
             // (takes note of its end, so that no dead process stays in the system's list)
             while process.was_left.load(Ordering::Relaxed) && process.ended_within(Duration::ZERO).is_none() {
@@ -928,10 +938,38 @@ fn may_be_shared(first: u32, settings: &[u8], has_answered: bool) -> bool {
         return false;
     }
     let Some(path) = value(b"controlpath ").filter(|path| *path != b"none") else { return false };
-    match std::os::unix::net::UnixStream::connect(std::ffi::OsStr::from_bytes(path)) {
-        // SAFETY: only asks.
-        Ok(socket) => process_behind(&socket).is_some_and(|it| it > 0 && unsafe { getsid(it) } == first as i32),
-        Err(_) => has_answered,
+    // Probe, not for joining: with SGD_PROBE_WAIT_MS (0.3, say) that long lies between the connection and the question who listens,
+    // and it is asked again until the answer is another one, so that it meets the moment in which the ssh stops listening.
+    let wait: Option<f64> = std::env::var("SGD_PROBE_WAIT_MS").ok().and_then(|text| text.parse().ok());
+    let (since, mut round) = (Instant::now(), 0);
+    loop {
+        round += 1;
+        let connected = std::os::unix::net::UnixStream::connect(std::ffi::OsStr::from_bytes(path));
+        let (is_shared, why) = match connected {
+            Ok(socket) => {
+                if let Some(wait) = wait {
+                    std::thread::sleep(Duration::from_secs_f64(wait / 1000.0));
+                }
+                let behind = process_behind(&socket);
+                let error = std::io::Error::last_os_error();
+                // SAFETY: only asks.
+                let session = behind.map(|it| unsafe { getsid(it) });
+                let is_shared = behind.is_some_and(|it| it > 0) && session == Some(first as i32);
+                let error = if behind.is_none() { format!(" ({error})") } else { String::new() };
+                (is_shared, format!("connected, listener {behind:?}{error}, its session {session:?}"))
+            }
+            Err(error) => (has_answered, format!("not connected: {error}")),
+        };
+        if wait.is_some() && is_shared && why.starts_with("connected") && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_micros(50));
+            continue;
+        }
+        let end = if is_shared { "left" } else { "KILLED" };
+        eprintln!(
+            "SSHASK | {why} | has_answered {has_answered} | {end} | ssh {first}, asked {round} times in {:?}",
+            since.elapsed()
+        );
+        return is_shared;
     }
 }
 

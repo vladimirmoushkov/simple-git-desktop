@@ -5,10 +5,11 @@
 //! cuts the line to 80 bytes and then takes the blanks off its end, libgit2 does it the other way round).
 //! Paths that Git writes in quotes are quoted here the same way (`quote_c_style`).
 
+use crate::errors::Decline;
 use crate::names_above::NamesAbove;
 use crate::native::object_folders;
 use crate::object_id::{Format, MAX_RAW_LEN};
-use crate::process::{Decline, full_path};
+use crate::paths::full_path;
 use crate::stamp::file_stamp_of;
 use git2::Oid;
 use std::collections::HashMap;
@@ -199,7 +200,7 @@ pub(crate) fn rebuild(libgit2_patch: &[u8], header: &str, old_content: &[u8]) ->
 
 const FALLBACK_LENGTH: usize = 7;
 
-/// What `Cached` returns: the minimum abbreviation length and the pack index files (None: ask Git).
+/// What `Cached` returns: the minimum abbreviation length and the pack index files (or why there is none).
 pub(crate) type AbbreviationInfo = Result<(usize, Arc<Vec<PathBuf>>), Decline>;
 
 #[derive(Default)]

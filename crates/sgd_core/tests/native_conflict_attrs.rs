@@ -99,10 +99,9 @@ fn say(topic: &str, text: impl std::fmt::Display) {
     eprintln!("RVS {topic}: {text}");
 }
 
-/// Both sides ended the same way, left the same repository, and this engine started no Git program.
-fn judge(what: &str, git_ok: bool, ours_ok: bool, s: &Sides, attempts: usize) {
+/// Both sides ended the same way and left the same repository.
+fn judge(what: &str, git_ok: bool, ours_ok: bool, s: &Sides) {
     assert_eq!(git_ok, ours_ok, "{what}: Git ok {git_ok}, ours ok {ours_ok}");
-    assert_eq!(attempts, 0, "{what}: started a Git program");
     assert_eq!(compare(s), "SAME", "{what}");
 }
 
@@ -124,11 +123,8 @@ fn take_pair(label: &str, setup: &dyn Fn(&Path), path: &str, side: ConflictSide)
     let e = oracle(T0 + 800).take_conflict_side(&location(&s.command), path, side, &Cancel::new());
     let ours = native_dated(T0 + 800);
     let a = ours.take_conflict_side(&location(&s.native), path, side, &Cancel::new());
-    say(
-        &format!("take {label} {side:?}"),
-        format!("git {} | ours {} | attempts {:?}", shown(&e), shown(&a), ours.cli_attempts()),
-    );
-    judge(&format!("take {label} {side:?}"), e.is_ok(), a.is_ok(), &s, ours.cli_attempts().len());
+    say(&format!("take {label} {side:?}"), format!("git {} | ours {}", shown(&e), shown(&a)));
+    judge(&format!("take {label} {side:?}"), e.is_ok(), a.is_ok(), &s);
     s
 }
 

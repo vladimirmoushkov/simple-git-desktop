@@ -353,7 +353,6 @@ fn a_worktree_that_gits_file_monitor_watches_is_deleted_whole() {
             kept,
             "more than the worktree went"
         );
-        assert_eq!(engine.processes_started(), 0);
         scene.monitors.all_ended();
     });
 }
@@ -389,7 +388,6 @@ fn a_worktree_that_gits_file_monitor_watches_is_moved_whole_and_git_sees_the_nex
         assert_eq!(files("moved", &everything(&scene.ours)), files(NAME, &before), "not every file came along");
         let list = scene.monitors.ok(&repo, &["worktree", "list", "--porcelain"]);
         assert!(list.contains("/ours/moved\n") && !list.contains(NAME) && !list.contains("prunable"), "{list}");
-        assert_eq!(engine.processes_started(), 0);
         let seen = next_edit(&scene.ours);
         assert!(seen == " M a.txt\n?? new.txt\n" || git.as_ref() == Ok(&seen), "Git sees {seen:?}, beside it {git:?}");
         scene.monitors.all_ended();
@@ -435,7 +433,6 @@ fn a_submodule_that_gits_file_monitor_watches_is_removed_whole() {
         }
         let left = everything(&ours.join(".git"));
         assert!(!left.iter().any(|line| line.starts_with("sgd-")), "something was left: {left:#?}");
-        assert_eq!(engine.processes_started(), 0);
         monitors.all_ended();
     });
 }

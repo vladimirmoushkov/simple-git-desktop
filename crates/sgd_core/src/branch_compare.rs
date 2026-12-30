@@ -6,12 +6,12 @@
 use crate::ancestry::Ancestry;
 use crate::cancel::invalid_argument;
 use crate::config_value;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::*;
 use crate::native::{self, TreeDelta};
 use crate::native_write::orders_of_merge_bases;
 use crate::object_id::Format;
 use crate::parse::is_object_id;
-use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -54,7 +54,7 @@ impl Git {
     ) -> Result<BranchComparison> {
         let (one, two) = (full_id(one)?, full_id(two)?);
         cancel.check()?;
-        let found = crate::held_file::one_answer(self, location, "the history", || {
+        let found = crate::held_file::one_answer(location, "the history", || {
             self.compare_commits_once(location, &one, &two, cancel)
         });
         cancel.check()?;
@@ -112,7 +112,7 @@ impl Git {
         let (tip, without) = (full_id(tip)?, full_id(without)?);
         let page_size = page_size.max(1);
         cancel.check()?;
-        let found = crate::held_file::one_answer(self, location, "the history", || {
+        let found = crate::held_file::one_answer(location, "the history", || {
             let skip = page.saturating_mul(page_size);
             let commits = native::try_read_range_page(self, location, &tip, &without, skip, page_size, cancel)?;
             commits.ok_or_else(|| {
@@ -152,7 +152,7 @@ impl Git {
     ) -> Result<(Vec<CommitFile>, bool)> {
         let (from, to) = (full_id(from)?, full_id(to)?);
         cancel.check()?;
-        let found = crate::held_file::one_answer(self, location, "the history", || {
+        let found = crate::held_file::one_answer(location, "the history", || {
             self.list_changed_files_once(location, &from, &to, cancel)
         });
         cancel.check()?;
@@ -195,7 +195,7 @@ impl Git {
         }
     }
 
-    /// The refusal of a read here: there is no command route.
+    /// The refusal of a read here.
     fn declined(&self, location: &RepositoryLocation, operation: &str, reason: &str) -> anyhow::Error {
         unsupported_error(operation, native::other_objects_in(self, location).unwrap_or_else(|| reason.to_string()))
     }

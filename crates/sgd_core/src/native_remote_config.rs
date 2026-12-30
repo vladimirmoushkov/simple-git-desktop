@@ -22,9 +22,9 @@
 //! never removed. The address is never part of an error text: it can hold a password.
 
 use crate::Git;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
 use crate::native_write::config_text::edit_config;
-use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ConfigLevel, Repository};
 use std::collections::BTreeSet;

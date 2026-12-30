@@ -31,25 +31,10 @@ const NEW_REPOSITORY: &[&str] =
 
 /// Has no repository: the program, sign-ins, settings of the `Git` value.
 const NO_REPOSITORY: &[&str] = &[
-    "find",
-    "with_executable",
-    "with_environment",
     "native",
-    "is_native",
-    "executable",
-    "cli_attempts",
-    "cli_attempts_total",
-    "set_read_options",
-    "read_options",
-    "version",
-    "last_route",
+    "last_status_route",
     "native_handles_opened",
-    "processes_started",
-    "locations",
-    "comparison_children",
-    "credential_manager_version",
     "list_github_accounts",
-    "sign_in_to_github",
     "forget_github_account",
     "choose_sign_in",
     "finish_chosen_sign_in",
@@ -76,10 +61,7 @@ const NO_REPOSITORY: &[&str] = &[
     "save_session_sign_in",
     "saved_github_accounts",
     "trust_host_key",
-    "read_version",
-    "validate_executable",
-    "set_speed_up",
-    "is_missing_upstream",
+    "configuration_files_for_tests",
     "stash_diff_request",
     "answer_ssh_question_with",
     "set_signing_passphrase",
@@ -87,9 +69,6 @@ const NO_REPOSITORY: &[&str] = &[
     "set_ssh_question_helper",
     "signing_passphrases",
 ];
-
-/// Starts a Git program, which the built-in engine has none of.
-const ONLY_WITH_GIT: &[&str] = &["run_git", "stop_file_monitor"];
 
 /// These work with SHA-256 names; that they do as Git does is shown in `native_sha256_writes`.
 const PROVEN_WITH_SHA256: &[&str] = &[
@@ -156,12 +135,6 @@ const PROVEN_WITH_SHA256: &[&str] = &[
 /// Of these, the ones that find nothing to do in the scene, which has no large files. (`native_lfs_download` has them.)
 const NOTHING_TO_WRITE_HERE: &[&str] = &["bring_large_files_for_switch", "check_switch_before_stash"];
 
-/// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
-const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];
-
-/// These say that before they come to the write lock.
-const REFUSED_FOR_EVERY_REPOSITORY: &[&str] = &["apply_speed_up", "remove_speed_up"];
-
 fn reads() -> Vec<Row> {
     vec![
         row("open", |git, on| done(git.open(&on.fixture.repo))),
@@ -208,9 +181,6 @@ fn reads() -> Vec<Row> {
         }),
         row("list_branch_tips", |git, on| done(git.list_branch_tips(&on.repo))),
         row("patch", |git, on| done(git.patch(&on.repo, &request(&on.repo, DiffKind::Worktree, "src/code.txt")))),
-        row("export_diff", |git, on| {
-            git.export_diff(&request(&on.repo, DiffKind::Worktree, "src/code.txt"), &mut Vec::new(), None)
-        }),
         row("export_patch", |git, on| {
             git.export_patch(&on.repo, &request(&on.repo, DiffKind::Index, "notes.txt"), &mut Vec::new(), None)
         }),
@@ -253,7 +223,6 @@ fn reads() -> Vec<Row> {
             Ok(())
         }),
         row("history_page", |git, on| done(git.history_page(&on.repo, &on.id("main"), 0, 50))),
-        row("history_command", |git, on| done(git.history_command(&on.repo, &on.id("main"), 0, 50))),
         row("history_search_page", |git, on| done(git.history_search_page(&on.repo, &on.id("main"), "merge", 0, 50))),
         row("file_history", |git, on| {
             let request = sgd_core::FileHistoryRequest {
@@ -280,7 +249,6 @@ fn reads() -> Vec<Row> {
         row("list_commits_without", |git, on| {
             done(git.list_commits_without(&on.repo, &on.id("main"), &on.id("side"), 0, 50, 50, &Cancel::new()))
         }),
-        row("commit_files_command", |git, on| done(git.commit_files_command(&on.repo, &on.id("main"), None))),
         row("read_inventory", |git, on| done(git.read_inventory(&on.repo, None))),
         row("try_read_inventory", |git, on| {
             let _ = git.try_read_inventory(&on.repo, &git.read_repository_stamp(&on.repo));
@@ -312,8 +280,6 @@ fn reads() -> Vec<Row> {
             let _ = git.status_without_changes(&on.repo, anyhow::anyhow!("no status"));
             Ok(())
         }),
-        row("status_command", |git, on| done(git.status_command(&on.repo))),
-        row("status_recursive", |git, on| done(git.status_recursive(&on.repo))),
         row("resolve_tip", |git, on| done(git.resolve_tip(&on.repo))),
         row("worktrees", |git, on| done(git.worktrees(&on.repo))),
         row("branches", |git, on| done(git.branches(&on.repo))),
@@ -340,8 +306,6 @@ fn reads() -> Vec<Row> {
         row("configured_author", |git, on| done(git.configured_author(Some(&on.repo)))),
         row("get_remote", |git, on| done(git.get_remote(&on.repo, "origin"))),
         row("repository_sign_in", |git, on| done(git.repository_sign_in(&on.repo, "origin"))),
-        row("history_arguments", |git, on| done(git.history_arguments(&on.repo, &on.id("main"), None))),
-        row("read_speed_up", |git, on| done(git.read_speed_up(&on.repo, &Cancel::new()))),
         row("read_native_refresh", |git, on| done(git.read_native_refresh(&on.repo))),
         row("wait_for_held_files_again", |git, on| {
             git.wait_for_held_files_again(&on.repo);
@@ -400,7 +364,7 @@ fn reads() -> Vec<Row> {
 
 /// The reads of submodules, in a repository that has one.
 fn submodule_reads() -> Vec<Row> {
-    let calls: [(&'static str, Call); 13] = [
+    let calls: [(&'static str, Call); 12] = [
         ("list_submodules", |git, on| {
             let _ = git.list_submodules(&on.repo);
             Ok(())
@@ -440,10 +404,6 @@ fn submodule_reads() -> Vec<Row> {
         }),
         ("list_submodule_checkouts", |git, on| {
             let _ = git.list_submodule_checkouts(&on.repo);
-            Ok(())
-        }),
-        ("can_leave_submodule_content", |git, on| {
-            git.can_leave_submodule_content(&on.repo);
             Ok(())
         }),
     ];
@@ -498,7 +458,7 @@ fn methods() -> BTreeSet<String> {
 fn every_public_method_is_a_write_a_read_or_neither() {
     let (writes, reads, inside) = (writes(), reads(), submodule_reads());
     let mut listed: Vec<&str> = writes.iter().chain(&reads).chain(&inside).map(|row| row.name).collect();
-    listed.extend([NEW_REPOSITORY, NO_REPOSITORY, ONLY_WITH_GIT].concat());
+    listed.extend([NEW_REPOSITORY, NO_REPOSITORY].concat());
     let count = listed.len();
     let listed: BTreeSet<String> = listed.into_iter().map(String::from).collect();
     assert_eq!(listed.len(), count, "a method is listed twice");
@@ -551,12 +511,8 @@ fn every_write_works_or_is_refused_by_name_in_a_sha256_repository_and_works_in_a
     for Row { name, before, call } in writes() {
         let scene = Scene::new(Kind::FilesSha1, "guard");
         before(&scene);
-        match call(&common::native([]), &scene) {
-            Ok(()) => {}
-            Err(error)
-                if NOT_IN_THE_ENGINE.contains(&name)
-                    && unsupported(&error).is_some_and(|refusal| !refusal.requirement.contains("SHA-256")) => {}
-            Err(error) => wrong.push(format!("{name}: the call does not work with SHA-1 either: {error:#}")),
+        if let Err(error) = call(&common::native([]), &scene) {
+            wrong.push(format!("{name}: the call does not work with SHA-1 either: {error:#}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -595,9 +551,7 @@ fn refused_with(kind: Kind, word: &str) -> Vec<String> {
             Ok(()) => wrong.push(format!("{name}: not refused, {kind:?}")),
             Err(error) => {
                 let named = unsupported(&error).is_some_and(|refusal| {
-                    REFUSED_FOR_EVERY_REPOSITORY.contains(&name)
-                        || refusal.requirement.contains(word)
-                            && refusal.requirement.contains("the built-in engine does not")
+                    refusal.requirement.contains(word) && refusal.requirement.contains("the built-in engine does not")
                 });
                 if !named {
                     wrong.push(format!("{name}: refused for another reason, {kind:?}: {error:#}"));
@@ -1288,10 +1242,9 @@ fn with_replaced_objects_a_write_does_as_git_or_is_refused_by_name() {
         let before = formats::snapshot(&scene.fixture.sandbox.root);
         let error = (row.call)(&common::native(dated()), &scene).err();
         let changed = differences(&scene, &before);
-        let named = error.as_ref().is_some_and(|error| {
-            unsupported(error).is_some()
-                && (format!("{error:#}").contains("git replace") || REFUSED_FOR_EVERY_REPOSITORY.contains(&name))
-        });
+        let named = error
+            .as_ref()
+            .is_some_and(|error| unsupported(error).is_some() && format!("{error:#}").contains("git replace"));
         (!named || !changed.is_empty()).then(|| format!("{name} {what:?}: {error:?}, changed {changed:?}"))
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

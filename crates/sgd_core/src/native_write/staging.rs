@@ -54,6 +54,7 @@ use super::resolved_folder;
 use super::sparse::Rules as SparseRules;
 use super::tree_paths::TreePaths;
 use crate::IgnoreAnswer;
+use crate::errors::{Decline, busy_error, git_error, unsupported_error};
 use crate::inside::{Stands, stands_at};
 use crate::lfs::entering::{Entered, Entering};
 use crate::lfs::{digest, pointer, settings, store::Reading};
@@ -65,7 +66,6 @@ use crate::native_patch::convert::{Converter, Plan, SafeCrlf, Stopped};
 use crate::native_patch::{Stop, try_export_patch};
 use crate::object_id::Format;
 use crate::other_repository::{self, NotOpened};
-use crate::process::{Decline, busy_error, git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::submodule_folder::SubmoduleFolder;
 use crate::{Cancel, Git};
@@ -2114,7 +2114,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
                 // Git does not match a skip-worktree entry that HEAD lacks (it has no file to compare): "did not match".
                 let names: Vec<String> = names.into_iter().filter(|name| !is_skip_worktree(&txn.index, name)).collect();
                 // A path that only matches skip-worktree entries equal to HEAD's counts as matching nothing, and those
-                // entries stay as they are, as with the command route (test
+                // entries stay as they are, as with Git (test
                 // `unstaging_an_entry_equal_to_head_leaves_it_alone`)
                 let only_sparse_equals = !from_head.is_empty()
                     && from_head.iter().all(|(name, mode, id)| {
@@ -2131,7 +2131,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
     if tree.is_some() {
         // A path is judged by what is left once HEAD's entries are back: where HEAD has nothing under it and everything
         // it named gives way to a restored entry (a file where it has a folder, or the reverse), it matched nothing, as
-        // with the command route (test `a_file_becomes_a_folder_and_back`). This is checked before the index is
+        // with Git (test `a_file_becomes_a_folder_and_back`). This is checked before the index is
         // changed.
         let restored: BTreeSet<&str> = restore.iter().map(|(name, _, _)| name.as_str()).collect();
         // A name is displaced when a restored entry is a file where it has a folder, or a folder where it has a file:

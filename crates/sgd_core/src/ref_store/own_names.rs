@@ -5,7 +5,7 @@
 //! folder once.
 
 use super::refs::disk_ignores_case;
-use crate::process::git_error;
+use crate::errors::git_error;
 use crate::same_names::{both_accents, composed, same_file};
 use anyhow::Result;
 use git2::{Oid, Repository};

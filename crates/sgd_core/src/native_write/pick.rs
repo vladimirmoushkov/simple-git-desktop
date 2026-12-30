@@ -37,6 +37,7 @@ use super::signing::{self, ChangedMeanwhile, NewCommit, NotSigned, Signer, Waiti
 use super::sparse_move::{self, Conflicts};
 use crate::cherry_pick::{is_other_pick, refuse_other_pick};
 use crate::config_value::Choose as _;
+use crate::errors::{git_error, unsupported_error};
 use crate::lfs::bring;
 use crate::lfs::fetch::Missing;
 use crate::model::{
@@ -44,7 +45,6 @@ use crate::model::{
 };
 use crate::object_id::Format;
 use crate::parse::is_object_id;
-use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::ref_store::{Pseudo, pseudo_bytes, pseudo_is_set, set_pseudo};
 use crate::{Cancel, Git};
@@ -504,7 +504,7 @@ impl<'a> Run<'a> {
         let computed =
             match compute_with_base(&self.repo, parent, if self.no_commit { head_tree } else { self.head }, picked)? {
                 Ok(computed) => computed,
-                Err(refusal) => return Err(unsupported_error(OP.to_string(), refusal.to_string())),
+                Err(refusal) => return Err(refusal.into_error(OP)),
             };
         let rerere = if computed.is_clean() { None } else { Some(merge_state::conflict_settings(&self.repo, OP)?) };
         let short = short_id(&self.repo, picked);
@@ -912,7 +912,8 @@ fn stopped_after_commit(error: &anyhow::Error, no_commit: bool) -> Option<String
             }
             _ => reason,
         };
-        return Some(format!("Simple Git Desktop can't {} yet: {reason}.{tail}", unsupported.operation));
+        let unsupported = crate::Unsupported { requirement: reason, ..unsupported.clone() };
+        return Some(format!("{unsupported}{tail}"));
     }
     if let Some(failed) = hook_failed(error) {
         return Some(format!("The next pick did not go ahead.{tail}\n\n{failed}"));

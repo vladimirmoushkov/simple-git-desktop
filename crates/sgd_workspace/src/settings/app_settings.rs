@@ -151,7 +151,7 @@ pub struct GitAuthentication {
 }
 
 impl GitAuthentication {
-    /// The profile Git runs with. A kind this version does not know is refused as the C# refuses it when it builds
+    /// The profile for the engine. A kind this version does not know is refused as the C# refuses it when it builds
     /// the SSH command.
     pub fn to_core(&self) -> anyhow::Result<sgd_core::GitAuthentication> {
         use sgd_core::GitAuthenticationKind as Core;
@@ -386,13 +386,12 @@ pub struct AppSettings {
     pub sidebar_width: Option<f64>,
     /// The comparison layout last chosen: "Unified", "Split" or "Stacked" (history feature; `None` = Split).
     pub comparison_layout: Option<String>,
-    /// The last answer to "Speed up Git for this repository" when a repository was added (the Clone checkbox, or Undo
-    /// after a silent add). `None` until one is given, which means yes.
+    /// The last answer to "Speed up Git for this repository", which 0.34 offered. Read and written unchanged, since that
+    /// version reads the same file; this one doesn't use it, nor the next.
     pub speed_up_git: Option<bool>,
-    /// The one-time offer to speed up Git for the repositories already in the list was made (whatever the answer).
     pub speed_up_git_offered: bool,
     /// Repositories (common directories) whose "Refresh from file changes" is turned off in Repository settings: every
-    /// refresh reads their working folder in full. On for the rest (the built-in engine's speed-up). Written only
+    /// refresh reads their working folder in full. On for the rest (design note `speedup-native`). Written only
     /// when it lists one, so the C# edition's files keep their shape.
     pub refresh_from_file_changes_off: Vec<String>,
     /// Settings' "Check for updates": ask GitHub for the latest release at most once a day. On unless turned off;

@@ -22,6 +22,7 @@ use super::settings;
 use super::ssh_sign_in::{Asker, SignIns};
 use super::store::{Arrived, Reading, Store, named};
 use crate::config_value::Choose;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
 use crate::native_write::sparse_move::Border;
 use crate::native_write::worktree_guard::{self, MoveRequest};
@@ -30,7 +31,6 @@ use crate::native_write::{fatal, flush, sharing};
 use crate::network_error::refused;
 use crate::network_native::{fetch_address, names_for_large_files, remote_for_large_files};
 use crate::network_sign_in_scope::scope_for_large_files;
-use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git, Unsupported};
 use anyhow::Result;
@@ -348,7 +348,7 @@ pub(crate) fn rounds<T>(
             Ok(Got::NoServer) if goes_on => {
                 let asked_for = lacks.without == Without::AsksOrGoesOn;
                 could_not = Some(NotHad::because(if asked_for { "there is no remote to get it from" } else { "" }));
-                let Unsupported { operation, requirement } = lacks.refusal;
+                let Unsupported { operation, requirement, .. } = lacks.refusal;
                 // (the person asked for just this: what it says is not that the app lacks something)
                 failed = Some(match asked_for {
                     true => refused("lfs.url", format!("{requirement}.")),
@@ -363,7 +363,7 @@ pub(crate) fn rounds<T>(
             }
             Ok(Got::Some { error, .. }) => error,
             Ok(Got::NoServer) => {
-                let Unsupported { operation, requirement } = lacks.refusal;
+                let Unsupported { operation, requirement, .. } = lacks.refusal;
                 unsupported_error(operation, requirement.replacen(NOTHING, lacks.stays, 1))
             }
             Err(error)

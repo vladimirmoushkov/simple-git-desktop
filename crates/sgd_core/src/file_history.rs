@@ -25,13 +25,13 @@ use crate::branch_compare::rename_limit;
 use crate::cancel::invalid_argument;
 use crate::commit_graph::CommitGraph;
 use crate::config_value;
+use crate::errors::{git_error, unsupported_error};
 use crate::history_search::MessageSearch;
 use crate::model::*;
 use crate::native::{self, TreeDelta, check_tree_depth, tree_deltas};
 use crate::native_renames::{Candidate, Origin};
 use crate::object_id::Format;
 use crate::pack_commits::header;
-use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Delta, ObjectType, Odb, OdbObject, Oid, Repository};
@@ -296,9 +296,8 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<FileHistoryPage> {
         cancel.check()?;
-        let found = crate::held_file::one_answer(self, location, "the history", || {
-            self.file_history_once(location, request, cancel)
-        });
+        let found =
+            crate::held_file::one_answer(location, "the history", || self.file_history_once(location, request, cancel));
         cancel.check()?;
         found
     }
@@ -406,7 +405,6 @@ impl Git {
             files += entry.files.len();
             entries.push(entry);
         }
-        self.used("file_history", true);
         Ok(FileHistoryPage { number, entries, next, tip_has_it })
     }
 }

@@ -1,6 +1,6 @@
 //! View tests of the status row: the equivalents of the `shell` self-check's status steps (the progress after 150 ms,
 //! Cancel acknowledged at once, "Cancelled", an error that survives an automatic refresh and Dismiss) and of the
-//! notice checks of the speed-up and updates areas (`SpeedUpCheck`: the buttons' names, tooltips, place, trimming and
+//! notice checks of the updates area (the buttons' names, tooltips, place, trimming and
 //! pressing), and the row's accessibility (one polite live region, named buttons).
 
 use std::cell::Cell;
@@ -165,26 +165,27 @@ fn a_notice_ends_with_quiet_buttons_that_have_names_and_tooltips_and_pressing_on
     let (_sandbox, mut view) = open(cx, "status_notice");
     let operations = operations(&mut view);
     let runs = Rc::new(Cell::new(0));
-    let undo = {
+    let show = {
         let runs = runs.clone();
-        NoticeAction::new("Undo", move |_, _| runs.set(runs.get() + 1)).with_tooltip("Turn Git's speed-ups off again")
+        NoticeAction::new("Show", move |_, _| runs.set(runs.get() + 1))
+            .with_tooltip("Select the 2 new commits in History")
     };
     view.cx.update(|_, cx| {
         operations.update(cx, |tracker, cx| {
-            tracker.show_notice(Some("Git speed-ups turned on for orchard".into()), vec![undo], cx)
+            tracker.show_notice(Some("Cherry-picked 2 commits to feature/x".into()), vec![show], cx)
         })
     });
     view.settle();
     let text = view.bounds("status:path").expect("the notice is drawn where the path was");
-    let button = view.bounds("status:notice:0").expect("Undo is drawn");
+    let button = view.bounds("status:notice:0").expect("Show is drawn");
     // Right after the text, 6 px away, before the folder button.
     assert!((f32::from(button.left() - text.right()) - 6.).abs() <= 1.5, "{text:?} {button:?}");
     assert!(button.right() <= view.bounds("status:folder").unwrap().left());
     let tree = A11yTree::of(&mut view.cx);
-    let node = tree.expect(gpui::Role::Button, "Undo");
-    assert_eq!(node.description.as_deref(), Some("Turn Git's speed-ups off again"), "{}", tree.outline());
+    let node = tree.expect(gpui::Role::Button, "Show");
+    assert_eq!(node.description.as_deref(), Some("Select the 2 new commits in History"), "{}", tree.outline());
     // The row's live region says what a screen reader should hear: the notice and its buttons.
-    assert!(tree.outline().contains("Git speed-ups turned on for orchard (Undo)"), "{}", tree.outline());
+    assert!(tree.outline().contains("Cherry-picked 2 commits to feature/x (Show)"), "{}", tree.outline());
 
     view.click("status:notice:0");
     view.settle();
@@ -200,25 +201,25 @@ fn a_long_notice_trims_and_its_button_stays_whole_beside_it_at_the_minimum_windo
     view.cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(608.)));
     let operations = operations(&mut view);
     let long = format!(
-        "Git speed-ups turned on for {}-orchard-with-a-very-long-repository-name-{}",
+        "Cherry-picked 2 commits to {}-orchard-with-a-very-long-branch-name-{}",
         "x".repeat(40),
         "y".repeat(60)
     );
     view.cx.update(|_, cx| {
         operations.update(cx, |tracker, cx| {
-            tracker.show_notice(Some(long.into()), vec![NoticeAction::new("Undo", |_, _| {})], cx)
+            tracker.show_notice(Some(long.into()), vec![NoticeAction::new("Show", |_, _| {})], cx)
         })
     });
     view.settle();
     let text = view.bounds("status:path").unwrap();
-    let undo = view.bounds("status:notice:0").unwrap();
+    let show = view.bounds("status:notice:0").unwrap();
     let folder = view.bounds("status:folder").unwrap();
-    assert!(undo.right() <= folder.left() + gpui::px(0.5), "Undo ends before the folder button");
+    assert!(show.right() <= folder.left() + gpui::px(0.5), "Show ends before the folder button");
     assert!(
-        undo.left() >= text.right() - gpui::px(0.5) && undo.left() - text.right() <= gpui::px(10.),
-        "{text:?} {undo:?}"
+        show.left() >= text.right() - gpui::px(0.5) && show.left() - text.right() <= gpui::px(10.),
+        "{text:?} {show:?}"
     );
-    assert!(undo.size.width >= gpui::px(30.), "the button stays whole: {undo:?}");
+    assert!(show.size.width >= gpui::px(30.), "the button stays whole: {show:?}");
 }
 
 /// A notice with a short form says that where it has no room, and itself where it has; the tooltip and a screen reader
@@ -249,11 +250,11 @@ fn two_notice_buttons_stay_whole_beside_a_trimmed_text_at_the_minimum_window(cx:
     let (_sandbox, mut view) = open(cx, "status_two_buttons");
     view.cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(608.)));
     let operations = operations(&mut view);
-    let actions = vec![NoticeAction::new("Speed up", |_, _| {}), NoticeAction::new("Not now", |_, _| {})];
+    let actions = vec![NoticeAction::new("Download", |_, _| {}), NoticeAction::new("Skip this version", |_, _| {})];
     view.cx.update(|_, cx| {
         operations.update(cx, |tracker, cx| {
             tracker.show_notice(
-                Some("Speed up Git for 3 repositories in your list, orchard-north-field-irrigation?".into()),
+                Some("Simple Git Desktop 0.35.0 is available, in more words than the row has room for".into()),
                 actions,
                 cx,
             )

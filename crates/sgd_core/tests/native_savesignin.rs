@@ -75,10 +75,8 @@ fn fetch_then_save(
     let work = scratch.work("work");
     run_git(&work, &["remote", "add", "origin", address]);
     let location = git.open(&work).unwrap();
-    let attempts = Git::cli_attempts_total();
     let (result, launched) = count_launches(|| git.fetch(&location, &Cancel::new(), None));
     assert_eq!(launched, 0, "the engine started a process");
-    assert_eq!(Git::cli_attempts_total(), attempts);
     assert_eq!(result.is_err(), operation_failed, "{result:?}");
     let outcome = git.save_session_sign_in(&service, USER, result.is_ok()).unwrap();
     let saved = store.entries.lock().unwrap().len();

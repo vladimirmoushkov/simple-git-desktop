@@ -6,8 +6,8 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::index::{IndexStamp, index_stamp, read_index};
 use crate::model::{RepositoryLocation, SubmoduleCheckout};
-use crate::process::{StreamOptions, full_path};
-use crate::stamp::{file_stamp_of, includes, index_stamp_of};
+use crate::paths::full_path;
+use crate::stamp::{file_stamp_of, index_stamp_of};
 use crate::submodule_folder::SubmoduleFolder;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -17,11 +17,6 @@ use std::time::SystemTime;
 
 /// Mode of a gitlink (a submodule's commit) in the index: 0160000.
 const GITLINK_MODE: u32 = 0xE000;
-
-/// The arguments of the status read inside one submodule (`has_changes_inside`); the speed-up's warm-up runs the same
-/// command in each initialized submodule, so the untracked cache it stores there is the one this read uses.
-/// C#: `SubmoduleStatusArguments`.
-pub const SUBMODULE_STATUS_ARGUMENTS: [&str; 4] = ["status", "--porcelain=v2", "-z", "--no-renames"];
 
 /// A gitlink: its path in the superproject and the commit the index records.
 pub(crate) struct Gitlink {
@@ -138,82 +133,10 @@ impl Git {
 
     /// Whether the submodule's checkout has modified or untracked files: what Git's recursive status reports as
     /// "modified content" or "untracked content" (it runs `git status --porcelain=2` inside the submodule; any entry
-    /// counts). Git stops as soon as the first entry arrives. Status and the index stay with Git.
+    /// counts).
     /// C#: `HasChangesInsideAsync`.
     pub fn has_changes_inside(&self, submodule: &SubmoduleCheckout, cancel: &Cancel) -> Result<bool> {
-        if self.is_native() {
-            return Ok(self.native_changes_inside(submodule, cancel)? > 0);
-        }
-        let mut found = false;
-        self.stream_submodule_status(submodule, cancel, &mut |_| {
-            found = true;
-            false
-        })?;
-        Ok(found)
-    }
-
-    /// Streams the entries of the status read inside a submodule (`SUBMODULE_STATUS_ARGUMENTS`; C#:
-    /// `StreamAsync(..., '\0', 4096, ...)`): `on_entry` gets each non-empty record and returns false to stop Git.
-    pub(crate) fn stream_submodule_status(
-        &self,
-        submodule: &SubmoduleCheckout,
-        cancel: &Cancel,
-        on_entry: &mut dyn FnMut(String) -> bool,
-    ) -> Result<()> {
-        let args: Vec<String> = SUBMODULE_STATUS_ARGUMENTS.iter().map(|argument| argument.to_string()).collect();
-        let options = StreamOptions { cancel: Some(cancel.clone()), ..Default::default() };
-        self.process().stream(&submodule.directory, &args, b'\0', 4096, &options, &mut |record| {
-            record.is_empty() || on_entry(record)
-        })
-    }
-
-    /// The workspace status may leave the submodules' content out: no configuration file Git reads for this checkout
-    /// (its repository and worktree configuration, the global and system files with their includes, `.gitmodules`)
-    /// sets a submodule ignore rule (`submodule.<name>.ignore`, `diff.ignoreSubmodules`), and no environment variable
-    /// adds configuration. With a rule, `--ignore-submodules=dirty` would override it, so Git's own answer is read.
-    /// C#: `CanLeaveSubmoduleContent`.
-    pub fn can_leave_submodule_content(&self, checkout: &RepositoryLocation) -> bool {
-        let Some(worktree) = &checkout.worktree_path else { return true };
-        let set = |key: &str| self.variable_os(key).is_some_and(|value| !value.is_empty());
-        if set("GIT_CONFIG_PARAMETERS") || set("GIT_CONFIG_COUNT") || set("GIT_CONFIG") {
-            return false;
-        }
-        let mut files: Vec<PathBuf> = vec![
-            checkout.common_directory.join("config"),
-            checkout.git_directory.join("config.worktree"),
-            worktree.join(".gitmodules"),
-        ];
-        let locations = self.locations().current();
-        // Global: GIT_CONFIG_GLOBAL replaces the usual files.
-        match self.variable("GIT_CONFIG_GLOBAL").filter(|value| !value.is_empty()) {
-            Some(global) => files.push(PathBuf::from(global)),
-            None => match &locations {
-                Some(locations) => files.extend(locations.config_global.iter().cloned()),
-                None => return false, // Where Git reads its global configuration is not known yet.
-            },
-        }
-        // System: none with GIT_CONFIG_NOSYSTEM; GIT_CONFIG_SYSTEM replaces the installation's file. Git ignores
-        // %ProgramData%\Git\config.
-        if !is_true(self.variable("GIT_CONFIG_NOSYSTEM").as_deref()) {
-            match self.variable("GIT_CONFIG_SYSTEM").filter(|value| !value.is_empty()) {
-                Some(system) => files.push(PathBuf::from(system)),
-                None => match locations.as_ref().and_then(|locations| locations.config_system.clone()) {
-                    Some(installed) => files.push(installed),
-                    None => return false,
-                },
-            }
-        }
-        let mut seen: Vec<&PathBuf> = Vec::new();
-        for file in &files {
-            if seen.contains(&file) {
-                continue;
-            }
-            seen.push(file);
-            if sets_submodule_ignore(file) || includes(file).iter().any(|include| sets_submodule_ignore(include)) {
-                return false;
-            }
-        }
-        true
+        Ok(self.native_changes_inside(submodule, cancel)? > 0)
     }
 }
 
@@ -254,13 +177,6 @@ pub(crate) fn submodule_stamp(git_directory: &Path) -> String {
     // C#: `FileStamps.Combine`.
     let index = index_stamp_of(&git_directory.join("index"));
     std::iter::once(index).chain(files.iter().map(|file| file_stamp_of(file))).map(|stamp| stamp + "|").collect()
-}
-
-/// Git's boolean reading of an environment variable's value (set, and not 0, false, no or off). C#: `IsTrue`.
-fn is_true(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        !value.is_empty() && !matches!(value.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off")
-    })
 }
 
 /// A line "ignore = …" or "ignoreSubmodules = …" (any case, any section): a cautious, cheap text test (C#: the regex
@@ -314,15 +230,5 @@ mod tests {
             let error = submodule_path(refused).unwrap_err();
             assert_eq!(error.to_string(), "Choose a folder inside this checkout, such as libs/web.", "{refused}");
         }
-    }
-
-    #[test]
-    fn booleans_of_variables_follow_git() {
-        assert!(is_true(Some("1")));
-        assert!(is_true(Some("yes")));
-        assert!(!is_true(Some(" Off ")));
-        assert!(!is_true(Some("0")));
-        assert!(!is_true(Some("")));
-        assert!(!is_true(None));
     }
 }

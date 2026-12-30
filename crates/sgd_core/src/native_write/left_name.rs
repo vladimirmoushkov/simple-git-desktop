@@ -12,7 +12,7 @@
 //! The second name is `<file>.sgd-spare.lock` beside the file, always the same. Git takes nothing that ends in `.lock` for
 //! a reference, and a repository with such files works as before. Whoever removes it does what it was made for, so it needs no
 //! owner: one that a killed process left goes with the next of its kind or with the next write of the index
-//! (`index_txn::sweep`), and below `refs` it is told with the other locks that were left (`operations::lock_residue`).
+//! (`index_txn::sweep`).
 
 use std::path::Path;
 

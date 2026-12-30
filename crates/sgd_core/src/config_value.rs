@@ -66,7 +66,7 @@ impl Unusable {
 
     /// The refusal of a write, which has changed nothing yet. (Git stops at such a value as well: it is no way out.)
     pub(crate) fn unsupported(&self, operation: &str) -> anyhow::Error {
-        crate::process::unsupported_error(operation, format!("{self}; nothing was changed. Correct it, or remove it"))
+        crate::errors::unsupported_error(operation, format!("{self}; nothing was changed. Correct it, or remove it"))
     }
 }
 
@@ -588,7 +588,7 @@ mod tests {
     #[test]
     fn a_write_is_refused_by_the_name_of_the_setting() {
         let error = Unusable { setting: "a.b".to_string(), why: Why::NotText }.unsupported("commit");
-        assert!(crate::process::unsupported(&error).is_some());
+        assert!(crate::errors::unsupported(&error).is_some());
         assert!(error.to_string().contains("a.b"), "{error}");
     }
 

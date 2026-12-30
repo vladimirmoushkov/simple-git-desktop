@@ -6,8 +6,8 @@
 //! same negative rule means another thing for a branch that is looked for, for a reference and for a prune.
 
 use crate::config_value::{Choose, Read, Setting, Unusable, Why, all, settings, shown, shown_address};
+use crate::errors::git_error;
 use crate::object_id::Format;
-use crate::process::git_error;
 use anyhow::Result;
 use git2::Repository;
 use std::collections::HashMap;
@@ -34,7 +34,7 @@ impl Mapped {
 fn as_text(name: &[u8], what: &str, operation: &str) -> Result<String> {
     String::from_utf8(name.to_vec()).map_err(|_| {
         let name = name.escape_ascii();
-        crate::process::unsupported_error(
+        crate::errors::unsupported_error(
             operation,
             format!(
                 "the name of the {what} '{name}', which the branch would follow, is not UTF-8 text; nothing was changed"

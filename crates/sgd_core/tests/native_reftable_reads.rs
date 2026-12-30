@@ -513,27 +513,6 @@ fn the_head_of_a_submodule_is_what_git_says() {
     }
 }
 
-// ----------------------------------------------------------------------------------------------- locks left behind
-
-#[test]
-fn a_lock_left_in_a_store_is_reported() {
-    let fixture = formats::make(Kind::ReftableSha1, "locks");
-    let at = location(&fixture.side);
-    let since = std::time::SystemTime::now();
-    assert!(sgd_core::operations::lock_residue(&at, since).is_empty());
-    let mut locks = Vec::new();
-    for store in [at.common_directory.join("reftable"), at.git_directory.join("reftable")] {
-        for name in ["tables.list.lock", "0x000000000001-0x000000000002-0a0b0c0d.ref.lock"] {
-            std::fs::write(store.join(name), "").unwrap();
-            locks.push(store.join(name));
-        }
-    }
-    let mut found = sgd_core::operations::lock_residue(&at, since);
-    found.sort();
-    locks.sort();
-    assert_eq!(found, locks);
-}
-
 // ------------------------------------------------------------------------------------------------------ the stash list
 
 /// `git stash list`, with every field the list shows.

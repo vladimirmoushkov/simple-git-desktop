@@ -28,7 +28,7 @@ pub(crate) struct Outgoing {
 }
 
 fn failed(error: git2::Error) -> anyhow::Error {
-    crate::process::git_error(
+    crate::errors::git_error(
         format!("error: the files of the commits to push could not be read ({}); nothing was pushed", error.message()),
         1,
     )

@@ -1,18 +1,18 @@
-//! The reads that only had a command route: the cherry-pick in progress, the commits a branch lacks (cherry-pick's
+//! Reads around a rewrite: the cherry-pick in progress, the commits a branch lacks (cherry-pick's
 //! "missing" marks), full commit messages, a remote's URL, a branch's upstream and push URL, and the attribute check of
 //! line staging. Each is answered with libgit2 and the engine's own parsers where it is provably what Git answers, and
-//! is `Unsupported` with its reason where it is not (the built-in engine has no command route).
+//! is `Unsupported` with its reason where it is not.
 //!
-//! Equivalence: `tests/native_picks.rs` compares each with the command Git on generated repositories.
+//! Equivalence: `tests/native_picks.rs` compares each with Git on generated repositories.
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::errors::{Decline, OrDecline};
 use crate::model::*;
 use crate::native::{
     RangeExclude, charset_of, commit_record, date_zulu, decode_text, object_directory, objects_or_why, walk_order,
 };
 use crate::object_id::{Format, IdSet};
-use crate::process::{Decline, OrDecline};
 use anyhow::Result;
 use git2::{Oid, Repository};
 use std::collections::{HashMap, HashSet};
@@ -25,7 +25,7 @@ fn commit_handle<'a>(
     location: &RepositoryLocation,
 ) -> Result<(crate::native::Lease<'a>, Option<bool>), Decline> {
     git.standard_attribute_files_reason()?;
-    let zulu = date_zulu(git).or_decline("the way this Git prints dates is not known")?;
+    let zulu = date_zulu().or_decline("the way this Git prints dates is not known")?;
     let lease =
         git.engine().open(git, location.command_directory(), location).or_decline("the repository cannot be opened")?;
     refuse_replaced(lease.repository(), location)?;
@@ -464,38 +464,3 @@ pub(crate) fn directory_of(location: &RepositoryLocation) -> std::path::PathBuf 
 
 // ---------------------------------------------------------------------------------------------------------------
 // Line staging
-
-/// `git check-attr filter diff -- <path>` and `git config diff.<driver>.textconv`: why the lines of `path` cannot be
-/// staged one by one, or None.
-pub(crate) fn line_staging_blocker(git: &Git, worktree: &Path, path: &str) -> Result<Option<String>, Decline> {
-    use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, Setting, Sources};
-    let (_, repo) = config_handle(git, worktree)?;
-    let config = crate::config_value::as_they_are(&repo).or_decline("the configuration cannot be read")?;
-    let locations = git.standard_attribute_locations()?;
-    let workdir = repo.workdir().or_decline("the repository has no working folder")?.to_path_buf();
-    let info = Some(repo.commondir().join("info").join("attributes"));
-    let attributes =
-        Attributes::new(Sources::new(&config, locations.system, locations.xdg, info, workdir, IndexFallback::Use)?);
-    let resolved = crate::filter_commands::without_idle(&config, attributes.resolve(path, &Git2Index(&repo))?);
-    let name = path.rfind('/').map_or(path, |slash| &path[slash + 1..]);
-    let named = |value: &str| !matches!(value, "unspecified" | "unset" | "set" | "");
-    if let Setting::Value(value) = resolved.get("filter")
-        && named(&value)
-    {
-        return Ok(Some(format!(
-            "Lines of {name} can't be staged one by one: Git runs the “{value}” filter on it. Stage the whole file."
-        )));
-    }
-    if let Setting::Value(value) = resolved.get("diff")
-        && named(&value)
-    {
-        let converts = config.get_string(&format!("diff.{value}.textconv")).is_ok_and(|text| !text.trim().is_empty());
-        if converts {
-            return Ok(Some(format!(
-                "Lines of {name} can't be staged one by one: Git converts it with the “{value}” diff driver. Stage the \
-                 whole file."
-            )));
-        }
-    }
-    Ok(None)
-}

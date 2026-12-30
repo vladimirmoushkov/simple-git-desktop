@@ -122,7 +122,6 @@ impl FilePicker for FakePicker {
 pub(super) struct FakeShell {
     pub checkout: RefCell<Option<OpenCheckout>>,
     pub saved_repositories: RefCell<Vec<String>>,
-    pub speed_ups: RefCell<Vec<(bool, String)>>,
 }
 
 impl SettingsShell for FakeShell {
@@ -132,11 +131,6 @@ impl SettingsShell for FakeShell {
 
     fn repository_saved(&self, common_directory: &str, _cx: &mut App) {
         self.saved_repositories.borrow_mut().push(common_directory.to_string());
-    }
-
-    fn apply_speed_up(&self, on: bool, _git: Git, location: RepositoryLocation, caption: String, _cx: &mut App) {
-        let _ = location;
-        self.speed_ups.borrow_mut().push((on, caption));
     }
 }
 
@@ -242,16 +236,6 @@ impl TestHost {
     /// A disposable repository with a private Git configuration, opened as the shell's checkout. `None` when Git is
     /// not installed (the caller skips the test).
     pub fn open_checkout(&self, name: &str) -> Option<(Git, RepositoryLocation, PathBuf)> {
-        self.open_checkout_over(name, false)
-    }
-
-    /// `open_checkout` over the Git program, for the tests of Git's speed-ups: the built-in engine uses neither the
-    /// file monitor nor the untracked cache, so the app offers them on the command route only.
-    pub fn open_command_checkout(&self, name: &str) -> Option<(Git, RepositoryLocation, PathBuf)> {
-        self.open_checkout_over(name, true)
-    }
-
-    fn open_checkout_over(&self, name: &str, command: bool) -> Option<(Git, RepositoryLocation, PathBuf)> {
         let executable = test_git::test_git()?;
         let config = self.root.join("gitconfig");
         std::fs::write(
@@ -278,10 +262,7 @@ impl TestHost {
         let local = Path::new(&directory).join(".git").join("config");
         let identity = "[user]\n\tname = Test\n\temail = test@example.invalid\n";
         std::fs::OpenOptions::new().append(true).open(local).ok()?.write_all(identity.as_bytes()).ok()?;
-        let git = match command {
-            true => Git::with_environment(executable, variables),
-            false => Git::native(Vec::<(String, String)>::new()),
-        };
+        let git = Git::native(Vec::<(String, String)>::new());
         let location = git.open(Path::new(&directory)).ok()?;
         *self.shell.checkout.borrow_mut() = Some(OpenCheckout {
             git: git.clone(),

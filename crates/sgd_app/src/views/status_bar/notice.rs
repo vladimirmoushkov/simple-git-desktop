@@ -1,5 +1,5 @@
 //! A notice in the status row's left part, in place of the path ("Stashed 3 files"), with up to two quiet buttons
-//! right after its text ("Undo", "Speed up" and "Not now", "Show", "Download" and "Skip this version"). Port of
+//! right after its text ("Show", or "Download" and "Skip this version"). Port of
 //! `StatusBar.axaml`'s `NoticeButtons`: each button has its label as its accessible name and its tooltip as its help
 //! text and tooltip; pressing it clears the notice and then runs its action (`OperationTracker::run_notice_action`).
 

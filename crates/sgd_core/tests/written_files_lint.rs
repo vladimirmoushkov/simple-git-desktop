@@ -18,7 +18,6 @@ const HARMLESS: &[(&str, &str, &str)] = &[
     ("lfs/part.rs", "open", PART),
     ("lfs/store.rs", "open_to_flush", "nothing is written: Windows flushes only what is open for writing"),
     ("lfs/waiting.rs", "copy", "`Waiting` holds the open file; `into_object` and `release` close it with its error"),
-    ("locations.rs", "write_cache", COMMAND),
     ("native_write/config_text.rs", "begin_file", LOCK),
     ("native_write/flush.rs", "flush", "an empty file, there only for its flush"),
     ("native_write/half_made.rs", "remove_half_made", "an empty lock file; nothing is ever written into it"),
@@ -33,12 +32,8 @@ const HARMLESS: &[(&str, &str, &str)] = &[
     ("ref_store/logs.rs", "record_reset_line", LOG),
     ("ref_store/refs.rs", "create_lock", LOCK),
     ("ref_store/stash_log.rs", "take", LOCK),
-    ("revisions.rs", "create_lock", COMMAND),
     ("ssh_askpass/pipe.rs", "open", "a named pipe to the helper of ssh, not a file: nothing is kept in it"),
-    ("throttle/main.rs", "run", "a program of the tests"),
 ];
-
-const COMMAND: &str = "the command route only, which the built-in engine does not take";
 
 const LOCK: &str = "an empty lock file; what is written into it later is flushed";
 const LOG: &str = "a line added to a reflog after the reference has moved";

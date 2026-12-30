@@ -20,6 +20,7 @@ use crate::ancestry::{Forward, leads_to};
 use crate::cancel::{Cancel, invalid_argument};
 use crate::config_value::{self, Choose, Read, Setting, Unusable, Why};
 use crate::connectivity::Lost;
+use crate::errors::{GitError, git_error, unsupported_error};
 use crate::model::{PushPlan, PushQuestion, PushTarget, RemoteRewrite, RepositoryLocation};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::config_text::ConfigEdit;
@@ -38,7 +39,7 @@ use crate::network_refs::{self, Plan, RemoteRef, Spec, TagMode, Update, apply, f
 use crate::network_sign_in_scope::{repository_key, scope_for};
 use crate::object_id::Format;
 use crate::parse::{ensure_object_id, operation};
-use crate::process::{GitError, full_path, git_error, unsupported_error};
+use crate::paths::full_path;
 use crate::progress::{Progress, parse_progress};
 use crate::repository::require_worktree;
 use crate::transport::{AuthenticationProfiles, GitAuthentication, authentication_for};

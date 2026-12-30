@@ -31,9 +31,7 @@ fn oracle_status(checkout: &Path) -> RepositoryStatus {
 fn native_status(checkout: &Path) -> RepositoryStatus {
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
-    let got = built_in.status(&location).unwrap_or_else(|error| panic!("the built-in status failed: {error:#}"));
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
-    got
+    built_in.status(&location).unwrap_or_else(|error| panic!("the built-in status failed: {error:#}"))
 }
 
 fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
@@ -194,7 +192,6 @@ fn a_shallow_clone_is_read_and_so_is_its_stash_list() {
     let location = built_in.open(&clone).expect("open");
     let stashes = built_in.stashes(&location).expect("the stash list of a shallow clone");
     assert_eq!(stashes.len(), 1, "{stashes:?}");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// A symbolic local branch is left out of the lists, nothing else: a worktree whose recorded path is relative is there too.
@@ -222,7 +219,6 @@ fn a_symbolic_branch_is_skipped_alone_and_a_relative_worktree_is_listed() {
     let listed = real(inventory.worktrees.iter().map(|tree| tree.path.clone()).collect());
     assert_eq!(listed, real(gits.collect()));
     assert_eq!(listed.len(), 3, "{listed:?}");
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// A `.gitmodules` that is no configuration (here a path with `\`, as a person on Windows types it): `git status` stops

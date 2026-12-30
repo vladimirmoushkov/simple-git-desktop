@@ -66,10 +66,10 @@ jobs:
           python3 tools/gpui/licences.py audit
           python3 tools/gpui/licences.py check
 
-  # The shipped app starts no Git program: sgd_core's `command-git` feature (the command route, for tests that compare the
-  # engine with Git) must not be on in any build that is shipped. See tools/nogit/check-command-git-off.sh.
-  command-git-off:
-    name: No command-git in the shipped build
+  # The shipped app has no test code: sgd_core's `pattern-probe` feature must not be on in any build that is shipped. See
+  # tools/nogit/check-test-features-off.sh.
+  test-features-off:
+    name: No test feature in the shipped build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -85,7 +85,7 @@ jobs:
         run: cargo fetch --locked
 
       - name: The feature is off
-        run: bash tools/nogit/check-command-git-off.sh
+        run: bash tools/nogit/check-test-features-off.sh
 
   # Every test program of the workspace runs in exactly one part of each system (tools/ci/test-parts.py).
   test-parts:
@@ -294,10 +294,9 @@ jobs:
         run: |
           xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash tools/gpui/check-titlebar.sh
 
-  # No Git program on the machine the app can find. A `git` that records every call and fails is first on PATH; nothing
-  # sets a `SIMPLE_GIT_DESKTOP_*` override for the app. The tests that use the installed Git as the oracle (and the
-  # fixtures of the headless self-checks) get the real one by its full path in `SIMPLE_GIT_DESKTOP_TEST_GIT`, a variable
-  # of the tests only. Fails when the tripwire was called once, and prints what called it.
+  # The app starts no Git program. A `git` that records every call and fails is first on PATH. The tests that compare with
+  # the installed Git get the real one by its full path in `SIMPLE_GIT_DESKTOP_TEST_GIT`, a variable of the tests only (the
+  # headless self-checks need none). Fails when the tripwire was called once, and prints what called it.
   tripwire:
     name: No Git program (tripwire)
     runs-on: ubuntu-24.04

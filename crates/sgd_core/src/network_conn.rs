@@ -6,6 +6,7 @@
 use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
 use crate::config_value::{self, Choose, Read};
+use crate::errors::git_error;
 use crate::network_auth::{NetworkSettings, StoredCredential, service_of};
 use crate::network_certificates::{Judged, judge};
 use crate::network_error::{
@@ -21,7 +22,6 @@ use crate::network_ssh::{
 use crate::network_ssh_address::Address;
 use crate::network_ssh_choice;
 use crate::network_ssh_program::{self, Program};
-use crate::process::git_error;
 use crate::transport::{GitAuthentication, GitAuthenticationKind, Url};
 use anyhow::Result;
 use git2::cert::Cert;

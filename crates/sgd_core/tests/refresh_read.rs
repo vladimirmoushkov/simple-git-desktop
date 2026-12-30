@@ -16,7 +16,6 @@ fn stashes_as_git(repo: &Path) -> Vec<StashEntry> {
     let native = common::native([]);
     let location = native.open(repo).unwrap();
     let entries = native.stashes(&location).unwrap();
-    assert_eq!(native.last_route("stash"), Some("native"), "the in-process route really answers");
     let gits = oracle::stashes(repo);
     assert!(!gits.is_empty(), "nothing to compare");
     let read: Vec<(String, String, i64)> =
@@ -84,9 +83,7 @@ fn the_configured_author_is_read_once_while_the_configuration_is_unchanged() {
     let location = git.open(&repo).unwrap();
 
     assert_eq!(git.configured_author(Some(&location)).unwrap().identity.name, "Robin Example");
-    let started = git.processes_started();
     assert_eq!(git.configured_author(Some(&location)).unwrap().identity.name, "Robin Example");
-    assert_eq!(git.processes_started(), started);
 
     run(&repo, &["config", "user.name", "Sam Example"]);
     assert_eq!(git.configured_author(Some(&location)).unwrap().identity.name, "Sam Example");

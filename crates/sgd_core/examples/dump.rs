@@ -41,13 +41,12 @@ fn main() -> anyhow::Result<()> {
         eprintln!("# start_read returned after {:.2} ms", ms(started));
         let result = read.wait().expect("not taken yet")?;
         eprintln!(
-            "# startup read ready after {:.1} ms (find {:.1}, open {:.1}, status {:.1}; routes: open {}, status {}); {} changes",
+            "# startup read ready after {:.1} ms (find {:.1}, open {:.1}, status {:.1}; read {}); {} changes",
             ms(started),
             result.find_ms,
             result.open_ms,
             result.status_ms,
-            result.git.last_route("open").unwrap_or("?"),
-            result.git.last_route("status").unwrap_or("?"),
+            result.git.last_status_route().unwrap_or("?"),
             result.status.changes.len()
         );
         return Ok(());
@@ -55,8 +54,7 @@ fn main() -> anyhow::Result<()> {
     let git = Git::native(Vec::new());
     let started = Instant::now();
     let location = git.open(&checkout)?;
-    eprintln!("# open: {:.1} ms ({})", ms(started), git.last_route("open").unwrap_or("?"));
-    eprintln!("# git version: {:?}", git.version());
+    eprintln!("# open: {:.1} ms", ms(started));
     println!(
         "location: common={} git={} worktree={:?} bare={}",
         location.common_directory.display(),
@@ -75,7 +73,7 @@ fn main() -> anyhow::Result<()> {
                     "# status: {:.1} ms ({} changes, {})",
                     ms(started),
                     status.changes.len(),
-                    git.last_route("status").unwrap_or("?")
+                    git.last_status_route().unwrap_or("?")
                 );
                 if print {
                     println!(
@@ -123,11 +121,10 @@ fn main() -> anyhow::Result<()> {
                 let started = Instant::now();
                 let result = git.history_page(&location, &tip, page, page_size)?;
                 eprintln!(
-                    "# history page {page}: {:.1} ms ({} commits, has_next={}, {})",
+                    "# history page {page}: {:.1} ms ({} commits, has_next={})",
                     ms(started),
                     result.items.len(),
-                    result.has_next,
-                    git.last_route("history").unwrap_or("?")
+                    result.has_next
                 );
                 if print {
                     for c in &result.items {
@@ -143,12 +140,7 @@ fn main() -> anyhow::Result<()> {
                 let parent =
                     rest.iter().find(|a| a.starts_with("--parent=")).map(|a| a["--parent=".len()..].to_string());
                 let files = git.commit_files(&location, &commit, parent.as_deref())?;
-                eprintln!(
-                    "# files: {:.1} ms ({}, {})",
-                    ms(started),
-                    files.len(),
-                    git.last_route("commit_files").unwrap_or("?")
-                );
+                eprintln!("# files: {:.1} ms ({})", ms(started), files.len());
                 if print {
                     for f in &files {
                         println!(
@@ -190,12 +182,7 @@ fn main() -> anyhow::Result<()> {
                 };
                 let started = Instant::now();
                 let lines = git.patch(&location, &request)?;
-                eprintln!(
-                    "# patch: {:.1} ms ({} lines, {})",
-                    ms(started),
-                    lines.len(),
-                    git.last_route("patch").unwrap_or("?")
-                );
+                eprintln!("# patch: {:.1} ms ({} lines)", ms(started), lines.len());
                 if print {
                     for line in &lines {
                         println!("{}", line.text);

@@ -23,6 +23,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::{Change as Listed, RepositoryLocation};
 use crate::native_lfs::{RACY_MARGIN, change_is_settled};
 use crate::native_patch::attributes::ReadOrder;
@@ -38,7 +39,6 @@ use crate::native_write::worktree_guard::{AsWritten, MoveRequest, Wording, prove
 use crate::native_write::worktree_writer::{self, Kind, Replace, Seen, digest, see_with_metadata};
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::ref_store::{log_identity, stash_log};
 use crate::write_guard::WriteKind;
@@ -1237,8 +1237,7 @@ fn discard(
             if stopped.changed {
                 // (the other reasons do not tell what to do: after a cancel nothing is to be fixed, and where the working
                 // folder was replaced by another one, the list shows files that nobody chose)
-                let is_full = stopped.cause.starts_with("the disk is full");
-                let next = if is_full { format!(" {NEXT_STEP}") } else { String::new() };
+                let next = if stopped.disk_full { format!(" {NEXT_STEP}") } else { String::new() };
                 return Err(partial_error(OP, format!("{}. {}{next}", stopped.cause, kept())));
             }
             return Err(taken_back(stopped.unchanged(nothing_changed(&stopped.cause))));

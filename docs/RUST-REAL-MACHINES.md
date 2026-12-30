@@ -14,7 +14,7 @@ file (`SIMPLE_GIT_DESKTOP_SETTINGS_PATH`, see AGENTS.md "Keep the user's data ou
 3. **Watcher.** Edit a file outside the app and switch back: the Changes list updates. An idle window starts no
    refresh loop (watch the CPU for a minute).
 4. **Launchers.** Open folder, reveal a file, open a terminal and open in the editor all work.
-5. **Cancel.** Start a fetch from a slow remote and cancel it: no Git process or lock file is left.
+5. **Cancel.** Start a fetch from a slow remote and cancel it: no lock file is left, and no `ssh` where your settings name one.
 6. **Keyboard.** Tab moves through the window; F5 refreshes; F6 moves between panes; menus open with their first item
    highlighted; dialogs take Enter and Esc. Text fields: Cmd (macOS) or Ctrl (Linux) + A, C, V, X.
 7. **Screen reader.** VoiceOver (macOS) or Orca (Linux) reads the lists' rows ("1 of 12"), button names, dialog
@@ -26,8 +26,8 @@ file (`SIMPLE_GIT_DESKTOP_SETTINGS_PATH`, see AGENTS.md "Keep the user's data ou
 2. Verify a single title area with native traffic lights and no app icon. Click the repository selector once,
    then drag it and release. A click opens the selector. Dragging moves the window and leaves the menu closed.
    Double-click a free area and check the macOS titlebar preference. Check native fullscreen and Window menu tiling.
-3. Git discovery: `/usr/bin/git` is offered only when the Xcode Command Line Tools exist, and no install prompt
-   appears; Homebrew's Git is found.
+3. On a Mac without the Xcode Command Line Tools the app opens, stages and commits, and macOS never asks to install them:
+   the app starts no Git program.
 4. The DMG opens and the app can be dragged to Applications; Gatekeeper asks once (the app is not notarized).
 
 ## Linux

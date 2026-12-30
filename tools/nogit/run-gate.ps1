@@ -11,7 +11,7 @@
               marker (core.excludesFile hides the marker fixture's untracked file). The tripwire logs every launch and
               exits 1. The marker check fails the run when the candidate reads a system configuration found through git.exe
               on PATH (libgit2's Windows probe).
-    seeded    PATH holds no Git, and the tripwire is reachable ONLY through the other ways the app finds a Git: a saved
+    seeded    PATH holds no Git, and the tripwire is reachable ONLY through the other ways the app once found Git: a saved
               GitPath in the private settings.json, SIMPLE_GIT_DESKTOP_GIT, a git-locations-v1.json beside the settings
               (naming the fake system configuration) and a ProgramData override whose Git\config carries the marker.
   A lane FAILS when any of these holds: a process whose image or command line is Git was created; the tripwire logged a
@@ -156,7 +156,7 @@ foreach ($name in $lanes) {
             $stale = @($passed | Where-Object { $known -and $known.checks.PSObject.Properties.Name -contains $_ })
             foreach ($check in $inList) { Say "           failing, known gap: $check ($($known.checks.$check.gap); owner $($known.checks.$check.owner))" }
             foreach ($check in $notKnown) { Say "           failing, NOT a known gap: $check" }
-            foreach ($check in $stale) { Say "           known gap now PASSES (take it out of known-gaps.json once it also passes with an empty cli_attempts): $check" }
+            foreach ($check in $stale) { Say "           known gap now PASSES (take it out of known-gaps.json): $check" }
             $gapFacts = [pscustomobject]@{ knownGap = $inList; notKnown = $notKnown; nowPassing = $stale }
         }
         foreach ($record in @($result.Records | Where-Object { -not $_.IsRoot })) { Say "           child: $(Format-RecordLine $record)" }

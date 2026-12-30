@@ -2,8 +2,8 @@
 
 use super::own_names::OwnNames;
 use super::refs;
+use crate::errors::git_error;
 use crate::native_write::flush;
-use crate::process::git_error;
 use anyhow::Result;
 use git2::{Oid, Repository, Signature};
 use std::path::{Path, PathBuf};

@@ -1,6 +1,6 @@
 //! The startup read. The C# app starts the first status read on a thread before its UI is up
-//! (`Workspace/Workflow/StartupRead.cs`); `start_read` does the same: `find` + `open` + `status` (and the Git version
-//! the in-process History needs) on a thread of its own, and the app takes the result when its first frame is ready.
+//! (`Workspace/Workflow/StartupRead.cs`); `start_read` does the same: `open` and `status` on a thread of its own, and the
+//! app takes the result when its first frame is ready.
 
 use crate::Git;
 use crate::model::*;
@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// What the startup read found. `git` carries the warmed-up caches (libgit2 handle, route timings, version): keep
+/// What the startup read found. `git` carries the warmed-up caches (the libgit2 handle): keep
 /// using it for every later read.
 pub struct StartupResult {
     pub git: Git,
@@ -94,11 +94,6 @@ impl StartupRead {
             }
             State::Taken => None,
         }
-    }
-
-    /// Takes the result if it is ready, without waiting. None when still running, and after it was taken.
-    pub fn try_take(&self) -> Option<Result<StartupResult>> {
-        Self::take(&mut self.slot.0.lock().unwrap())
     }
 
     /// Waits up to `timeout` for the result and takes it.

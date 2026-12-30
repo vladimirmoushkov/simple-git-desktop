@@ -24,13 +24,6 @@ fn the_version_line_names_the_product_and_this_version(_cx: &mut TestAppContext)
     assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
 }
 
-fn the_apps_own_git_engine_needs_no_git_program(_cx: &mut TestAppContext) {
-    let git = sgd_core::Git::native(Vec::new());
-    assert!(git.is_native());
-    assert!(git.executable().is_none());
-    assert_eq!(git.cli_attempts().len(), 0, "{:?}", git.cli_attempts());
-}
-
 /// The fixtures and the engine under test read their configuration from the private files only: nothing from this
 /// machine's system, program-data, XDG or global configuration (the C# self-checks ran with `GIT_CONFIG_NOSYSTEM=1` and
 /// a temporary global file for the same reason). Git for Windows' system file says `core.autocrlf = true`, for example:
@@ -98,6 +91,5 @@ macro_rules! register {
 register!(
     the_embedded_icons_and_the_app_icon_are_in_the_executable,
     the_version_line_names_the_product_and_this_version,
-    the_apps_own_git_engine_needs_no_git_program,
     the_fixtures_and_the_engine_read_only_the_private_configuration,
 );

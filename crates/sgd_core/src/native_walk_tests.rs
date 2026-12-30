@@ -456,7 +456,7 @@ fn the_walk_and_git_give_the_same_status() {
             let read = TREES_READ.get();
             let shown = read_shown_status(&engine, &location, &|| false);
             trees.1 += TREES_READ.get() - read;
-            let text = |answer: &Result<crate::RepositoryStatus, crate::process::Decline>| match answer {
+            let text = |answer: &Result<crate::RepositoryStatus, crate::errors::Decline>| match answer {
                 Ok(status) => format!("{status:?}"),
                 Err(decline) => decline.reason().to_string(),
             };

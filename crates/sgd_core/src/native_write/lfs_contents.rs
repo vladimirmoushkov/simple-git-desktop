@@ -15,6 +15,7 @@ use super::leading_link::leading_link;
 use super::sparse_move::SKIP_WORKTREE;
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::{fatal, worktree_lfs, worktree_writer};
+use crate::errors::{git_error, unsupported_error};
 use crate::index::IndexFile;
 use crate::lfs::bring::{self, Round};
 use crate::lfs::leaving::State;
@@ -25,7 +26,6 @@ use crate::lfs::store::{Held, Reading, Store};
 use crate::native_patch::attributes::{FolderRules, IndexBlobs, ReadOrder, Setting};
 use crate::native_patch::convert::Converter;
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git, RepositoryLocation, WriteKind};
 use anyhow::Result;
@@ -384,9 +384,6 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<LargeFilesDownloaded> {
-        if !self.is_native() {
-            return Err(unsupported_error(OP, "only the built-in engine does it; nothing was changed"));
-        }
         self.in_write_lock_with_large_files(location, WriteKind::DownloadLargeFiles, cancel, progress, |round| {
             crate::repository::require_worktree(location)?;
             download(self, location, progress, cancel, round)
@@ -396,9 +393,9 @@ impl Git {
     /// The files of this checkout that hold only their Git LFS pointer, whether their content was downloaded or not: whether
     /// "Download LFS files" has something to do, also after a restart. One that `lfs.fetchexclude` or `lfs.fetchinclude` leaves
     /// out is not among them, unless its content is here. It asks no server and changes nothing, and it reads no
-    /// file but those that can hold a pointer. Empty with Git.
+    /// file but those that can hold a pointer.
     pub fn large_files_not_here(&self, location: &RepositoryLocation, cancel: &Cancel) -> Result<Vec<String>> {
-        if !self.is_native() || location.worktree_path.is_none() {
+        if location.worktree_path.is_none() {
             return Ok(Vec::new());
         }
         cancel.check()?;

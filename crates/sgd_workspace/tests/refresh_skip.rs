@@ -238,7 +238,7 @@ impl Fixture {
             // The watches start once the checkout is open. Were they running during the open read, the journal would
             // be complete from it on, and the first activation could read only what changed.
             watcher.held.store(true, std::sync::atomic::Ordering::SeqCst);
-            let harness = Harness::open_native_with(cx, &repo, watcher.clone()).0;
+            let harness = Harness::open_with(cx, &repo, Some(watcher.clone()));
             watcher.held.store(false, std::sync::atomic::Ordering::SeqCst);
             harness
         } else {
@@ -262,7 +262,7 @@ impl Fixture {
 
     /// How the last status was read: `"incremental"` when only the journal's paths were.
     fn route(&self, cx: &mut TestAppContext) -> Option<&'static str> {
-        self.harness.controller.read_with(cx, |c, _| c.session().and_then(|session| session.git.last_route("status")))
+        self.harness.controller.read_with(cx, |c, _| c.session().and_then(|session| session.git.last_status_route()))
     }
 
     /// Activation as the shell does it after its debounce; returns whether a status was read.

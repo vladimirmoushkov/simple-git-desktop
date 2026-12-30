@@ -1,4 +1,4 @@
-//! Git's attributes, read the way Git reads them, for the in-process routes (included from `native_patch.rs`).
+//! Git's attributes, read the way Git reads them, for the engine's reads (included from `native_patch.rs`).
 //!
 //! One matcher answers for every file, so a repository's `.gitattributes` and a user's attributes file are read by the
 //! same code. libgit2's lookup is not used: it does not parse quoted patterns, it applies lines Git ignores (a leading
@@ -34,9 +34,9 @@
 //! `native_convert` handles. Git applies `diff` only to regular files: a link or a submodule goes by the driver `default`.
 
 use crate::attribute_lines::AttributeLines;
+use crate::errors::Decline;
 use crate::native::SMALL_WORKING_FILE_LIMIT;
 use crate::path_rule::Asked;
-use crate::process::Decline;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -531,36 +531,6 @@ fn read_checked(file: &Path) -> Result<Option<Vec<u8>>, Decline> {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Kept for the callers that read attribute files one at a time (the status read)
-
-/// `core.attributesFile` (when set) after the files the selected Git reads that libgit2 may not.
-#[allow(dead_code)] // the status read of another lane calls it
-pub(crate) fn foreign_files(config: &git2::Config, foreign: &[PathBuf]) -> Vec<PathBuf> {
-    let mut files = foreign.to_vec();
-    if let Ok(path) = config.get_path("core.attributesfile") {
-        files.push(path);
-    }
-    files
-}
-
-/// Git ignores an in-tree `.gitattributes` that is a link; libgit2 may follow it. A link anywhere on the file's way up
-/// is a file whose rules the two would read differently.
-#[allow(dead_code)] // the status read of another lane calls it
-pub(crate) fn check_attribute_files_are_files(repo: &git2::Repository, path: &str) -> Result<(), Decline> {
-    let Some(root) = repo.workdir() else { return Ok(()) };
-    let mut directory = Path::new(path).parent();
-    loop {
-        let file = root.join(directory.unwrap_or(Path::new(""))).join(".gitattributes");
-        if let Ok(metadata) = std::fs::symlink_metadata(&file)
-            && crate::links::is_link(&metadata)
-        {
-            return Err(Decline::new(format!("{} is a link, which Git does not read", file.display())));
-        }
-        match directory {
-            Some(current) if !current.as_os_str().is_empty() => directory = current.parent(),
-            _ => return Ok(()),
-        }
-    }
-}
 
 /// The settings of the names a diff or a conversion looks at that `file` (an attribute file at the top of the checkout)
 /// makes for `path`, once per name and as the file alone settles them (a later line overrides an earlier one, macros as

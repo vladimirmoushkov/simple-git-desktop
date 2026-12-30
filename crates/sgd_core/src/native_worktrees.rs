@@ -27,6 +27,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose as _};
+use crate::errors::{git_error, unsupported_error};
 use crate::lfs::bring;
 use crate::lfs::store::Reading;
 use crate::model::{RepositoryLocation, Worktree};
@@ -44,7 +45,6 @@ use crate::native_write::sparse_move::entry_without_stat;
 use crate::native_write::worktree_lfs::look_ahead_of_a_new_folder;
 use crate::native_write::{worktree_guard, worktree_writer};
 use crate::object_id::{Format, zero_beside};
-use crate::process::{git_error, unsupported_error};
 use crate::worktree_place;
 use anyhow::Result;
 use git2::{ErrorCode, Oid, Repository};
@@ -88,7 +88,7 @@ fn written_path(path: &Path, operation: &str) -> Result<String> {
 /// A path that does not exist (any more) as the system would spell it: its nearest existing parent resolved (long
 /// names, links), the rest as written.
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
-    let full = crate::process::full_path(path);
+    let full = crate::paths::full_path(path);
     let mut rest = Vec::new();
     let mut at = full.as_path();
     while let Some(parent) = at.parent() {

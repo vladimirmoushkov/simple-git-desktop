@@ -18,12 +18,12 @@
       line with a literal that names git, or
     - the selected Git executable handed on (`git.executable`), or an argument list with Git-only options
       (`"--no-pager"`, `"--no-ext-diff"`, `"--format=fuller"`, ...), or
-    - a launch call (`Command::new`, `run_in_terminal`, `ShellExecute*`, `CreateProcess*`) whose argument is a variable or
+    - a launch call (`Command::new`, `ShellExecute*`, `CreateProcess*`) whose argument is a variable or
       field with git in its name (a launch built from a variable holding a Git path).
-  Known and accepted launches are listed in -AllowList (default tools/nogit/scan-allow.txt, one `path-regex|line-regex`
-  per line, `#` comments): the list is the inventory of what still starts Git or looks for it, and it must be empty when
-  the migration is complete. A hit that is not on the list fails the scan (exit 1); an entry that matches no hit is
-  reported as stale (it never fails the scan, so the list can be cleaned up as launches go away).
+  Lines that name Git and start nothing are listed in -AllowList (default tools/nogit/scan-allow.txt, one
+  `path-regex|line-regex` per line, `#` comments): a folder, an address scheme, text for the person. A launch never may be
+  on it. A hit that is not on the list fails the scan (exit 1); an entry that matches no hit is reported as stale (it never
+  fails the scan).
 
   -SelfTest scans scan-fixture/ (planted launches, an empty allow list) and fails unless every line marked `// plant` is
   found and no line marked `// skip` is: the scan's positive control.
@@ -192,7 +192,7 @@ function Test-Hit([string] $Code) {
     if ($Code -match '\bgit\.executable\b' -or $Code -match '\.executable\.display\(\)') { return 'the selected Git executable is handed on (a launch plan or a Command)' }
     if ($Code -match '"(--no-pager|--no-ext-diff|--format=fuller|--porcelain=v2|--literal-pathspecs)"') { return 'an argument list with Git-only options' }
     $bare = [regex]::Replace($Code, $literal, '""')
-    if ($bare -match '(Command::new|run_in_terminal|ShellExecute\w*|CreateProcess\w*)\s*\(\s*&?\s*(mut\s+)?[\w.:]*(?i:git)[\w.:]*') { return 'a launch call whose argument is a variable or field named for git' }
+    if ($bare -match '(Command::new|ShellExecute\w*|CreateProcess\w*)\s*\(\s*&?\s*(mut\s+)?[\w.:]*(?i:git)[\w.:]*') { return 'a launch call whose argument is a variable or field named for git' }
     $launcher = [regex]::Matches($Code, $literal) | Where-Object { $_.Groups[1].Value -match '(?i)(^|[\\/])(wt\.exe|powershell(\.exe)?|pwsh(\.exe)?|cmd(\.exe)?|osascript|x-terminal-emulator|xdg-open|open|sh|bash)$' }
     if ($launcher -and ([regex]::Matches($Code, $literal) | Where-Object { $_.Groups[1].Value -cmatch '\bgit\b' })) { return 'a terminal or shell launcher on a line with a literal that names git' }
     $null

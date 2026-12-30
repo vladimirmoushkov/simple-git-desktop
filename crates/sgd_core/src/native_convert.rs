@@ -11,8 +11,8 @@
 //! an unconverted side as if it were the converted one.
 
 use super::attributes::Setting;
+use crate::errors::Decline;
 use crate::index::IndexFile;
-use crate::process::Decline;
 use git2::{Oid, Repository};
 use std::borrow::Cow;
 use std::ops::Range;
@@ -118,7 +118,7 @@ fn flag_or_word<T: Copy>(
 }
 
 /// The conversion Git applies to `path` on its way in. A `Decline` says why not,
-/// for an attribute value or a configuration the in-process routes do not reproduce, and for attributes that could not
+/// for an attribute value or a configuration that is not reproduced here, and for attributes that could not
 /// be read (an attribute file that is a folder, a link in the index or larger than the limit is named by the reader).
 pub(super) fn action_for(
     attributes: &super::attributes::Attributes,

@@ -37,7 +37,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose};
-use crate::errors::Decline;
+use crate::errors::{Decline, git_error, unsupported_error};
 use crate::model::{RepositoryLocation, StashPushResult};
 use crate::native_ignore::IgnoreSetup;
 use crate::native_write::checkout_guards::{self, Change};
@@ -52,7 +52,6 @@ use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_acros
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::ref_store::log_identity;
 pub(crate) use crate::ref_store::record_reset_to_head;
@@ -669,7 +668,7 @@ pub(crate) fn push(
                 |path: &&str| txn.index.get_path(Path::new(path), 0).is_some_and(|entry| left_out(&entry));
             sparse_move::remove_empty_folders(&workdir, missing.filter(is_left_out), &[]);
         }
-        txn.write_tree().map_err(|e| e.message().to_string())?;
+        txn.write_tree_known_as(head_tree).map_err(|e| e.message().to_string())?;
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
     });
     if let Err(cause) = saved {
@@ -923,12 +922,6 @@ fn remove_empty_folders(workdir: &Path, folders: &[String]) {
             let _ = std::fs::remove_dir(&path);
         }
     }
-}
-
-/// The Git folder `forget_record` takes, for a caller that has a repository.
-#[allow(dead_code)]
-fn git_dir_of(repo: &Repository) -> &Path {
-    repo.path()
 }
 
 #[cfg(test)]

@@ -44,7 +44,11 @@ pub fn copy(from: &Path, to: &Path) {
 
 /// What Git says of a checkout, without a word that stops the test.
 pub fn ask(folder: &Path, args: &[&str]) -> String {
-    let Ok(output) = common::command().current_dir(folder).args(args).output() else {
+    ask_with(common::command().args(args), folder)
+}
+
+fn ask_with(git: &mut Command, folder: &Path) -> String {
+    let Ok(output) = git.current_dir(folder).output() else {
         return format!("[no folder {}]", folder.display());
     };
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -93,6 +97,37 @@ pub fn belongings(repo: &Path, checkouts: &[PathBuf]) -> BTreeSet<String> {
     held
 }
 
+/// Git's status of a checkout by what its files hold, never by the clock.
+///
+/// A file whose times and size are those in the index is unchanged for Git, but one that is as new as the index is read. The two
+/// answers differ for the content of a Git LFS file, because this Git has no filter `lfs`: it is a change when it is read. So the
+/// end of a second between the file and the index made another answer. Git gets a copy of the index here that is older than
+/// every file: it reads them all. (And the look leaves the index as it was.)
+fn status(checkout: &Path) -> String {
+    let index = ask(checkout, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+    let copy = checkout.with_extension("index");
+    if let Ok(bytes) = std::fs::read(index.trim_end()) {
+        std::fs::write(&copy, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&copy).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+    }
+    let mut git = common::command();
+    git.env("GIT_INDEX_FILE", &copy).env("GIT_OPTIONAL_LOCKS", "0");
+    let text = ask_with(git.args(["status", "--porcelain=v2", "--branch", "--untracked-files=all"]), checkout);
+    let _ = std::fs::remove_file(&copy);
+    text
+}
+
+/// Which content each file of Git LFS holds. (The status says the same of a pointer and of a content when the entry is the other's.)
+fn large_files(checkout: &Path) -> String {
+    let names = ask(checkout, &["ls-files", "-z", "--", ":(attr:filter=lfs)"]);
+    let holds = |name: &str| match checkout.join(name).exists() {
+        true => ask(checkout, &["hash-object", "--no-filters", "--", name]),
+        false => "nothing\n".to_string(),
+    };
+    names.split_terminator('\0').map(|name| format!("{name} holds {}", holds(name))).collect()
+}
+
 /// How things stand: names, checkouts, what is changed there, what is in progress.
 pub fn standing(repo: &Path, checkouts: &[PathBuf]) -> String {
     let mut text = ask(repo, &["for-each-ref", "--format=%(refname) %(objectname) %(symref)"]);
@@ -100,7 +135,8 @@ pub fn standing(repo: &Path, checkouts: &[PathBuf]) -> String {
     text += &ask(repo, &["config", "--local", "--list"]);
     text += &ask(repo, &["worktree", "list", "--porcelain"]);
     for checkout in checkouts.iter().filter(|folder| folder.exists()) {
-        text += &ask(checkout, &["status", "--porcelain=v2", "--branch", "--untracked-files=all"]);
+        text += &status(checkout);
+        text += &large_files(checkout);
         for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "MERGE_MSG", "sequencer", "sgd-merging", "sgd-switching"] {
             let place = ask(checkout, &["rev-parse", "--path-format=absolute", "--git-path", name]);
             if Path::new(place.trim()).exists() {

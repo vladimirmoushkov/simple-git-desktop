@@ -98,7 +98,6 @@ fn a_submodule_made_by_git_opens_from_its_folder_and_from_below_it() {
     compare(&git, &module, "the submodule's folder");
     compare(&git, &module.join("src"), "a folder below it");
     compare(&git, &module.join("src").join("deep"), "two folders below it");
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 #[test]
@@ -144,7 +143,6 @@ fn what_is_read_under_the_working_folder_is_what_git_reads() {
     let super_expected = common::oracle::workspace_status(&root).unwrap();
     assert!(!super_expected.changes.is_empty(), "Git lists the submodule in the superproject");
     assert_eq!(summary(&super_status), summary(&super_expected));
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 #[test]
@@ -174,7 +172,6 @@ fn an_absolute_and_a_relative_core_worktree_that_name_the_folder_open_as_git_ope
             (None, Ok(location)) => panic!("{case}: Git refuses and the engine opened {location:?}"),
         }
     }
-    assert!(git.cli_attempts().is_empty());
 }
 
 #[test]
@@ -225,7 +222,6 @@ fn a_core_worktree_that_names_another_folder_is_declined_and_nothing_else_is() {
     let expected = oracle(&[], &linked).expect("Git opens the linked worktree");
     let location = git.open(&linked).unwrap_or_else(|error| panic!("a linked worktree is declined: {error:#}"));
     assert_same_as_git(&location, &expected, "a linked worktree");
-    assert!(git.cli_attempts().is_empty());
 }
 
 #[test]
@@ -252,7 +248,6 @@ fn the_changes_inside_a_submodule_are_counted_as_git_lists_them() {
     assert_eq!(expected, 3, "{listed:?}");
     assert_eq!(built_in.count_changes_inside(&checkout, 100, &cancel).unwrap(), expected);
     assert!(built_in.has_changes_inside(&checkout, &cancel).unwrap());
-    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 /// `core.worktree` in a worktree's own `config.worktree` (with `extensions.worktreeConfig`) is read after `config` and
@@ -304,7 +299,6 @@ fn a_core_worktree_in_config_worktree_is_read_as_git_reads_it() {
     assert!(unsupported(&error).is_some() && reason(&error).contains("another folder"), "{error:#}");
     assert!(!reason(&error).contains("user or system"), "{error:#}");
     let _ = main;
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 /// With `extensions.worktreeConfig` on, Git reads `core.worktree` from the shared `config` in a linked worktree too (it
@@ -345,7 +339,6 @@ fn a_shared_core_worktree_reaches_a_linked_worktree_only_when_the_extension_is_o
     assert!(same(Path::new(&expected[4]), &linked), "{expected:?}");
     let location = git.open(&linked).unwrap_or_else(|error| panic!("a linked worktree, extension off: {error:#}"));
     assert_same_as_git(&location, &expected, "a shared core.worktree, extension off");
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 /// The same rule for `core.bare`: a linked worktree of a bare repository, with the extension on and the shared
@@ -381,7 +374,6 @@ fn a_shared_core_bare_reaches_a_linked_worktree_only_when_the_extension_is_on() 
     let expected = oracle(&[], &linked).expect("Git works in the linked worktree");
     let location = git.open(&linked).unwrap_or_else(|error| panic!("{error:#}"));
     assert_same_as_git(&location, &expected, "extension off");
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
 /// The reason an `Unsupported` carries.
@@ -404,7 +396,6 @@ fn a_bare_repository_with_a_core_worktree_opens_bare_as_git_does() {
     let git = native();
     let location = git.open(&repo).unwrap_or_else(|error| panic!("a bare repository is declined: {error:#}"));
     assert!(location.is_bare && location.worktree_path.is_none(), "{location:?}");
-    assert!(git.cli_attempts().is_empty());
 }
 
 #[test]
@@ -438,7 +429,6 @@ fn a_setting_that_cannot_be_read_is_declined_with_its_own_words() {
     let error = git.open(&empty).unwrap_err();
     assert!(unsupported(&error).is_some() && reason(&error).contains("without a value"), "{error:#}");
     assert!(!reason(&error).contains("another folder"), "{error:#}");
-    assert!(git.cli_attempts().is_empty());
 }
 
 /// The working folder can be spelled otherwise than the superproject's index has the submodule (`core.worktree` keeps

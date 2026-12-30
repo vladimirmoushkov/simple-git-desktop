@@ -64,8 +64,6 @@ pub struct Loaded {
     pub tokens: Option<Arc<Tokens>>,
     pub from_cache: bool,
     pub read_ms: f64,
-    /// Git programs the comparison started during the read (0 for the built-in engine).
-    pub children: u64,
 }
 
 /// C#: `ComparisonService`. Shared by the Changes and History comparisons of one workspace.
@@ -146,7 +144,6 @@ impl ComparisonService {
         id: u64,
     ) -> Result<Loaded> {
         let started = Instant::now();
-        let children_before = Git::comparison_children();
         let key = Self::create_key(checkout, request, head);
         if let Some(document) = self.try_get_cached(&key) {
             let tokens = patch_colours(&document, request);
@@ -165,11 +162,10 @@ impl ComparisonService {
                         ),
                         ("patch_ms", Field::Number(0.0)),
                         ("document_ms", Field::Number(0.0)),
-                        ("children", Field::Count(0)),
                     ],
                 );
             }
-            return Ok(Loaded { document, tokens, from_cache: true, read_ms, children: 0 });
+            return Ok(Loaded { document, tokens, from_cache: true, read_ms });
         }
         let patch = git.patch(checkout, request)?;
         let read_ms = elapsed_ms(started);
@@ -181,7 +177,6 @@ impl ComparisonService {
             self.completed.set(key, document.clone());
         }
         let tokens = patch_colours(&document, request);
-        let children = Git::comparison_children().saturating_sub(children_before);
         if id != 0 {
             timings::write(
                 "read",
@@ -193,11 +188,10 @@ impl ComparisonService {
                     ("onset_ms", Field::Number(started.saturating_duration_since(requested).as_secs_f64() * 1000.0)),
                     ("patch_ms", Field::Number(read_ms)),
                     ("document_ms", Field::Number(document_ms)),
-                    ("children", Field::Count(children)),
                 ],
             );
         }
-        Ok(Loaded { document, tokens, from_cache: false, read_ms, children })
+        Ok(Loaded { document, tokens, from_cache: false, read_ms })
     }
 }
 

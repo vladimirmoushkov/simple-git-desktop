@@ -21,9 +21,9 @@
 
 use crate::ancestry::Ancestry;
 use crate::cancel::{Cancelled, Stop};
+use crate::errors::git_error;
 use crate::object_id::Format;
 use crate::pack_commits::header;
-use crate::process::git_error;
 use anyhow::Result;
 use git2::{ObjectType, Odb, OdbLookupFlags, OdbObject, Oid, Outside, PackOutside, Repository};
 use std::cell::{Cell, OnceCell};

@@ -129,8 +129,8 @@ the packages do not ship.
 
 **Running from the package.** What changes for the app, from reading the code (the install test below checks it):
 
-- *Settings and caches.* The app writes `%LOCALAPPDATA%\SimpleGitDesktop\` (settings, drafts, the Git-locations
-  cache). In a package, Windows redirects files the app creates under `%LOCALAPPDATA%` to
+- *Settings and caches.* The app writes `%LOCALAPPDATA%\SimpleGitDesktop\` (settings and drafts; the .NET edition also
+  its Git-locations cache). In a package, Windows redirects files the app creates under `%LOCALAPPDATA%` to
   `%LOCALAPPDATA%\Packages\VladimirMoushkov.SimpleGitDesktop_07c5drsawp5ha\LocalCache\Local\…` and shows the app
   both locations merged; it deletes the redirected files when the app is uninstalled. A user moving from the MSI
   starts with the MSI's settings, because the packaged app reads them; settings saved afterwards (written as a new
@@ -141,11 +141,12 @@ the packages do not ship.
 - *The install folder* (`C:\Program Files\WindowsApps\…`) is read-only. The app writes nothing next to its
   executable; only the headless self-check reads its fixture script there, and `SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT`
   names another copy.
-- *Processes it starts* (Git, Explorer, terminals, editors): Windows' documentation says a packaged desktop app's
-  child processes run outside the package's runtime environment unless the app asks otherwise, so Git and an opened
-  terminal see the real `%LOCALAPPDATA%`. Windows Terminal starts through its own alias, in its own package.
-- *Git discovery and the file watcher* only read (PATH, `Program Files\Git`, `%LOCALAPPDATA%\Programs\Git`, Scoop;
-  the opened checkouts) and work as in the MSI.
+- *Processes it starts* (hooks, the signing and SSH programs of the user, Explorer, terminals, editors; the .NET edition
+  also Git): Windows' documentation says a packaged desktop app's child processes run outside the package's runtime
+  environment unless the app asks otherwise, so they see the real `%LOCALAPPDATA%`. Windows Terminal starts through its own alias, in its own package.
+- *The file watcher* only reads the opened checkouts and works as in the MSI. The Rust edition looks for no Git program;
+  it reads the settings files of Git for Windows and, for hooks, looks for its `sh`. (The .NET edition looked for Git on
+  PATH, in `Program Files\Git`, `%LOCALAPPDATA%\Programs\Git` and Scoop.)
 - *Updates.* The Store updates this edition: `PackagedApp.IsPackaged` (`Workspace/Platform`) is true in it, so the
   app's own update check never runs there and Settings has no "Check for updates" (the settings self-check confirms
   both inside the package).
@@ -176,9 +177,11 @@ so it never touches a real Store install.
 3. *Age ratings:* the IARC questionnaire. The app has no user-generated content shared with others, no chat, no
    location, no purchases and no ads; the expected result is the lowest rating (3+ / Everyone).
 4. *Store listing:* the texts, search terms and the six screenshots in [docs/store/](store/listing.md).
-5. *Restricted capability `runFullTrust`:* "Simple Git Desktop is a Win32 (.NET) desktop app packaged as MSIX. It runs
-   as a full-trust process to start the user's own git.exe and to read and write the repositories the user opens."
-6. *Notes for certification:* the text in [docs/store/listing.md](store/listing.md) (install Git for Windows first).
+5. *Restricted capability `runFullTrust`:* the answer in [docs/store/listing.md](store/listing.md#submission-options): the
+   app reads and writes the repositories the user opens, and starts their hooks and the user's own signing and SSH
+   programs, File Explorer, an editor or a terminal.
+6. *Notes for certification:* the text in [docs/store/listing.md](store/listing.md#notes-for-certification) (nothing else
+   has to be installed).
 7. *Pricing:* free.
 
 The Store's Windows App Certification Kit is not available on the build machine. What the build and tests cover of
@@ -308,7 +311,7 @@ bundle, `ldd`, signature) are shared. For the Rust edition the rest is: `--versi
 the licences present, nothing else beside the executable, and one start of the `cold-launch` bench scenario on a
 disposable repository (private desktop on Windows, Xvfb on Linux, the desktop of a Mac) that must reach `usable` and
 `end` in the trace. Before that start, the scripts run `--selfcheck --area all` from the packaged executable (the view
-tests' own steps, on GPUI's test platform with real Git: no window, temporary settings, a private Git configuration; see
+tests' own steps, on GPUI's test platform without a Git program: no window, temporary settings, a private Git configuration; see
 docs/RUST.md, "Headless self-checks and renders") and, on Windows and macOS, `--shots --area shell` (PNG files of
 windows that are never shown; a missing PNG fails the step). On Linux the render is skipped with a note: GPUI 0.3.0
 cannot read a Linux window back as an image. `-WithSelfCheck` / `--with-selfcheck` are accepted and do nothing

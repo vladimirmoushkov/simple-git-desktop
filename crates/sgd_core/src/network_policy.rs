@@ -18,13 +18,13 @@ mod url_settings;
 
 use crate::Git;
 use crate::config_value::{self, Choose, Setting, Unusable, Why};
+use crate::errors::git_error;
 use crate::native_write::guards::{UsedBranches, UsesOf, used_branches};
 use crate::native_write::hooks::{Configured, configured_folder};
 use crate::network_error::refused;
 pub(crate) use crate::network_ssh_address::is_ssh;
 use crate::object_id::Format;
 use crate::other_repository::NotOpened;
-use crate::process::git_error;
 use anyhow::Result;
 use git2::{Config, Repository};
 use std::io::Read;
@@ -646,7 +646,7 @@ pub(crate) fn check_local_push_target(git: &Git, source: &Repository, path: &Pat
         NotOpened::Git(error) => {
             // (libgit2 names the folder as it is on the disk)
             let why = config_value::said(&error).replace(&path.display().to_string(), name);
-            crate::process::git_error(format!("The repository {name} could not be opened: {why}."), 128)
+            crate::errors::git_error(format!("The repository {name} could not be opened: {why}."), 128)
         }
     })?;
     // libgit2 pushes into bare repositories only. A linked worktree is none, but the repository it belongs to can be one.

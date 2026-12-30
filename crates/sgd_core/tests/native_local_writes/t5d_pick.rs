@@ -762,10 +762,10 @@ fn the_banner_calls_find_no_pick_in_progress_like_git() {
     same("abort", &pair, &o, &n, true);
 }
 
-/// The public calls the History view and the banner make, in native mode, run no Git program at all: undo, squash,
-/// merge and the four cherry-pick calls, each answer the same as the command line's.
+/// The public calls the History view and the banner make: undo, squash, merge and the four cherry-pick calls, each with
+/// the same answer as the command line's.
 #[test]
-fn the_public_calls_reach_the_engine_and_start_no_git_program() {
+fn the_public_calls_reach_the_engine_and_equal_the_command_lines() {
     let sb = Sandbox::new("t5dp_wiring");
     let pair = history(&sb, true);
     let cancel = Cancel::new();
@@ -791,7 +791,6 @@ fn the_public_calls_reach_the_engine_and_start_no_git_program() {
     assert!(!undone.message.is_empty());
     let tip = head_id(&pair.native);
     let _ = tip;
-    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
 }
 
 fn resolve_one(d: &Path) {

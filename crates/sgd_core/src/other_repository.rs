@@ -14,7 +14,7 @@
 
 use crate::Cancel;
 use crate::object_id::Format;
-use crate::process::{full_path, git_error, unsupported_error};
+use crate::process::{git_error, unsupported_error};
 use crate::state::Formats;
 use git2::Repository;
 use std::path::{Path, PathBuf};
@@ -112,8 +112,8 @@ pub(crate) fn is_at(folder: &Path) -> bool {
         // (Git stops at an empty one, whatever it was asked: the folder stays closed)
         Ok(text) => match without_line_end(&text) {
             b"" => return true,
-            named => match crate::paths::from_bytes(named) {
-                Some(named) => full_path(git_directory.join(named)),
+            named => match crate::paths::named_by_git(&git_directory, named) {
+                Some(named) => named,
                 None => return false,
             },
         },
@@ -142,7 +142,7 @@ const LONGEST_POINTER: u64 = 1 << 20;
 fn named_in(dot_git: &Path, folder: &Path) -> std::io::Result<Option<PathBuf>> {
     let text = crate::held_file::read(dot_git)?;
     let named = without_line_end(&text).strip_prefix(b"gitdir: ").filter(|named| !named.is_empty());
-    Ok(named.and_then(crate::paths::from_bytes).map(|named| full_path(folder.join(named))))
+    Ok(named.and_then(|named| crate::paths::named_by_git(folder, named)))
 }
 
 fn without_line_end(text: &[u8]) -> &[u8] {
@@ -162,7 +162,8 @@ fn names_a_commit_or_a_branch(head: &[u8]) -> bool {
 fn can_be_entered(folder: &Path) -> bool {
     // (Windows has no such right, and takes the dot for a part of the name in a `\\?\` path)
     let inside = if cfg!(windows) { folder.to_path_buf() } else { folder.join(".") };
-    inside.metadata().is_ok_and(|found| found.is_dir())
+    // (probe: does nothing else depend on it when Windows takes a file for a folder, as Git does there?)
+    inside.metadata().is_ok_and(|found| cfg!(windows) || found.is_dir())
 }
 
 /// A file that is there and gives no answer: not one that is closed to us, which is no repository to Git either. The folder

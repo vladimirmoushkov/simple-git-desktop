@@ -472,11 +472,23 @@ fn a_file_above_the_folder_of_a_submodule_stops_the_move() {
         let gits = by_git(&pair.git, action, T0 + 600);
         let ours = by_the_engine(&pair.native, action, T0 + 600);
         let after = snapshot(&pair.native);
+        let left = |d: &Path| match std::fs::read(d.join("g")) {
+            Ok(text) => format!("the file stays, {} bytes", text.len()),
+            Err(_) if d.join("g").is_dir() => format!("a folder {:?}", names_below(&d.join("g"))),
+            Err(_) => "nothing".to_string(),
+        };
+        println!(
+            "ROW|{path}|{becomes}|{there}|{action}|GIT {} {:?}, g: {}|OURS {:?}, g: {}",
+            gits.code,
+            gits.text(),
+            left(&pair.git),
+            ours.as_ref().map_err(|error| error.to_string()),
+            left(&pair.native)
+        );
         let right = match (&ours, there.contains("file")) {
             (Ok(()), false) => gits.ok() && snapshot(&pair.git) == after,
             (Err(error), true) => {
-                assert!(gits.text().contains(path), "fixture: {}", gits.text());
-                let named = error.to_string().contains(path);
+                let named = error.to_string().contains(path) && gits.text().contains(path);
                 // (what is staged in a stash makes Git's `reset` first, which leaves a line in the log of HEAD, also here; a
                 // stash that makes a file of a submodule is refused before that)
                 let refused_first = *becomes == "a file" && sgd_core::unsupported(error).is_some();
@@ -489,8 +501,10 @@ fn a_file_above_the_folder_of_a_submodule_stops_the_move() {
         if !right {
             let git = gits.text();
             wrong.push(format!(
-                "{path}, {becomes}, {there}, {action}: Git {} {git:?}, the engine {ours:?}\n--- before:\n{before}\n--- after:\n{after}",
-                gits.code
+                "{path}, {becomes}, {there}, {action}: Git {} {git:?}, the engine {ours:?}\n--- before:\n{before}\n--- after:\n{after}\n\
+                 --- after Git's:\n{}",
+                gits.code,
+                snapshot(&pair.git)
             ));
         }
     }

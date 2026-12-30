@@ -53,6 +53,12 @@ fn named(text: &str, folder: &Path, other: &Path) {
     write(folder, ".git", &text.replace("OTHER", &other.join(".git").to_string_lossy().replace('\\', "/")));
 }
 
+/// `more` stands behind the name of the folder that holds the Git folder.
+fn on_the_way(more: &str, folder: &Path, other: &Path) {
+    let other_text = other.to_string_lossy().replace('\\', "/");
+    named(&format!("gitdir: {other_text}{more}/.git\n"), folder, other);
+}
+
 fn with_head(folder: &Path, text: &str) {
     repository(folder);
     write(folder, ".git/HEAD", text);
@@ -96,6 +102,11 @@ const KINDS: &[(&str, Make)] = &[
     ("gitdir: a repository, a space too few", |n, other| named("gitdir:OTHER\n", n, other)),
     ("gitdir: a repository, a space too many", |n, other| named("gitdir:  OTHER\n", n, other)),
     ("gitdir: a repository, a space behind it", |n, other| named("gitdir: OTHER \n", n, other)),
+    ("gitdir: a repository, a dot behind it", |n, other| named("gitdir: OTHER.\n", n, other)),
+    ("gitdir: a repository, a slash behind it", |n, other| named("gitdir: OTHER/\n", n, other)),
+    ("gitdir: a repository, a slash and a dot behind it", |n, other| named("gitdir: OTHER/.\n", n, other)),
+    ("gitdir: a repository, a space on the way", |n, other| on_the_way(" ", n, other)),
+    ("gitdir: a repository, a dot on the way", |n, other| on_the_way(".", n, other)),
     ("gitdir: a repository, a second line", |n, other| named("gitdir: OTHER\nmore\n", n, other)),
     ("Gitdir: a repository", |n, other| named("Gitdir: OTHER\n", n, other)),
     ("a line before gitdir:", |n, other| named("\ngitdir: OTHER\n", n, other)),
@@ -171,6 +182,9 @@ const KINDS: &[(&str, Make)] = &[
     }),
     ("commondir: another repository", |n, other| shared(n, other, "OTHER\n")),
     ("commondir: another repository, no line end", |n, other| shared(n, other, "OTHER")),
+    ("commondir: another repository, a space behind it", |n, other| shared(n, other, "OTHER \n")),
+    ("commondir: another repository, a dot behind it", |n, other| shared(n, other, "OTHER.\n")),
+    ("commondir: another repository, a slash behind it", |n, other| shared(n, other, "OTHER/\n")),
     ("commondir: nowhere", |n, other| shared(n, other, "nowhere\n")),
     ("commondir: a second line", |n, other| shared(n, other, "OTHER\nmore\n")),
 ];
@@ -318,6 +332,10 @@ fn the_files_beside_a_git_that_is_no_repository_are_listed_as_by_git() {
             let d = sb.path("checkout");
             checkout(&d, *make, was);
             let (gits, ours) = (rows_of_git(&d), rows_of_the_engine(&d));
+            let inside = git_try(&d.join("n"), &["rev-parse", "--git-dir"]);
+            let opened = native().open(&d.join("n")).map(|at| at.git_directory.ends_with("n/.git"));
+            let opened = opened.map_err(|error| error.to_string().replace(&*d.to_string_lossy(), "D"));
+            println!("ROW|list|{kind}|{was:?}|GIT {gits:?}|OURS {ours:?}|INSIDE GIT {} |OPEN {opened:?}", inside.code);
             if was == Was::Nothing {
                 closed += usize::from(gits == ["?? n/"]);
                 open += usize::from(gits == ["?? n/loose", "?? n/sub/deep"]);
@@ -391,6 +409,12 @@ fn the_files_beside_a_git_that_is_no_repository_are_staged_as_by_git() {
                 });
                 let is_unchanged = index_bytes(&pair.native) == of_native;
                 let refused = if is_repository { refused_here(kind, was, way) } else { None };
+                println!(
+                    "ROW|stage|{kind}|{was:?}|{way}|GIT {:?} {:?}|OURS {ours:?} {:?}",
+                    gits.code,
+                    index(&pair.git),
+                    index(&pair.native)
+                );
                 let right = match (&ours, refused) {
                     (Err(error), Some(text)) => error.to_string().contains(text) && is_unchanged,
                     (Ok(()), None) => gits.ok() && index(&pair.git) == index(&pair.native),

@@ -47,6 +47,22 @@ pub(crate) fn from_bytes(bytes: &[u8]) -> Option<PathBuf> {
     }
 }
 
+/// Where the name leads that a file of Git holds (`gitdir:`, `commondir`), from the folder `base`. None where it leads nowhere on
+/// this system: what is no path here, and on Windows a name with a space or a dot at its end. Windows takes both off when it
+/// opens a path and would find another folder; Git finds none (`tests/native_junk_git.rs`).
+pub(crate) fn named_by_git(base: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let named = from_bytes(bytes)?;
+    (!(cfg!(windows) && loses_an_end(&named))).then(|| full_path(base.join(named)))
+}
+
+/// Whether Windows takes something off a name in this path. (`.` and `..` are no names.)
+fn loses_an_end(path: &Path) -> bool {
+    path.components().any(|part| match part {
+        std::path::Component::Normal(name) => matches!(name.as_encoded_bytes().last(), Some(b' ' | b'.')),
+        _ => false,
+    })
+}
+
 /// The name of a file as Git holds it (bytes), as the disk gives it. `None` on Windows for one that is not UTF-16.
 pub(crate) fn name_bytes(name: &std::ffi::OsStr) -> Option<Vec<u8>> {
     #[cfg(unix)]
@@ -63,6 +79,18 @@ pub(crate) fn name_bytes(name: &std::ffi::OsStr) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_windows_would_shorten_leads_nowhere_there() {
+        for name in ["a ", "a.", "a. ", "...", "../a ", "a /b", "a./b", "/x/a."] {
+            assert!(loses_an_end(Path::new(name)), "{name:?}");
+            assert_eq!(named_by_git(Path::new("/base"), name.as_bytes()).is_none(), cfg!(windows), "{name:?}");
+        }
+        for name in ["a", ".", "..", "../..", "a/.", "a/..", "a/", " a", ".a", "a b/c.d", "/", "/x/../a"] {
+            assert!(!loses_an_end(Path::new(name)), "{name:?}");
+            assert!(named_by_git(Path::new("/base"), name.as_bytes()).is_some(), "{name:?}");
+        }
+    }
 
     #[test]
     fn a_path_in_a_message_has_the_separators_of_the_system() {

@@ -1176,16 +1176,22 @@ void git_packfile_free(struct git_pack_file *p, bool unlink_packfile)
 		git_error_set(GIT_ERROR_OS, "failed to lock packfile");
 		locked = false;
 	}
+	if (unlink_packfile)
+		git_sgd_mark("half pack: its lock is ours", locked);
 	if (p->mwf.fd >= 0) {
 		git_mwindow_free_all(&p->mwf);
+		if (unlink_packfile)
+			git_sgd_mark("half pack: windows closed", 0);
 		p_close(p->mwf.fd);
+		if (unlink_packfile)
+			git_sgd_mark("half pack: file closed", 0);
 		p->mwf.fd = -1;
 	}
 	if (locked)
 		git_mutex_unlock(&p->lock);
 
 	if (unlink_packfile)
-		p_unlink(p->pack_name);
+		git_sgd_mark("half pack: removed", p_unlink(p->pack_name));
 
 	pack_index_free(p);
 

@@ -104,6 +104,8 @@ mod paths;
 #[doc(hidden)]
 pub mod pattern_probe;
 mod plain_file;
+#[doc(hidden)]
+pub mod probe_marks;
 #[cfg(windows)]
 mod process_tree;
 mod program_arguments;
@@ -140,6 +142,7 @@ mod submodules;
 mod sync_commits;
 mod trailer_block;
 mod transport;
+mod tree_deltas;
 mod unpushed;
 mod worktree_place;
 mod write_guard;

@@ -31,6 +31,31 @@
 # include <sys/pstat.h>
 #endif
 
+static void (*sgd_mark_callback)(const char *);
+
+void git_sgd_mark_set(void (*callback)(const char *))
+{
+	sgd_mark_callback = callback;
+}
+
+void git_sgd_mark(const char *what, long number)
+{
+	char line[128];
+	int saved = errno;
+#ifdef GIT_WIN32
+	DWORD last = GetLastError();
+#endif
+
+	if (sgd_mark_callback) {
+		snprintf(line, sizeof(line), "%s (%ld)", what, number);
+		sgd_mark_callback(line);
+	}
+#ifdef GIT_WIN32
+	SetLastError(last);
+#endif
+	errno = saved;
+}
+
 int git__strntol64(int64_t *result, const char *nptr, size_t nptr_len, const char **endptr, int base)
 {
 	const char *p;

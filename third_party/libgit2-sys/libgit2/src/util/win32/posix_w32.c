@@ -289,8 +289,12 @@ GIT_INLINE(int) unlink_once(const wchar_t *path)
 {
 	DWORD error;
 
-	if (DeleteFileW(path))
+	git_sgd_mark("DeleteFile", 0);
+	if (DeleteFileW(path)) {
+		git_sgd_mark("DeleteFile done", 0);
 		return 0;
+	}
+	git_sgd_mark("DeleteFile FAILED, error", (long)GetLastError());
 
 	if ((error = GetLastError()) == ERROR_ACCESS_DENIED) {
 		WIN32_FILE_ATTRIBUTE_DATA fdata;

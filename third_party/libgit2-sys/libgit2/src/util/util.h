@@ -353,6 +353,10 @@ GIT_INLINE(uint64_t) git_time_monotonic(void)
 
 extern int git__getenv(git_str *out, const char *name);
 
+/* Probe, not for joining: a step of the engine, for whoever listens on this thread. Errors of the system stay as they are. */
+extern void git_sgd_mark(const char *what, long number);
+extern void git_sgd_mark_set(void (*callback)(const char *));
+
 extern int git__online_cpus(void);
 
 GIT_INLINE(int) git__noop(void) { return 0; }

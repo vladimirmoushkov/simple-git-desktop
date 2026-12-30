@@ -464,8 +464,11 @@ static void winhttp_exchange_close(winhttp_exchange *x)
 {
 	HINTERNET request = InterlockedExchangePointer(&x->request, NULL);
 
-	if (request)
+	if (request) {
+		git_sgd_mark("WinHTTP: the request is closed", 0);
 		WinHttpCloseHandle(request);
+		git_sgd_mark("WinHTTP: the request was closed", 0);
+	}
 }
 
 /*
@@ -1306,6 +1309,7 @@ static int winhttp_close_connection(winhttp_subtransport *t)
 		}
 
 		t->connection = NULL;
+		git_sgd_mark("WinHTTP: the connection was closed", 0);
 	}
 
 	if (t->session) {
@@ -1315,6 +1319,7 @@ static int winhttp_close_connection(winhttp_subtransport *t)
 		}
 
 		t->session = NULL;
+		git_sgd_mark("WinHTTP: the session was closed", 0);
 	}
 
 	return ret;

@@ -293,6 +293,7 @@ static void ssh_stream_free(git_smart_subtransport_stream *stream)
 
 	t = OWNING_SUBTRANSPORT(s);
 	t->current_stream = NULL;
+	git_sgd_mark("libssh2: closing begins", 0);
 
 	/* Simple Git Desktop: after a cancel nobody waits for a goodbye */
 	if (s->session && git_server_wait__check(0, 0) == GIT_EUSER)
@@ -318,6 +319,7 @@ static void ssh_stream_free(git_smart_subtransport_stream *stream)
 
 	git_net_url_dispose(&s->url);
 	git__free(s);
+	git_sgd_mark("libssh2: closed", 0);
 }
 
 static int ssh_stream_alloc(

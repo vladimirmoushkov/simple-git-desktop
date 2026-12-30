@@ -150,6 +150,158 @@ fn repositories() -> PathBuf {
     })
 }
 
+/// Probe, not for joining.
+mod probe {
+    use sgd_core::probe_marks::{Mark, beside};
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{JoinHandle, sleep, spawn};
+    use std::time::{Duration, Instant, SystemTime};
+
+    pub struct Seen {
+        pub row: String,
+        pub took: Duration,
+        pub steps: Vec<Mark>,
+        pub cancelled: (Instant, Instant, SystemTime),
+        pub ended: Instant,
+    }
+
+    /// How long each round of a canary took.
+    type Rounds = (String, Vec<Duration>);
+
+    pub struct Canaries {
+        stop: Arc<AtomicBool>,
+        threads: Vec<JoinHandle<Rounds>>,
+    }
+
+    impl Canaries {
+        pub fn begin(root: &Path) -> Canaries {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut threads = Vec::new();
+            let until = stop.clone();
+            threads.push(spawn(move || {
+                let mut rounds = Vec::new();
+                while !until.load(Ordering::Relaxed) {
+                    let begun = Instant::now();
+                    sleep(Duration::from_millis(5));
+                    let took = begun.elapsed();
+                    if took > Duration::from_millis(30) {
+                        beside(begun, format!("CANARY processor: 5 ms of sleep took {took:?}"));
+                    }
+                    rounds.push(took);
+                }
+                ("processor (5 ms of sleep)".to_string(), rounds)
+            }));
+            // (the disk of the tests, and the job's other one)
+            let other = std::env::var_os("RUNNER_TEMP").map(std::path::PathBuf::from);
+            for (name, root) in [("the tests' disk", Some(root.to_path_buf())), ("the job's temp disk", other)] {
+                let Some(root) = root else { continue };
+                let until = stop.clone();
+                threads.push(spawn(move || {
+                    let folder = root.join(format!("sgd-canary-{}", std::process::id()));
+                    std::fs::create_dir_all(&folder).unwrap();
+                    let file = folder.join("file");
+                    let mut rounds = Vec::new();
+                    while !until.load(Ordering::Relaxed) {
+                        let begun = Instant::now();
+                        let (mut made, mut written, mut closed) = Default::default();
+                        let answer = std::fs::File::create(&file).and_then(|mut opened| {
+                            made = begun.elapsed();
+                            opened.write_all(&[7; 4096])?;
+                            written = begun.elapsed();
+                            drop(opened);
+                            closed = begun.elapsed();
+                            std::fs::remove_file(&file)
+                        });
+                        let took: Duration = begun.elapsed();
+                        if took > Duration::from_millis(30) || answer.is_err() {
+                            let (made, written, closed): (Duration, Duration, Duration) = (made, written, closed);
+                            beside(
+                                begun,
+                                format!(
+                                    "CANARY {name}: made {made:?}, written {written:?}, closed {closed:?}, removed \
+                                     {took:?} {answer:?}"
+                                ),
+                            );
+                        }
+                        rounds.push(took);
+                        sleep(Duration::from_millis(20));
+                    }
+                    let _ = std::fs::remove_dir_all(&folder);
+                    (format!("{name}, {}", folder.display()), rounds)
+                }));
+            }
+            Canaries { stop, threads }
+        }
+
+        pub fn end(self) -> Vec<Rounds> {
+            self.stop.store(true, Ordering::Relaxed);
+            self.threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        }
+    }
+
+    fn millis(at: Instant, zero: Instant) -> f64 {
+        match at.checked_duration_since(zero) {
+            Some(after) => after.as_secs_f64() * 1e3,
+            None => -(zero.duration_since(at).as_secs_f64() * 1e3),
+        }
+    }
+
+    fn clock(at: SystemTime) -> String {
+        let seconds = at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs_f64() % 86400.0;
+        let (hours, rest) = ((seconds / 3600.0) as u32, seconds % 3600.0);
+        format!("{hours:02}:{:02}:{:06.3}", (rest / 60.0) as u32, rest % 60.0)
+    }
+
+    pub fn report(canaries: Vec<Rounds>, mut rows: Vec<Seen>) {
+        let mut beside = sgd_core::probe_marks::all_beside();
+        beside.sort_by_key(|span| span.0);
+        let mut said = format!("MARKS| a run of {} rows ended at {} UTC\n", rows.len(), clock(SystemTime::now()));
+        for (name, mut rounds) in canaries {
+            rounds.sort_unstable();
+            let slow = rounds.iter().filter(|took| **took > Duration::from_millis(30)).count();
+            let (middle, last) = (rounds.get(rounds.len() / 2), rounds.last());
+            said += &format!(
+                "MARKS| canary {name}: {} rounds, median {middle:?}, longest {last:?}, {slow} over 30 ms\n",
+                rounds.len()
+            );
+        }
+        rows.sort_by_key(|row| row.cancelled.0);
+        for Seen { row, took, steps, cancelled: (before, after, at), ended } in rows {
+            let zero = before;
+            let noticed = steps.iter().find(|(_, what)| what.contains("THERE IS ONE")).map(|(at, _)| millis(*at, zero));
+            let is_slow = took > Duration::from_millis(90);
+            said += &format!(
+                "MARKS| {}{row}: {took:?} after the cancel at {} UTC; cancel() itself {:.1} ms, noticed after {noticed:.1?} ms\n",
+                if is_slow { "SLOW " } else { "" },
+                clock(at),
+                millis(after, before)
+            );
+            if !is_slow {
+                continue;
+            }
+            for (at, what) in steps.iter().filter(|(at, _)| millis(*at, zero) > -60.0) {
+                said += &format!("MARKS|     {:9.1} ms  {what}\n", millis(*at, zero));
+            }
+            said += &format!("MARKS|     {:9.1} ms  the operation has returned\n", millis(ended, zero));
+            for (begun, done, what) in beside.iter().filter(|(begun, done, _)| *done >= zero && *begun <= ended) {
+                said += &format!(
+                    "MARKS|       beside {:9.1} to {:9.1} ms  {what}\n",
+                    millis(*begun, zero),
+                    millis(*done, zero)
+                );
+            }
+        }
+        print!("{said}");
+        if let Some(file) = std::env::var_os("SGD_PROBE_MARKS") {
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+            file.write_all(said.as_bytes()).unwrap();
+        }
+    }
+}
+
 struct Ended {
     error: anyhow::Error,
     /// From the server stopping, or from the cancel, to the operation's end. Of a push the time begins with the last bytes that
@@ -160,6 +312,10 @@ struct Ended {
     later: Duration,
     /// Where the server stopped, in its words.
     stopped: String,
+    /// The operation's steps; before and after `cancel()`; its end.
+    steps: Vec<sgd_core::probe_marks::Mark>,
+    cancelled: Option<(Instant, Instant, std::time::SystemTime)>,
+    ended: Instant,
 }
 
 /// Runs a row; with `cancel_after`, cancels that long after the server has stopped. An operation that does not
@@ -260,6 +416,7 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
             went.set(Some(Instant::now()));
         }
     };
+    let at_cancel = Mutex::new(None);
     let (result, ended, stopped) = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -270,6 +427,8 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
                         if stopped.elapsed() > wait {
                             let cancelled = Instant::now();
                             cancel.cancel();
+                            *at_cancel.lock().unwrap() =
+                                Some((cancelled, Instant::now(), std::time::SystemTime::now()));
                             return Some(if cancel_after.is_some() { cancelled } else { stopped });
                         }
                         std::thread::sleep(Duration::from_millis(10));
@@ -280,6 +439,7 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
             }
             None
         });
+        sgd_core::probe_marks::begin();
         let result = match operation {
             "fetch" => git.open(&reader).and_then(|at| git.fetch(&at, &cancel, profiles.as_ref())),
             "clone" => git.clone_repository(&url, &scratch.path("copy"), &cancel, profile.as_ref()).map(drop),
@@ -301,6 +461,9 @@ fn run(row: Row, limit: Duration, cancel_after: Option<Duration>) -> Ended {
         took: ended.saturating_duration_since(begins),
         later: begins - stopped,
         stopped: log.into_iter().find(|line| line.starts_with("STALL")).unwrap_or_default(),
+        steps: sgd_core::probe_marks::take(),
+        cancelled: at_cancel.into_inner().unwrap(),
+        ended,
     }
 }
 
@@ -337,6 +500,7 @@ fn table(cancel_it: bool) {
     }
     let _serial = serial();
     let (wrong, ended) = (Mutex::new(Vec::new()), Arc::new(Mutex::new(Vec::new())));
+    let seen = Mutex::new(Vec::new());
     let rows = Row::all();
     // (before the first row's two minutes begin)
     repositories();
@@ -349,12 +513,17 @@ fn table(cancel_it: bool) {
         };
         let whole = Instant::now();
         let guard = EndsIn2Minutes::begin(format!("{row}, with Cancel: {cancel_it}"), ended.clone());
-        let Ended { error, took, later, stopped } = run(*row, limit, cancel_after);
+        let Ended { error, took, later, stopped, steps, cancelled, ended: at } = run(*row, limit, cancel_after);
+        if cancel_it && let Some(cancelled) = cancelled {
+            seen.lock().unwrap().push(probe::Seen { row: row.to_string(), took, steps, cancelled, ended: at });
+        }
         drop(guard);
         // (a push that is cut off while it sends may have reached the server: a type of its own)
         let end = push_unsure(&error).map(|unsure| &unsure.end);
         let right = if cancel_after.is_some() {
-            (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < Duration::from_secs(1)
+            // (a clone says so when its folder is gone: 3 ms, but in 12 of 260 on Windows the system took 0.1 to 0.5 s to remove it)
+            let at_once = Duration::from_secs(if row.operation == "clone" { 3 } else { 1 });
+            (is_cancelled(&error) || end == Some(&PushEnd::Cancelled)) && took < at_once
         } else {
             // (one limit, not one for each step that waits)
             (timed_out(&error).is_some() || matches!(end, Some(PushEnd::TimedOut(..))))
@@ -371,7 +540,9 @@ fn table(cancel_it: bool) {
         }
     };
     if cancel_it {
+        let canaries = probe::Canaries::begin(&init().root);
         side_by_side(&rows, |row| check(row, Duration::from_secs(8)));
+        probe::report(canaries.end(), seen.into_inner().unwrap());
     } else {
         // (the limit is one for the whole process, as libgit2 has it: a row with another one doesn't run beside these)
         let (alone, together): (Vec<_>, Vec<_>) = rows.iter().copied().partition(|row| row.sends());

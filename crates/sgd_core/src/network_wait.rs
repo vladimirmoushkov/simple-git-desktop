@@ -77,7 +77,11 @@ extern "C" fn answer(what: c_int, value: c_int) -> c_int {
             let Ok(mut waiting) = waiting.try_borrow_mut() else { return None };
             let now = waiting.last_mut()?;
             match what {
-                STOP => Some(c_int::from(now.cancel.is_cancelled())),
+                STOP => {
+                    let stop = now.cancel.is_cancelled();
+                    crate::probe_marks::asked(stop);
+                    Some(c_int::from(stop))
+                }
                 LIMIT => Some(if now.works { now.work_limit } else { value }),
                 // (what stood before: whoever sends while an answer is awaited puts it back)
                 TALKS | WORKS => Some(c_int::from(std::mem::replace(&mut now.works, what == WORKS))),

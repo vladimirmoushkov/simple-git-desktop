@@ -3,7 +3,7 @@
 //! `HistoryTestSupport.cs`.
 //!
 //! Each file in `tests/` is its own test binary; use this module with `mod common;`. Start every test with
-//! `Sandbox::new(..)`, `common::git()` or `common::command_git()`, which set up the private Git configuration first.
+//! `Sandbox::new(..)` or `common::git()`, which set up the private Git configuration first.
 //!
 //! The view models run in a `gpui::TestAppContext`: its background tasks run on the test thread when the test pumps
 //! (`pump`), and its timers fire only when the test clock advances, which `pump` does too.
@@ -42,7 +42,7 @@ struct Environment {
 /// user's configuration.
 ///
 /// This is the only place a test may change the process environment (docs/RUST.md, "Tests"). It runs once, before
-/// any test of the binary starts Git: every test enters through `git()`, `command_git()`, `Sandbox::new` or `Harness::open`, which
+/// any test of the binary starts Git: every test enters through `git()`, `Sandbox::new` or `Harness::open`, which
 /// wait for it.
 fn environment() -> &'static Environment {
     static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
@@ -124,16 +124,6 @@ pub fn git_executable() -> PathBuf {
 pub fn git() -> Git {
     environment();
     Git::native(Vec::<(String, String)>::new())
-}
-
-/// A Git that runs the Git program (`sgd_core`'s `command-git` feature), which no shipped build does: only for the
-/// tests that are about that route, such as the comparisons of the two.
-pub fn command_git() -> Git {
-    let git = Git::with_executable(environment().git.clone());
-    // Where this Git reads its configuration is known before the first read, so the in-process routes are allowed at
-    // once on every system (C#: `ConfirmLocationsAsync`).
-    git.locations().confirmed();
-    git
 }
 
 /// A temporary folder for one test, deleted when dropped (C#: `TestGit.NewRoot`, `HistorySandbox`). Commits get
@@ -361,27 +351,10 @@ impl Harness {
         Self::open_in(cx, git(), checkout, None, Rc::new(Sandbox::new("settings")), configure)
     }
 
-    /// `open`, with the engine handed back: `git.cli_attempts()` lists what it could not do and refused.
+    /// `open`, with the engine handed back.
     pub fn open_native(cx: &mut TestAppContext, checkout: &Path) -> (Harness, Git) {
-        Self::open_native_configured(cx, checkout, |_| {})
-    }
-
-    /// `open_native`, with `configure` applied to the loaded settings first.
-    pub fn open_native_configured(
-        cx: &mut TestAppContext,
-        checkout: &Path,
-        configure: impl FnOnce(&mut AppSettings),
-    ) -> (Harness, Git) {
         let git = git();
-        let folder = Rc::new(Sandbox::new("settings"));
-        (Self::open_in(cx, git.clone(), checkout, None, folder, configure), git)
-    }
-
-    /// `open_native` with the file watcher given.
-    pub fn open_native_with(cx: &mut TestAppContext, checkout: &Path, watcher: Arc<dyn FileWatcher>) -> (Harness, Git) {
-        let git = git();
-        let folder = Rc::new(Sandbox::new("settings"));
-        (Self::open_in(cx, git.clone(), checkout, Some(watcher), folder, |_| {}), git)
+        (Self::open_in(cx, git.clone(), checkout, None, Rc::new(Sandbox::new("settings")), |_| {}), git)
     }
 
     /// A new shell over the settings folder of an earlier one: a restart (drafts and choices are read from it).

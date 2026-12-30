@@ -112,7 +112,7 @@ pub fn patch_of(dir: &Path, path: &str, kind: DiffKind) -> String {
 }
 
 impl Rig {
-    /// Stages (or, for `DiffKind::Index`, unstages) the lines of `path` that `keep` selects, with both routes.
+    /// Stages (or, for `DiffKind::Index`, unstages) the lines of `path` that `keep` selects, with Git and with the engine.
     pub fn lines(&self, what: &str, path: &str, kind: DiffKind, keep: impl Fn(usize) -> bool) -> Outcome {
         let patch = patch_of(&self.pair.git, path, kind);
         let all = changed_lines(&patch);
@@ -124,7 +124,7 @@ impl Rig {
     pub fn lines_with(&self, what: &str, path: &str, kind: DiffKind, pick: &LinePick) -> Outcome {
         let before = worktree_files(&self.pair.native);
         let (git, native) = self.run_lines(path, kind, pick);
-        assert_eq!(git, native, "{what}: the two routes ended differently");
+        assert_eq!(git, native, "{what}: Git and the engine ended differently");
         assert_eq!(before, worktree_files(&self.pair.native), "{what}: a working file changed");
         assert_same_state(&self.pair, what);
         git

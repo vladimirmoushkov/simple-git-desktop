@@ -172,7 +172,6 @@ impl sgd_workspace::platform::FilePicker for NoPicker {
 /// The shell with its title bar's actions, over the built-in engine.
 struct App {
     harness: Harness,
-    git: Git,
     header: Entity<HeaderActions>,
     commands: Entity<CommandRegistry>,
 }
@@ -184,12 +183,12 @@ impl App {
     fn new(cx: &mut TestAppContext) -> App {
         let git = Git::native(Vec::<(String, String)>::new());
         let folder = Rc::new(Sandbox::new("settings"));
-        let harness = Harness::start(cx, git.clone(), None, None, folder, |_| {});
+        let harness = Harness::start(cx, git, None, None, folder, |_| {});
         let header = harness
             .shell
             .update(cx, |shell, cx| shell.attach_header_actions(Rc::new(NoPicker), Rc::new(NoHeaderHooks), cx));
         let commands = harness.shell.read_with(cx, |shell, _| shell.commands().clone());
-        App { harness, git, header, commands }
+        App { harness, header, commands }
     }
 
     fn opened(cx: &mut TestAppContext, checkout: &Path) -> App {
@@ -198,7 +197,7 @@ impl App {
         app
     }
 
-    /// Opens the checkout and waits for the reads after it. None of them may fail, and none may ask for a Git program.
+    /// Opens the checkout and waits for the reads after it. None of them may fail.
     fn open(&self, cx: &mut TestAppContext, checkout: &Path) {
         self.harness.controller.update(cx, |controller, cx| controller.open(checkout, cx));
         let opened = pump(cx, |cx| {
@@ -214,7 +213,6 @@ impl App {
         self.harness.when_idle(cx);
         let error = self.harness.operations.read_with(cx, |o, _| o.error().map(|error| error.details.clone()));
         assert_eq!(error, None, "an error is shown");
-        assert_eq!(self.git.cli_attempts(), Vec::<String>::new(), "asked for a Git program");
     }
 
     fn states(&self, cx: &mut TestAppContext) -> States {

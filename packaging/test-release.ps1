@@ -205,7 +205,10 @@ function New-Fixture([string] $Name) {
     Write-Text (Join-Path $repo 'assets/icon.bin') "icon`n"
     Write-Text (Join-Path $repo '.gitignore') "artifacts/`n"
     Write-Text (Join-Path $repo 'packaging/release-cells.txt') "# the cells`nfinal: yes`nspeed commit files=1000`nspeed switch`n"
-    foreach ($script in 'release.ps1', 'publish-release.ps1', 'verify-sums.sh') { Copy-Item (Join-Path $PSScriptRoot $script) (Join-Path $repo 'packaging') }
+    # (with LF whatever the checkout has: preflight refuses CRLF in the index, and `sh` cannot run it)
+    foreach ($script in 'release.ps1', 'publish-release.ps1', 'verify-sums.sh') {
+        Write-Text (Join-Path $repo "packaging/$script") ([IO.File]::ReadAllText((Join-Path $PSScriptRoot $script)))
+    }
     Write-Text (Join-Path $repo 'tools/nogit/check-binary-has-no-git-runner.sh') "#!/bin/sh`n[ ! -f `"`$1.has-git`" ]`n"
 
     & git init -q --bare --initial-branch=main $remote
@@ -252,7 +255,6 @@ function Set-World($fx, [scriptblock] $Change) {
         smoke = 'success'
         releases = @()
         runs = @(
-            @{ databaseId = 100; workflowName = 'CI'; workflow = 'ci.yml'; event = 'push'; branch = 'main'; headSha = $fx.Head; status = 'completed'; conclusion = 'success'; url = 'https://example.com/100'; createdAt = '2026-12-22T10:00:00Z' }
             @{ databaseId = 101; workflowName = 'Rust'; workflow = 'rust.yml'; event = 'push'; branch = 'main'; headSha = $fx.Head; status = 'completed'; conclusion = 'success'; url = 'https://example.com/101'; createdAt = '2026-12-22T10:00:00Z' }
             @{ databaseId = 200; workflowName = 'Rust packages'; workflow = 'rust-packages.yml'; event = 'push'; branch = $tag; headSha = $fx.Head; status = 'completed'; conclusion = 'success'; url = 'https://example.com/200'; createdAt = '2026-12-22T11:00:00Z' }
         )
@@ -348,6 +350,8 @@ try {
     Fails 'a text that GitHub refuses fails' 'has 125001 characters'
     Write-Text $long ('x' * 125000)
     $null = Expect $fx 'the longest text that GitHub takes does not fail' 0 'preflight' $only
+    # (a preflight that passed is not run again while its state is there)
+    Remove-Item -LiteralPath (Join-Path $fx.Release 'state.json')
     foreach ($left in 'Speed: TO FILL', 'Released on DATE.', 'See blob/<tag>/docs.', '[to be added with this release]') {
         Write-Text $long "# Notes`n`n$left`n"
         Fails "a place left to fill in notes.md fails: $left" "notes\.md still has a place to fill: $([regex]::Escape($left))"
@@ -460,6 +464,14 @@ try {
     foreach ($second in 0..120) { Write-Text (Join-Path $hit.Release "state.json.$($now.AddSeconds($second).ToString('yyyyMMdd-HHmmss'))") "earlier`n" }
     $null = Expect $hit 'a -Restart whose set-aside name is taken takes another' 0 'sweep-commits: done' (With @{ Restart = $true; Through = 'sweep-commits' })
 
+    # push: notes.md is looked at again, however long ago the preflight passed
+    $notes = Join-Path $fx.Release 'notes.md'
+    $written = [IO.File]::ReadAllText($notes)
+    Write-Text $notes "$written`nSpeed: TO FILL`n"
+    $null = Expect $fx 'a place left to fill in notes.md stops the push' 1 'notes\.md still has a place to fill: Speed: TO FILL' @{ Run = $true; ApprovePush = $true; Through = 'push' }
+    Check 'the remote''s main did not move' ((Get-RemoteRefs $fx) -eq $start)
+    Write-Text $notes $written
+
     # push: the remote moved
     $moved = Join-Path $fx.Folder 'other'
     & git clone -q $fx.Remote $moved
@@ -473,11 +485,11 @@ try {
     Invoke-FixtureGit $moved push -q --force origin HEAD~1:main | Out-Null
 
     # ci
-    Set-World $fx { param($w) $w.runs[1].conclusion = 'failure' }
+    Set-World $fx { param($w) $w.runs[0].conclusion = 'failure' }
     $null = Expect $fx 'a failed CI run stops at ci' 1 "CI failed: Rust ended 'failure'" $all
     Check 'the push happened' ((Get-RemoteRefs $fx) -match "refs/heads/main $($fx.Head)")
-    Set-World $fx { param($w) $w.runs = @($w.runs | Where-Object { $_.databaseId -ne 100 }) }
-    $null = Expect $fx 'a CI run that is missing is not success' 1 'CI has not started' $all
+    Set-World $fx { param($w) $w.runs = @($w.runs | Where-Object { $_.databaseId -ne 101 }) }
+    $null = Expect $fx 'a CI run that is missing is not success' 1 'Rust has not started' $all
     $null = Expect $fx '-Restart is refused after the push' 1 '-Restart is refused' (With @{ Restart = $true })
     Set-World $fx
 
@@ -489,7 +501,7 @@ try {
     Invoke-FixtureGit $moved push -q origin ":refs/tags/$tag" | Out-Null
 
     # packages
-    Set-World $fx { param($w) $w.runs[2].conclusion = 'failure' }
+    Set-World $fx { param($w) $w.runs[1].conclusion = 'failure' }
     $null = Expect $fx 'failed packages stop at packages' 1 "the packages failed: rust-packages\.yml ended 'failure'" $all
     Check 'the tag is on the remote' ((Get-RemoteRefs $fx) -match "refs/tags/$tag ")
     Set-World $fx
@@ -509,7 +521,15 @@ try {
     $state.stages.Remove('assemble')
     Write-Text (Join-Path $fx.Release 'state.json') ($state | ConvertTo-Json -Depth 6)
 
-    # prerelease
+    # prerelease: notes.md edited after the tag is out
+    foreach ($edit in @(@("$written`nSpeed: TO FILL`n", 'notes\.md still has a place to fill: Speed: TO FILL'), @(('x' * 125001), 'has 125001 characters'))) {
+        Write-Text $notes $edit[0]
+        $null = Expect $fx "an edit after the tag stops at prerelease: $($edit[1])" 1 $edit[1] $all
+        Check 'no release was created' (-not (Get-Calls $fx '^release create'))
+    }
+    Write-Text $notes $written
+
+    # prerelease: the corrected text goes on
     Set-World $fx { param($w) $w.fail['release create'] = 1 }
     $null = Expect $fx 'a failed release create stops' 1 'release create[\s\S]*failed' $all
     Check 'it was tried once' (@(Get-Calls $fx '^release create').Count -eq 1)
@@ -618,7 +638,7 @@ try {
     $null = Expect $fx 'a version that is not one: refused' 1 'is not <major>' @{ Version = 'latest' }
 
     # publish-release.ps1 by itself: a run that failed still has artifacts, and no release is made from them
-    Set-World $fx { param($w) $w.runs[2].conclusion = 'failure' }
+    Set-World $fx { param($w) $w.runs[1].conclusion = 'failure' }
     $env:FAKE_GH_WORLD = $fx.World
     $creates = @(Get-Calls $fx '^release create').Count
     $publish = @{ Tag = $tag; NotesFile = (Join-Path $fx.Release 'notes.md'); RunId = '200'; GhPath = (Join-Path $fx.Folder 'gh\gh.ps1'); OutputDirectory = (Join-Path $fx.Folder 'refused'); Create = $true }

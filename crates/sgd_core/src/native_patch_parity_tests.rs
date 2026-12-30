@@ -1,4 +1,4 @@
-//! Parity of the native diff inputs with the command route (`git diff` built by `patch_arguments`, parsed by the same
+//! Parity of the native diff inputs with Git (`git diff`, parsed by the same
 //! parser `Git::patch` uses). Lane B, no-Git migration, spec section 6 steps 2-4.
 //!
 //! Every case states what it expects:
@@ -67,11 +67,6 @@ impl Repo {
         run_git(&root, &["init", "--quiet", "--initial-branch=main"], None);
         let git = crate::config_context::unit_test_git();
         Repo { root, git, _sandbox: sandbox }
-    }
-
-    /// The largest side the display reads in-process, for the cases that need a small file to be "large".
-    fn display_limit(&self, bytes: u64) {
-        self.git.set_read_options(ReadOptions { native_patch_byte_limit: bytes, ..ReadOptions::default() });
     }
 
     /// A repository setting (`git config`), for the cases that need one.
@@ -149,40 +144,16 @@ impl Repo {
         self.git.open(&self.root).expect("open the checkout")
     }
 
-    /// What `Git::patch` reads today when no native route answers: `git diff` with `display_arguments`.
-    fn command_route(&self, request: &DiffRequest) -> Vec<u8> {
-        let arguments = crate::display_arguments(request).expect("the arguments");
-        let mut command = common::command();
-        command
-            .current_dir(&request.directory)
-            .args(["--no-pager", "-c", "color.ui=false", "-c", "core.quotepath=false", "--literal-pathspecs"])
-            .args(&arguments)
-            .env("LC_ALL", "C")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        let output = command.output().expect("run git diff");
-        let allowed: &[i32] = if request.kind == DiffKind::Untracked { &[0, 1] } else { &[0] };
-        assert!(
-            output.status.code().is_some_and(|code| allowed.contains(&code)),
-            "git diff failed ({:?}): {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output.stdout
+    /// What plain `git diff` writes for the request.
+    fn gits_patch(&self, request: &DiffRequest) -> Vec<u8> {
+        common::oracle::diff(request, true).expect("git diff")
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Expect {
     Match,
-    /// Git's output is empty (nothing differs) and the native route must say so with an empty text, which is not the
+    /// Git's output is empty (nothing differs) and the engine must say so with an empty text, which is not the
     /// same as "not handled".
     Empty,
     /// `Match` where Git prints a patch, `Empty` where Git prints nothing: the case is about what Git does with the
@@ -197,7 +168,7 @@ enum Expect {
 
 /// Runs one case: `native` is what the function under test answered for `request`.
 fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<Vec<u8>>, expect: Expect) {
-    let git_bytes = repo.command_route(request);
+    let git_bytes = repo.gits_patch(request);
     let expect = match expect {
         Expect::Same if git_bytes.is_empty() => Expect::Empty,
         Expect::Same => Expect::Match,
@@ -206,7 +177,7 @@ fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<Vec<u8>
     match (native, expect) {
         (Some(text), Expect::Empty) => {
             assert!(git_bytes.is_empty(), "{label}: Git printed {} bytes, the case expected none", git_bytes.len());
-            assert!(text.is_empty(), "{label}: Git prints nothing, the native route answered {} bytes", text.len());
+            assert!(text.is_empty(), "{label}: Git prints nothing, the engine answered {} bytes", text.len());
             println!("PARITY {label}: match (both empty)");
         }
         (None, Expect::Empty) => {
@@ -228,7 +199,7 @@ fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<Vec<u8>
             panic!("{label}: expected an answer with the default function text, got 'not handled'");
         }
         (Some(text), Expect::Match) => {
-            assert!(!text.is_empty(), "{label}: the native route answered with an empty text");
+            assert!(!text.is_empty(), "{label}: the engine answered with an empty text");
             if text != git_bytes {
                 println!("PARITY {label}: MISMATCH");
                 assert_eq!(
@@ -259,7 +230,7 @@ fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<Vec<u8>
         }
         (Some(text), Expect::NotHandled(_)) => {
             println!("PARITY {label}: ANSWERED");
-            panic!("{label}: expected 'not handled', but the native route answered ({} bytes)", text.len());
+            panic!("{label}: expected 'not handled', but the engine answered ({} bytes)", text.len());
         }
     }
 }
@@ -283,32 +254,32 @@ fn answer(route: Route<Vec<u8>>) -> Option<Vec<u8>> {
             println!("declined: {reason}");
             None
         }
-        Err(other) => panic!("the route failed instead of declining: {other:?}"),
+        Err(other) => panic!("the read failed instead of declining: {other:?}"),
     }
 }
 
 fn staged(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = answer(try_staged_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
+    let native = answer(try_staged_patch(&repo.git, &repo.location(), request, &Purpose::display()));
     judge(repo, &format!("staged/{label}"), request, native, expect);
 }
 
 fn untracked(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = answer(try_untracked_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
+    let native = answer(try_untracked_patch(&repo.git, &repo.location(), request, &Purpose::display()));
     judge(repo, &format!("untracked/{label}"), request, native, expect);
 }
 
 fn unstaged(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = answer(try_small_working_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
+    let native = answer(try_small_working_patch(&repo.git, &repo.location(), request, &Purpose::display()));
     judge(repo, &format!("unstaged/{label}"), request, native, expect);
 }
 
 fn conflicted(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = answer(try_conflict_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
+    let native = answer(try_conflict_patch(&repo.git, &repo.location(), request, &Purpose::display()));
     judge(repo, &format!("conflict/{label}"), request, native, expect);
 }
 
 fn committed(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = answer(try_small_commit_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
+    let native = answer(try_small_commit_patch(&repo.git, &repo.location(), request, &Purpose::display()));
     judge(repo, &format!("commit/{label}"), request, native, expect);
 }
 
@@ -593,7 +564,6 @@ fn staged_binary() {
 #[test]
 fn staged_over_the_display_limit_is_answered_as_git() {
     let repo = Repo::new("staged-large");
-    repo.display_limit(512 * 1024);
     let big = lines(40_000, "a line that makes the file long enough");
     assert!(big.len() as u64 > 512 * 1024);
     repo.write("big.txt", big.as_bytes());
@@ -658,7 +628,6 @@ fn untracked_text_empty_and_names() {
 #[test]
 fn untracked_binary_unborn_and_limit() {
     let repo = Repo::new("untracked-more");
-    repo.display_limit(512 * 1024);
     repo.write("data.bin", &[1, 2, 0, 3, 4]);
     repo.write("text.txt", b"one\n");
     let big = lines(40_000, "a line that makes the file long enough");
@@ -690,7 +659,6 @@ fn untracked_unix_only_cases() {
 #[test]
 fn existing_unstaged_path() {
     let repo = Repo::new("unstaged");
-    repo.display_limit(512 * 1024);
     repo.keep_line_endings();
     repo.write("m.txt", source_lines().as_bytes());
     repo.write("gone.txt", b"one\n");
@@ -744,10 +712,10 @@ fn existing_commit_path() {
 // Conversion, configuration and attribute cases (review G1: D1, D2 and the parity gaps).
 
 /// Git converts a file on its way into the repository, even for `diff --no-index`: CRLF becomes LF under
-/// `core.autocrlf=true|input` and under `text`/`eol` attributes. The native route hashes and diffs raw bytes, so it
+/// `core.autocrlf=true|input` and under `text`/`eol` attributes. The engine hashes and diffs raw bytes, so it
 /// must decline whenever a carriage return could be converted.
 /// Content as written to the working file, and whether the preview parser takes it as text (a lone carriage return is
-/// not: Git still prints it, the in-process route declines).
+/// not: Git still prints it, the engine declines).
 const CONVERSION_CONTENT: [(&str, &[u8], bool); 8] = [
     ("crlf", b"a\r\nb\r\nc\r\n", true),
     ("lf", b"a\nb\nc\n", true),
@@ -976,8 +944,8 @@ fn existing_unstaged_path_with_autocrlf() {
     }
 }
 
-/// `diff.suppressBlankEmpty=true`: Git prints a blank context line as an empty line, libgit2 as a single space. Every
-/// native route must decline (the command route forces the option off, see `tests/patch_equivalence.rs`).
+/// `diff.suppressBlankEmpty=true`: Git prints a blank context line as an empty line, libgit2 as a single space. The
+/// preview has the space under either setting (see `tests/patch_equivalence.rs`).
 #[test]
 fn suppress_blank_empty_does_not_change_the_preview() {
     let repo = Repo::new("blank-context");
@@ -1038,7 +1006,7 @@ fn staged_case_only_rename() {
     staged(&repo, "case-only rename, the old name", &repo.request(DiffKind::Index, "case.txt"), Expect::Match);
     let mut pair = repo.request(DiffKind::Index, "Case.txt");
     pair.old_path = Some("case.txt".into());
-    // A pair of the two names is an exact rename now: the in-process route answers it as Git does.
+    // A pair of the two names is an exact rename now: the engine answers it as Git does.
     staged(&repo, "case-only rename, both names", &pair, Expect::Match);
 }
 

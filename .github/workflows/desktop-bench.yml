@@ -1,4 +1,5 @@
-# Manual comparison of released Windows applications. No builds from the working tree are timed.
+# Manual comparison of packaged Windows applications: released ones, and a candidate that is either the newest release
+# or the Windows zip of a "Rust packages" run. No builds from the working tree are timed.
 name: Desktop benchmarks
 
 on:
@@ -9,20 +10,29 @@ on:
         type: choice
         options: [all, medium, changes, large, release]
         default: all
+      candidate_run:
+        description: Id of a rust-packages.yml run whose Windows zip is measured; empty measures the newest release
+        type: string
+        default: ''
 
 permissions:
   contents: read
+  # to download the artifact of the candidate's run
+  actions: read
 
 jobs:
   compare:
+    # The release tier measures the candidate against each baseline in a job of its own, the two builds by turns.
     runs-on: windows-latest
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
         tier: ${{ fromJSON(inputs.tier == 'all' && '["medium","changes","large"]' || format('["{0}"]', inputs.tier)) }}
+        baseline: ${{ fromJSON(inputs.tier == 'release' && '["stable","rc1"]' || '["all"]') }}
     env:
       TIER: ${{ matrix.tier }}
+      BASELINE: ${{ matrix.baseline }}
       DOTNET_CLI_TELEMETRY_OPTOUT: "true"
     steps:
       - name: Check out
@@ -37,6 +47,9 @@ jobs:
 
       - name: Prepare the fixture and verified packages
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
         run: |
           dotnet build tools/SimpleGit.Bench -c Release -o "$env:RUNNER_TEMP/bench"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -44,7 +57,7 @@ jobs:
             python -m pip install --only-binary=:all: --target "$env:RUNNER_TEMP/modules" psutil==7.2.2 websockets==16.0
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          ./tools/desktop-comparison/prepare.ps1 -Tier $env:TIER
+          ./tools/desktop-comparison/prepare.ps1 -Tier $env:TIER -CandidateRun "$env:CANDIDATE_RUN"
 
       - name: Alternate applications on private desktops
         if: matrix.tier != 'release'
@@ -53,7 +66,7 @@ jobs:
           $env:PYTHONPATH = "$env:RUNNER_TEMP/modules"
           python -u tools/desktop-comparison/compare.py $env:TIER
 
-      - name: Compare both Simple Git Desktop releases on one machine
+      - name: Compare the candidate with a baseline on one machine
         if: matrix.tier == 'release'
         shell: pwsh
         run: python -I -u tools/desktop-comparison/release.py
@@ -62,7 +75,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: desktop-comparison-${{ matrix.tier }}
+          name: desktop-comparison-${{ matrix.tier }}-${{ matrix.baseline }}
           path: ${{ runner.temp }}/trials/samples.json
           if-no-files-found: warn
           retention-days: 14

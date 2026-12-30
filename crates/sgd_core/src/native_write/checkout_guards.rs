@@ -2,8 +2,8 @@
 //! changes a move would replace (Git refuses: "would be overwritten"), and the submodule folders a move would remove
 //! (Git leaves them in place). Every function here only reads; a refusal changes nothing.
 
+use crate::errors::{git_error, unsupported_error};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Index, Oid, Repository, Tree};
 use std::path::Path;
@@ -251,22 +251,6 @@ pub fn would_be_overwritten_with(paths: &[String], verb: &str, advice: &str) -> 
     )
 }
 
-/// Git's wording when staged files and files changed in the working folder both stand in the way: one list for each
-/// kind, each with its verb and advice (Git prints the staged ones first), under one "Aborting". Empty lists are left
-/// out; with one kind it is [`would_be_overwritten_with`].
-pub fn would_be_overwritten_lists(lists: &[&[String]], verb: &str, advice: &str) -> anyhow::Error {
-    let mut text = String::new();
-    for paths in lists.iter().filter(|paths| !paths.is_empty()) {
-        text.push_str(&format!("error: Your local changes to the following files would be overwritten by {verb}:\n"));
-        for path in *paths {
-            text.push_str(&format!("\t{path}\n"));
-        }
-        text.push_str(&format!("{advice}\n"));
-    }
-    text.push_str("Aborting");
-    git_error(text, 1)
-}
-
 /// The stage-0 entry of exactly this path. With `core.ignorecase` libgit2's `get_path` finds `K.log` when the index
 /// holds `k.log`, which is another path to Git's checkout (a capitals-only rename is a removal and an addition); a
 /// different spelling found is looked for again among all entries, which only happens for such names.
@@ -300,8 +284,8 @@ pub fn refuse_staged_changes(index: &Index, changes: &[Change]) -> Result<()> {
 }
 
 /// The paths of `changes` whose index entry is neither what the move leaves nor what it brings: staged changes the move
-/// would overwrite. The caller words the refusal: Git lists them apart from the files changed in the working folder
-/// (see [`would_be_overwritten_lists`]), under the operation's own verb.
+/// would overwrite. The caller words the refusal: Git lists them apart from the files changed in the working
+/// folder, under the operation's own verb.
 pub fn staged_conflicts(index: &Index, changes: &[Change]) -> Vec<String> {
     let mut found = Vec::new();
     for change in changes {

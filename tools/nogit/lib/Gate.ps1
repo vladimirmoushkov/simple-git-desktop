@@ -42,7 +42,7 @@ function Get-PathWithoutGit {
 
 function Get-GitHidingOverrides {
     <#
-      The baseline's own search (Git::find) also looks at %ProgramFiles%\Git\cmd, %ProgramFiles(x86)%\Git\cmd,
+      The baseline's own search also looks at %ProgramFiles%\Git\cmd, %ProgramFiles(x86)%\Git\cmd,
       %LOCALAPPDATA%\Programs\Git\cmd and %USERPROFILE%\scoop\apps\git\current\cmd. For a "Git absent" launch the
       variables whose location holds a Git are pointed at an empty folder, in the launched process's environment only.
     #>
@@ -310,7 +310,7 @@ function Invoke-GateLane {
         absent    PATH without any folder that holds git.exe/git.cmd/git.bat, and the install-location variables that the
                   baseline's own search reads pointed at an empty folder (launched process only).
         tripwire  the tripwire first on PATH, inside a fake Git-for-Windows layout whose etc\gitconfig carries the marker.
-        seeded    PATH without any Git (as in absent), and the tripwire reachable ONLY the other ways the app finds a Git: a
+        seeded    PATH without any Git (as in absent), and the tripwire reachable ONLY the other ways the app once found Git: a
                   saved GitPath in the private settings.json, SIMPLE_GIT_DESKTOP_GIT, a git-locations-v1.json beside the
                   settings (naming the fake system configuration), and a ProgramData override whose Git\config is
                   HARMLESS (no marker: that file is the legitimate Windows system scope, a correct candidate applies it).

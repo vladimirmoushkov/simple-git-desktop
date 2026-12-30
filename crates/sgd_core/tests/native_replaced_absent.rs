@@ -122,7 +122,6 @@ fn all_as_git(label: &str, repo: &Path) {
     for ((name, wanted), (_, found)) in wanted.iter().zip(&found) {
         assert_eq!(Ok(wanted), found.as_ref(), "{label}: {name}");
     }
-    assert!(engine.cli_attempts().is_empty(), "{label}: {:?}", engine.cli_attempts());
 }
 
 /// The reads that go through replaced objects in Git are refused, and say why.

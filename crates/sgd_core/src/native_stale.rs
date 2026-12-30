@@ -17,8 +17,8 @@ use git2::{Oid, Repository};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
+use crate::errors::Decline;
 use crate::index::{IndexEntry, IndexFile};
-use crate::process::Decline;
 
 /// A tracked file that has to be looked at again.
 #[derive(Debug, Clone, PartialEq, Eq)]

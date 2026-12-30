@@ -476,6 +476,20 @@ function Get-ChangelogSection {
     ($body -join "`n").Trim()
 }
 
+# What must not be in a text of the release. GitHub refuses a long one only after main and the tag are public, and a place
+# that was left to fill is public for good once the tag is ("to fill" and "date" in small letters are ordinary words).
+function Get-TextProblems([string] $Name, [string] $Text, [switch] $GoesOut) {
+    # (.Length counts no less than GitHub does)
+    if ($GoesOut -and $Text.Length -gt 125000) { "the text of the release has $($Text.Length) characters, and GitHub takes 125000: write a shorter one to $notesPath" }
+    foreach ($line in $Text -split '\r?\n' -cmatch '\bTO FILL\b|\bDATE\b|<tag>|\[to be added') { "$Name still has a place to fill: $($line.Trim())" }
+}
+
+# notes.md may be written or edited after the preflight: it is looked at again before anything of it, or for it, goes out.
+function Assert-Notes {
+    $found = @(Get-TextProblems 'notes.md' (Get-Content -LiteralPath $notesPath -Raw -Encoding utf8) -GoesOut)
+    if ($found) { Fail "the text of the release:`n  $($found -join "`n  ")" "Correct $notesPath and run the same command again." }
+}
+
 # Every check, with all failures listed. Returns Problems and Notes.
 function Invoke-Preflight {
     $problems = [System.Collections.Generic.List[string]]::new()
@@ -499,15 +513,10 @@ function Invoke-Preflight {
     if ($declared -ne $Version) { $problems.Add("Cargo.toml says version $declared, not $Version") }
     $section = Get-ChangelogSection
     if (-not $section) { $problems.Add("CHANGELOG.md has no '## $Version - <date>' section with text") }
-    # The text of the release is refused by GitHub only after main and the tag are public. (.Length counts no less than GitHub does)
-    $text = if (Test-Path -LiteralPath $notesPath) { Get-Content -LiteralPath $notesPath -Raw -Encoding utf8 } else { $section }
-    if ("$text".Length -gt 125000) { $problems.Add("the text of the release has $("$text".Length) characters, and GitHub takes 125000: write a shorter one to $notesPath") }
-    # A place that was left to fill is public for good once the tag is. ("to fill" and "date" in small letters are ordinary words)
-    foreach ($source in @(@('CHANGELOG.md', $section), @('notes.md', $(if (Test-Path -LiteralPath $notesPath) { $text })))) {
-        foreach ($line in "$($source[1])" -split '\r?\n' -cmatch '\bTO FILL\b|\bDATE\b|<tag>|\[to be added') {
-            $problems.Add("$($source[0]) still has a place to fill: $($line.Trim())")
-        }
-    }
+    $written = Test-Path -LiteralPath $notesPath
+    if ($written -and $section) { foreach ($problem in Get-TextProblems 'CHANGELOG.md' $section) { $problems.Add($problem) } }
+    $source = if ($written) { @('notes.md', (Get-Content -LiteralPath $notesPath -Raw -Encoding utf8)) } else { @('CHANGELOG.md', $section) }
+    foreach ($problem in Get-TextProblems $source[0] $source[1] -GoesOut) { $problems.Add($problem) }
     $changelog = Get-Content -LiteralPath (Join-Path $Repository 'CHANGELOG.md') -Raw -Encoding utf8
     if ($changelog -match '(?ms)^## Unreleased\s*?\n(.*?)(?=^## |\z)' -and $Matches[1].Trim()) { $problems.Add('CHANGELOG.md still has text under ## Unreleased') }
 
@@ -743,6 +752,7 @@ $stages = @(
        }
        Act = {
            Assert-Candidate
+           Assert-Notes
            $main = Get-RemoteCommit 'refs/heads/main'
            if ($main -ne $script:state.commit) {
                if (-not (Test-GitSuccess merge-base --is-ancestor $main $script:state.commit)) { Fail "$Remote's main moved: the push would not be a fast-forward" 'Fetch and look. A new commit needs a new night of suites.' }
@@ -754,12 +764,12 @@ $stages = @(
        } }
 
     @{ Name = 'ci'
-       Plan = 'wait for the CI and Rust runs of the commit'
+       Plan = 'wait for the Rust run of the commit'
        Verify = { }
        Act = {
            $result = Wait-For 'CI' 90 {
                $runs = @(Get-GhJson run list --commit $script:state.commit --limit 50 --json 'databaseId,workflowName,status,conclusion,url,event' | Where-Object { $_.event -eq 'push' })
-               $each = @(foreach ($name in 'CI', 'Rust') { Get-RunResult (Get-Run @($runs | Where-Object { $_.workflowName -eq $name })) $name })
+               $each = @(foreach ($name in 'Rust') { Get-RunResult (Get-Run @($runs | Where-Object { $_.workflowName -eq $name })) $name })
                $failed = @($each | Where-Object State -eq 'failed')
                if ($failed) { return $failed[0] }
                $waiting = @($each | Where-Object State -ne 'ok')
@@ -824,6 +834,7 @@ $stages = @(
        }
        Act = {
            if (-not (Test-Assets)) { Fail 'the files changed after the sweep' }
+           Assert-Notes
            if ((Get-FileHash -LiteralPath $notesPath).Hash -ne (Get-Evidence 'sweep-packages' 'notes')) {
                $hits = @(Find-Hits $notesPath $true $true $true)
                if ($hits) { Fail "notes.md was edited and the privacy sweep finds $($hits.Count) place(s) in it" }

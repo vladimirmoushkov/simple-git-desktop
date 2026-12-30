@@ -21,10 +21,10 @@ use super::leftovers::{self, Note};
 use super::worktree_guard::AsWritten;
 use super::{failpoint, lock_file, lock_owner};
 use crate::Git;
+use crate::errors::{git_error, unsupported_error};
 use crate::links::is_link;
 use crate::model::RepositoryLocation;
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use crate::set_aside::{self, LostFile, LostFiles};
 use anyhow::Result;
 use git2::Repository;
@@ -256,7 +256,7 @@ fn path_in(file: &Path, prefix: &[u8], relative_to: &Path) -> Option<PathBuf> {
     let text = crate::plain_file::read(file).ok()?;
     let line = text.split(|byte| *byte == b'\n').next()?.trim_ascii_end();
     let path = crate::paths::from_bytes(line.strip_prefix(prefix)?)?;
-    Some(crate::process::full_path(relative_to.join(path)))
+    Some(crate::paths::full_path(relative_to.join(path)))
 }
 
 /// Whether the `.git` file of `folder` leads to the registration `admin`. None: it has none, or an empty one, which a
@@ -297,7 +297,7 @@ fn folder_of(common: &Path, admin: &Path) -> Option<PathBuf> {
 /// (only where a `.git` in it is named, as Git writes it)
 fn registered_folder(admin: &Path) -> Option<PathBuf> {
     let place = crate::worktree_place::of(admin)?;
-    (place.dot_git != place.folder).then(|| crate::process::full_path(place.folder))
+    (place.dot_git != place.folder).then(|| crate::paths::full_path(place.folder))
 }
 
 fn branch_of(admin: &Path) -> Option<String> {

@@ -4,21 +4,13 @@
 //! rules); once Git checks out files the write runs to completion. Port of `GitRepository.SubmoduleUpdate.cs`.
 
 use crate::Git;
-use crate::cancel::{Cancel, invalid_argument, is_cancelled};
+use crate::cancel::{Cancel, invalid_argument};
 use crate::model::RepositoryLocation;
-use crate::process::{full_path, git_error};
-use crate::progress::{Progress, TrackedOperation};
-use crate::repository::{ensure_branch_name, require_worktree};
+use crate::progress::Progress;
+use crate::repository::ensure_branch_name;
 use crate::submodules::submodule_path;
 use crate::write_guard::WriteKind;
 use anyhow::Result;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::Path;
-
-fn strings(items: &[&str]) -> Vec<String> {
-    items.iter().map(|item| item.to_string()).collect()
-}
 
 impl Git {
     /// `git submodule update --init --recursive -- <paths>`: registers the submodules, clones them and checks out the
@@ -34,13 +26,8 @@ impl Git {
         if paths.is_empty() {
             return Err(invalid_argument("Choose a submodule to initialize."));
         }
-        let mut args = strings(&["submodule", "update", "--init", "--recursive", "--progress", "--"]);
-        args.extend(paths.iter().cloned());
         self.in_write_lock_with_progress(checkout, WriteKind::InitializeSubmodules, cancel, progress, None, || {
-            if self.is_native() {
-                return self.native_update_submodules(checkout, paths, true, progress, cancel);
-            }
-            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel).map(|()| Vec::new())
+            self.native_update_submodules(checkout, paths, true, progress, cancel)
         })
     }
 
@@ -54,20 +41,13 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
-        let mut args = strings(&["submodule", "update", "--recursive", "--progress", "--"]);
-        args.extend(paths.iter().cloned());
         self.in_write_lock_with_progress(
             checkout,
             WriteKind::CheckOutRecordedSubmodules,
             cancel,
             progress,
             None,
-            || {
-                if self.is_native() {
-                    return self.native_update_submodules(checkout, paths, false, progress, cancel);
-                }
-                self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel).map(|()| Vec::new())
-            },
+            || self.native_update_submodules(checkout, paths, false, progress, cancel),
         )
     }
 
@@ -81,31 +61,17 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
-        let args = strings(&["submodule", "update", "--remote", "--progress", "--", path]);
         self.in_write_lock_with_progress(checkout, WriteKind::CheckOutLatestSubmodule, cancel, progress, None, || {
-            if self.is_native() {
-                return self.native_update_remote(checkout, path, progress, cancel);
-            }
-            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel).map(|()| Vec::new())
+            self.native_update_remote(checkout, path, progress, cancel)
         })
     }
 
     /// `git submodule sync --recursive -- <path>`: the URL in `.gitmodules` replaces the configured one.
     /// C#: `SyncSubmoduleUrlAsync`.
     pub fn sync_submodule_url(&self, checkout: &RepositoryLocation, path: &str) -> Result<()> {
-        if self.is_native() {
-            return self.in_write_lock(checkout, WriteKind::SyncSubmoduleUrl, &Cancel::new(), None, || {
-                self.native_sync_submodule(checkout, path)
-            });
-        }
-        self.mutate(
-            checkout,
-            WriteKind::SyncSubmoduleUrl,
-            &strings(&["submodule", "sync", "--recursive", "--", path]),
-            true,
-            false,
-            None,
-        )
+        self.in_write_lock(checkout, WriteKind::SyncSubmoduleUrl, &Cancel::new(), None, || {
+            self.native_sync_submodule(checkout, path)
+        })
     }
 
     /// `git submodule add [-b <branch>] -- <url> <path>`: clones the repository into `path` (relative to the checkout,
@@ -128,47 +94,11 @@ impl Git {
         }
         let relative = submodule_path(path)?;
         self.in_write_lock_with_progress(checkout, WriteKind::AddSubmodule, cancel, progress, None, || {
-            if self.is_native() {
-                if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
-                    ensure_branch_name(branch)?;
-                }
-                let branch = branch.filter(|branch| !branch.is_empty());
-                return self.native_add_submodule(checkout, url, &relative, branch, progress, cancel);
-            }
-            let worktree = require_worktree(checkout)?;
-            let folder = full_path(worktree.join(&relative));
-            let git_path = format!("modules/{relative}");
-            let location = self.run(&worktree, &["rev-parse", "--path-format=absolute", "--git-path", &git_path])?;
-            location.ensure_success(&[])?;
-            let modules = full_path(location.output.trim());
-            let destinations = [folder.as_path(), modules.as_path()].map(|path| (path, missing(path)));
-            let mut args = strings(&["submodule", "add", "--progress"]);
             if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
-                // The name sits before the `--`, where Git parses options.
                 ensure_branch_name(branch)?;
-                args.extend(strings(&["-b", branch]));
             }
-            args.extend(strings(&["--", url, &relative]));
-            match self.run_tracked(checkout, &worktree, &args, progress, cancel) {
-                Err(error) if is_cancelled(&error) => {
-                    let remaining: Vec<_> = destinations
-                        .into_iter()
-                        .filter(|&(path, was_missing)| needs_review_after_cancel(path, was_missing))
-                        .map(|(path, _)| path.display().to_string())
-                        .collect();
-                    if remaining.is_empty() {
-                        return Err(error);
-                    }
-                    // As for leftover Git locks, the status row must show the problem and offer Details
-                    // instead of reducing the error to the generic Cancelled notice.
-                    let paths = remaining.join("\n");
-                    Err(git_error(
-                        format!("Submodule add cancelled. Review these paths before retrying.\n\n{paths}"),
-                        -1,
-                    ))
-                }
-                other => other.map(|()| Vec::new()),
-            }
+            let branch = branch.filter(|branch| !branch.is_empty());
+            self.native_add_submodule(checkout, url, &relative, branch, progress, cancel)
         })
     }
 
@@ -186,71 +116,7 @@ impl Git {
     ) -> Result<Vec<String>> {
         let relative = submodule_path(path)?;
         self.in_write_lock(checkout, WriteKind::RemoveSubmodule, &Cancel::new(), None, || {
-            if self.is_native() {
-                return self.native_remove_submodule(checkout, &relative, confirmed);
-            }
-            let worktree = require_worktree(checkout)?;
-            self.run_mutation(&worktree, &strings(&["submodule", "deinit", "--force", "--", &relative]), true, None)?;
-            self.run_mutation(&worktree, &strings(&["rm", "--quiet", "--", &relative]), true, None)?;
-            Ok(Vec::new())
+            self.native_remove_submodule(checkout, &relative, confirmed)
         })
-    }
-
-    /// C#: `RunTrackedAsync` for a fetch-like operation: progress, and a cancellation that stops Git while data moves
-    /// (the tracked run decides phase by phase).
-    fn run_tracked(
-        &self,
-        location: &RepositoryLocation,
-        directory: &Path,
-        args: &[String],
-        progress: Option<&dyn Fn(Progress)>,
-        cancel: &Cancel,
-    ) -> Result<()> {
-        self.run_tracked_command(location, directory, args, TrackedOperation::Fetch, progress, Some(cancel), None, &[])
-    }
-}
-
-fn missing(path: &Path) -> bool {
-    path.symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound)
-}
-
-/// A missing path is safe to retry. An empty folder that the user supplied must stay in place.
-/// Only `remove_dir` can decide atomically that a new directory is still empty. Never recursively
-/// delete either public path, clear read-only flags, or treat a failed metadata read as absence.
-fn needs_review_after_cancel(path: &Path, was_missing: bool) -> bool {
-    let metadata = match path.symlink_metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => return error.kind() != ErrorKind::NotFound,
-    };
-    if !metadata.is_dir() {
-        return true;
-    }
-    if was_missing {
-        return fs::remove_dir(path).is_err_and(|error| error.kind() != ErrorKind::NotFound);
-    }
-    !fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cancelled_add_preserves_pre_existing_empty_folders() {
-        let root = std::env::temp_dir().join(format!("simplegit-add-{}", crate::revisions::unique_name()));
-        fs::create_dir(&root).unwrap();
-        let supplied = root.join("supplied");
-        let created = root.join("created");
-        fs::create_dir(&supplied).unwrap();
-        let before = [supplied.as_path(), created.as_path()].map(|path| (path, missing(path)));
-        fs::create_dir(&created).unwrap();
-
-        for (path, was_missing) in before {
-            assert!(!needs_review_after_cancel(path, was_missing));
-        }
-        assert!(supplied.is_dir());
-        assert!(!created.exists());
-        fs::remove_dir(supplied).unwrap();
-        fs::remove_dir(root).unwrap();
     }
 }

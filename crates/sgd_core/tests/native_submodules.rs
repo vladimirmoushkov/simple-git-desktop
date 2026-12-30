@@ -481,7 +481,6 @@ fn sync_matches_git_after_the_address_in_gitmodules_changed() {
     run_with(&NO_SYSTEM, &oracle, &["submodule", "sync", "--recursive", "--quiet", "--", "libs/lib"]);
     let git = native();
     git.sync_submodule_url(&location(&git, &ours), "libs/lib").expect("the engine syncs");
-    assert_eq!(git.processes_started(), 0, "the engine started a Git program");
     assert_twins(&oracle, &ours);
     let configured = run(&ours, &["config", "--local", "submodule.libs/lib.url"]);
     assert_eq!(configured.trim(), moved);
@@ -551,7 +550,7 @@ fn write_gitmodules(copy: &Path, name: &str, url: &str, update: Option<&str>) {
 /// A `.gitmodules` the engine must refuse. With `git_refuses` Git refuses it too, and what each leaves behind has to be the
 /// same (Git registers the submodule before its clone is refused: that stays, as in Git): the configuration byte for byte,
 /// no repository below `.git/modules`, no file in the folder. Without it (Git would run the command of `update`) the
-/// engine refuses before it writes anything. No Git program is started by the engine either way.
+/// engine refuses before it writes anything.
 fn refused(name: &str, module_name: &str, url: &str, update: Option<&str>, git_refuses: bool) {
     let fixture = fixture(name);
     let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
@@ -571,7 +570,6 @@ fn refused(name: &str, module_name: &str, url: &str, update: Option<&str>, git_r
     let git = native();
     let outcome = git.initialize_submodules(&location(&git, &ours), &["libs/lib".to_string()], None, &Cancel::new());
     let error = outcome.expect_err(&format!("{name}: the engine went on"));
-    assert_eq!(git.processes_started(), 0, "{name}: a Git program was started");
     let after = std::fs::read(ours.join(".git").join("config")).unwrap();
     if git_refuses {
         assert_eq!(
@@ -633,7 +631,6 @@ fn add_matches_git(name: &str, branch: Option<&str>) {
     let git = native();
     git.add_submodule(&location(&git, &ours), &address, "libs/extra", branch, None, &Cancel::new())
         .expect("the engine adds the submodule");
-    assert_eq!(git.processes_started(), 0, "the engine started a Git program");
     for file in [".git/config", ".gitmodules"] {
         assert_eq!(
             String::from_utf8_lossy(&std::fs::read(oracle.join(file)).unwrap()),
@@ -688,7 +685,6 @@ fn refused_add(name: &str, address: &str, path: &str, prepare: impl Fn(&Path), w
         .expect_err(&format!("{name}: the engine went on"));
     let text = format!("{error:#}");
     assert!(text.contains(words), "{name}: {text}");
-    assert_eq!(git.processes_started(), 0, "{name}");
     assert_eq!(snapshot(&ours), before, "{name}: something changed: {text}");
 }
 

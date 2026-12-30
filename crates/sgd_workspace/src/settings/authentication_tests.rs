@@ -306,7 +306,7 @@ mod clone {
             let discovery = Arc::new(ToolDiscovery::new(Arc::new(probe)));
             let fields = cx.new(|_| AuthenticationFields::new(discovery, None).for_clone());
             let shared = fields.clone();
-            let dialog = cx.new(|cx| CloneDialog::new(None, Some(shared), false, OsFamily::Windows, cx));
+            let dialog = cx.new(|cx| CloneDialog::new(None, Some(shared), cx));
             let rig = Self { fields, dialog };
             rig.dialog.update(cx, |dialog, cx| {
                 let destination = dialog.destination;
@@ -420,6 +420,6 @@ mod clone {
         rig.dialog.update(cx, |dialog, _| dialog.dialog_mut().error = Some("The server refused the sign-in.".into()));
         rig.pick(AuthenticationMode::HTTPS_GCM, cx);
         assert_eq!(rig.dialog.read_with(cx, |dialog, _| dialog.dialog().error.clone()), None);
-        assert_eq!(rig.dialog.read_with(cx, |dialog, _| dialog.form().fields().count()), 4);
+        assert_eq!(rig.dialog.read_with(cx, |dialog, _| dialog.form().fields().count()), 3);
     }
 }

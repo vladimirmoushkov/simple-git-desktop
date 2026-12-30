@@ -23,7 +23,7 @@ const BEFORE: &[u8] = b"one\ntwo\nthree\nfour\nfive\n";
 const AFTER: &[u8] = b"one\ntwo\nTHREE\nfour\nfive\n";
 
 /// A setting without a value is true (`[core] autocrlf` alone): libgit2's entry has no value, and reading it as text
-/// panics. Git converts the CRLF file on its way in, and so must the in-process route.
+/// panics. Git converts the CRLF file on its way in, and so must the engine.
 #[test]
 fn a_setting_without_a_value_is_true() {
     let repo = Repo::new("valueless-setting");
@@ -95,7 +95,7 @@ fn a_declined_rename_names_the_real_reason() {
     repo.run(&["add", "-A"]);
     let mut request = repo.request(DiffKind::Index, "new.txt");
     request.old_path = Some("old.txt".into());
-    let result = try_staged_patch(&repo.git, &repo.location(), &request, &Purpose::display(&repo.git));
+    let result = try_staged_patch(&repo.git, &repo.location(), &request, &Purpose::display());
     match result {
         Err(Stop::Unsupported(reason)) => {
             assert!(reason.contains("carriage return"), "the reason is the line ending: {reason}");
@@ -106,7 +106,7 @@ fn a_declined_rename_names_the_real_reason() {
     // A working-folder request that names an old path says what is true of it.
     let mut working = repo.request(DiffKind::Worktree, "new.txt");
     working.old_path = Some("old.txt".into());
-    let result = try_small_working_patch(&repo.git, &repo.location(), &working, &Purpose::display(&repo.git));
+    let result = try_small_working_patch(&repo.git, &repo.location(), &working, &Purpose::display());
     assert!(matches!(&result, Err(Stop::Unsupported(reason)) if reason.contains("renamed")), "{result:?}");
 }
 
@@ -277,7 +277,7 @@ fn the_driver_of_a_file_decides_what_its_patch_shows() {
             let made = try_export_patch(&repo.git, &repo.location(), &request);
             match text {
                 FunctionText => assert!(matches!(&made, Err(Stop::Unsupported(why)) if why.contains("diff driver"))),
-                _ => assert_eq!(made.expect("an export"), repo.command_route(&request)),
+                _ => assert_eq!(made.expect("an export"), repo.gits_patch(&request)),
             }
         });
     }
@@ -330,7 +330,7 @@ fn the_system_attributes_file_is_read_past() {
 
 /// The answer of a commit read of `request`.
 fn commit_answer(repo: &Repo, request: &DiffRequest) -> Route<Vec<u8>> {
-    try_small_commit_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git))
+    try_small_commit_patch(&repo.git, &repo.location(), request, &Purpose::display())
 }
 
 #[test]
@@ -401,7 +401,7 @@ fn safecrlf_true_does_not_stop_the_patch() {
     unstaged(&repo, "a bare core.safecrlf", &repo.request(DiffKind::Worktree, "tracked.txt"), Expect::Match);
 }
 
-/// The preview is made with `diff.suppressBlankEmpty` off, as the command route forces it, so the setting does not
+/// The preview is made with `diff.suppressBlankEmpty` off, so the setting does not
 /// matter to it.
 #[test]
 fn suppress_blank_empty_does_not_stop_the_preview() {

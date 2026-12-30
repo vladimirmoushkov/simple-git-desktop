@@ -62,7 +62,6 @@ impl Compared {
                 Ok(()) => {}
             }
         }
-        assert!(ours.cli_attempts().is_empty(), "{:?}", ours.cli_attempts());
     }
 
     fn beside_git(&mut self, what: &str, asked: &DiffRequest) {

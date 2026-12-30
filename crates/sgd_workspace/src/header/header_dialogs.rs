@@ -32,7 +32,6 @@ use crate::dialogs::{
     Accepting, CheckField, ChoiceField, ChoiceItem, DialogEvent, DialogModel, DialogState, FieldId, FieldKind, Form,
     FormField, FormModel, PathField, PathPickMode, TextField,
 };
-use crate::platform::OsFamily;
 use crate::settings::{AuthenticationFields, AuthenticationFieldsChanged};
 use crate::workflow::display;
 
@@ -40,18 +39,6 @@ macro_rules! dialog_events {
     ($type:ty) => {
         impl EventEmitter<DialogEvent> for $type {}
     };
-}
-
-/// "Speed up Git for this repository" (C#: `SpeedUpFeature.CheckLabel`).
-pub const SPEED_UP_CHECK_LABEL: &str = "Speed up Git for this repository";
-
-/// The hint under the speed-up checkbox: Linux has no file monitor daemon. C#: `SpeedUpFeature.Hint`.
-pub fn speed_up_hint(os: OsFamily) -> &'static str {
-    if os == OsFamily::Linux {
-        "Turns on Git's untracked-files cache. Other Git tools use it too."
-    } else {
-        "Turns on Git's file monitor and untracked-files cache. Other Git tools use them too."
-    }
 }
 
 fn short(id: &str) -> &str {
@@ -65,9 +52,9 @@ fn short(id: &str) -> &str {
 pub type CloneRun = Rc<dyn Fn(&CloneDialog, Cancel, &mut Context<CloneDialog>) -> Task<anyhow::Result<bool>>>;
 
 /// "Clone repository": URL, destination folder (suggested from the URL), the authentication (the fields of the
-/// repository settings), then the clone itself runs inside the dialog with its progress and Cancel (Esc or the Cancel button stop Git and remove the partly
-/// cloned folder). `run` is the clone; it reports through the operation tracker as well. Last, "Speed up Git for this
-/// repository", ticked unless the user's last answer was no. C#: `CloneDialog`.
+/// repository settings), then the clone itself runs inside the dialog with its progress and Cancel (Esc or the Cancel
+/// button stop it and remove the partly cloned folder). `run` is the clone; it reports through the operation tracker as
+/// well. C#: `CloneDialog`.
 pub struct CloneDialog {
     state: DialogState,
     form: Form,
@@ -75,7 +62,6 @@ pub struct CloneDialog {
     destination_edited: bool,
     pub url: FieldId,
     pub destination: FieldId,
-    pub speed_up: FieldId,
     authentication: Option<Entity<AuthenticationFields>>,
     pub run: Option<CloneRun>,
     /// The folder of the finished clone (set by `run`).
@@ -88,13 +74,9 @@ pub struct CloneDialog {
 dialog_events!(CloneDialog);
 
 impl CloneDialog {
-    /// `speed_up`: whether "Speed up Git for this repository" starts ticked (the remembered answer). `os` names what
-    /// the speed-up turns on (Linux has no file monitor).
     pub fn new(
         default_parent: Option<String>,
         authentication: Option<Entity<AuthenticationFields>>,
-        speed_up: bool,
-        os: OsFamily,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut state = DialogState::new("Clone repository");
@@ -121,8 +103,6 @@ impl CloneDialog {
                 this.state.error = None;
             }));
         }
-        let speed_up =
-            form.add(FormField::from(CheckField::new(SPEED_UP_CHECK_LABEL, speed_up)).with_hint(speed_up_hint(os)));
         Self {
             state,
             form,
@@ -130,7 +110,6 @@ impl CloneDialog {
             destination_edited: false,
             url,
             destination,
-            speed_up,
             authentication,
             run: None,
             cloned_path: None,
@@ -146,21 +125,6 @@ impl CloneDialog {
 
     pub fn destination_text(&self) -> String {
         self.form.text(self.destination).trim().to_string()
-    }
-
-    pub fn speed_up_checked(&self) -> bool {
-        self.form.field(self.speed_up).visible && self.form.is_checked(self.speed_up)
-    }
-
-    /// Whether the dialog offers Speed up Git (not under the built-in engine).
-    pub fn speed_up_offered(&self) -> bool {
-        self.form.field(self.speed_up).visible
-    }
-
-    /// Takes the "Speed up Git for this repository" checkbox out of the dialog: the built-in engine has no Git program to
-    /// turn the speed-ups on in.
-    pub fn hide_speed_up(&mut self) {
-        self.form.field_mut(self.speed_up).visible = false;
     }
 
     /// The chosen authentication, `None` for Git's defaults.

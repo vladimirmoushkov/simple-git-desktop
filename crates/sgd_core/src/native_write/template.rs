@@ -9,7 +9,7 @@
 use super::sharing;
 use crate::Git;
 use crate::config_value;
-use crate::process::git_error;
+use crate::errors::git_error;
 use anyhow::Result;
 use git2::{Config, RepositoryInitOptions};
 use std::fs::{File, Metadata};

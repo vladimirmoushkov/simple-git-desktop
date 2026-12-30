@@ -1,18 +1,15 @@
-//! The History search: a commit ID first (in-process when possible), otherwise the commit messages. Port of the
-//! search half of `StreamHistoryAsync` (`GitRepository.cs`); the `git log` selection is `Git::history_arguments`
-//! (`settings.rs`, C#'s `HistoryArgumentsAsync`).
+//! The History search: a commit ID first, otherwise the commit messages. Port of the search half of `StreamHistoryAsync`
+//! (`GitRepository.cs`).
 
-use crate::parse::parse_history;
-use crate::process::RunOptions;
+use crate::errors::unsupported_error;
 use crate::{Commit, Git, RepositoryLocation, StreamPage, looks_like_commit_id, native};
 use anyhow::Result;
 
 impl Git {
     /// One page of History from `tip` (a full object ID) narrowed by `search`. C#: `OpenHistory(location, tip,
     /// pageSize, search).ReadPageAsync(page)`. A blank search is `history_page`. Text that looks like a commit ID is
-    /// answered in-process when libgit2 can (`last_route("history")` is then `"native"`), else by `rev-parse`; text
-    /// that names no commit searches the messages: every word must match, ignoring case, and words of 4 to 24 ASCII
-    /// letters also match with one letter missing, added, changed or two swapped.
+    /// answered with that commit; text that names no commit searches the messages: every word must match, ignoring case, and
+    /// words of 4 to 24 ASCII letters also match with one letter missing, added, changed or two swapped.
     pub fn history_search_page(
         &self,
         location: &RepositoryLocation,
@@ -21,7 +18,7 @@ impl Git {
         page: usize,
         page_size: usize,
     ) -> Result<StreamPage<Commit>> {
-        crate::held_file::one_answer(self, location, "the history", || {
+        crate::held_file::one_answer(location, "the history", || {
             self.history_search_page_once(location, tip, search, page, page_size)
         })
     }
@@ -43,63 +40,36 @@ impl Git {
         if looks_like_commit_id(search)
             && let Some(commit) = native::try_read_commit_by_id(self, location, search)
         {
-            self.used("history", true);
             let items = if page == 0 { vec![commit] } else { Vec::new() };
             return Ok(StreamPage { number: page, items, has_next: false });
         }
         let wanted = page_size + 1;
         let skip = page * page_size;
-        let mut why = None;
-        if self.read_options().history != native::ReadRoute::Command {
-            let matcher = MessageSearch::new(search);
-            match native::try_read_history(self, location, tip, skip, wanted, Some(&|message| matcher.matches(message)))
-            {
-                Ok(mut commits) => {
-                    self.used("history", true);
-                    let has_next = commits.len() > page_size;
-                    commits.truncate(page_size);
-                    return Ok(StreamPage { number: page, items: commits, has_next });
-                }
-                Err(reason) => why = reason,
+        let matcher = MessageSearch::new(search);
+        let read =
+            native::try_read_history(self, location, tip, skip, wanted, Some(&|message| matcher.matches(message)));
+        let why = match read {
+            Ok(mut commits) => {
+                let has_next = commits.len() > page_size;
+                commits.truncate(page_size);
+                return Ok(StreamPage { number: page, items: commits, has_next });
             }
-        }
-        self.used("history", false);
-        self.no_command_route("search the commit messages", || {
+            Err(why) => why,
+        };
+        Err(unsupported_error(
+            "search the commit messages",
             why.unwrap_or_else(|| {
                 "the messages could not be searched here (a replaced or grafted commit, a message in another encoding, \
                  or a setting that changes what Git shows)"
                     .to_string()
-            })
-        })?;
-        let criteria = self.history_arguments(location, tip, Some(search))?;
-        let mut args: Vec<String> =
-            ["log", "-z", "--no-notes", "--format=%H%x00%P%x00%an%x00%aI%x00%s", "--encoding=UTF-8"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-        let skip = page * page_size;
-        if skip > 0 {
-            args.push(format!("--skip={skip}"));
-        }
-        // One more than the page tells whether there is a next page; a commit ID's own `--max-count=1` comes later
-        // and wins.
-        args.push(format!("--max-count={}", page_size + 1));
-        args.extend(criteria);
-        args.push("--".into());
-        let result = self.run_with(location.command_directory(), &args, &RunOptions::default())?;
-        result.ensure_success(&[])?;
-        let mut commits = parse_history(&result.output);
-        let has_next = commits.len() > page_size;
-        commits.truncate(page_size);
-        Ok(StreamPage { number: page, items: commits, has_next })
+            }),
+        ))
     }
 }
 
-/// The History search over commit messages, matching what `git log --extended-regexp --regexp-ignore-case
-/// --all-match --grep=<term>...` matches for the patterns `Git::history_arguments` builds: every term must be found
-/// in some line, ignoring ASCII case; a term of 4 to 24 letters is also found as a whole word one typing mistake away
-/// (a letter changed, dropped, added or two letters swapped). Git runs with `LC_ALL=C`, so letters and word
-/// characters are ASCII. Text with no word in it is searched as a fixed string.
+/// The History search over commit messages: every term must be found in some line, ignoring ASCII case; a term of 4 to 24
+/// letters is also found as a whole word one typing mistake away (a letter changed, dropped, added or two letters swapped).
+/// Letters and word characters are ASCII. Text with no word in it is searched as it is.
 pub(crate) struct MessageSearch {
     terms: Vec<Vec<u8>>,
     fixed: Option<Vec<u8>>,

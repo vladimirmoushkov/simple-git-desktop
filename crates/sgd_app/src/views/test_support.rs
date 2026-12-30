@@ -59,22 +59,15 @@ pub struct ViewHarness {
     /// The shell's clock: advance it for the shell's timed waits (debounces, retries).
     pub clock: Arc<ManualClock>,
     pub cx: VisualTestContext,
-    /// The Git the shell runs on: always the built-in engine (`cli_attempts` says which programs it was asked to start).
+    /// The Git the shell runs on: the built-in engine.
     pub git: sgd_core::Git,
     _settings: Sandbox,
 }
 
 impl ViewHarness {
     /// Opens `checkout` in a new window (1270 × 810, light) over the built-in Git engine, and waits until it is open,
-    /// its reads have settled and the window has drawn them. No Git program is ever started (a check that wants to be
-    /// sure looks at `cli_attempts`).
+    /// its reads have settled and the window has drawn them. No Git program is ever started.
     pub fn open(cx: &mut TestAppContext, checkout: &Path) -> ViewHarness {
-        Self::open_native(cx, checkout)
-    }
-
-    /// As [`ViewHarness::open`], over the built-in Git engine: no Git program is ever started (the test checks
-    /// `cli_attempts_total`).
-    pub fn open_native(cx: &mut TestAppContext, checkout: &Path) -> ViewHarness {
         Self::open_with_git(cx, checkout, sgd_core::Git::native(Vec::new()))
     }
 

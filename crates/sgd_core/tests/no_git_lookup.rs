@@ -1,21 +1,21 @@
 //! No production source looks for a Git program or starts one by a path of its own: the app's Git is `Git::native`
-//! (nogit lane rules, contract section 1). This reads the sources, so a new call fails here before it can ship.
+//! (nogit lane rules, contract section 1). This reads the sources, so a new call fails here before it can ship. And every
+//! place that starts any program is a row of `STARTS`: a new one, one more in a file and a row without its place fail too.
 //!
 //! What is read: every `.rs` file under each crate's `src`, whole, except
 //! - code under `#[cfg(test)] mod name { ... }` and the files such a module declares (`#[cfg(test)] mod name;`),
-//!   also with `#[cfg(any(test, feature = "selfcheck"))]`, the views' test modules that the headless self-checks
-//!   run (fixtures built with Git, never the app's own Git);
-//! - `sgd_app/src/selfcheck/`, the headless self-checks and renders (test tooling that runs on a fixture);
-//! - the few calls that ARE the constructors and the choke point, listed with their number in `ALLOWED_CALLS`: one
-//!   more than listed in those files fails.
+//!   also with `#[cfg(all(test, ...))]` and with `#[cfg(any(test, feature = "selfcheck"))]`, the views' test modules that
+//!   the headless self-checks run (fixtures built with Git, never the app's own Git);
+//! - `sgd_app/src/selfcheck/`, the headless self-checks and renders (test tooling that runs on a fixture). What it starts
+//!   is in `STARTS` all the same.
 //!
 //! Paths are matched relative to the `crates` folder, so a checkout under a folder that happens to be named `tests`
 //! is still read. `a_planted_call_is_caught` shows that each form of a call is found and reported.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Plain calls that look for or start Git, or build a command Git.
+/// Plain calls that look for or start Git: by the names that the app once had for them.
 const FORBIDDEN: [&str; 8] = [
     "Git::find(",
     "Git::with_executable(",
@@ -28,23 +28,11 @@ const FORBIDDEN: [&str; 8] = [
     "existing_executables(",
 ];
 
-/// The attribute of a module that is test-only, or part of the headless self-checks only.
-const SELFCHECK_CFG: &str = "#[cfg(any(test, feature = \"selfcheck\"))]";
+/// The beginnings of the attribute of a module that is test-only, or part of the headless self-checks only.
+const TEST_CFGS: [&str; 3] = ["#[cfg(test)]", "#[cfg(all(test,", "#[cfg(any(test, feature = \"selfcheck\"))]"];
 
 /// Folders (relative to `crates`) of test tooling that runs on fixtures.
 const TOOLING: [&str; 1] = ["sgd_app/src/selfcheck/"];
-
-/// (file relative to `crates`, pattern, how many lines may have it): the constructors and the choke point.
-const ALLOWED_CALLS: [(&str, &str, usize); 6] = [
-    // `Git::find` and the constructors of a command Git.
-    ("sgd_core/src/lib.rs", "existing_executables(", 1),
-    ("sgd_core/src/lib.rs", "Git::with_executable(", 1),
-    ("sgd_core/src/lib.rs", "Git::with_environment(", 1),
-    ("sgd_core/src/lib.rs", "GitProcess::new(", 2),
-    // The definition, and the one place a Git program starts (`GitProcess::start`).
-    ("sgd_core/src/process.rs", "existing_executables(", 1),
-    ("sgd_core/src/process.rs", "Command::new(<git path>)", 1),
-];
 
 fn sources(directory: &Path, into: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(directory) else { return };
@@ -78,7 +66,7 @@ fn without_test_modules(text: &str) -> (String, Vec<Declared>) {
         let line_start = index == 0 || chars[index - 1] == '\n';
         let rest: String = chars[index..chars.len().min(index + 80)].iter().collect();
         let rest = rest.trim_start();
-        if !(line_start && (rest.starts_with("#[cfg(test)]") || rest.starts_with(SELFCHECK_CFG))) {
+        if !(line_start && TEST_CFGS.iter().any(|attribute| rest.starts_with(attribute))) {
             index += 1;
             continue;
         }
@@ -351,8 +339,8 @@ fn file_modules(text: &str) -> Vec<Declared> {
     modules
 }
 
-/// The problems in `files` (path relative to `crates` with `/`, and the text).
-fn scan(files: &[(String, String)]) -> Vec<String> {
+/// Those of `files` (path relative to `crates` with `/`, and the text) that are no tests, without the test modules in them.
+fn production(files: &[(String, String)]) -> Vec<(String, String)> {
     let mut test_only: HashSet<String> = HashSet::new();
     let mut stripped = Vec::new();
     for (relative, text) in files {
@@ -376,24 +364,18 @@ fn scan(files: &[(String, String)]) -> Vec<String> {
             test_only.extend(declared_files(relative, &file_modules(text)));
         }
     }
-    let under_test_only = |file: &str| is_under(&test_only, file);
+    stripped.retain(|(name, _)| !is_under(&test_only, name));
+    stripped
+}
+
+/// The problems in `files`.
+fn scan(files: &[(String, String)]) -> Vec<String> {
     let mut problems = Vec::new();
-    for (name, code) in stripped {
-        if is_tooling(&name) || under_test_only(&name) {
+    for (name, code) in production(files) {
+        if is_tooling(&name) {
             continue;
         }
-        let found = calls(&code);
-        for &(_, pattern, allowed) in ALLOWED_CALLS.iter().filter(|(path, _, _)| *path == name) {
-            let count = found.iter().filter(|(_, seen)| seen == pattern).count();
-            if count > allowed {
-                problems.push(format!("{name}: {count} lines with {pattern}, {allowed} allowed"));
-            }
-        }
-        for (number, pattern) in found {
-            if !ALLOWED_CALLS.iter().any(|(path, listed, _)| *path == name && *listed == pattern) {
-                problems.push(format!("{name}:{number}: {pattern}"));
-            }
-        }
+        problems.extend(calls(&code).into_iter().map(|(number, pattern)| format!("{name}:{number}: {pattern}")));
     }
     problems
 }
@@ -454,10 +436,11 @@ fn a_planted_call_is_caught() {
     let source = "#[cfg(test)]\nfn only_in_tests() {}\nfn production() {\n    Git::find();\n}\n";
     assert_eq!(scan(&[("sgd_workspace/src/planted.rs".to_string(), source.to_string())]).len(), 1);
 
-    // The constructors' file is read as a whole: one call more than listed fails.
+    // The file of `Git` itself is no exception: it has no constructor that takes a Git program.
     let extra = "fn more() {\n    Git::with_executable(p);\n    Git::with_executable(q);\n}\n";
     let problems = scan(&[("sgd_core/src/lib.rs".to_string(), extra.to_string())]);
-    assert!(problems.iter().any(|p| p.contains("2 lines with Git::with_executable(")), "{problems:?}");
+    let expected = ["sgd_core/src/lib.rs:2: Git::with_executable(", "sgd_core/src/lib.rs:3: Git::with_executable("];
+    assert_eq!(problems, expected);
 }
 
 #[test]
@@ -547,6 +530,143 @@ fn files_of_test_modules_and_the_selfcheck_folder_are_exempt_and_nothing_else() 
         .replace('\\', "/");
     assert!(!is_tooling(&relative));
     assert_eq!(scan(&[(relative, call.to_string())]).len(), 1);
+}
+
+/// Every place outside the tests that starts a program: the file, how many, what it starts and why. For people,
+/// docs/ARCHITECTURE.md says it under "What the app starts": a new row belongs there too.
+const STARTS: &[(&str, usize, &str)] = &[
+    (
+        "sgd_app/src/platform/shell/process_launcher.rs",
+        2,
+        "the file manager, a terminal, the editor or the browser: the person asked for it",
+    ),
+    ("sgd_app/src/selfcheck/all.rs", 1, "the app itself, for one area of `--selfcheck --area all`"),
+    (
+        "sgd_core/src/native_write/hooks.rs",
+        5,
+        "a hook of the repository or the settings, through `sh` (2) or by itself (2); `taskkill` on Windows, to end one",
+    ),
+    (
+        "sgd_core/src/native_write/signing.rs",
+        2,
+        "the program that signs a commit or names the key; on Windows a script goes through `sh`",
+    ),
+    ("sgd_core/src/network_ssh_choice.rs", 1, "`sh`, for an SSH command of the settings that is a command line"),
+    ("sgd_core/src/network_ssh_program.rs", 1, "the SSH program that the person's settings name or need"),
+    ("sgd_core/src/network_stage.rs", 1, "for tests only (`in_own_process`): the test program itself"),
+    ("sgd_core/src/speed_up.rs", 1, "`/sbin/mount` on a Mac, to see whether a folder is on a network drive"),
+    ("sgd_core/src/ssh_askpass/proof.rs", 1, "the app itself, to see that it answers as the program that asks"),
+    ("sgd_workspace/src/settings/diagnostics_report.rs", 1, "`ver`, `sw_vers` or `uname`, for Copy diagnostics"),
+];
+
+/// The lines of `text` that make a `Command`, called or handed on (`map(Command::new)`), or give it another name, under
+/// which this would not find it. Comment lines are skipped.
+fn starts(text: &str) -> Vec<usize> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut found = Vec::new();
+    for (number, line) in text.lines().enumerate().filter(|(_, line)| !line.trim_start().starts_with("//")) {
+        for (at, _) in line.match_indices("Command") {
+            let after = &line[at + "Command".len()..];
+            let makes = after.strip_prefix("::new").is_some_and(|rest| !rest.starts_with(is_word));
+            let renames = after.strip_prefix(" as ").is_some_and(|name| !name.starts_with("_"));
+            if !line[..at].ends_with(is_word) && (makes || renames) {
+                found.push(number + 1);
+            }
+        }
+    }
+    found
+}
+
+/// Where `files` and the `judged` rows differ.
+fn unjudged(files: &[(String, String)], judged: &[(&str, usize, &str)]) -> Vec<String> {
+    let mut places: BTreeMap<String, (Vec<usize>, usize)> = BTreeMap::new();
+    for (name, code) in production(files) {
+        let lines = starts(&code);
+        if !lines.is_empty() {
+            places.entry(name).or_default().0 = lines;
+        }
+    }
+    for (name, count, _) in judged {
+        places.entry(name.to_string()).or_default().1 += count;
+    }
+    let differ = places.into_iter().filter(|(_, (lines, count))| lines.len() != *count);
+    differ
+        .map(|(name, (lines, count))| format!("{name}: programs start at the lines {lines:?}, and {count} are judged"))
+        .collect()
+}
+
+#[test]
+fn every_place_that_starts_a_program_is_judged() {
+    let files = read_all();
+    assert!(files.len() > 100, "found only {} sources", files.len());
+    let problems = unjudged(&files, STARTS);
+    assert!(
+        problems.is_empty(),
+        "what is started, and why? Write it into STARTS and into \"What the app starts\" (docs/ARCHITECTURE.md):\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn a_start_without_a_row_one_more_and_a_row_without_a_start_are_caught() {
+    let file = |name: &str, starts: usize| {
+        (format!("sgd_core/src/{name}.rs"), format!("fn x() {{\n{}}}\n", "    Command::new(\"a\");\n".repeat(starts)))
+    };
+    let judged: &[(&str, usize, &str)] = &[("sgd_core/src/a.rs", 1, "why"), ("sgd_core/src/b.rs", 2, "why")];
+    assert_eq!(unjudged(&[file("a", 1), file("b", 2), file("c", 0)], judged), Vec::<String>::new());
+    // a new place in a file without a row
+    assert_eq!(
+        unjudged(&[file("a", 1), file("b", 2), file("c", 1)], judged),
+        ["sgd_core/src/c.rs: programs start at the lines [2], and 0 are judged"]
+    );
+    // one more in a file with a row
+    assert_eq!(
+        unjudged(&[file("a", 2), file("b", 2)], judged),
+        ["sgd_core/src/a.rs: programs start at the lines [2, 3], and 1 are judged"]
+    );
+    // a row that nothing fits any more: one place is gone, or the file is
+    assert_eq!(
+        unjudged(&[file("a", 1), file("b", 1)], judged),
+        ["sgd_core/src/b.rs: programs start at the lines [2], and 2 are judged"]
+    );
+    assert_eq!(
+        unjudged(&[file("a", 1)], judged),
+        ["sgd_core/src/b.rs: programs start at the lines [], and 2 are judged"]
+    );
+}
+
+#[test]
+fn each_way_to_write_a_start_is_found_and_the_tests_are_left_out() {
+    for line in [
+        "Command::new(program)",
+        "std::process::Command::new(\"a\").spawn()",
+        "let c = Command::new(",
+        "names.map(Command::new)",
+        "use std::process::Command as Program;",
+        "use std::process::{Child, Command as Program};",
+    ] {
+        assert_eq!(starts(line), [1], "{line}");
+    }
+    for line in [
+        "// Command::new(program)",
+        "AppCommand::new(&id)",
+        "Command::newer()",
+        "use crate::views::command::{self, BindCommand as _};",
+        "use std::process::{Command, Stdio};",
+        "fn run(command: &mut Command)",
+    ] {
+        assert_eq!(starts(line), [0usize; 0], "{line}");
+    }
+    let source = |attribute: &str| {
+        let text = format!("fn a() {{}}\n{attribute}\nmod tests {{\n    fn t() {{ Command::new(\"a\"); }}\n}}\n");
+        vec![("sgd_core/src/a.rs".to_string(), text)]
+    };
+    for attribute in ["#[cfg(test)]", "#[cfg(all(test, windows))]", "#[cfg(all(test, target_os = \"linux\"))]"] {
+        assert_eq!(unjudged(&source(attribute), &[]), Vec::<String>::new(), "{attribute}");
+    }
+    for attribute in ["#[cfg(windows)]", "#[cfg(not(test))]", "#[cfg(any(test, windows))]"] {
+        assert_eq!(unjudged(&source(attribute), &[]).len(), 1, "{attribute}");
+    }
 }
 
 /// The test files that may start a Git by its path: the helpers that give it the tests' own configuration, the

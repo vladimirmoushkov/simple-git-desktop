@@ -12,8 +12,8 @@
 
 use super::config_text::{ConfigEdit, count_of, unset_all, value_in};
 use crate::Git;
+use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
-use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 

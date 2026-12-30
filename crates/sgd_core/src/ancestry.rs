@@ -28,9 +28,9 @@
 use crate::cancel::{Cancelled, Stop};
 use crate::commit_graph::CommitGraph;
 use crate::config_value;
+use crate::errors::git_error;
 use crate::object_id::Format;
 use crate::pack_commits::{Batch, FOREIGN, Header, Packs, header};
-use crate::process::git_error;
 use anyhow::Result;
 use git2::{ObjectType, Odb, Oid, Repository};
 use std::cmp::Reverse;

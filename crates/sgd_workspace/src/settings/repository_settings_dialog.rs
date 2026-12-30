@@ -3,12 +3,11 @@
 //! App default that keeps following the default, inconsistency 16, or a profile), and the remotes: add one, edit its
 //! URL, its authentication mode and HTTPS account, check the saved connection (a tracked, cancellable operation that
 //! shows "Waiting for sign-in…"), open its website, and manage GitHub accounts. Git work runs on workers; the dialog
-//! stays usable meanwhile and a remote read for a remote the user has left is dropped. "Speed up Git" shows the
-//! repository's speed-ups as read behind the open dialog; a change applies after Save as a tracked operation (the
-//! shell's `SettingsShell::apply_speed_up`).
+//! stays usable meanwhile and a remote read for a remote the user has left is dropped. "Refresh from
+//! file changes" is saved per repository; Git's own speed-ups, read behind the open dialog, are turned off at once.
 //!
 //! Takes from the shell (`SettingsHost`): the open checkout (`SettingsShell::session`), `repository_saved`,
-//! `apply_speed_up`, and the host's Git, tools and settings. Not part of this port: the "open once" rule
+//! and the host's Git, tools and settings. Not part of this port: the "open once" rule
 //! (inconsistency 17) and the commands that open the dialog, which are `SettingsFeature`'s.
 //!
 //! Deviations: C# `LatestRequest` tickets are generation numbers; the dialog's status follows the tracked operation
@@ -19,8 +18,8 @@ use std::path::Path;
 
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
 use sgd_core::{
-    Cancel, Git, GitError, GitSpeedUpState, Linked, NativeRefreshState, Remote, RepositoryLocation, RepositorySignIn,
-    WriteKind, is_cancelled, repository_key,
+    Cancel, Git, GitError, Linked, NativeRefreshState, Remote, RepositoryLocation, RepositorySignIn, WriteKind,
+    is_cancelled, repository_key,
 };
 
 use super::remote_authentication::{AuthenticationRules, RemoteAuthenticationStore, RemoteUrls, RepositoryPreferences};
@@ -32,14 +31,9 @@ use super::{
 };
 use crate::dialogs::{Accepting, DialogEvent, DialogModel, DialogState, cancel_off_ui};
 use crate::operations::{OperationError, OperationHandle, OperationOptions, PROGRESS_DELAY};
-use crate::platform::OsFamily;
 use crate::signin::dialogs::password_store_name;
 
-/// The Repository settings checkbox. What it turns on is said once, by `speed_up_hint` under it.
-/// C#: `SpeedUpFeature.SettingLabel`.
-pub const SPEED_UP_LABEL: &str = "Speed up Git";
-
-/// The built-in engine's checkbox in place of Speed up Git (design note `speedup-native`, 4).
+/// The checkbox of the app's own watcher (design note `speedup-native`, 4).
 pub const REFRESH_LABEL: &str = "Refresh from file changes";
 
 /// The hint under "Refresh from file changes".
@@ -48,15 +42,6 @@ pub const REFRESH_HINT: &str =
 
 /// The Turn off button's operation, in the dialog and the status row.
 pub const TURNING_OFF_GIT_SPEED_UPS: &str = "Turning off Git's own speed-ups…";
-
-/// The hint under the checkbox: Linux has no file monitor daemon. C#: `SpeedUpFeature.Hint`.
-pub fn speed_up_hint(os: OsFamily) -> &'static str {
-    if os == OsFamily::Linux {
-        "Turns on Git's untracked-files cache. Other Git tools use it too."
-    } else {
-        "Turns on Git's file monitor and untracked-files cache. Other Git tools use them too."
-    }
-}
 
 /// A remote in the list, or the "new remote" row. C#: `RemoteChoice`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,14 +55,6 @@ impl RemoteChoice {
     pub fn caption(&self) -> &str {
         if self.is_new { "New remote…" } else { &self.name }
     }
-}
-
-/// The speed-ups as read behind the dialog, with the Git and checkout a change applies to.
-#[derive(Clone)]
-struct SpeedUpReading {
-    git: Git,
-    location: RepositoryLocation,
-    state: GitSpeedUpState,
 }
 
 /// What a piece of remote work gets: its token and, when tracked, its operation.
@@ -140,14 +117,9 @@ pub struct RepositorySettingsDialog {
     account_read: u64,
     account_cancel: Cancel,
     account_task: Task<()>,
-    speed_up_read: Option<SpeedUpReading>,
-    speed_up_problem: Option<String>,
-    speed_up: bool,
-    /// Speed up Git is not offered under the built-in engine: no checkbox, no read, nothing changed.
-    speed_up_offered: bool,
-    /// Under the built-in engine: "Refresh from file changes" as the box shows it (saved per repository).
+    /// "Refresh from file changes" as the box shows it (saved per repository).
     refresh_from_changes: bool,
-    /// Under the built-in engine: the checkout's drive and Git's own speed-ups, read with the remotes.
+    /// The checkout's drive and Git's own speed-ups, read with the remotes.
     native_refresh: Option<NativeRefreshState>,
 }
 
@@ -212,24 +184,15 @@ impl RepositorySettingsDialog {
             account_read: 0,
             account_cancel: Cancel::new(),
             account_task: Task::ready(()),
-            speed_up_read: None,
-            speed_up_problem: None,
-            speed_up: false,
-            speed_up_offered: true,
             refresh_from_changes: true,
             native_refresh: None,
         };
         dialog.identity = dialog.rebuild_identity_choices(&selected, cx);
         dialog.load(cx);
-        dialog.speed_up_offered = !dialog.host.engine_is_builtin(cx);
-        if dialog.speed_up_offered {
-            dialog.load_speed_up(cx);
-        } else {
-            dialog.refresh_from_changes = RepositoryPreferences::refreshes_from_file_changes(
-                dialog.host.settings.read(cx).current(),
-                &dialog.entry.common_directory,
-            );
-        }
+        dialog.refresh_from_changes = RepositoryPreferences::refreshes_from_file_changes(
+            dialog.host.settings.read(cx).current(),
+            &dialog.entry.common_directory,
+        );
         dialog
     }
 
@@ -403,9 +366,7 @@ impl RepositorySettingsDialog {
 
     /// The box for a sign-in of this repository's own is offered beside the HTTPS account, and wherever it is on.
     pub fn offers_own_sign_in(&self, cx: &App) -> bool {
-        self.git.as_ref().is_some_and(Git::is_native)
-            && (self.show_account(cx) || self.sign_in.apart)
-            && self.own_sign_in_key().is_some()
+        self.git.is_some() && (self.show_account(cx) || self.sign_in.apart) && self.own_sign_in_key().is_some()
     }
 
     pub fn own_sign_in(&self) -> bool {
@@ -561,61 +522,7 @@ impl RepositorySettingsDialog {
         self.can_cancel_work
     }
 
-    // ------------------------------------------------------------------ speed up Git
-
-    /// Whether the dialog shows the Speed up Git checkbox at all: not under the built-in engine, which has no Git
-    /// program to turn the speed-ups on in.
-    pub fn speed_up_offered(&self) -> bool {
-        self.speed_up_offered
-    }
-
-    pub fn speed_up_label(&self) -> &'static str {
-        SPEED_UP_LABEL
-    }
-
-    /// The checkbox: on when the repository's speed-ups are on (read behind the dialog). Saved with the dialog.
-    pub fn speed_up(&self) -> bool {
-        self.speed_up
-    }
-
-    pub fn set_speed_up(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.speed_up != on {
-            self.speed_up = on;
-            cx.notify();
-        }
-    }
-
-    /// The speed-ups were read and can be changed.
-    pub fn can_change_speed_up(&self) -> bool {
-        self.speed_up_read.is_some()
-    }
-
-    /// What the checkbox turns on, why part of it cannot run here, or why the speed-ups could not be read.
-    pub fn speed_up_hint(&self) -> String {
-        if let Some(problem) = &self.speed_up_problem {
-            return problem.clone();
-        }
-        let os = self.host.os();
-        let hint = speed_up_hint(os);
-        if let Some(read) = &self.speed_up_read {
-            if let (false, Some(reason)) = (read.state.file_monitor_supported, &read.state.file_monitor_unavailable)
-                && os != OsFamily::Linux
-            {
-                return format!("{reason} The untracked-files cache still speeds up Git here.");
-            }
-            if read.state.custom_file_monitor {
-                return format!("{hint} The file monitor configured for this repository is kept.");
-            }
-        }
-        hint.to_string()
-    }
-
     // ------------------------------------------------------------------ refresh from file changes (built-in engine)
-
-    /// Whether the dialog shows "Refresh from file changes": under the built-in engine, in place of Speed up Git.
-    pub fn refresh_offered(&self) -> bool {
-        !self.speed_up_offered
-    }
 
     /// The checkbox: as saved for this repository; unticked on a network drive, where the watcher cannot serve it.
     pub fn refresh_from_changes(&self) -> bool {
@@ -676,103 +583,6 @@ impl RepositorySettingsDialog {
             })?;
             Ok(Some("Git's own speed-ups turned off".to_string()))
         });
-    }
-
-    /// The speed-up as read when the dialog opened (`None` until read): Save changes it only when the box differs.
-    pub fn speed_up_was_on(&self) -> Option<bool> {
-        self.speed_up_read.as_ref().map(|read| read.state.is_on())
-    }
-
-    fn load_speed_up(&mut self, cx: &mut Context<Self>) {
-        // Captured on the UI thread; the folder checks, the open and the read run behind the dialog.
-        let git = self.host.git(cx);
-        let session = self.host.shell.session(cx);
-        let reuse = session.filter(|session| {
-            PathKeys::same(
-                Some(&session.location.common_directory.to_string_lossy()),
-                Some(&self.entry.common_directory),
-            )
-        });
-        let path = self.path.clone();
-        let entry = self.entry.clone();
-        let reader = self.host.speed_up_read.clone();
-        let git_task = cx.spawn(async move |_, _| git.await);
-        drop(self.load_behind(
-            "Reading Git speed-ups…",
-            move |cancel| async move {
-                let git = git_task.await;
-                let location = match &reuse {
-                    Some(session) => session.location.clone(),
-                    None => {
-                        let checkout = path.unwrap_or_else(|| {
-                            if Path::new(&entry.checkout_path).is_dir() {
-                                entry.checkout_path.clone()
-                            } else {
-                                entry.main_path.clone()
-                            }
-                        });
-                        if !Path::new(&checkout).is_dir() {
-                            return Err(anyhow::Error::new(std::io::Error::new(
-                                std::io::ErrorKind::NotFound,
-                                format!("The folder {checkout} does not exist."),
-                            )));
-                        }
-                        let location = git.open(Path::new(&checkout))?;
-                        if !PathKeys::same(
-                            Some(&location.common_directory.to_string_lossy()),
-                            Some(&entry.common_directory),
-                        ) {
-                            return Err(anyhow::Error::new(GitError {
-                                message: "This path belongs to a different repository.".into(),
-                                exit_code: 1,
-                            }));
-                        }
-                        location
-                    }
-                };
-                let state = reader.read(&git, &location, &cancel)?;
-                let git = reuse.map_or(git, |session| session.git);
-                Ok(SpeedUpReading { git, location, state })
-            },
-            |dialog, read, _| {
-                dialog.speed_up = read.state.is_on();
-                dialog.speed_up_problem = None;
-                dialog.speed_up_read = Some(read);
-            },
-            |dialog, error, _| {
-                dialog.speed_up_problem = Some(
-                    // The app's own reason ("Simple Git Desktop can't use Speed up Git yet: ...") is shown as it
-                    // is: it is the answer, not a failure to read.
-                    if let Some(unsupported) = sgd_core::unsupported(&error) {
-                        unsupported.to_string()
-                    } else if error.downcast_ref::<GitError>().is_some()
-                        || error.downcast_ref::<std::io::Error>().is_some()
-                    {
-                        OperationError::headline(&error.to_string())
-                    } else {
-                        "Git speed-ups could not be read.".to_string()
-                    },
-                );
-            },
-            cx,
-        ));
-    }
-
-    /// After Save: a changed checkbox turns the speed-ups on or off as a tracked operation.
-    fn apply_speed_up_after_save(&mut self, cx: &mut Context<Self>) {
-        let Some(read) = self.speed_up_read.clone() else { return };
-        if self.speed_up == read.state.is_on() {
-            return;
-        }
-        let on = self.speed_up;
-        let alias = self.alias.trim();
-        let caption = if alias.is_empty() { self.alias_placeholder() } else { alias.to_string() };
-        let host = self.host.clone();
-        // Posted: it starts once the dialog has closed, after "Repository settings saved".
-        cx.spawn(async move |_, cx| {
-            cx.update(|cx| host.shell.apply_speed_up(on, read.git, read.location, caption, cx));
-        })
-        .detach();
     }
 
     // ------------------------------------------------------------------ actions
@@ -952,7 +762,7 @@ impl RepositorySettingsDialog {
         })
     }
 
-    /// The account drop-down opened: read GCM's github.com accounts once (github.com HTTPS remotes only).
+    /// The account drop-down opened: read the saved github.com accounts once (github.com HTTPS remotes only).
     pub fn load_accounts(&mut self, cx: &mut Context<Self>) {
         if !self.show_github_accounts(cx) || self.accounts_loaded || self.is_loading_accounts {
             return;
@@ -1048,8 +858,7 @@ impl RepositorySettingsDialog {
                         exit_code: 1,
                     }));
                 }
-                // Under the built-in engine: the drive and Git's own speed-ups, for Refresh from file changes.
-                if this.read_with(cx, |dialog, _| dialog.refresh_offered())? {
+                // The drive and Git's own speed-ups, for Refresh from file changes.
                     let (reader, place) = (git.clone(), location.clone());
                     let state = cx
                         .background_executor()
@@ -1059,7 +868,6 @@ impl RepositorySettingsDialog {
                         dialog.native_refresh = state.ok();
                         cx.notify();
                     })?;
-                }
                 let (lister, place) = (git.clone(), location.clone());
                 let (names, unusable) = cx
                     .background_executor()
@@ -1381,7 +1189,7 @@ impl RepositorySettingsDialog {
         let edits = self.identity_edits.clone();
         let common = self.entry.common_directory.clone();
         // On a network drive the box is shown unticked and cannot change: what was saved stays.
-        let refresh = (self.refresh_offered() && self.can_change_refresh()).then_some(self.refresh_from_changes);
+        let refresh = self.can_change_refresh().then_some(self.refresh_from_changes);
         self.host.settings.update(cx, |store, cx| {
             store.update_in(cx, |settings| {
                 if let Some(edits) = &edits {
@@ -1396,7 +1204,7 @@ impl RepositorySettingsDialog {
         });
     }
 
-    /// The end of a save: preferences, the notice, the shell's refresh and the speed-up change.
+    /// The end of a save: preferences, the notice, and the shell's refresh.
     fn finish_save(&mut self, cx: &mut Context<Self>) {
         self.save_preferences(cx);
         self.host.operations.update(cx, |operations, cx| {
@@ -1404,7 +1212,6 @@ impl RepositorySettingsDialog {
         });
         let common = self.entry.common_directory.clone();
         self.host.shell.repository_saved(&common, cx);
-        self.apply_speed_up_after_save(cx);
     }
 }
 

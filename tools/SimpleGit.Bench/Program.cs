@@ -15,10 +15,10 @@ namespace SimpleGit.Bench
               fixture --tier <medium|large> --hash-only          (stream SHA-256 only; no Git needed)
               fixture --disposable --out <dir>
               run --target <exe> --scenario <name> --repo <path> --runs <n> --out <dir>
-                  [--hook <probe.dll>] [--set key=value]... [--recent <checkout>]...
+                  [--hook <dll|none>] [--set key=value]... [--recent <checkout>]...
                   [--fresh-disposable <dir>] [--timeout <seconds>] [--label <text>] [--no-private-desktop]
                   [--target-b <exe> [--hook-b <dll|none>] [--label-b <text>] [--abba]]   (interleaved A, B, A, B ...)
-                  [--hook none] [--env KEY=VALUE]... [--max-load <percent> --max-wait <seconds>] [--cooldown <seconds>]
+                  [--env KEY=VALUE]... [--max-load <percent> --max-wait <seconds>] [--cooldown <seconds>]
               analyze <run-dir>                                  (recompute results.json/.md from the traces)
               report <results.json>                              (rewrite results.md)
               compare <resultsA.json> <resultsB.json> [--out <file.md>]

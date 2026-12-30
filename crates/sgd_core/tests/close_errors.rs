@@ -299,8 +299,8 @@ fn table() -> Vec<writes::Row> {
         let ends = ["_noticing", "_with_progress", "_cancellable", "_agreed", "_as_seen", "_with", "_with_cancel"];
         ends.iter().any(|end| name.ends_with(end)) || name.ends_with("_with_placement")
     };
-    // (the two of the speed-up are Git's alone, and the checks before a switch write nothing)
-    let not_here = ["apply_speed_up", "remove_speed_up", "bring_large_files_for_switch", "check_switch_before_stash"];
+    // (the checks before a switch write nothing)
+    let not_here = ["bring_large_files_for_switch", "check_switch_before_stash"];
     // (a push that arrived ends well, and what it could not note here is told by these only)
     let telling = ["push_noticing", "rewrite_remote_noticing"];
     let is_silent = |name: &str| telling.iter().any(|telling| telling.strip_suffix("_noticing") == Some(name));

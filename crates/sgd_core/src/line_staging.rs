@@ -5,8 +5,7 @@
 //! new one) and the text it showed for them. The write reads the file's patch again from Git as bytes, so CRLF line
 //! ends, tabs, a missing final newline and any encoding pass through untouched; checks that every picked line is still
 //! there with the same text (the file may have changed since it was shown); cuts the patch down to the picked lines;
-//! and applies it to the index with `git apply --cached` (`--reverse` to unstage). With the Git program that is the only
-//! writer of the index; the built-in engine does the same cut and applies it itself
+//! and applies it to the index as `git apply --cached` (`--reverse` to unstage) does
 //! ([`crate::native_write::staging`]).
 //!
 //! Cutting the patch down, for staging (the unstaged comparison: index → working file):
@@ -36,9 +35,9 @@ use anyhow::Result;
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::errors::git_error;
 use crate::model::{DiffKind, DiffRequest, RepositoryLocation};
 use crate::parse::hunk_header;
-use crate::process::{RunOptions, git_error};
 use crate::repository::require_worktree;
 use crate::write_guard::WriteKind;
 
@@ -464,121 +463,30 @@ impl Git {
     /// Why the lines of `path` cannot be staged one by one, or None: Git runs a clean or smudge filter on it (LFS), or
     /// converts it with a diff driver's `textconv` for comparison.
     pub fn line_staging_blocker(&self, location: &RepositoryLocation, path: &str) -> Result<Option<String>> {
-        if self.is_native() {
-            return crate::native_write::staging::line_staging_blocker(self, location, path);
-        }
-        let worktree = require_worktree(location)?;
-        self.line_staging_blocker_in(&worktree, path)
-    }
-
-    fn line_staging_blocker_in(&self, worktree: &std::path::Path, path: &str) -> Result<Option<String>> {
-        if self.is_native() {
-            return crate::native_picks::line_staging_blocker(self, worktree, path).map_err(|decline| {
-                crate::process::unsupported_error("check whether lines can be staged", decline.to_string())
-            });
-        }
-        let result = self.run(worktree, &["check-attr", "-z", "filter", "diff", "--", path])?;
-        result.ensure_success(&[])?;
-        let fields: Vec<&str> = result.output.split('\0').collect();
-        let name = file_name(path);
-        let named = |value: &str| !matches!(value, "unspecified" | "unset" | "set" | "");
-        for record in fields.chunks(3) {
-            let [_, attribute, value] = record else { continue };
-            if *attribute == "filter" && named(value) {
-                return Ok(Some(format!(
-                    "Lines of {name} can't be staged one by one: Git runs the “{value}” filter on it. Stage the whole \
-                     file."
-                )));
-            }
-            if *attribute == "diff" && named(value) {
-                let key = format!("diff.{value}.textconv");
-                let config = self.run(worktree, &["config", "--get", &key])?;
-                config.ensure_success(&[1])?;
-                if config.exit_code == 0 && !config.output.trim().is_empty() {
-                    return Ok(Some(format!(
-                        "Lines of {name} can't be staged one by one: Git converts it with the “{value}” diff driver. \
-                         Stage the whole file."
-                    )));
-                }
-            }
-        }
-        Ok(None)
+        crate::native_write::staging::line_staging_blocker(self, location, path)
     }
 
     /// Stages the picked lines of an unstaged comparison (`DiffKind::Worktree` or `Untracked`), or unstages those of
     /// a staged one (`DiffKind::Index`), under the repository's write lock. See the module's description.
     pub fn apply_lines(&self, location: &RepositoryLocation, request: &DiffRequest, pick: &LinePick) -> Result<()> {
-        let reverse = match request.kind {
-            DiffKind::Worktree | DiffKind::Untracked => false,
-            DiffKind::Index => true,
+        match request.kind {
+            DiffKind::Worktree | DiffKind::Untracked | DiffKind::Index => {}
             DiffKind::Conflict => {
                 return Err(git_error("Resolve the conflict first: a conflicted file is staged whole.", -1));
             }
             DiffKind::Commit => {
                 return Err(git_error("Only the lines of a change in this checkout can be staged.", -1));
             }
-        };
+        }
         if pick.is_empty() {
             return Err(git_error("Select the lines to stage first.", -1));
         }
-        let worktree = require_worktree(location)?;
-        let name = file_name(&request.path);
-        if self.is_native() {
-            let cancel = Cancel::new();
-            return self.in_write_lock(location, WriteKind::StageLines, &cancel, None, || {
-                crate::native_write::staging::apply_lines(self, location, request, pick, &cancel)
-            });
-        }
-        self.in_write_lock(location, WriteKind::StageLines, &Cancel::new(), None, || {
-            if let Some(reason) = self.line_staging_blocker_in(&worktree, &request.path)? {
-                return Err(git_error(reason, -1));
-            }
-            let untracked = request.kind == DiffKind::Untracked;
-            let options = RunOptions { literal_paths: true, ..Default::default() };
-            if untracked {
-                // A terminal can change the index despite our in-process lock. Require the exact file, since a
-                // directory that took its place would match its children too. Never add and roll back an intent.
-                let args = strings(&["ls-files", "--others", "--exclude-standard", "-z", "--", &request.path]);
-                let files = self.run_with(&worktree, &args, &options)?;
-                files.ensure_success(&[])?;
-                if files.output.strip_suffix('\0') != Some(request.path.as_str()) {
-                    return Err(changed(name));
-                }
-            }
-            // Read the same patch as the comparison without its display options. A no-index diff exits 1 for
-            // differences. Its creation patch lets Git reject an entry staged even after the check above.
-            let read = DiffRequest { full_context: false, ignore_whitespace: false, ..request.clone() };
-            let args = crate::patch_arguments(&read)?;
-            let (exit_code, output, error) = self.process().run_bytes(&worktree, &args, &options)?;
-            let no_index_difference = untracked && exit_code == 1 && !output.is_empty();
-            if exit_code != 0 && !no_index_difference {
-                let message = String::from_utf8_lossy(&error).trim().to_string();
-                return Err(git_error(message, exit_code));
-            }
-            let patch = parse(&output)?;
-            if patch.binary {
-                return Err(git_error(format!("{name} is a binary file: it is staged whole."), -1));
-            }
-            if patch.submodule {
-                return Err(git_error(format!("{name} is a submodule: it is staged whole."), -1));
-            }
-            if patch.symlink {
-                return Err(git_error(format!("{name} is a symbolic link: it is staged whole."), -1));
-            }
-            let cut = cut(&patch, pick, reverse, name)?.ok_or_else(|| changed(name))?;
-            let mut args = strings(&["apply", "--cached", "--whitespace=nowarn"]);
-            if reverse {
-                args.push("--reverse".into());
-            }
-            args.push("-".into());
-            let options = RunOptions { input: Some(cut), ..Default::default() };
-            self.run_write(&worktree, &args, &options)?.ensure_success(&[])
+        require_worktree(location)?;
+        let cancel = Cancel::new();
+        self.in_write_lock(location, WriteKind::StageLines, &cancel, None, || {
+            crate::native_write::staging::apply_lines(self, location, request, pick, &cancel)
         })
     }
-}
-
-fn strings(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| s.to_string()).collect()
 }
 
 #[cfg(test)]

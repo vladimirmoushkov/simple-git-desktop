@@ -8,12 +8,12 @@
 //! writes every file then), and an include with a relative path (it is copied as it is and leads nowhere from the new
 //! place, so that its settings end without a word).
 
+use crate::errors::unsupported_error;
 use crate::native_write::checkout_guards::Change;
 use crate::native_write::config_text::{relative_includes, settings_for_a_new_worktree};
 use crate::native_write::lock_file::write_whole;
 use crate::native_write::sharing;
 use crate::native_write::sparse::Rules;
-use crate::process::unsupported_error;
 use anyhow::Result;
 use git2::Repository;
 use std::path::Path;

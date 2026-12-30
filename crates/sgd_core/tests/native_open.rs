@@ -75,7 +75,6 @@ fn compare(path: &Path, case: &str) {
     let expected = oracle(&[], path).unwrap_or_else(|| panic!("{case}: Git itself failed here"));
     let location = git.open(path).unwrap_or_else(|error| panic!("{case}: {error:#}"));
     assert_same_as_git(&location, &expected, case);
-    assert!(git.cli_attempts().is_empty(), "{case}: {:?}", git.cli_attempts());
 }
 
 #[test]
@@ -155,7 +154,6 @@ fn a_folder_that_is_not_a_repository_fails_as_git_does() {
     let git_error = error.downcast_ref::<sgd_core::GitError>().expect("a Git error");
     assert_eq!(git_error.exit_code, 128);
     assert!(git_error.message.contains("not a git repository"), "{}", git_error.message);
-    assert!(git.cli_attempts().is_empty());
 }
 
 #[test]
@@ -164,7 +162,6 @@ fn a_missing_path_fails_without_a_process() {
     let git = native();
     let error = git.open(&sandbox.path(&["not-there"])).unwrap_err();
     assert!(unsupported(&error).is_none(), "{error:#}");
-    assert!(git.cli_attempts().is_empty());
 }
 
 #[test]
@@ -179,7 +176,6 @@ fn an_extension_libgit2_does_not_know_is_unsupported_not_guessed() {
     let error = git.open(&repo).unwrap_err();
     let found = unsupported(&error).unwrap_or_else(|| panic!("{error:#}"));
     assert_eq!(found.operation, "open this repository");
-    assert!(git.cli_attempts().is_empty());
 }
 
 /// `extensions.objectStorage` (Git 2.98.0) is refused by name in a repository of version 1 and of version 0, by the
@@ -222,7 +218,6 @@ fn an_object_storage_setting_is_refused_on_every_way_in() {
             let error = git.open(folder).map(drop).expect_err(version);
             let found = unsupported(&error).unwrap_or_else(|| panic!("{version}: {error:#}"));
             assert!(found.requirement.contains("extensions.objectstorage"), "{version}: {found:?}");
-            assert!(git.cli_attempts().is_empty());
         };
         refused(&submodule);
         let git = native();
@@ -290,7 +285,6 @@ fn a_variable_that_names_other_references_is_refused_at_the_opening() {
                     assert!(says.iter().all(|words| reason.contains(words)), "{what}, {how}: {reason}");
                 }
                 assert_eq!(git_folder(&repo), before, "{what}");
-                assert!(git.cli_attempts().is_empty());
             }
         }
     }
@@ -491,7 +485,6 @@ fn a_dot_git_file_pointing_at_a_missing_git_directory_fails_as_git_fails() {
     let git = native();
     let error = git.open(&broken).unwrap_err();
     assert!(unsupported(&error).is_none(), "{error:#}");
-    assert!(git.cli_attempts().is_empty());
 }
 
 #[test]
@@ -529,5 +522,4 @@ fn a_held_index_lock_does_not_keep_a_checkout_from_opening_or_reading() {
     // It goes away: the next read is the same, nothing to recover from.
     std::fs::remove_file(&lock).unwrap();
     assert_eq!(summary(&git.status(&location).unwrap()), expected);
-    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }

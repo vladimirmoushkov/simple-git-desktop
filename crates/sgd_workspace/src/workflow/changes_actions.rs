@@ -34,8 +34,8 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, AsyncApp, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{
-    Cancel, Change, Git, Identity, Progress, RepositoryLocation, StageDeletes, UndoCommitResult, UndoLeavesOut,
-    WriteKind, stage_deletes,
+    Change, Git, Identity, Progress, RepositoryLocation, StageDeletes, UndoCommitResult, UndoLeavesOut, WriteKind,
+    stage_deletes,
 };
 
 use super::cherry_pick_actions::lost_files;
@@ -338,15 +338,14 @@ impl ChangesActions {
                 ChangeSelection::after_move(from, &before, &moved, primary.as_deref(), unstaged, staged)
             }
         });
-        // The built-in engine stops a large selection between two files; a Git program cannot be stopped half-way.
-        let cancellable = session.git.is_native();
         let items = items.to_vec();
         let clock = self.workspace.read(cx).clock().clone();
         let said = format!("Staging {noun}");
         let write = self.write_with(
             &session,
             text,
-            writing(cancellable, Beside::Stage),
+            // (a large selection stops between two files)
+            writing(true, Beside::Stage),
             move |git, location, handle| {
                 let cancel = handle.cancel();
                 if !staging {
@@ -452,16 +451,14 @@ impl ChangesActions {
         let (drafts, draft_key, draft) = (self.composer.read(cx).drafts().clone(), key.clone(), submitted.clone());
         // What was on the screen at the click: a merge or a branch that changed since refuses the commit.
         let seen = session.status.clone();
-        // A Git program's commit cannot be stopped once it runs. The built-in engine's can, up to the moment its branch
-        // moves, so Cancel is offered while its hooks run (a cancelled commit leaves the staged files and the draft).
-        let cancellable = session.git.is_native();
+        // The commit can be stopped up to the moment its branch moves, so Cancel is offered while its hooks run (a cancelled
+        // commit leaves the staged files and the draft).
         let write = self.write_with(
             &session,
             "Committing…".to_string(),
-            writing(cancellable, Beside::Commit),
+            writing(true, Beside::Commit),
             move |git, location, handle| {
-                // Core's tracked commit: a stopped Git's lock files are reported.
-                let cancel = if cancellable { handle.cancel().clone() } else { Cancel::new() };
+                let cancel = handle.cancel().clone();
                 let report = handle.signing_progress("Committing…");
                 let notes =
                     git.commit_as_seen(&location, &write_message, identity.as_ref(), &seen, Some(&report), &cancel)?;

@@ -39,7 +39,6 @@ fn a_native_clone_gets_the_line_ends_of_the_installations_autocrlf() {
     let native = Git::native(variables);
     let ours = sandbox.path(&["ours"]);
     native.clone_repository(&address, &ours, &Cancel::new(), None).expect("native clone");
-    assert!(native.cli_attempts().is_empty());
 
     let theirs = sandbox.path(&["theirs"]);
     let system = system_file.display().to_string();

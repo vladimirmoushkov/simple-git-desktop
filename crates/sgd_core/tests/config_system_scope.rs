@@ -71,5 +71,4 @@ fn without_a_system_file_crlf_files_differ_from_git_with_the_installations_autoc
     assert_eq!(git_with_installation, Vec::<String>::new(), "Git with the installation's system file");
     assert_eq!(git_without_system, [".M text.txt"], "Git without a system file");
     assert_eq!(ours, git_without_system, "the built-in engine reads no system file here");
-    assert!(native.cli_attempts().is_empty());
 }

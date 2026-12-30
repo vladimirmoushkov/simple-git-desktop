@@ -106,7 +106,7 @@ cd SimpleGitDesktop-<version>-linux-x64
 ./install.sh                     # or install for your user into ~/.local (no root)
 ```
 
-`install.sh` adds a menu entry and the `simple-git-desktop` command in `~/.local/bin`. Remove it with `~/.local/share/simple-git-desktop/uninstall.sh`. The archive's `README.txt` lists the libraries to install on each distribution.
+`install.sh` adds a menu entry and the `simple-git-desktop` command in `~/.local/bin`. Remove it with `~/.local/share/simple-git-desktop/uninstall.sh`. The archive's `README.txt` lists the libraries to install on each distribution. The app needs OpenSSL 3: on Arch Linux, where `openssl` is version 4, install `openssl-3`.
 
 Optional: install Noto CJK and Noto Color Emoji fonts if you see boxes instead of CJK text or emoji.
 
@@ -133,8 +133,8 @@ Nothing here has to be installed to use the app. Some things in a repository or 
 - **Your own SSH program** is used where your settings ask for it (`core.sshCommand`, `GIT_SSH_COMMAND`, or SSH
   settings such as `ProxyJump`).
 
-Git's other credential helpers and filter programs (`filter` in `.gitattributes`, other than Git LFS) are not run. The
-app asks you to sign in instead, or says what it cannot do. The git-lfs program is not needed, except where a hook of
+Git's credential helpers and filter programs (`filter` in `.gitattributes`, other than Git LFS) are not run. The app asks
+you to sign in instead, or says what it cannot do. The git-lfs program is not needed, except where a hook of
 your repository calls it.
 
 The terminal buttons take Windows Terminal, else PowerShell 7, Windows PowerShell or `cmd`; on a Mac iTerm or Terminal;

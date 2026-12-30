@@ -1,6 +1,6 @@
 # Run one child on SimpleGit.Bench's private desktop. The job owns the entire process tree.
 param(
-    [Parameter(Mandatory)][ValidateSet('stable', 'rc1', 'setup', 'open', 'gh')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('stable', 'rc1', 'candidate', 'setup', 'open', 'gh')][string]$Mode,
     [Parameter(Mandatory)][ValidateSet('medium', 'changes', 'large', 'refresh')][string]$Tier,
     [Parameter(Mandatory)][ValidatePattern('^[a-z0-9-]+$')][string]$Label
 )
@@ -10,7 +10,7 @@ $root = Join-Path $env:RUNNER_TEMP trials
 $repo = Join-Path $root 'fixture/repo'
 $fixtureHome = Join-Path $root home
 $trial = New-Item -ItemType Directory -Path (Join-Path $root $Label)
-$native = $Mode -in 'rc1', 'stable'
+$native = $Mode -in 'rc1', 'stable', 'candidate'
 $app = if ($native) { $Mode } else { 'gh' }
 $exe = Get-Content -Raw -LiteralPath (Join-Path $root "$app.txt")
 if (!$exe.StartsWith((Join-Path $root "$app\"), [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected application path' }

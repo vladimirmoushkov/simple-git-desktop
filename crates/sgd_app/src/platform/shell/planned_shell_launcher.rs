@@ -10,13 +10,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use sgd_workspace::platform::{
-    EditorLauncher, LaunchMode, LaunchPlan, LaunchPlanner, MachineProbe, OsInfo, ShellLaunchError, ShellLauncher,
-    SystemProbe,
-};
+use sgd_workspace::platform::{EditorLauncher, LaunchMode, LaunchPlan, LaunchPlanner, ShellLaunchError, ShellLauncher};
 
 use super::process_launcher::{OsStepRunner, StepRunner, require_file, require_folder, require_item, require_web_uri};
-use super::terminal_command::{TerminalAttempt, TerminalCommand, TerminalPlan};
 
 /// How long a `StartAndCheck` step (a DBus call) may take to answer.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -25,18 +21,17 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct PlannedShellLauncher {
     planner: LaunchPlanner,
     runner: Arc<dyn StepRunner>,
-    probe: Arc<dyn SystemProbe>,
 }
 
 impl PlannedShellLauncher {
     /// The launcher for this machine (C#: `ShellLauncher.Create()`: `new PlannedShellLauncher(LaunchPlanner.Current)`).
     pub fn current() -> Self {
-        Self { planner: LaunchPlanner::current(), runner: Arc::new(OsStepRunner), probe: Arc::new(MachineProbe) }
+        Self { planner: LaunchPlanner::current(), runner: Arc::new(OsStepRunner) }
     }
 
-    /// A launcher over a planner, a runner and the probe the terminal command is built with (tests).
-    pub fn with_runner(planner: LaunchPlanner, runner: Arc<dyn StepRunner>, probe: Arc<dyn SystemProbe>) -> Self {
-        Self { planner, runner, probe }
+    /// A launcher over a planner and a runner (tests).
+    pub fn with_runner(planner: LaunchPlanner, runner: Arc<dyn StepRunner>) -> Self {
+        Self { planner, runner }
     }
 
     /// Tries the plan's steps in order; the first that starts (or, for a check, exits 0) wins.
@@ -45,7 +40,7 @@ impl PlannedShellLauncher {
         for step in &plan.steps {
             let attempt = match step.mode {
                 LaunchMode::ShellOpen => {
-                    self.runner.shell_open(&step.file_name, None, step.working_directory.as_deref()).map(|()| true)
+                    self.runner.shell_open(&step.file_name, step.working_directory.as_deref()).map(|()| true)
                 }
                 LaunchMode::StartAndCheck => self
                     .runner
@@ -72,37 +67,6 @@ impl PlannedShellLauncher {
             None => ShellLaunchError::new(plan.failure_message.clone()),
         })
     }
-
-    fn run_terminal(&self, plan: &TerminalPlan) -> Result<(), ShellLaunchError> {
-        let mut last: Option<std::io::Error> = None;
-        for attempt in &plan.attempts {
-            let result = match attempt {
-                TerminalAttempt::ShellOpen { target, parameters, working_directory } => {
-                    // The only attempt on Windows: its failure is the answer (C#: the exception's message).
-                    return self
-                        .runner
-                        .shell_open(target, Some(parameters), Some(working_directory))
-                        .map_err(Into::into);
-                }
-                TerminalAttempt::Start(step) => self.runner.start(
-                    &step.file_name,
-                    &step.arguments,
-                    step.working_directory.as_deref(),
-                    step.raw_arguments.as_deref(),
-                ),
-            };
-            match result {
-                Ok(()) => return Ok(()),
-                Err(error) => last = Some(error),
-            }
-        }
-        // One attempt and it failed (macOS): the OS's reason is the message; none found: the plan's.
-        match (last, plan.attempts.len()) {
-            (Some(error), 1) => Err(error.into()),
-            (Some(error), _) => Err(ShellLaunchError::with_inner(plan.failure_message.clone(), error)),
-            (None, _) => Err(ShellLaunchError::new(plan.failure_message.clone())),
-        }
-    }
 }
 
 impl ShellLauncher for PlannedShellLauncher {
@@ -124,17 +88,6 @@ impl ShellLauncher for PlannedShellLauncher {
 
     fn open_uri(&self, uri: &str) -> Result<(), ShellLaunchError> {
         self.execute(&self.planner.open_uri(&require_web_uri(uri)?))
-    }
-
-    // History feature: "Show commit in terminal" (`TerminalCommand`; Windows verified, Linux and macOS not run).
-    fn can_run_in_terminal(&self) -> bool {
-        true
-    }
-
-    fn run_in_terminal(&self, directory: &str, program: &str, arguments: &[String]) -> Result<(), ShellLaunchError> {
-        let folder = require_folder(directory)?;
-        let plan = TerminalCommand::plan(OsInfo::current(), &*self.probe, &folder, program, arguments)?;
-        self.run_terminal(&plan)
     }
 }
 
@@ -197,13 +150,8 @@ mod tests {
             Ok(self.exit_codes.iter().find(|(program, _)| program == file_name).and_then(|(_, code)| *code))
         }
 
-        fn shell_open(
-            &self,
-            target: &str,
-            parameters: Option<&str>,
-            working_directory: Option<&str>,
-        ) -> io::Result<()> {
-            self.note(format!("shell {target} {parameters:?} in {working_directory:?}"), target)
+        fn shell_open(&self, target: &str, working_directory: Option<&str>) -> io::Result<()> {
+            self.note(format!("shell {target} in {working_directory:?}"), target)
         }
     }
 
@@ -216,8 +164,7 @@ mod tests {
 
     fn make_launcher(planner: LaunchPlanner, runner: Recording) -> (PlannedShellLauncher, Arc<Recording>) {
         let runner = Arc::new(runner);
-        let probe: Arc<dyn SystemProbe> = Arc::new(FakeProbe::new(OsFamily::Linux));
-        (PlannedShellLauncher::with_runner(planner, runner.clone(), probe), runner)
+        (PlannedShellLauncher::with_runner(planner, runner.clone()), runner)
     }
 
     // C#: the DBus reveal falls back to opening the folder when no file manager answers (QA Linux D9).
@@ -286,7 +233,7 @@ mod tests {
             runner.calls(),
             [
                 r#"start C:\Windows\explorer.exe /select,"C:\dev\a.cs" in None"#.to_string(),
-                r#"shell C:\Windows\System32\cmd.exe None in Some("C:\\dev")"#.to_string(),
+                r#"shell C:\Windows\System32\cmd.exe in Some("C:\\dev")"#.to_string(),
             ]
         );
     }
@@ -315,10 +262,6 @@ mod tests {
             launcher.open_uri("file:///etc/passwd").unwrap_err().message(),
             "Only http and https links can be opened."
         );
-        assert_eq!(
-            launcher.run_in_terminal(&missing, "git", &[]).unwrap_err().message(),
-            format!("The folder {missing} does not exist.")
-        );
         assert!(runner.calls().is_empty());
 
         // What exists goes through the planner: xdg-open with the full path.
@@ -333,37 +276,5 @@ mod tests {
                 format!("start /usr/bin/xdg-open {file} in None"),
             ]
         );
-    }
-
-    #[test]
-    fn a_terminal_command_tries_each_attempt_and_names_the_failure() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path().to_string_lossy().into_owned();
-        let plan = |attempts: Vec<TerminalAttempt>| TerminalPlan {
-            attempts,
-            failure_message: "No terminal was found.".into(),
-        };
-        let start =
-            |program: &str| TerminalAttempt::Start(LaunchStep::new(program, &["-e", "git"]).in_directory(root.clone()));
-
-        let (launcher, runner) =
-            make_launcher(linux_planner(), Recording { failing: vec!["/a".into()], ..Default::default() });
-        launcher.run_terminal(&plan(vec![start("/a"), start("/b")])).unwrap();
-        assert_eq!(runner.calls().len(), 2);
-
-        let (launcher, _) = launcher_failing(&["/a", "/b"]);
-        let error = launcher.run_terminal(&plan(vec![start("/a"), start("/b")])).unwrap_err();
-        assert_eq!(error.message(), "No terminal was found.");
-        let error = launcher.run_terminal(&plan(vec![start("/a")])).unwrap_err();
-        assert_eq!(error.message(), "/a could not be found");
-        let error = launcher.run_terminal(&plan(vec![])).unwrap_err();
-        assert_eq!(error.message(), "No terminal was found.");
-    }
-
-    fn launcher_failing(programs: &[&str]) -> (PlannedShellLauncher, Arc<Recording>) {
-        make_launcher(
-            linux_planner(),
-            Recording { failing: programs.iter().map(|program| program.to_string()).collect(), ..Default::default() },
-        )
     }
 }

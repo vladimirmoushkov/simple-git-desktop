@@ -29,7 +29,6 @@ mod settings_host;
 mod settings_location;
 mod settings_store;
 mod sign_in_watch;
-mod speed_up_feature;
 #[cfg(test)]
 mod test_fixtures;
 #[cfg(test)]
@@ -59,16 +58,13 @@ pub use remote_authentication::{
     AuthenticationMode, AuthenticationRules, RemoteAuthenticationStore, RemoteUrls, RepositoryPreferences,
 };
 pub use repository_settings_dialog::{
-    REFRESH_HINT, REFRESH_LABEL, RemoteChoice, RepositorySettingsDialog, SPEED_UP_LABEL, TURNING_OFF_GIT_SPEED_UPS,
-    WorkContext, speed_up_hint,
+    REFRESH_HINT, REFRESH_LABEL, RemoteChoice, RepositorySettingsDialog, TURNING_OFF_GIT_SPEED_UPS, WorkContext,
 };
 pub use settings_dialog::{IdentityChoice, SettingsDialog, TrustKind, TrustRow};
 pub use settings_feature::{
     DIAGNOSTICS_COPIED_NOTICE, DIAGNOSTICS_READ_LIMIT, SETTINGS_WITH_TOOLS_DESCRIPTION, SettingsFeature, SettingsParts,
 };
 pub use settings_host::{
-    CoreSpeedUpRead, DiagnosticsCopied, DiagnosticsSignal, OpenCheckout, SettingsHost, SettingsShell, SharedFuture,
-    SpeedUpRead, ready_shared,
+    DiagnosticsCopied, DiagnosticsSignal, OpenCheckout, SettingsHost, SettingsShell, SharedFuture, ready_shared,
 };
 pub use sign_in_watch::{Mirror, SignInWatch};
-pub use speed_up_feature::{CoreSpeedUpGit, SpeedUpFeature, SpeedUpGit, WaitingWatch};

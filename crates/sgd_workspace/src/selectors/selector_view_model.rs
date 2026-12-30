@@ -257,7 +257,7 @@ impl<T: SelectorRow> SelectorViewModel<T> {
     fn cancel_load(&mut self) {
         self.generation += 1;
         if let Some(cancel) = self.cancel.take() {
-            // Cancelling may stop Git processes; not on the UI thread (C#: `OffUiCancellation`).
+            // Cancelling may wait for what it stops; not on the UI thread (C#: `OffUiCancellation`).
             std::thread::spawn(move || cancel.cancel());
         }
         self.load_task = Task::ready(());

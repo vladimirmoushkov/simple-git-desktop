@@ -15,6 +15,7 @@
 //! - [`write_new_files`]: the folder of a new submodule is empty and its repository has no index yet (an initial
 //!   checkout): the files of the commit HEAD already names are written, nothing else changes.
 
+use crate::errors::{git_error, unsupported_error};
 use crate::lfs::bring;
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::commit::transaction_line;
@@ -28,7 +29,6 @@ use crate::native_write::sparse_move::{self, Border, Conflicts, touched};
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, head::HeadLock, worktree_writer};
 use crate::object_id::{Format, zero_beside};
-use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
 use git2::{Oid, Repository, RepositoryState};

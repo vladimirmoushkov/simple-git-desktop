@@ -133,7 +133,6 @@ fn compare(
             }
         }
     }
-    assert!(engine.cli_attempts().is_empty(), "{:?}", engine.cli_attempts());
     assert!(different.is_empty(), "{} messages differ:\n{}", different.len(), different.join("\n"));
 }
 

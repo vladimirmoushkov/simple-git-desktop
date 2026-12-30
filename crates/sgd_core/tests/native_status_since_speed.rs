@@ -221,7 +221,7 @@ impl Ours {
         self.position += 1;
         let started = Instant::now();
         self.git.status_since(&self.location, &journal).expect("our status");
-        (started.elapsed(), self.git.last_route("status").unwrap_or("?"))
+        (started.elapsed(), self.git.last_status_route().unwrap_or("?"))
     }
 
     fn full(&self) -> Duration {

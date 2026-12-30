@@ -29,6 +29,7 @@
 //! Unlike Git, a folder that could not be deleted completely keeps its registration, so the worktree can still be
 //! removed again.
 
+use crate::errors::{git_error, unsupported_error};
 use crate::lfs::only_here::{self, Folder};
 use crate::links::is_link;
 use crate::model::{RepositoryLocation, Worktree};
@@ -41,7 +42,6 @@ use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
 use crate::native_write::worktree_writer::{self, Token};
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
-use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
@@ -456,7 +456,7 @@ fn tracked_files_are_whole(token: &Token, index: &git2::Index, changes: &[Change
 /// one sentence for changes (`Wording::whole_folder`), which names the resolved folder where Git names the argument.
 fn is_changes_refusal(error: &anyhow::Error) -> bool {
     error
-        .downcast_ref::<crate::process::GitError>()
+        .downcast_ref::<crate::errors::GitError>()
         .is_some_and(|e| e.exit_code == 128 && e.message.contains("contains modified or untracked files"))
 }
 
@@ -566,8 +566,8 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
         return Err(partial_error(
             REMOVAL,
             format!(
-                "{}.{already} The committed files are untouched and the worktree was kept; if another program holds \
-                 these, close it, then delete the worktree again.",
+                "Not every ignored file could be removed: {}.{already} The committed files are untouched and the worktree \
+                 was kept; if another program holds these, close it, then delete the worktree again.",
                 removal.notices.join("; ")
             ),
         ));
@@ -990,7 +990,8 @@ fn remove_everything(folder: &Path) -> Result<()> {
         return Err(partial_error(
             REMOVAL,
             format!(
-                "{}. The worktree was kept; delete the worktree again after closing what holds them.",
+                "Not every file could be removed: {}. The worktree was kept; delete the worktree again after closing what \
+                 holds them.",
                 failed.join("; ")
             ),
         ));

@@ -32,7 +32,6 @@ fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     let got =
         built_in.status(&location).unwrap_or_else(|error| panic!("{what}: the built-in status failed: {error:#}"));
     assert_eq!(describe(&want), describe(&got), "{what}");
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     got
 }
 
@@ -207,7 +206,6 @@ fn an_lfs_extension_refuses_the_lfs_files_only() {
     let named: Vec<&str> = got.unread.iter().map(|u| u.path.as_str()).collect();
     assert_eq!(named, ["assets/big.bin"], "{got:?}");
     assert!(got.changes.iter().any(|c| c.path == "notes.txt"), "{got:?}");
-    assert!(built_in.cli_attempts().is_empty());
 }
 
 /// Many requests for one checkout at once: every caller gets Git's answer, from at most one running and one waiting
@@ -230,7 +228,6 @@ fn concurrent_status_reads_of_one_checkout_all_answer_as_git_does() {
     for answer in &answers {
         assert_eq!(&want, answer);
     }
-    assert!(built_in.cli_attempts().is_empty());
 }
 
 /// Attribute lines as Git reads them: a quoted pattern is one, a line with a `# note` after the attributes and a
@@ -319,7 +316,6 @@ fn attr_tree_refuses_the_files_that_need_conversion_only() {
     assert_eq!(status.unread.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["a.txt"], "{status:?}");
     assert!(status.unread[0].reason.contains("attr.tree"), "{status:?}");
     assert!(status.changes.iter().any(|c| c.path == "c.txt" && c.is_untracked), "{status:?}");
-    assert!(built_in.cli_attempts().is_empty());
 }
 
 /// A file written in the same clock tick as the index is racily clean: its stat equals the index's, but the stat cannot
@@ -344,7 +340,6 @@ fn a_racily_clean_file_is_unread_under_attr_tree_never_clean() {
     assert_eq!(unread, ["a.txt", "b.txt"], "{status:?}");
     assert!(status.changes.is_empty(), "a racy file is not shown as changed: {status:?}");
     assert!(status.unread.iter().all(|u| u.reason.contains("attr.tree")), "{status:?}");
-    assert!(built_in.cli_attempts().is_empty());
 }
 
 /// G2 recheck N3: an LFS file whose content is its pointer's but whose executable bit differs from the index is a

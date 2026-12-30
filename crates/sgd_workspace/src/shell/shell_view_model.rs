@@ -12,7 +12,7 @@
 //! The settings feature and the update check are `attach_settings` (they need the platform services, which
 //! `ShellOptions` does not carry): it creates `UpdateCheck` (`updates()`) and `SettingsFeature`
 //! (`settings_feature()`), registers the settings commands' handlers, and attaches the header actions with the
-//! feature as their `HeaderHooks`. `start` then makes the one-time speed-up offer and the update check's start.
+//! feature as their `HeaderHooks`. `start` then starts the update check.
 //! `ShellOptions::clock` is the C# `TimeProvider`: the workspace controller holds it for every timed wait.
 //!
 //! `attach_settings` also hands the platform's launcher, clipboard, editor and file picker to the handlers that need
@@ -439,8 +439,6 @@ impl ShellViewModel {
     /// Opens `path`, else the remembered checkout that the start-up read looks for (`use_startup_read`), or shows the
     /// welcome state. Without a start-up read nobody's list is opened by itself: renders, self-checks. C#: `Start`.
     pub fn start(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
-        // The list as loaded, before this start's open adds its checkout: what the one-time speed-up offer counts.
-        let listed = self.settings.read(cx).current().recent.clone();
         self.workspace.update(cx, |workspace, cx| match path {
             Some(path) => workspace.open(path, cx),
             None => workspace.open_remembered(cx),
@@ -450,9 +448,6 @@ impl ShellViewModel {
         // After the opening began, which clears the status row. A damaged or unreadable file: its list is not there.
         if let Some(problem) = self.settings.read(cx).problem() {
             self.report_settings_problem(&problem, cx);
-        }
-        if let Some(feature) = self.settings_feature.clone() {
-            feature.speed_up().update(cx, |speed_up, cx| speed_up.offer_once(listed, cx));
         }
         if let Some(updates) = self.updates.clone() {
             // After the startup open's reads, never in their way; nothing unless the desktop app enabled it.

@@ -725,7 +725,7 @@ fn a_file_a_pick_or_its_abort_cannot_remove_is_named_in_the_notice(cx: &mut Test
         eprintln!("not run: a folder's rights stop nothing here");
         return;
     }
-    let (h, _) = Harness::open_native(cx, &checkout);
+    let h = Harness::open(cx, &checkout);
     show_branch(&h, cx, "main", true);
     let pick = |cx: &mut TestAppContext, subject: &str| {
         select(&h, cx, &[subject]);
@@ -1033,6 +1033,7 @@ fn a_failure_after_the_stash_says_the_changes_are_in_it_whatever_the_failure() {
     let declined = anyhow::Error::new(sgd_core::Unsupported {
         operation: "cherry-pick".into(),
         requirement: "a commit is a root commit, which is not picked here yet; nothing was changed".into(),
+        is_unreadable: false,
     });
     let text = CherryPickActions::after_stash(declined, stash).to_string();
     assert!(
@@ -1153,7 +1154,7 @@ fn damaged_state_still_shows_the_band(cx: &mut TestAppContext, while_open: bool)
         if !while_open {
             damage();
         }
-        let (h, _git) = Harness::open_native(cx, &checkout);
+        let h = Harness::open(cx, &checkout);
         let banner = banner(&h, cx);
         if while_open {
             assert!(pump(cx, |cx| banner_visible(&h, cx)), "{case}: no band before the damage");
@@ -1213,7 +1214,7 @@ fn an_abort_answered_after_another_pick_began_throws_nothing_away(cx: &mut TestA
         assert!(!try_run(&checkout, &["cherry-pick", &commit]), "the pick was to stop on a conflict");
     };
     pick("Retry sensor reads");
-    let (h, _git) = Harness::open_native(cx, &checkout);
+    let h = Harness::open(cx, &checkout);
     assert!(pump(cx, |cx| banner_visible(&h, cx)));
     wait_idle(&h, cx);
     assert!(execute(&h, cx, ids::ABORT));

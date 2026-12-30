@@ -397,12 +397,11 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 steps: vec![Step::Hover("sync:primary"), Step::Wait(1000), Step::Shot("card")],
             },
         ],
-        // C#: `SpeedUpShots`: the status row's notices.
+        // The status row's notices with buttons, and Repository settings.
         "speedup" => vec![
             scene("notice-two", vec![Step::Status("notice-two"), Step::Shot("")]),
             scene("notice", vec![Step::Status("notice"), Step::Shot("")]),
-            // The built-in engine's Repository settings: "Refresh from file changes" and Git's own speed-ups with
-            // Turn off.
+            // "Refresh from file changes", and Git's own speed-ups with Turn off.
             Scene {
                 name: "repository-settings",
                 fixture: Some(FixtureKind::GitSpeedUps),

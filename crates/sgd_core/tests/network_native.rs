@@ -1,7 +1,6 @@
 //! The built-in network engine (`Git::native`) against local repositories as remotes, with the installed Git as the
 //! oracle: it runs the same operation on an identical twin, and the references, the configuration and the files must
 //! be the same. libgit2's local transport is used for the path remotes; it starts no `upload-pack` or `receive-pack`.
-//! Every test also asserts that the engine under test started no process and attempted no command-line Git.
 //!
 //! Network transports (HTTP, HTTPS, SSH, proxies) are in `native_transport.rs`, behind
 //! `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`.
@@ -28,12 +27,6 @@ fn native() -> Git {
         ("ProgramFiles".to_string(), empty.display().to_string()),
         ("LOCALAPPDATA".to_string(), empty.display().to_string()),
     ])
-}
-
-/// The engine under test started nothing and tried no command-line Git.
-fn assert_no_launches(git: &Git, before: usize) {
-    assert_eq!(git.processes_started(), 0, "the built-in engine started a process");
-    assert_eq!(Git::cli_attempts_total(), before, "the built-in engine tried the command line");
 }
 
 fn path_text(path: &Path) -> String {
@@ -100,7 +93,6 @@ fn a_native_clone_is_the_clone_git_makes() {
     let sandbox = Sandbox::new("a_native_clone_is_the_clone_git_makes");
     let (remote, _) = remote_with_history(&sandbox);
     let git = native();
-    let before = Git::cli_attempts_total();
     let oracle = sandbox.path(&["oracle"]);
     run(&sandbox.root, &["clone", "--quiet", "--no-hardlinks", &path_text(&remote), oracle.to_str().unwrap()]);
 
@@ -110,7 +102,6 @@ fn a_native_clone_is_the_clone_git_makes() {
     let location = git
         .clone_repository_with_progress(&path_text(&remote), &engine, Some(&progress), &Cancel::new(), None)
         .unwrap();
-    assert_no_launches(&git, before);
     assert_eq!(location.worktree_path.as_deref().map(|p| p.join("dir").join("b.txt").is_file()), Some(true));
 
     assert_eq!(references(&engine), references(&oracle));
@@ -139,10 +130,8 @@ fn a_native_clone_of_an_empty_repository_has_an_unborn_branch() {
     let remote = sandbox.path(&["empty.git"]);
     run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
     let git = native();
-    let before = Git::cli_attempts_total();
     let engine = sandbox.path(&["engine"]);
     git.clone_repository(&path_text(&remote), &engine, &Cancel::new(), None).unwrap();
-    assert_no_launches(&git, before);
     assert!(engine.join(".git").is_dir());
     assert_eq!(references(&engine), "");
     assert_eq!(run(&engine, &["remote"]).trim(), "origin");
@@ -153,7 +142,6 @@ fn a_failed_or_cancelled_clone_leaves_the_destination_as_it_was() {
     let sandbox = Sandbox::new("a_failed_or_cancelled_clone_leaves_the_destination_as_it_was");
     let (remote, _) = remote_with_history(&sandbox);
     let git = native();
-    let before = Git::cli_attempts_total();
 
     // an address that does not exist: nothing is created
     let missing = sandbox.path(&["missing.git"]);
@@ -189,7 +177,6 @@ fn a_failed_or_cancelled_clone_leaves_the_destination_as_it_was() {
     assert!(is_cancelled(&error), "{error}");
     assert!(!target.exists());
     assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 0, "a stage folder was left");
-    assert_no_launches(&git, before);
 }
 
 /// The remote moves: a new commit, a branch, tags (one of them on an old commit), and a branch is gone.
@@ -482,10 +469,8 @@ fn a_native_fetch_gives_the_references_git_gives() {
     run(&oracle, &["fetch", "--quiet", "--atomic"]);
 
     let git = native();
-    let before = Git::cli_attempts_total();
     let location = git.open(&engine).unwrap();
     git.fetch(&location, &Cancel::new(), None).unwrap();
-    assert_no_launches(&git, before);
 
     assert_eq!(references(&engine), references(&oracle));
     let heads = references(&engine);
@@ -663,10 +648,8 @@ fn a_native_push_publishes_a_branch_and_sets_the_upstream_like_git() {
     run(&oracle, &["push", "--quiet", "--set-upstream", "origin", "refs/heads/release/new:refs/heads/release/new"]);
 
     let git = native();
-    let before = Git::cli_attempts_total();
     let location = git.open(&engine).unwrap();
     git.push(&location, "release/new", Some("origin"), None).unwrap();
-    assert_no_launches(&git, before);
 
     let engine_tip = run(&engine, &["rev-parse", "release/new"]).trim().to_string();
     assert_eq!(run(&remote, &["rev-parse", "release/new"]).trim(), engine_tip);
@@ -724,7 +707,6 @@ fn a_force_with_lease_rewrites_the_branch_the_lease_names_and_refuses_a_moved_on
     let (remote, _) = remote_with_history(&sandbox);
     let (_, engine) = twins(&sandbox, &remote);
     let git = native();
-    let before = Git::cli_attempts_total();
     let location = git.open(&engine).unwrap();
     let expected = run(&remote, &["rev-parse", "main"]).trim().to_string();
 
@@ -751,7 +733,6 @@ fn a_force_with_lease_rewrites_the_branch_the_lease_names_and_refuses_a_moved_on
     git.rewrite_remote(&location, &rewrite, None, &Cancel::new(), None).unwrap();
     assert_eq!(run(&remote, &["rev-parse", "main"]).trim(), rewrite.local_commit);
     assert_eq!(run(&engine, &["rev-parse", "origin/main"]).trim(), rewrite.local_commit);
-    assert_no_launches(&git, before);
 }
 
 #[test]
@@ -882,10 +863,8 @@ fn instead_of_is_applied_to_clone_fetch_and_push_and_the_clone_keeps_the_typed_a
     run(&sandbox.root, &["clone", "--quiet", &typed, oracle.to_str().unwrap()]);
 
     let git = native();
-    let before = Git::cli_attempts_total();
     let engine = sandbox.path(&["engine"]);
     let location = git.clone_repository(&typed, &engine, &Cancel::new(), None).unwrap();
-    assert_no_launches(&git, before);
     assert_eq!(run(&engine, &["config", "remote.origin.url"]).trim(), typed, "the typed address is kept");
     assert_eq!(run(&oracle, &["config", "remote.origin.url"]).trim(), typed);
     assert_eq!(references(&engine), references(&oracle));
@@ -954,7 +933,6 @@ fn a_remote_helper_address_is_refused_by_name() {
     run(&engine, &["config", "http.sslCert", "client.pem"]);
     let error = git.fetch(&location, &Cancel::new(), None).unwrap_err();
     assert!(network_refused(&error).is_some_and(|refusal| refusal.setting == "http.sslCert"), "{error}");
-    assert_eq!(git.processes_started(), 0);
 }
 
 #[test]
@@ -965,7 +943,6 @@ fn the_remote_lists_and_pages_are_read_without_git() {
     run(&engine, &["remote", "add", "github", "git@github.com:example/project.git"]);
     run(&engine, &["remote", "add", "web", "https://user:secret@example.com/team/repo.git"]);
     let git = native();
-    let before = Git::cli_attempts_total();
     let location = git.open(&engine).unwrap();
     assert_eq!(git.list_remotes(&location).unwrap(), ["github", "origin", "web"]);
     assert_eq!(git.get_remote_page_for(&location, "origin").unwrap(), None);
@@ -981,5 +958,4 @@ fn the_remote_lists_and_pages_are_read_without_git() {
     );
     let error = git.get_remote_page_for(&location, "nope").unwrap_err();
     assert!(error.to_string().contains("No such remote"), "{error}");
-    assert_no_launches(&git, before);
 }

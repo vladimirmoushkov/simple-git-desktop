@@ -367,7 +367,8 @@ impl LineStaging {
         cx.notify();
     }
 
-    /// The first pick in a document asks Git whether the file is filtered (once per document, on a worker).
+    /// The first pick in a document asks the engine whether lines of the file can be staged at all (once per document, on a
+    /// worker).
     fn after_pick(&mut self, cx: &mut Context<Self>) {
         let Some(doc) = self.document().cloned() else { return };
         let key = Arc::as_ptr(&doc) as usize;

@@ -78,5 +78,4 @@ fn a_filter_in_the_system_attributes_file_refuses_staging_and_switching() {
     assert!(!repo.join("payload.big").exists());
     switch_branch(&native, &location, "plain", &Cancel::new()).expect("a branch without such files switches");
     assert_eq!(run(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "plain");
-    assert!(native.cli_attempts().is_empty());
 }

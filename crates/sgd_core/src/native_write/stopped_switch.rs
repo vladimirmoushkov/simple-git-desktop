@@ -15,9 +15,9 @@ use super::sparse_move::{Border, Conflicts, SKIP_WORKTREE, entry_without_stat};
 use super::tree_paths::TreePaths;
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer::{GITLINK, Record, Token, Told, forget_record};
+use crate::errors::git_error;
 use crate::lfs::bring;
 use crate::object_id::Format;
-use crate::process::git_error;
 use crate::{Cancel, Git, RepositoryLocation, WriteKind};
 use anyhow::Result;
 use git2::{Index, Oid, Repository, RepositoryState};
@@ -456,7 +456,6 @@ impl Git {
 
     /// The switch of this checkout that stopped halfway, or None. No file of the person's is changed; the record of a switch
     /// of which nothing is left in the folder goes, so that a later edit is not taken for one of the other branch's file.
-    /// (The Git edition keeps no such record.)
     pub fn stopped_switch(&self, location: &RepositoryLocation, cancel: &Cancel) -> Result<Option<StoppedSwitch>> {
         if location.is_bare || !super::worktree_writer::has_record(&location.git_directory) {
             return Ok(None);

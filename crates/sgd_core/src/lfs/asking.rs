@@ -5,7 +5,7 @@ use super::batch::{self, Answer, Way};
 use super::fetch::{LONGEST_WAIT, MOST_TRIES};
 use super::http::{Client, NoBatch, Trouble};
 use super::pointer::Pointer;
-use crate::process::git_error;
+use crate::errors::git_error;
 use std::time::SystemTime;
 
 /// Why there are no addresses.

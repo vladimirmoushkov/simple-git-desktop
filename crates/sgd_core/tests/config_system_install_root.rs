@@ -55,5 +55,4 @@ fn the_system_file_of_a_git_for_windows_install_is_read_without_any_search() {
     let theirs = summary(&common::oracle::status_in(&repo, &set, true).expect("oracle status"));
     assert_eq!(theirs, ["?? note.md"], "Git with the install's file sees the CRLF file as unchanged");
     assert_eq!(ours, theirs);
-    assert!(native.cli_attempts().is_empty());
 }

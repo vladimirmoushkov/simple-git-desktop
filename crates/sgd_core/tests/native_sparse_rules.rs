@@ -37,7 +37,6 @@ fn assert_same(checkout: &Path, asked: &[&str], what: &str) -> Vec<String> {
         };
         assert_eq!(answer, want, "{what}: {path}");
     }
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     got.changes.iter().filter(|change| change.is_untracked).map(|change| change.path.clone()).collect()
 }
 

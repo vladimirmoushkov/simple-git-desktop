@@ -260,6 +260,147 @@ fn into_pack(work: &Path, ids: &[String]) -> PathBuf {
     work.join(format!(".git/objects/pack/pack-{}.pack", String::from_utf8(name.stdout).unwrap().trim()))
 }
 
+/// The abort of a merge keeps what somebody made of the files in conflict. It can be there already: here, in a pack, in a pack that
+/// was fetched with a filter (`.promisor`), or where the objects are borrowed from. It is made young and written again just where
+/// `git add` does that, so that what clears old objects away leaves it. (An object that this account may not make
+/// young is written again. That takes a file of another account, which a test cannot make.)
+#[test]
+fn an_abort_makes_what_a_file_in_conflict_holds_young_as_git_add_does() {
+    let sb = Sandbox::new("staging_abort");
+    let places = ["its own file", "a pack", "a pack with a filter", "a file of the lender", "a pack of the lender"];
+    for place in places {
+        let [with_git, with_engine] = [true, false].map(|with_git| {
+            let what = format!("{place}, {}", who(with_git));
+            let work = small_work(&sb, &what.replace([' ', ','], "_"));
+            for (branch, text) in [("main", "ours\n"), ("side", "theirs\n")] {
+                git_ok(&work, &["switch", "-q", "-C", branch, "HEAD"]);
+                write(&work, "first", text);
+                git_ok(&work, &["commit", "-q", "-a", "-m", branch]);
+                git_ok(&work, &["switch", "-q", "--detach", "HEAD^"]);
+            }
+            git_ok(&work, &["switch", "-q", "main"]);
+            assert!(!git_try(&work, &["merge", "-q", "side"]).ok(), "fixture");
+            write(&work, "first", "half resolved\n");
+            let id = git_ok(&work, &["hash-object", "-w", "first"]).trim().to_string();
+            let own = loose(&work, &id);
+            let mut file = own.clone();
+            if place.contains("lender") {
+                let lender = small_work(&sb, &format!("{}_lender", what.replace([' ', ','], "_")));
+                std::fs::copy(work.join("first"), lender.join("first")).unwrap();
+                assert_eq!(git_ok(&lender, &["hash-object", "-w", "first"]).trim(), id, "fixture");
+                make_writable(&own);
+                std::fs::remove_file(&own).unwrap();
+                let named = format!("{}\n", lender.join(".git/objects").display());
+                std::fs::write(work.join(".git/objects/info/alternates"), named).unwrap();
+                file = loose(&lender, &id);
+                if place.contains("pack") {
+                    file = into_pack(&lender, std::slice::from_ref(&id));
+                }
+            } else if place.contains("pack") {
+                file = into_pack(&work, std::slice::from_ref(&id));
+                if place.contains("filter") {
+                    std::fs::write(file.with_extension("promisor"), "").unwrap();
+                }
+            }
+            make_old(&file);
+            if with_git {
+                git_ok(&work, &["add", "first"]);
+            } else {
+                let (engine, at) = (native(), location(&work));
+                let lost = engine.count_lost_with_merge(&at).unwrap();
+                assert_eq!(lost, ["first"], "{what}");
+                engine.abort_merge(&at, &lost, None, &sgd_core::Cancel::new()).unwrap();
+                assert_eq!(std::fs::read_to_string(work.join("first")).unwrap(), "ours\n", "{what}");
+                assert_eq!(git_ok(&work, &["status", "--porcelain"]), "", "{what}");
+            }
+            git_ok(&work, &["cat-file", "-e", &id]);
+            let seen = (is_young(&file), own.exists());
+            evidence("the content of a file in conflict", format!("{what}: young {}, a file here {}", seen.0, seen.1));
+            seen
+        });
+        assert_eq!(with_engine, with_git, "{place}: (young, a file here)");
+        assert!(with_engine.0 || with_engine.1, "{place}: only an old object is left");
+    }
+}
+
+/// What a merge or a pick wrote into a file in conflict holds nothing of the person's: it is not named among what is lost, Git's
+/// abort throws it away without a look, and here it is left as old as it is. That counts while `AUTO_MERGE` is there and is the one
+/// of this merge, as for the list of what is lost, and for exactly that content.
+#[test]
+fn an_abort_leaves_what_the_merge_wrote_as_it_is() {
+    let sb = Sandbox::new("staging_abort_left");
+    type Edit = fn(&Path);
+    let rows: [(&str, Edit, bool, bool); 7] = [
+        ("as the merge left it", |_| {}, false, false),
+        ("one byte more", |work| drop(append(work, "x")), true, true),
+        ("one byte more and back", |work| append(work, "x").set_len(length(work) - 1).unwrap(), false, false),
+        ("HEAD's side", |work| write(work, "first", "ours\n"), true, false),
+        ("without AUTO_MERGE", |work| std::fs::remove_file(auto_merge(work)).unwrap(), true, true),
+        ("with the AUTO_MERGE of an earlier merge", |work| make_old(&auto_merge(work)), true, true),
+        ("with other line ends", with_crlf, false, false),
+    ];
+    for (what, edit, young, is_lost) in rows {
+        for end in ["merge --abort", "cherry-pick --abort", "cherry-pick --skip"] {
+            let what = format!("{what}, {end}");
+            let work = small_work(&sb, &what.replace([' ', ',', '\''], "_"));
+            for (branch, text) in [("main", "ours\n"), ("side", "theirs\n")] {
+                git_ok(&work, &["switch", "-q", "-C", branch, "HEAD"]);
+                write(&work, "first", text);
+                git_ok(&work, &["commit", "-q", "-a", "-m", branch]);
+                git_ok(&work, &["switch", "-q", "--detach", "HEAD^"]);
+            }
+            git_ok(&work, &["switch", "-q", "main"]);
+            assert!(!git_try(&work, &[end.split(' ').next().unwrap(), "side"]).ok(), "fixture");
+            assert!(auto_merge(&work).exists(), "fixture: {what}");
+            edit(&work);
+            let id = git_ok(&work, &["hash-object", "-w", "first"]).trim().to_string();
+            make_old(&loose(&work, &id));
+
+            let (engine, at, cancel) = (native(), location(&work), sgd_core::Cancel::new());
+            let lost = if end.starts_with("merge") {
+                let lost = engine.count_lost_with_merge(&at).unwrap();
+                engine.abort_merge(&at, &lost, None, &cancel).unwrap();
+                lost
+            } else {
+                let seen = engine.read_cherry_pick_for_show(&at).unwrap().unwrap();
+                let lost = engine.lost_with_pick(&at, &seen).unwrap().in_conflict;
+                match end {
+                    "cherry-pick --abort" => engine.abort_cherry_pick(&at, None, &cancel).unwrap(),
+                    _ => drop(engine.skip_cherry_pick(&at, None, &cancel).unwrap()),
+                }
+                lost
+            };
+            assert_eq!(lost, if is_lost { vec!["first"] } else { vec![] }, "{what}");
+            assert_eq!(is_young(&loose(&work, &id)), young, "{what}: young");
+            assert_eq!(std::fs::read_to_string(work.join("first")).unwrap().trim_end(), "ours", "{what}");
+            assert_eq!(git_ok(&work, &["status", "--porcelain"]), "", "{what}");
+            git_ok(&work, &["fsck", "--strict"]);
+        }
+    }
+}
+
+fn auto_merge(work: &Path) -> PathBuf {
+    work.join(".git/AUTO_MERGE")
+}
+
+fn with_crlf(work: &Path) {
+    git_ok(work, &["config", "core.autocrlf", "true"]);
+    let text = std::fs::read_to_string(work.join("first")).unwrap();
+    write(work, "first", &text.replace('\n', "\r\n"));
+}
+
+fn length(work: &Path) -> u64 {
+    std::fs::metadata(work.join("first")).unwrap().len()
+}
+
+fn append(work: &Path, text: &str) -> std::fs::File {
+    // (not opened to append: Windows cuts no file that was)
+    let mut file = std::fs::File::options().write(true).open(work.join("first")).unwrap();
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).unwrap();
+    std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    file
+}
+
 /// The trees of a commit or a stash are there already, in old files or an old pack that nothing names.
 #[test]
 fn an_old_tree_that_is_committed_is_young_again() {

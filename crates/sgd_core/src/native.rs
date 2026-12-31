@@ -1122,7 +1122,8 @@ fn read_status_from(
     let mut walked = None;
     let scoped = match (scoped, index.as_deref()) {
         (None, Some(index)) if rows != Rows::Tracked && !full_scan_only() => {
-            let (scope, found) = walk_for_all(repo, directory, index, &config, tip, trees, &ignore, stop)?;
+            let (scope, found) =
+                walk_for_all(repo, directory, index, &config, tip, trees, &ignore, leave_content, stop)?;
             walked = Some(found);
             match scope {
                 Some(scope) => {
@@ -1430,8 +1431,9 @@ fn ask_at_most(entries: usize) -> usize {
 
 /// Walks the working folder once: the untracked files, and of every tracked file whether it looks as its index entry says.
 /// What is staged, gone, a link instead of a file or has another executable bit is known then (`native_rows`). With it the paths
-/// libgit2 is to be asked about: those of another kind than their entry, unmerged ones, submodules. None when only libgit2's own scan of the whole
-/// folder can answer: too many such paths, a name that is not text, a link that the walk read through.
+/// libgit2 is to be asked about: those of another kind than their entry, unmerged ones, submodules that `has_moved` cannot tell of
+/// or whose content is read as well. None when only libgit2's own scan of the whole folder can answer: too many such paths, a name
+/// that is not text, a link that the walk read through.
 #[allow(clippy::too_many_arguments)]
 fn walk_for_all(
     repo: &Repository,
@@ -1441,6 +1443,7 @@ fn walk_for_all(
     tip: Option<Oid>,
     trees: Trees,
     ignore: &crate::native_ignore::Ignore,
+    leave_content: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<(Option<crate::native_incremental::Scope>, crate::native_ignore::Walked), Decline> {
     checkpoint(stop)?;
@@ -1474,7 +1477,20 @@ fn walk_for_all(
     let mut ask: std::collections::BTreeSet<String> = std::mem::take(&mut walked.ask).into_iter().collect();
     ask.extend(walked.known.to_ask().cloned());
     let mut folders = crate::native_rows::Folders::new(directory, fold, crate::same_names::composes(config));
+    let has_plain_modules = OnceCell::new();
     for entry in tracked.not_met() {
+        if entry.mode == 0o160000
+            && entry.stage == 0
+            && !entry.intent_to_add
+            && leave_content
+            && *has_plain_modules.get_or_init(|| has_plain_gitmodules(directory))
+            && let Some(has_moved) = has_moved(directory, Some(index), &entry.path)
+        {
+            if has_moved {
+                walked.known.changed.insert(entry.path.clone(), git2::Status::WT_MODIFIED);
+            }
+            continue;
+        }
         if entry.stage == 0 && !entry.intent_to_add {
             match folders.at(&entry.path) {
                 Found::Nothing if entry.is_regular_file() => {
@@ -1715,10 +1731,9 @@ fn collect_changes(
                 row.state |= state; // (it is staged as well)
             }
         }
-        // (one that did not move has no row where the content is left out; libgit2 would read all of `.gitmodules` for each: 3 ms
-        // with 500 submodules)
+        // (one that did not move has no row where the content is left out)
         let missing = missing.into_iter().filter(|(path, state)| {
-            !leave_content || *state != git2::Status::WT_MODIFIED || !is_at_the_recorded_commit(directory, index, path)
+            !leave_content || *state != git2::Status::WT_MODIFIED || has_moved(directory, index, path) != Some(false)
         });
         answered.extend(missing.map(|(path, state)| Row { path: Ok(path.clone()), state, staged: None }));
     }
@@ -1818,13 +1833,14 @@ fn collect_changes(
         // A submodule is a gitlink in the index or in HEAD, which can only differ where something is staged (the deltas'
         // modes are not asked: git2 panics on modes it does not know).
         let in_head = row.staged.as_ref().filter(|staged| staged.how != Delta::Added);
-        let gitlink = index.and_then(|index| index.find(path)).is_some_and(|entry| entry.mode == 0o160000)
-            || in_head.is_some_and(|staged| head_mode(&head_tree, path, staged) == 0o160000);
+        let is_submodule = index.and_then(|index| index.find(path)).is_some_and(|entry| entry.mode == 0o160000);
+        let gitlink = is_submodule || in_head.is_some_and(|staged| head_mode(&head_tree, path, staged) == 0o160000);
         if gitlink && rows == Rows::ReadSetAside {
             continue;
         }
-        // (with another executable bit or as another type it is changed, whatever its content)
+        // (with another executable bit or as another type it is changed, whatever its content; a submodule has no attributes)
         if verdict.is_none()
+            && !is_submodule
             && !beside.contains_key(path)
             && state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE)
             && !walked.known.changed.contains_key(path)
@@ -1974,6 +1990,7 @@ fn collect_changes(
         let ignores = ignores.get_or_init(|| ignored_submodules::rules(git, location, config));
         ignores.as_ref().ok().and_then(|rules| rules.of(path.as_bytes()).ok().flatten()).unwrap_or(Ignore::None)
     };
+    let has_plain_modules = OnceCell::new();
     for (row, mut state) in submodules {
         if gone[row] {
             continue;
@@ -1994,11 +2011,13 @@ fn collect_changes(
         let mut change = std::mem::replace(&mut changes[row], plain_change(&path));
         let old_path = change.old_path.take();
         let notes = exceptions.notes.len();
+        let is_told = leave_content && *has_plain_modules.get_or_init(|| has_plain_gitmodules(directory));
         let decided = describe_submodule(
             repo,
             config,
             &path,
             state,
+            is_told.then(|| has_moved(directory, index, &path)).flatten(),
             leave_content,
             if leave_content { Ignore::None } else { rule_of(&path) },
             &mut change,
@@ -2048,13 +2067,38 @@ fn collect_changes(
     Ok(Some(changes))
 }
 
-/// Whether the submodule at `path` is checked out at the commit that the index records, as far as its files say it plainly.
-/// False says nothing: libgit2 is asked then.
-fn is_at_the_recorded_commit(directory: &Path, index: Option<&IndexFile>, path: &str) -> bool {
-    let recorded = index.and_then(|index| index.oid(index.find(path)?).ok());
-    let folder = SubmoduleFolder::to_read(directory, path);
-    let head = folder.and_then(|folder| crate::submodule_details::plain_commit(&folder));
-    recorded.zip(head).is_some_and(|(recorded, head)| recorded.to_string() == head)
+/// Whether the submodule at `path` has another commit checked out than the index records, as far as its files say that plainly
+/// (`plain_commit`). A folder without a repository in it is no change, to Git neither. None: libgit2 is to be asked. That is slow
+/// where nobody has asked it yet: it reads the whole index, and `.gitmodules` for each submodule (3 ms with 500 of them).
+fn has_moved(directory: &Path, index: Option<&IndexFile>, path: &str) -> Option<bool> {
+    let index = index?;
+    let recorded = index.oid(index.find(path)?).ok()?.to_string();
+    let folder = SubmoduleFolder::to_read(directory, path)?;
+    if folder.join(".git").symlink_metadata().is_err_and(|error| crate::not_there::is_absent(&error)) {
+        return folder.symlink_metadata().is_ok_and(|found| found.is_dir()).then_some(false);
+    }
+    let head = crate::submodule_details::plain_commit(&folder).filter(|head| head.len() == recorded.len())?;
+    Some(head != recorded)
+}
+
+/// Whether the `.gitmodules` in the folder has nothing that libgit2 stops at or that is noted beside a submodule: no mistake, no
+/// setting without a value, no `ignore`. The status is refused with the name of the file, or has its note, only when libgit2 is
+/// asked.
+fn has_plain_gitmodules(directory: &Path) -> bool {
+    let file = directory.join(".gitmodules");
+    match file.symlink_metadata() {
+        Err(error) if crate::not_there::is_absent(&error) => return true,
+        Ok(found) if found.is_file() => {}
+        _ => return false,
+    }
+    let Ok(modules) = git2::Config::open(&file) else { return false };
+    let Ok(mut entries) = modules.entries(None) else { return false };
+    while let Some(entry) = entries.next() {
+        if !entry.is_ok_and(|entry| entry.has_value() && !config_value::is_submodule_ignore(entry.name_bytes())) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether the index has the pointer of a Git LFS file at `path`.
@@ -2190,8 +2234,8 @@ fn stale_verdicts(
     // Compares the files with their entries; true when that is enough.
     let compare = |files: Vec<Compared>, verdicts: &mut HashMap<String, Verdict>| -> Result<bool, Decline> {
         checkpoint(rules.stop)?;
-        let hashes = hashes_of(directory, &converter, &files, rules.stop);
-        for (file, hashed) in files.into_iter().zip(hashes) {
+        let looks = hashes_of(directory, &converter, &files, rules.begun, rules.stop);
+        for (file, FileLook { seen, hash: hashed }) in files.into_iter().zip(looks) {
             checkpoint(rules.stop)?;
             let full = directory.join(&file.path);
             let hashed = hashed.unwrap_or_else(|| {
@@ -2202,7 +2246,7 @@ fn stale_verdicts(
             });
             match hashed {
                 Ok(hash) => {
-                    if let (true, Some(seen)) = (hash == file.id, file.seen) {
+                    if let (true, Some(seen)) = (hash == file.id, seen) {
                         let note = crate::native_notes::Note { seen, id: file.id, plan: file.plan };
                         notes.borrow_mut().insert(file.path.clone(), note);
                     }
@@ -2251,15 +2295,8 @@ fn stale_verdicts(
             }
         };
         let Ok(id) = index.oid(entry) else { continue };
-        let seen = item.seen.and_then(|seen| seen.settled(&directory.join(&item.path), rules.begun));
-        if let (Some(seen), Some(note)) = (seen, known.get(&item.path))
-            && *note == (crate::native_notes::Note { seen, id, plan })
-        {
-            notes.borrow_mut().insert(item.path.clone(), *note);
-            verdicts.insert(item.path, Verdict::Clean);
-            continue;
-        }
-        waiting.push(Compared { path: item.path, id, plan, size: u64::from(entry.stat.size), seen });
+        let (seen, note) = (item.seen, known.get(&item.path).copied());
+        waiting.push(Compared { path: item.path, id, plan, size: u64::from(entry.stat.size), seen, note });
         // (all together otherwise, so that the threads are started once)
         if one_is_enough && waiting.len() == TOGETHER && compare(std::mem::take(&mut waiting), &mut verdicts)? {
             return Ok(verdicts);
@@ -2277,8 +2314,18 @@ struct Compared {
     plan: crate::native_patch::convert::Plan,
     /// The entry's size, which is the file's too (or 0, where Git left the size out).
     size: u64,
-    /// What it looked like before, when a note can be made of it.
+    /// What it looked like to the walk, still to be settled.
     seen: Option<crate::native_notes::Seen>,
+    /// The note of an earlier status.
+    note: Option<crate::native_notes::Note>,
+}
+
+/// What a look at one of them found.
+struct FileLook {
+    /// What it looked like before it was read, when a note can be made of it.
+    seen: Option<crate::native_notes::Seen>,
+    /// The id it has now. None for one that is left to the caller.
+    hash: Option<Result<Oid, String>>,
 }
 
 impl Compared {
@@ -2323,16 +2370,18 @@ const FILES_FOR_A_THREAD: usize = 500;
 /// in memory together. (A file that is not converted is hashed piece by piece.)
 const CONVERTED_BY_HELPERS: u64 = 1024 * 1024;
 
-/// The id each file has now. None for one that is left to the caller: a big one, or one whose conversion asks for the
-/// index's copy; all of them may be None once `stop` says so, which the caller asks again.
+/// The id each file has now; one with a note that still fits is not read. None for one that is left to the caller: a big one, or one
+/// whose conversion asks for the index's copy; all of them may be None once `stop` says so, which the caller asks again. `begun`: when
+/// the status began.
 fn hashes_of(
     directory: &Path,
     converter: &Result<crate::native_patch::convert::Converter, String>,
     files: &[Compared],
+    begun: std::time::SystemTime,
     stop: &dyn Fn() -> bool,
-) -> Vec<Option<Result<Oid, String>>> {
+) -> Vec<FileLook> {
     let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
-    hashes_by(directory, converter, files, stop, ALONE, &|done, took, left| {
+    hashes_by(directory, converter, files, begun, stop, ALONE, &|done, took, left| {
         let work = |files: &[Compared]| files.iter().map(work_of).sum::<f64>();
         threads_to_hash(work(done), took, work(left), processors)
     })
@@ -2345,12 +2394,14 @@ fn hashes_by(
     directory: &Path,
     converter: &Result<crate::native_patch::convert::Converter, String>,
     files: &[Compared],
+    status_begun: std::time::SystemTime,
     stop: &dyn Fn() -> bool,
     alone: Duration,
     threads: Threads<'_>,
-) -> Vec<Option<Result<Oid, String>>> {
+) -> Vec<FileLook> {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let settled: Vec<OnceLock<crate::native_notes::Seen>> = files.iter().map(|_| OnceLock::new()).collect();
     let hashes: Vec<OnceLock<Result<Oid, String>>> = files.iter().map(|_| OnceLock::new()).collect();
     let next = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
@@ -2367,14 +2418,27 @@ fn hashes_by(
             let place = next.fetch_add(1, Ordering::Relaxed);
             let Some(file) = files.get(place) else { return };
             let full = directory.join(&file.path);
+            // Before the file is read: a write after this moves the change time. (On Windows the file is opened for it, which takes as
+            // long as the reading: 60 ms for 2,700 small files, when one thread did it for all.)
+            if let Some(seen) = file.seen.and_then(|seen| seen.settled(&full, status_begun)) {
+                let _ = settled[place].set(seen);
+                if file.note == Some(crate::native_notes::Note { seen, id: file.id, plan: file.plan }) {
+                    let _ = hashes[place].set(Ok(file.id));
+                    continue;
+                }
+            }
             if !file.is_whole() && !std::fs::metadata(&full).is_ok_and(|found| found.len() <= CONVERTED_BY_HELPERS) {
                 continue;
             }
             let mut asked = false;
+            #[cfg(test)]
+            at_the_reading(&full, false);
             let hashed = hash_of(&full, converter, file, &mut || {
                 asked = true;
                 Err("the index's copy is needed".to_string())
             });
+            #[cfg(test)]
+            at_the_reading(&full, true);
             if !asked {
                 let _ = hashes[place].set(hashed);
             }
@@ -2391,7 +2455,80 @@ fn hashes_by(
             hash(Some(stop), None);
         });
     }
-    hashes.into_iter().map(OnceLock::into_inner).collect()
+    let seen = settled.into_iter().map(OnceLock::into_inner);
+    seen.zip(hashes.into_iter().map(OnceLock::into_inner)).map(|(seen, hash)| FileLook { seen, hash }).collect()
+}
+
+#[cfg(test)]
+type AtTheReading = Box<dyn Fn(&Path, bool)>;
+
+#[cfg(test)]
+thread_local! {
+    /// What another program does right before this thread reads a file to compare it (false), and right after it (true).
+    pub(crate) static AT_THE_READING: std::cell::RefCell<Option<AtTheReading>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn at_the_reading(file: &Path, is_over: bool) {
+    AT_THE_READING.with_borrow(|other| other.iter().for_each(|other| other(file, is_over)));
+}
+
+/// What the bytes of a file are to the content of an object, with no attribute and no setting asked: it says nothing about
+/// whether Git calls the file changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BytesOf {
+    /// The content itself.
+    Content,
+    /// The content with a CR put before every LF: every LF of the file has a CR before it, and with exactly one CR taken
+    /// from before each it is the content.
+    ContentWithCrs,
+    /// Anything else.
+    Other,
+}
+
+/// What `bytes` are to the content of the blob `wanted`, whose format says the hash. The blob is not read.
+pub(crate) fn bytes_of_content(bytes: &[u8], wanted: Oid) -> Result<BytesOf, git2::Error> {
+    let ids = Format::of_id(wanted);
+    let is_wanted = |bytes: &[u8]| ids.hash(git2::ObjectType::Blob, bytes).map(|id| id == wanted);
+    // (with a CR before every line feed it is asked first: a file so made is rarely the content itself)
+    if without_crs(bytes).map(|shorter| is_wanted(&shorter)).transpose()? == Some(true) {
+        return Ok(BytesOf::ContentWithCrs);
+    }
+    Ok(if is_wanted(bytes)? { BytesOf::Content } else { BytesOf::Other })
+}
+
+/// `bytes` with one CR taken from before every LF. None where an LF has none, or there is no LF.
+fn without_crs(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut shorter = Vec::new();
+    let mut from = 0;
+    for at in memchr::memchr_iter(b'\n', bytes) {
+        if at == 0 || bytes[at - 1] != b'\r' {
+            return None;
+        }
+        if from == 0 {
+            shorter.reserve_exact(bytes.len());
+        }
+        shorter.extend_from_slice(&bytes[from..at - 1]);
+        from = at;
+    }
+    (from > 0).then(|| {
+        shorter.extend_from_slice(&bytes[from..]);
+        shorter
+    })
+}
+
+/// `content` with a CR put before every LF, also before one that has a CR already.
+pub(crate) fn with_crs(content: &[u8]) -> Vec<u8> {
+    let feeds = memchr::memchr_iter(b'\n', content).count();
+    let mut longer = Vec::with_capacity(content.len() + feeds);
+    let mut from = 0;
+    for at in memchr::memchr_iter(b'\n', content) {
+        longer.extend_from_slice(&content[from..at]);
+        longer.push(b'\r');
+        from = at;
+    }
+    longer.extend_from_slice(&content[from..]);
+    longer
 }
 
 /// The id Git would give the file `full`; `blob` is the index's copy, which some conversions ask for.
@@ -2643,20 +2780,14 @@ fn leaves_out_what_changed(repo: &Repository, path: &str, rule: Ignore) -> bool 
     repo.submodule_status(path, rule).is_ok_and(|found| !found.intersects(shown))
 }
 
-/// The porcelain v2 fields of a submodule record: what changed inside it and the commits HEAD and the index record.
-#[allow(clippy::too_many_arguments)]
-fn describe_submodule(
+/// What libgit2 says of a submodule. None when a pattern in it takes too much work to match.
+fn state_by_libgit2(
     repo: &Repository,
     config: &git2::Config,
     path: &str,
-    state: git2::Status,
-    leave_content: bool,
     rule: Ignore,
-    change: &mut Change,
-    head_tree: Option<&git2::Tree<'_>>,
-    index: Option<&IndexFile>,
     notes: &mut Vec<String>,
-) -> Result<bool, Decline> {
+) -> Result<Option<git2::SubmoduleStatus>, Decline> {
     #[cfg(test)]
     DESCRIBED.set(DESCRIBED.get() + 1);
     let submodule = repo
@@ -2675,10 +2806,37 @@ fn describe_submodule(
     }
     let name = submodule.name().or_decline("a submodule's name is not text")?;
     let found = match repo.submodule_status(name, git2::SubmoduleIgnore::None) {
-        Err(error) if error.is_match_limit() => return Ok(false),
+        Err(error) if error.is_match_limit() => return Ok(None),
         found => found.or_decline("a submodule's state cannot be read")?,
     };
+    Ok(Some(found))
+}
+
+/// The porcelain v2 fields of a submodule record: what changed inside it and the commits HEAD and the index record.
+#[allow(clippy::too_many_arguments)]
+fn describe_submodule(
+    repo: &Repository,
+    config: &git2::Config,
+    path: &str,
+    state: git2::Status,
+    // (see `has_moved`; only where its content is left out)
+    has_moved: Option<bool>,
+    leave_content: bool,
+    rule: Ignore,
+    change: &mut Change,
+    head_tree: Option<&git2::Tree<'_>>,
+    index: Option<&IndexFile>,
+    notes: &mut Vec<String>,
+) -> Result<bool, Decline> {
     use git2::SubmoduleStatus as S;
+    let found = match has_moved {
+        Some(true) => S::WD_MODIFIED,
+        Some(false) => S::empty(),
+        None => match state_by_libgit2(repo, config, path, rule, notes)? {
+            Some(found) => found,
+            None => return Ok(false),
+        },
+    };
     change.is_submodule = true;
     change.commit_moved = found.contains(S::WD_MODIFIED);
     change.changed_inside =
@@ -3925,7 +4083,78 @@ mod hashing_tests {
     fn compared(path: String, content: &[u8]) -> Compared {
         use crate::native_patch::convert::Plan;
         let id = Format::Sha1.hash(git2::ObjectType::Blob, content).unwrap();
-        Compared { path, id, plan: Plan::UNTOUCHED, size: content.len() as u64, seen: None }
+        Compared { path, id, plan: Plan::UNTOUCHED, size: content.len() as u64, seen: None, note: None }
+    }
+
+    /// The ids alone.
+    fn ids_by(
+        directory: &Path,
+        files: &[Compared],
+        stop: &dyn Fn() -> bool,
+        alone: Duration,
+        threads: Threads<'_>,
+    ) -> Vec<Option<Result<Oid, String>>> {
+        let (converter, now) = (Err("nothing is converted".into()), std::time::SystemTime::now());
+        let looks = hashes_by(directory, &converter, files, now, stop, alone, threads);
+        looks.into_iter().map(|look| look.hash).collect()
+    }
+
+    /// A note is made of what a file looked like before it was read, by whichever thread, and only when its times had settled then. One
+    /// that still fits spares the reading; one of another entry, or of another look, does not.
+    #[test]
+    fn a_file_is_seen_before_it_is_read_and_a_note_that_fits_spares_it() {
+        use crate::native_notes::{Note, Seen};
+        let root = std::env::temp_dir().join(format!("sgd-hashing-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        let mut files = Vec::new();
+        for n in 0..60 {
+            let content = format!("content {n}\n");
+            let name = root.join(format!("f{n}"));
+            std::fs::write(&name, &content).unwrap();
+            let mut file = compared(format!("f{n}"), content.as_bytes());
+            file.seen = Seen::of(&name.symlink_metadata().unwrap());
+            let seen = file.seen.unwrap().settled(&name, later).expect("its times are old enough then");
+            let other = compared(String::new(), b"other").id;
+            file.note = [
+                None,
+                Some(Note { seen, id: file.id, plan: file.plan }),
+                Some(Note { seen, id: other, plan: file.plan }),
+            ][n % 3];
+            // (nobody else has written it: whether it was read shows by its content)
+            if n % 3 == 1 {
+                let time = name.metadata().unwrap().modified().unwrap();
+                // (longer than a tick of the clock, or its change time stays)
+                std::thread::sleep(Duration::from_millis(40));
+                std::fs::write(&name, content.replace("content", "CONTENT")).unwrap();
+                std::fs::File::options().write(true).open(&name).unwrap().set_modified(time).unwrap();
+                let now = Seen::of(&name.symlink_metadata().unwrap()).unwrap().settled(&name, later).unwrap();
+                // one half: the note is of the file before that write, and the change time tells
+                if n % 2 == 0 {
+                    file.note = Some(Note { seen: now, id: file.id, plan: file.plan });
+                    file.seen = Some(now);
+                } else {
+                    file.seen = Seen::of(&name.symlink_metadata().unwrap());
+                }
+            }
+            files.push(file);
+        }
+        let converter = Err("nothing is converted".into());
+        for threads in [1, 8] {
+            let look =
+                |begun| hashes_by(&root, &converter, &files, begun, &|| false, Duration::ZERO, &|_, _, _| threads);
+            for (n, (file, found)) in files.iter().zip(look(later)).enumerate() {
+                let is_same = found.hash.unwrap().unwrap() == file.id;
+                assert!(found.seen.is_some(), "{threads} threads: {n}");
+                assert_eq!(is_same, n % 3 != 1 || n % 2 == 0, "{threads} threads: {n}");
+            }
+            // written within the margin: neither a note is made nor an old one believed
+            for (n, (file, found)) in files.iter().zip(look(std::time::SystemTime::now())).enumerate() {
+                assert!(found.seen.is_none(), "{threads} threads: {n}");
+                assert_eq!(found.hash.unwrap().unwrap() == file.id, n % 3 != 1, "{threads} threads: {n}");
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Each file has the id of its content, in its own place, whoever hashed it; one that is gone is an error, not a gap.
@@ -3942,8 +4171,7 @@ mod hashing_tests {
             }
         }
         for (alone, threads) in [(ALONE, 1), (Duration::ZERO, 1), (Duration::ZERO, 8), (Duration::MAX, 8)] {
-            let found =
-                hashes_by(&root, &Err("nothing is converted".into()), &files, &|| false, alone, &|_, _, _| threads);
+            let found = ids_by(&root, &files, &|| false, alone, &|_, _, _| threads);
             assert_eq!(found.len(), files.len());
             for (n, (file, found)) in files.iter().zip(found).enumerate() {
                 let found = found.unwrap_or_else(|| panic!("{threads} threads: {n} is missing"));
@@ -3968,14 +4196,13 @@ mod hashing_tests {
                 asked.set(asked.get() + 1);
                 asked.get() > before
             };
-            let converter = Err("nothing is converted".into());
-            let found = hashes_by(&root, &converter, &files, &stop, Duration::ZERO, &|_, _, _| threads);
+            let found = ids_by(&root, &files, &stop, Duration::ZERO, &|_, _, _| threads);
             let hashed = found.iter().flatten().count();
             assert!(hashed <= at_most, "{threads} threads hashed {hashed} files after the stop");
             assert_eq!(asked.get(), before + 1, "nothing goes on after the stop");
         }
         let never = |_: &[Compared], _: Duration, _: &[Compared]| panic!("a thread is started after the stop");
-        let found = hashes_by(&root, &Err(String::new()), &files, &|| true, ALONE, &never);
+        let found = ids_by(&root, &files, &|| true, ALONE, &never);
         assert!(found.iter().all(Option::is_none));
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -4131,5 +4358,50 @@ mod unchecked_tests {
         }
         let none = index_exceptions(&IndexFile::empty(Format::Sha1), false, None, true);
         assert!(!none.unchecked.contains(None, "a"));
+    }
+}
+
+#[cfg(test)]
+mod bytes_of_content_tests {
+    use super::*;
+
+    /// (content of the blob, bytes of the file, what they are)
+    const ROWS: &[(&[u8], &[u8], BytesOf)] = &[
+        (b"a\nb\n", b"a\r\nb\r\n", BytesOf::ContentWithCrs),
+        (b"a\nb\n", b"a\nb\n", BytesOf::Content),
+        // a lone CR is a byte like any other
+        (b"a\rb", b"a\rb", BytesOf::Content),
+        (b"a\rb\n", b"a\rb\r\n", BytesOf::ContentWithCrs),
+        // CR CR LF: the content has CR LF there
+        (b"a\r\n", b"a\r\r\n", BytesOf::ContentWithCrs),
+        // the last line without LF, and with a CR that stays
+        (b"a\nb", b"a\r\nb", BytesOf::ContentWithCrs),
+        (b"a\nb\r", b"a\r\nb\r", BytesOf::ContentWithCrs),
+        (b"", b"", BytesOf::Content),
+        (b"a\n", b"", BytesOf::Other),
+        (b"\n\n", b"\r\n\r\n", BytesOf::ContentWithCrs),
+        // LF and CR LF mixed
+        (b"a\nb\n", b"a\r\nb\n", BytesOf::Other),
+        // a content that has CR LF itself
+        (b"a\r\nb\n", b"a\r\nb\n", BytesOf::Content),
+        (b"a\r\n", b"a\r\n", BytesOf::Content),
+        // `ident` and a working-tree encoding change more than the line ends
+        (b"$Id$\n", b"$Id: 0123456789012345678901234567890123456789 $\r\n", BytesOf::Other),
+        (b"a\n", b"\xff\xfea\0\r\0\n\0", BytesOf::Other),
+        (b"a\n", b"b\r\n", BytesOf::Other),
+    ];
+
+    #[test]
+    fn the_bytes_of_a_file_beside_a_content() {
+        for ids in [Format::Sha1, Format::Sha256] {
+            for (content, bytes, expected) in ROWS {
+                let wanted = ids.hash(git2::ObjectType::Blob, content).unwrap();
+                let row = format!("{ids:?} {:?} {:?}", content.escape_ascii().to_string(), bytes.escape_ascii());
+                assert_eq!(bytes_of_content(bytes, wanted).unwrap(), *expected, "{row}");
+                if *expected == BytesOf::ContentWithCrs {
+                    assert_eq!(with_crs(content), *bytes, "{row}");
+                }
+            }
+        }
     }
 }

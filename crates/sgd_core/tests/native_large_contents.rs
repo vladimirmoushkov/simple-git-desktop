@@ -14,6 +14,46 @@ use support::*;
 
 const LEN: u64 = 257 * 1024 * 1024;
 
+/// The look whether a content is there: for exactly the bytes that were said, in whatever parts they come. One that grows while it
+/// is read, or never ends, is not found, and is read to one byte more. No part asks for more than that byte, so a small content
+/// costs no clearing of memory for a large one.
+#[test]
+fn a_content_is_found_by_exactly_its_bytes() {
+    const MIB: usize = 1024 * 1024;
+    let sb = Sandbox::new("content_found");
+    let repo = git2::Repository::init(sb.path("work")).unwrap();
+    let odb = repo.odb().unwrap();
+    for size in [0, 1, 5, MIB - 1, MIB, MIB + 1, 2 * MIB + 5] {
+        let content = vec![b'x'; size];
+        let id = odb.write(git2::ObjectType::Blob, &content).unwrap();
+        for (grown, part) in [0, 1, 2, 3 * MIB].into_iter().flat_map(|grown| [7000, 4 * MIB].map(|part| (grown, part)))
+        {
+            let mut left = size + grown;
+            let (mut asked, mut largest) = (0, 0);
+            let mut read = |buffer: &mut [u8]| {
+                assert!(buffer.iter().all(|byte| *byte == 0));
+                let count = buffer.len().min(left).min(part);
+                (asked, largest) = (asked + count, largest.max(buffer.len()));
+                buffer[..count].fill(b'x');
+                left -= count;
+                Ok(count)
+            };
+            let found = odb.freshen_content(git2::ObjectType::Blob, size as u64, &mut read).unwrap().unwrap();
+            let what = format!("{size} bytes and {grown} more, {part} at a time");
+            assert_eq!(found, (grown == 0).then_some(id), "{what}");
+            assert_eq!(asked, size + grown.min(1), "{what}");
+            assert!(largest <= size + 1, "{what}: {largest} asked at once");
+        }
+        let mut short = std::io::Read::take(std::io::repeat(b'x'), size as u64);
+        let mut read = |buffer: &mut [u8]| std::io::Read::read(&mut short, buffer);
+        let found = odb.freshen_content(git2::ObjectType::Blob, size as u64 + 1, &mut read).unwrap().unwrap();
+        assert_eq!(found, None, "{size} bytes, one too few");
+    }
+    let mut read = |_: &mut [u8]| Err(std::io::Error::other("no more"));
+    let failed = odb.freshen_content(git2::ObjectType::Blob, 5, &mut read).unwrap();
+    assert_eq!(failed.unwrap_err().to_string(), "no more");
+}
+
 /// Writes `text` into the file, `at` bytes from its start; the rest of it is empty (and takes no room on the disk).
 fn put(file: &Path, at: u64, text: &str) {
     let mut file = std::fs::File::options().write(true).create(true).truncate(false).open(file).unwrap();

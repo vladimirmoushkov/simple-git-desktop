@@ -30,7 +30,7 @@
 //! removed again.
 
 use crate::errors::{git_error, unsupported_error};
-use crate::lfs::only_here::{self, Folder};
+use crate::lfs::only_here::{self, Folder, Looking};
 use crate::links::is_link;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_ignore::IgnoreAnswer;
@@ -38,7 +38,7 @@ use crate::native_worktrees::{
     Context, Registered, at_work_in, clean_os, context, find, lock_reason, real_text, refuse_submodules,
 };
 use crate::native_write::checkout_guards::Change;
-use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
+use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_beside};
 use crate::native_write::worktree_writer::{self, Token};
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
@@ -471,34 +471,42 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     let repo = Repository::open(&resolved).map_err(|e| native_write::fatal(&e))?;
     let mut index = repo.index().map_err(|e| native_write::fatal(&e))?;
     let opened = git.open(&resolved)?;
-    let changes = head_files(&repo)?;
-    let request = MoveRequest {
-        git,
-        location: &opened,
-        operation: REMOVE,
-        wording: WORDING,
-        changes: &changes,
-        reading: crate::lfs::store::Reading::new(&crate::Cancel::new()),
-    };
-    // Git's check is `git status --porcelain`. The proof reads every tracked file already, so the status (which reads
+    // Git's check is `git status --porcelain`. The proof looks at every tracked file already, so the status (which looks at
     // them all once more) is asked only when the cheap look at the proof's result does not settle it, and when the
     // proof refuses, so that the person reads Git's words for it.
     // What else is in the folder is looked for at the same time (it only reads). The tracked names are those of the index
     // that is proved; what the plan found is looked at again right before it is deleted.
+    // The blobs of that index are asked for at the same time, from the start: for 10,000 of them this takes longer than the
+    // proof. Both threads have ended before anything is refused or deleted.
     let fold = repo.config().ok().and_then(|config| config.get_bool("core.ignorecase").ok()).unwrap_or(false);
     let tracked: Vec<Vec<u8>> = index.iter().map(|entry| entry.path).collect();
     let composes = repo.config().is_ok_and(|config| crate::same_names::composes(&config));
     let plan_it = || plan_leftovers(git, &opened, &resolved, &tracked, fold, composes);
-    let (plan, (proof, pointers)) = std::thread::scope(|scope| {
+    let (objects, files) = (native_write::Objects::of(&repo), only_here::tracked(&index));
+    let look = || only_here::ask(&objects, &files);
+    let (changes, plan, proof, blobs) = std::thread::scope(|scope| {
+        let looking = Looking::begin(scope, &look);
         let planning = std::thread::Builder::new().spawn_scoped(scope, plan_it);
-        let done = only_here::beside(Folder::at(&resolved), || prove_move(&request, &repo, &index));
+        let changes = head_files(&repo)?;
+        let proof = {
+            let request = MoveRequest {
+                git,
+                location: &opened,
+                operation: REMOVE,
+                wording: WORDING,
+                changes: &changes,
+                reading: crate::lfs::store::Reading::new(&crate::Cancel::new()),
+            };
+            let may_be = || looking.found().as_ref().ok().map(only_here::Blobs::may_be_pointers);
+            prove_move_beside(&request, &repo, &index, &may_be)
+        };
         let plan = match planning {
             Ok(planning) => planning.join().unwrap_or_else(|_| Err(nothing_changed("the look at the folder stopped"))),
             // (no thread to be had)
             Err(_) => plan_it(),
         };
-        (plan, done)
-    });
+        Ok::<_, anyhow::Error>((changes, plan, proof, looking.end()))
+    })?;
     if !trusted && !proof.as_ref().is_ok_and(|token| tracked_files_are_whole(token, &index, &changes)) {
         refuse_unclean(git, folder, arg)?;
     }
@@ -518,7 +526,10 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     };
     // (Git lets them go: they are unchanged)
     let told = |why: String| unsupported_error(REMOVE.to_string(), format!("{why}; nothing was changed"));
-    let only = pointers
+    // (the proof's look says which files are there: the others are not deleted, whatever comes in their place)
+    let there = token.those_seen();
+    let only = blobs
+        .and_then(|blobs| blobs.of_those_there(&objects, |path| there.contains(path)))
         .and_then(|pointers| {
             only_here::only_here(&opened, Folder::at(&resolved), &resolved, pointers, &HashSet::new(), false)
         })

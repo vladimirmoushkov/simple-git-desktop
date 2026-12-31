@@ -444,6 +444,160 @@ fn a_push_uploads_what_git_lfs_uploads() {
     }
 }
 
+fn file_url(folder: &Path) -> String {
+    format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, text(folder))
+}
+
+/// What a push looks at when it sends the first commits, or when the remote has something that this folder has not heard of from
+/// it: here nothing tells that the remote has a commit but its own answer. Git and git-lfs go by the tracking branches alone.
+#[test]
+fn what_the_remote_has_beyond_its_tracking_branches_is_looked_at_as_with_git_lfs() {
+    let case = case("lfs_upload_unheard");
+    let git = engine();
+    // (sent to a name that no remote has, so that no tracking branch tells of it)
+    let sends_unheard = |at: &Place, what: &str| {
+        let before = run(&at.folder, &["for-each-ref", "refs/remotes"]);
+        run(&at.folder, &["-c", "core.hooksPath=/dev/null", "push", "--quiet", &file_url(&at.remote), what]);
+        assert_eq!(run(&at.folder, &["for-each-ref", "refs/remotes"]), before, "the premise");
+    };
+    let side = |case: &Case, at: &Place| {
+        run(&at.folder, &["switch", "--quiet", "-c", "side"]);
+        case.commit(at, 1002);
+        case.commit(at, 1003);
+    };
+    let rows = [
+        "empty",
+        "empty-without-large-files",
+        "empty-and-a-tag",
+        "unheard-branch",
+        "unheard-branch-then-fetched",
+        "unheard-branch-of-a-second-remote",
+        "unheard-tag",
+        "unheard-annotated-tag",
+        "tag-of-what-is-known",
+        "shallow-remote",
+        "shallow-here",
+    ];
+    // (with a large file in the last commit, and without: then only what the remote has beyond its branches can tell of one)
+    for (name, last) in rows.iter().flat_map(|name| [(*name, true), (*name, false)]) {
+        if !last && name.starts_with("empty") {
+            continue;
+        }
+        let mut seen = Vec::new();
+        for who in ["theirs", "ours"] {
+            let who = if last { who.to_string() } else { format!("{who}-small") };
+            let mut at = case.place(&format!("{name}-{who}"));
+            let fresh = case.sandbox.path(&[&format!("{name}-{who}-fresh.git")]);
+            let init = |more: &[&str]| {
+                run(&case.sandbox.root, &[&["init", "--quiet", "--bare"], more, &[&text(&fresh)]].concat())
+            };
+            match name {
+                "empty" | "empty-without-large-files" | "empty-and-a-tag" => {
+                    init(&["--initial-branch=main"]);
+                    if name == "empty-without-large-files" {
+                        run(&at.folder, &["switch", "--quiet", "--orphan", "alone"]);
+                        run(&at.folder, &["branch", "--quiet", "-D", "main"]);
+                        run(&at.folder, &["switch", "--quiet", "-c", "main"]);
+                        case.sandbox.write(&at.folder, "a.txt", &"no pointer, though as long as one\n".repeat(5));
+                        case.sandbox.commit(&at.folder, "small");
+                    } else {
+                        case.commit(&at, 1002);
+                    }
+                    if name == "empty-and-a-tag" {
+                        run(&at.folder, &["tag", "-a", "-m", "x", "v1", "HEAD~1"]);
+                        run(&at.folder, &["config", "push.followTags", "true"]);
+                    }
+                    run(&at.folder, &["remote", "remove", "origin"]);
+                    run(&at.folder, &["remote", "add", "origin", &text(&fresh)]);
+                    at.remote = fresh;
+                }
+                "unheard-branch" | "unheard-branch-then-fetched" | "unheard-branch-of-a-second-remote" => {
+                    side(&case, &at);
+                    sends_unheard(&at, "side");
+                    if name.ends_with("fetched") {
+                        run(&at.folder, &["fetch", "--quiet", "origin"]);
+                    }
+                    if name.ends_with("second-remote") {
+                        run(&at.folder, &["remote", "add", "second", &text(&at.remote)]);
+                        run(&at.folder, &["fetch", "--quiet", "second"]);
+                    }
+                }
+                "unheard-tag" | "unheard-annotated-tag" => {
+                    side(&case, &at);
+                    let kind: &[&str] = if name == "unheard-tag" { &["v1"] } else { &["-a", "-m", "x", "v1"] };
+                    run(&at.folder, &[&["tag"], kind].concat());
+                    sends_unheard(&at, "v1");
+                    run(&at.folder, &["tag", "-d", "v1"]);
+                }
+                "tag-of-what-is-known" => {
+                    run(&at.folder, &["tag", "-a", "-m", "x", "v1"]);
+                    sends_unheard(&at, "v1");
+                }
+                "shallow-remote" => {
+                    side(&case, &at);
+                    sends_unheard(&at, "side");
+                    let from = file_url(&at.remote);
+                    run(
+                        &case.sandbox.root,
+                        &["clone", "--quiet", "--bare", "--depth", "1", "--branch", "side", &from, &text(&fresh)],
+                    );
+                    run(&fresh, &["config", "receive.shallowUpdate", "true"]);
+                    run(&at.folder, &["remote", "set-url", "origin", &text(&fresh)]);
+                    at.remote = fresh;
+                }
+                "shallow-here" => {
+                    side(&case, &at);
+                    sends_unheard(&at, "side:main");
+                    let from = file_url(&at.remote);
+                    let folder = case.sandbox.path(&[&format!("{name}-{who}-cut")]);
+                    let plain =
+                        ["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false"];
+                    let more = ["clone", "--quiet", "--depth", "1", &from, &text(&folder)];
+                    run(&case.sandbox.root, &[&plain[..], &more[..]].concat());
+                    uses_git_lfs(&folder);
+                    run(&folder, &["config", "lfs.url", &case.server.url("lfs")]);
+                    // (the remote's own branch is known, and another one is where the shortened history ends)
+                    run(&at.remote, &["branch", "other", "main"]);
+                    at.folder = folder;
+                }
+                _ => unreachable!(),
+            }
+            if name != "empty-without-large-files" {
+                run(&at.folder, &["switch", "--quiet", "-C", "main"]);
+                if last {
+                    case.commit(&at, 1004);
+                } else {
+                    case.sandbox.write(&at.folder, "a.txt", "a\n");
+                    case.sandbox.commit(&at.folder, "small");
+                }
+            }
+            case.server.with(|shared| (shared.objects.clear(), shared.asked.clear()));
+            let done = if who.starts_with("theirs") {
+                uploads_with_git_lfs(&at.folder);
+                let mut command = common::command();
+                let out = command.current_dir(&at.folder).args(["push", "origin", "main"]).output().unwrap();
+                println!("EVIDENCE|unheard: {name}: {}", String::from_utf8_lossy(&out.stderr).replace('\n', " / "));
+                out.status.success()
+            } else {
+                let ended = git.push(&git.open(&at.folder).unwrap(), "main", Some("origin"), None);
+                println!("EVIDENCE|unheard: {name}: ours {ended:?}");
+                ended.is_ok()
+            };
+            seen.push((done, case.server.asked(), case.server.lengths(), names_of(&at)));
+        }
+        println!("EVIDENCE|unheard: {name}, {last}: {:?} {:?}", seen[0].0, seen[0].2);
+        assert_eq!(seen[0], seen[1], "{name}, {last}");
+        let mut arrived: Vec<usize> = match name {
+            "empty" | "empty-and-a-tag" => vec![1001, 1002, 1004],
+            "empty-without-large-files" => Vec::new(),
+            "unheard-branch-then-fetched" | "tag-of-what-is-known" | "shallow-here" => vec![1004],
+            _ => vec![1002, 1003, 1004],
+        };
+        arrived.retain(|size| last || *size != 1004);
+        assert_eq!((seen[0].0, &seen[0].2), (true, &arrived), "{name}, {last}: the premise");
+    }
+}
+
 fn names_of(place: &Place) -> String {
     run(&place.remote, &["for-each-ref", "--format=%(refname) %(contents:subject)"])
 }
@@ -488,7 +642,7 @@ fn a_shortened_folder_and_a_submodule_upload_as_with_git_lfs() {
         let mut seen = Vec::new();
         for who in ["theirs", "ours"] {
             let from = case.place(&format!("{kind}-{who}-seed"));
-            let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, text(&from.remote));
+            let url = file_url(&from.remote);
             let folder = case.sandbox.path(&[&format!("{kind}-{who}")]);
             let plain = ["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false"];
             let folder = if kind == "shortened" {

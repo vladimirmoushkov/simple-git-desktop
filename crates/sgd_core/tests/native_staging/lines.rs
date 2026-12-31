@@ -72,7 +72,7 @@ pub fn pick_of(lines: &[Changed], keep: impl Fn(usize) -> bool) -> LinePick {
         if !keep(position) {
             continue;
         }
-        let item = PickedLine { number: line.number, text: line.text.clone() };
+        let item = PickedLine { number: line.number, text: line.text.to_string() };
         if line.added {
             pick.added.push(item);
         } else {

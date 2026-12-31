@@ -367,6 +367,8 @@ static git_mwindow *new_window_locked(
 			/* nop */;
 
 		if (git_futils_mmap_ro(&w->window_map, fd, w->offset, (size_t)len) < 0) {
+			/* Simple Git Desktop: it is not mapped (README.md, patch 145) */
+			ctl->mapped -= (size_t)len;
 			git__free(w);
 			return NULL;
 		}
@@ -406,6 +408,8 @@ unsigned char *git_mwindow_open(
 	if (!w || !(git_mwindow_contains(w, offset, extra))) {
 		if (w) {
 			w->inuse_cnt--;
+			/* Simple Git Desktop: it can be freed before there is another (README.md, patch 145) */
+			*cursor = NULL;
 		}
 
 		for (w = mwf->windows; w; w = w->next) {

@@ -551,6 +551,67 @@ fn a_missing_object_is_named_and_is_not_blamed_on_renames() {
     assert!(!text.contains("renames"), "{text}");
 }
 
+/// Two commits with files in 1,200 folders on three levels, made with `fast-import`. The second changes, adds, deletes and
+/// moves files in nearly all of them, puts folders in the place of files, and takes some folders away.
+fn wide_repository(sb: &Sandbox, name: &str) -> (PathBuf, String) {
+    let dir = repository(sb, name);
+    let mut stream = String::from("commit refs/heads/main\ncommitter A <a@example.com> 1700000000 +0000\ndata 1\n1\n");
+    let put = |stream: &mut String, path: &str, text: &str| {
+        *stream += &format!("M 100644 inline {path}\ndata {}\n{text}\n", text.len());
+    };
+    let folders =
+        || (0..1_200).map(|number| (number, format!("part{}/group{}/folder{number}", number % 6, number % 30)));
+    for (number, folder) in folders() {
+        put(&mut stream, &format!("{folder}/one.txt"), &format!("one of {number}\n"));
+        put(&mut stream, &format!("{folder}/two.txt"), &format!("two of {number}, long enough to be moved\n"));
+    }
+    stream += "commit refs/heads/main\ncommitter A <a@example.com> 1700000060 +0000\ndata 1\n2\n";
+    for (number, folder) in folders() {
+        match number % 8 {
+            0..=2 | 7 if number % 40 != 7 => {
+                put(&mut stream, &format!("{folder}/one.txt"), &format!("changed in {number}\n"))
+            }
+            3 => put(&mut stream, &format!("{folder}/new/below.txt"), &format!("new in {number}\n")),
+            4 => stream += &format!("D {folder}/one.txt\n"),
+            5 if number % 40 == 5 => stream += &format!("R {folder}/two.txt {folder}/moved.txt\n"),
+            5 => {}
+            6 => put(&mut stream, &format!("{folder}/one.txt/inner.txt"), &format!("a folder now, {number}\n")),
+            _ => stream += &format!("D {folder}\n"),
+        }
+    }
+    git_input(&dir, &["fast-import", "--quiet"], stream.as_bytes());
+    let head = git_ok(&dir, &["rev-parse", "main"]).trim().to_string();
+    (dir, head)
+}
+
+/// Where many folders changed, several threads read them: the list is Git's, for a commit and for two branches, and a folder
+/// that is not there is named.
+#[test]
+fn a_commit_of_many_folders_is_listed_as_git_lists_it() {
+    let sb = Sandbox::new("cft_wide");
+    let (dir, head) = wide_repository(&sb, "repo");
+    let expected = oracle::commit_files(&dir, &head, None).unwrap();
+    assert!(expected.len() > 900 && expected.iter().any(|file| file.code == 'R'), "{}", expected.len());
+    let ours = native();
+    for turn in 0..5 {
+        let files = ours.commit_files(&location(&dir), &head, None).unwrap();
+        assert!(shown(&files) == shown(&expected), "turn {turn}");
+    }
+    let parent = git_ok(&dir, &["rev-parse", "main~1"]).trim().to_string();
+    let files = ours.list_changed_files(&location(&dir), &head, &parent, &sgd_core::Cancel::new()).unwrap();
+    assert_eq!(shown(&files), shown(&oracle::commit_files(&dir, &parent, Some(&head)).unwrap()));
+
+    // (every object on its own, so that one can go)
+    let loose = repository(&sb, "loose");
+    let pack = std::fs::read_dir(dir.join(".git/objects/pack")).unwrap().map(|file| file.unwrap().path());
+    let pack = pack.into_iter().find(|file| file.extension().is_some_and(|end| end == "pack")).unwrap();
+    git_input(&loose, &["unpack-objects", "-q"], &std::fs::read(pack).unwrap());
+    let tree = git_ok(&loose, &["rev-parse", &format!("{head}:part3/group9/folder609")]).trim().to_string();
+    remove_object(&loose.join(".git/objects").join(&tree[..2]).join(&tree[2..]));
+    let error = ours.commit_files(&location(&loose), &head, None).expect_err("a tree is missing");
+    assert!(error.to_string().contains(&tree), "{error}");
+}
+
 /// H8: a blob that rename detection needs and that is missing is named, as a tree is, and is not blamed on renames.
 #[test]
 fn a_missing_blob_of_a_rename_candidate_is_named() {

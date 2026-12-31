@@ -207,12 +207,16 @@ pwsh packaging/release.ps1 -Version <v> -Run -ApprovePush    # and so on, one sw
 | `verify-installed` | The installed files are the released ones; no code that starts Git; the process gate | |
 
 **Records preflight wants**, in `artifacts/nogit/suites/records`, both of the released commit (commits since may change
-only `CHANGELOG.md` and files under `docs/`):
+only `CHANGELOG.md`, files under `docs/` and `packaging/release-cells.txt`). In `release-cells.txt` only the lines
+`accepted` and `final:`, comments and empty lines may differ: the cells that are asked for have to be the same, line by line.
 
 - `<commit>.txt`: the full suites and self-checks passed. Steps that passed only on a second try need `-AcceptFlaky`
   with their names.
 - `bench-<commit>.txt`: made with `pwsh packaging/release.ps1 -Version <v> -RecordBenchmarks <log folder>`. Every cell
-  of `packaging/release-cells.txt` must be there with a ratio to Git of at most 1.00.
+  of `packaging/release-cells.txt` must be there with a ratio to Git of at most 1.00. On Windows that Git has
+  `core.fscache=true`, as its installer sets it. A cell that the owner lets be slower has a line
+  `accepted <highest ratio> <cell> | <reason>` in that file; preflight prints it with its ratio, and fails when the line is
+  not needed any more.
 
 **The privacy sweep** matches `artifacts/handoff/privacy-pattern.txt` (local, ignored), GitHub tokens, user folders and
 addresses; public names go into `artifacts/handoff/privacy-accepted.txt`.

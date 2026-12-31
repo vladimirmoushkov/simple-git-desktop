@@ -54,38 +54,52 @@ fn fetching_and_pushing_over_https_against_git() {
         println!("SKIPPED: set {} = 1 to measure over HTTPS", https_server::GATE);
         return;
     }
-    let server = https_server::Server::start();
-    let (port, der) = (server.port, server.certificate.clone());
-    let mut options: Vec<String> = vec![
-        "-c".to_string(),
-        format!("http.sslCAInfo={}", server.authority.display().to_string().replace('\\', "/")),
-        "-c".to_string(),
-        "credential.helper=".to_string(),
-    ];
-    if cfg!(windows) {
-        options.extend(["-c".to_string(), "http.sslBackend=openssl".to_string()]);
-    }
     let mut ratios = Vec::new();
-    for (files, _) in sizes(&[(1_000, 0)]) {
-        for op in [Op::Fetch, Op::FetchNothing, Op::Push] {
-            // a new pair of server repositories for every operation
-            let remotes = |side: &Path| {
-                let which = side.file_name().expect("a side").to_string_lossy().into_owned();
-                let name = format!("{which}-{}", op.name());
-                Remote { bare: server.bare(&name), url: format!("https://localhost:{port}/{name}.git") }
-            };
-            let der = der.clone();
-            let engine = move |time: i64| -> Git {
-                let mut variables = base_variables();
-                variables.extend(dated(time));
-                variables.extend(https_server::engine_variables());
-                let git = Git::native(variables);
-                git.set_credential_store(Arc::new(NoSignIns));
-                git.trust_certificate("localhost", port, &der);
-                git
-            };
-            let mut case = Transfer::new(op, files, remotes, options.clone(), Box::new(engine));
-            ratios.push(measure(&format!("https-{}", op.name()), &format!("files={files} changed=10"), &mut case));
+    for (form, what, host, on_both, fast) in [
+        (1, "localhost, the server on 127.0.0.1 only", "localhost", false, "0"),
+        (2, "the same with fast fallback", "localhost", false, "1"),
+        (3, "127.0.0.1", "127.0.0.1", false, "0"),
+        (4, "localhost, the server on both", "localhost", true, "0"),
+    ] {
+        println!("FORM {form}: {what}");
+        // SAFETY: a probe with one test.
+        unsafe { std::env::set_var("SGD_PROBE_FAST", fast) };
+        let server = https_server::Server::start(on_both);
+        let (port, der) = (server.port, server.certificate.clone());
+        let mut options: Vec<String> = vec![
+            "-c".to_string(),
+            format!("http.sslCAInfo={}", server.authority.display().to_string().replace('\\', "/")),
+            "-c".to_string(),
+            "credential.helper=".to_string(),
+        ];
+        if cfg!(windows) {
+            options.extend(["-c".to_string(), "http.sslBackend=openssl".to_string()]);
+        }
+        for (files, _) in sizes(&[(1_000, 0)]) {
+            for op in [Op::Fetch, Op::FetchNothing, Op::Push] {
+                // a new pair of server repositories for every operation
+                let remotes = |side: &Path| {
+                    let which = side.file_name().expect("a side").to_string_lossy().into_owned();
+                    let name = format!("{which}-{}-{form}", op.name());
+                    Remote { bare: server.bare(&name), url: format!("https://{host}:{port}/{name}.git") }
+                };
+                let der = der.clone();
+                let engine = move |time: i64| -> Git {
+                    let mut variables = base_variables();
+                    variables.extend(dated(time));
+                    variables.extend(https_server::engine_variables());
+                    let git = Git::native(variables);
+                    git.set_credential_store(Arc::new(NoSignIns));
+                    git.trust_certificate(host, port, &der);
+                    git
+                };
+                let mut case = Transfer::new(op, files, remotes, options.clone(), Box::new(engine));
+                ratios.push(measure(
+                    &format!("https-{}", op.name()),
+                    &format!("form={form} files={files} changed=10"),
+                    &mut case,
+                ));
+            }
         }
     }
     verdict(&ratios);

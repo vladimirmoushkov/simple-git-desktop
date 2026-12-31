@@ -1,0 +1,3 @@
+# What the installer of Git for Windows writes, unless the person unticks it, and what makes that Git faster (as_installed.rs).
+[core]
+	fscache = true

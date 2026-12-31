@@ -11,7 +11,7 @@
 #[path = "native_transport/harness.rs"]
 mod harness;
 
-use harness::{Scratch, init, oracle_command, run_git, serial};
+use harness::{Scratch, init, oracle_command, run_git, serial, timed_command};
 use sgd_core::{Cancel, Git};
 use std::io::Write;
 use std::process::Stdio;
@@ -107,7 +107,7 @@ fn pull_matrix() {
                     commit(&bare, &changed, round + 1, attributes);
                     let time_git = || {
                         let started = Instant::now();
-                        let output = oracle_command(&git_clone)
+                        let output = timed_command(&git_clone)
                             .args(["pull", "--progress", "--ff-only", "--no-rebase"])
                             .output()
                             .unwrap();

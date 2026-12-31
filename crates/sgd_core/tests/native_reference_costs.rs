@@ -11,7 +11,7 @@
 #[path = "native_transport/harness.rs"]
 mod harness;
 
-use harness::{Scratch, engine_variables, init, oracle_command, run_git, serial};
+use harness::{Scratch, engine_variables, init, oracle_command, run_git, serial, timed_command};
 use sgd_core::{Cancel, Git, Progress};
 use std::cell::RefCell;
 use std::io::Write;
@@ -68,7 +68,7 @@ fn turns(what: &str, rounds: usize, prepare: &mut dyn FnMut(), variants: &mut [V
 }
 
 fn git(folder: &Path, arguments: &[&str]) {
-    let output = oracle_command(folder).args(arguments).output().unwrap();
+    let output = timed_command(folder).args(arguments).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 

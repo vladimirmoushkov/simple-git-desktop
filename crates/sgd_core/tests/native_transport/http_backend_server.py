@@ -568,6 +568,7 @@ def main():
     p.add_argument("--lfs", action="store_true", help="serve Git LFS below every .../info/lfs/")
     p.add_argument("--tls-cert")
     p.add_argument("--tls-key")
+    p.add_argument("--on-both", action="store_true", help="listens on ::1 as well, on the same port")
     p.add_argument("--tls-version", help="the only version of TLS that the server speaks, such as 1.1")
     p.add_argument("--log")
     p.add_argument("--close-silently", action="store_true")
@@ -636,6 +637,13 @@ def main():
             only = ssl.TLSVersion["TLSv" + ARGS.tls_version.replace(".", "_").removesuffix("_0")]
             context.minimum_version = context.maximum_version = only
         server.socket = context.wrap_socket(server.socket, server_side=True)
+    if ARGS.on_both:
+        class Second(Server):
+            address_family = socket.AF_INET6
+        second = Second(("::1", server.server_address[1]), Handler)
+        second.daemon_threads = True
+        second.socket = context.wrap_socket(second.socket, server_side=True)
+        threading.Thread(target=second.serve_forever, daemon=True).start()
     print(f"READY {server.server_address[1]}", flush=True)
     try:
         server.serve_forever()

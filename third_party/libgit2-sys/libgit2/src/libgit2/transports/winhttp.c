@@ -1540,6 +1540,16 @@ static int winhttp_connect(
 		goto on_error;
 	}
 
+	/* Probe: WINHTTP_OPTION_IPV6_FAST_FALLBACK, when a variable asks for it */
+	{
+		wchar_t asked[8] = L"";
+		BOOL fast = TRUE;
+
+		if (GetEnvironmentVariableW(L"SGD_PROBE_FAST", asked, 8) > 0 && asked[0] == L'1' &&
+		    !WinHttpSetOption(t->session, 140, &fast, sizeof(fast)))
+			fprintf(stderr, "PROBE: no fast fallback: %lu\n", GetLastError());
+	}
+
 	/*
 	 * Enable TLS 1.3 and 1.2. A Windows without TLS 1.3 refuses both.
 	 * Simple Git Desktop: when nothing can be set, WinHTTP would keep its

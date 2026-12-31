@@ -48,7 +48,20 @@ the reference for an individual cherry-pick.
 
 ## Performance
 
-Speed: to be filled in after the measurements.
+Version 1.0 against 0.34.3, the current release: 100 % is the time that 0.34.3 takes. The figures are medians of runs by
+turns, on a Windows machine that GitHub hosts (four processors, 16 GB).
+
+| What you wait for | Version 1.0 |
+| --- | --- |
+| Start until you can work, 5,000 files | about 15 % |
+| Start until you can work, 100,000 files | about a third |
+| Refresh, 5,000 files | about 40 % |
+| Opening History, 20,000 commits | about a quarter |
+| A file's diff | about a third in Changes, about 55 % in History |
+| A diff of 60,000 lines | about 35 % |
+| Opening a commit that changes 5,000 files | about half |
+
+With 5,000 files the app is ready about a tenth of a second after the start, with 100,000 after about a quarter.
 
 [Earlier measurements and method](docs/perf/GPUI.md)
 

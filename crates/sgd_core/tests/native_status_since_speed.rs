@@ -198,14 +198,12 @@ fn median(values: &mut [f64]) -> f64 {
 /// Git's status as a person runs it: with the optional locks, so Git keeps its caches in the index.
 fn git_status(dir: &Path) -> Duration {
     let started = Instant::now();
-    let out = git_try_env(
+    git_timed_ok(
         dir,
         &[("GIT_OPTIONAL_LOCKS".to_string(), "1".to_string())],
         &["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
     );
-    let elapsed = started.elapsed();
-    assert!(out.ok(), "git status: {}", out.text());
-    elapsed
+    started.elapsed()
 }
 
 /// Our copy, read the way the app reads it: the engine, the checkout, and where the journal stands.

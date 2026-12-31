@@ -37,8 +37,8 @@ fn openssl(dir: &Path, args: &[&str]) {
 }
 
 impl Server {
-    pub fn start() -> Server {
-        let folder = environment().root.join("https");
+    pub fn start(on_both: bool) -> Server {
+        let folder = environment().root.join(if on_both { "https-both" } else { "https" });
         let root = folder.join("repositories");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -111,6 +111,9 @@ impl Server {
         let mut command = Command::new(python);
         command.arg("-I").arg(script).arg("--git").arg(common::git_executable()).arg("--root").arg(&root);
         command.arg("--tls-cert").arg(folder.join("cert.pem")).arg("--tls-key").arg(folder.join("key.pem"));
+        if on_both {
+            command.arg("--on-both");
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = command.spawn().expect("start the HTTPS server");
         let mut line = String::new();

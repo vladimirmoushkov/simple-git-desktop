@@ -47,7 +47,7 @@ fn a_switch_against_git_switch_interleaved() {
             for _ in 0..rounds {
                 for target in ["b", "main"] {
                     let start = Instant::now();
-                    git_ok(&pair.git, &["switch", "-q", target]);
+                    git_timed_ok(&pair.git, &[], &["switch", "-q", target]);
                     git_ms.push(start.elapsed().as_secs_f64() * 1000.0);
                     let start = Instant::now();
                     switch_branch(&git, &location, target, &Cancel::new()).expect("the switch");

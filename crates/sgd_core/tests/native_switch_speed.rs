@@ -93,7 +93,7 @@ fn build(dir: &Path, files: usize, sizes: &[usize]) {
 
 fn time_git(dir: &Path, branch: &str) -> Duration {
     let started = Instant::now();
-    git_ok(dir, &["switch", "-q", branch]);
+    git_timed_ok(dir, &[], &["switch", "-q", branch]);
     started.elapsed()
 }
 

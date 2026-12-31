@@ -1,0 +1,789 @@
+diff --git a/crates/sgd_core/src/network_auth.rs b/crates/sgd_core/src/network_auth.rs
+index ce3cef7b4..b2a1be571 100644
+--- a/crates/sgd_core/src/network_auth.rs
++++ b/crates/sgd_core/src/network_auth.rs
+@@ -5,6 +5,7 @@
+ //! Manager program is ever started.
+ 
+ use crate::Git;
++use crate::network_certificates::{Accepted, Known, PassedOver, hash_of};
+ use crate::network_error::{NeedsSignIn, SignInPlace, SignInReason};
+ use crate::network_policy::percent_decode;
+ use crate::network_sign_in_scope::{Scope, names_of};
+@@ -387,6 +388,8 @@ pub(crate) struct NetworkSettings {
+     trusted_certificates: Mutex<Vec<(String, u16, Vec<u8>)>>,
+     /// The same decision restored from the settings of an earlier run: host, port and the certificate's fingerprint.
+     trusted_fingerprints: Mutex<Vec<(String, u16, String)>>,
++    /// See there.
++    passed_over: PassedOver,
+     /// (connect, read) in milliseconds; None is the default of [`DEFAULT_CONNECT_TIMEOUT`] and [`DEFAULT_READ_TIMEOUT`].
+     timeouts: Mutex<Option<(u32, u32)>>,
+     /// See [`Git::set_server_work_limit`].
+@@ -575,6 +578,19 @@ impl NetworkSettings {
+             }
+     }
+ 
++    /// What [`Self::is_certificate_trusted`] goes by, for an operation that begins now with an address of this port.
++    pub(crate) fn known_certificates(&self, port: u16) -> Known {
++        let one = |host: &String, hash| Accepted { host: host.clone(), port, hash };
++        let trusted = self.trusted_certificates.lock().unwrap();
++        let mut all: Vec<Accepted> =
++            trusted.iter().filter(|(_, p, _)| *p == port).map(|(host, _, der)| one(host, hash_of(der))).collect();
++        drop(trusted);
++        let restored = self.trusted_fingerprints.lock().unwrap();
++        let restored = restored.iter().filter(|(_, p, _)| *p == port);
++        all.extend(restored.filter_map(|(host, _, text)| Some(one(host, crate::network_ssh::hash_in(text)?))));
++        Known::new(port, all, self.passed_over.clone())
++    }
++
+     /// Notes whether the person set the remote of the repository `scope` to the account `user` in the app.
+     pub(crate) fn note_account(&self, scope: &Scope, user: Option<String>, is_set: bool) {
+         let Some((key, user)) = scope.keys.first().cloned().zip(user) else { return };
+@@ -1160,6 +1176,7 @@ impl Git {
+     /// only.
+     pub fn trust_certificate(&self, host: &str, port: u16, der: &[u8]) {
+         let host = host.to_ascii_lowercase();
++        self.network().passed_over.lock().unwrap().retain(|one| !(one.host == host && one.port == port));
+         // One certificate per host and port, as the settings keep it: trusting another one replaces the earlier one.
+         self.network().trusted_fingerprints.lock().unwrap().retain(|(h, p, _)| !(*h == host && *p == port));
+         let mut all = self.network().trusted_certificates.lock().unwrap();
+diff --git a/crates/sgd_core/src/network_certificates.rs b/crates/sgd_core/src/network_certificates.rs
+index 47a131940..0d4f98c76 100644
+--- a/crates/sgd_core/src/network_certificates.rs
++++ b/crates/sgd_core/src/network_certificates.rs
+@@ -3,6 +3,8 @@
+ use crate::network_auth::NetworkSettings;
+ use crate::network_error::CertificateChanged;
+ use crate::network_ssh::fingerprint;
++use sha2::{Digest, Sha256};
++use std::sync::{Arc, Mutex};
+ 
+ pub(crate) enum Judged {
+     /// The person trusted exactly this one, for this host and port.
+@@ -37,3 +39,118 @@ pub(crate) fn judge(
+     }
+     Ok(Judged::AskTheSystem)
+ }
++
++/// The SHA-256 of a certificate (DER).
++pub(crate) type Hash = [u8; 32];
++
++pub(crate) fn hash_of(der: &[u8]) -> Hash {
++    Sha256::digest(der).into()
++}
++
++/// A certificate that the person accepted for one host and port.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct Accepted {
++    pub(crate) host: String,
++    pub(crate) port: u16,
++    pub(crate) hash: Hash,
++}
++
++/// The accepted certificates that turned out not to be the server's any more, in this run of the app.
++pub(crate) type PassedOver = Arc<Mutex<Vec<Accepted>>>;
++
++/// What an operation knows of accepted certificates before its first request. On Windows libgit2 asks for it (patch 157 of
++/// `third_party/libgit2-sys/README.md`): it compares each connection with that certificate before a request is sent there.
++/// On Linux and macOS [`judge`] is asked at that moment already.
++#[derive(Default)]
++pub(crate) struct Known {
++    /// The port of the remote's address: what [`judge`] goes by for the whole operation, also after a redirect.
++    port: u16,
++    /// As the settings are when the operation begins; a change counts from the next one.
++    accepted: Vec<Accepted>,
++    passed_over: PassedOver,
++    /// The one that [`judge`] has said yes to in this operation: from then on it is the only one.
++    held: Option<Accepted>,
++}
++
++impl Known {
++    pub(crate) fn new(port: u16, accepted: Vec<Accepted>, passed_over: PassedOver) -> Known {
++        Known { port, accepted, passed_over, held: None }
++    }
++
++    /// Before the first request to a server: the certificate that the person accepted there.
++    pub(crate) fn of(&self, host: &str) -> Option<Hash> {
++        let is_its = |one: &&Accepted| one.host.eq_ignore_ascii_case(host) && one.port == self.port;
++        if let Some(held) = &self.held {
++            return Some(held).filter(is_its).map(|held| held.hash);
++        }
++        let one = self.accepted.iter().find(is_its)?;
++        let is_passed_over = self.passed_over.lock().ok()?.contains(one);
++        (!is_passed_over).then_some(one.hash)
++    }
++
++    /// [`judge`] has said yes to this one (DER).
++    pub(crate) fn hold(&mut self, host: &str, der: &[u8]) {
++        self.held = Some(Accepted { host: host.to_ascii_lowercase(), port: self.port, hash: hash_of(der) });
++    }
++
++    /// The server showed another one than `hash`, and nothing was sent. Whether the operation may begin again as if none had
++    /// been accepted: not once it has gone by one ([`judge`] is asked right after the first request is sent, before its
++    /// answer is read). The next operations begin like that at once, until the person accepts a certificate there.
++    pub(crate) fn begins_again_without(&self, host: &str, hash: Hash) -> bool {
++        if self.held.is_some() {
++            return false;
++        }
++        let Ok(mut all) = self.passed_over.lock() else { return false };
++        let one = Accepted { host: host.to_ascii_lowercase(), port: self.port, hash };
++        if !all.contains(&one) {
++            all.push(one);
++        }
++        true
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn known(port: u16, rows: &[(&str, u16, &[u8])], passed_over: &PassedOver) -> Known {
++        let accepted =
++            rows.iter().map(|(host, port, der)| Accepted { host: host.to_string(), port: *port, hash: hash_of(der) });
++        Known::new(port, accepted.collect(), passed_over.clone())
++    }
++
++    #[test]
++    fn a_certificate_is_known_for_its_own_host_and_port() {
++        let rows: &[(&str, u16, &[u8])] = &[("one.test", 443, b"a"), ("two.test", 8443, b"b"), ("one.test", 80, b"c")];
++        let known = |port| known(port, rows, &PassedOver::default());
++        assert_eq!((known(443).of("One.test"), known(443).of("two.test")), (Some(hash_of(b"a")), None));
++        assert_eq!((known(8443).of("one.test"), known(8443).of("two.test")), (None, Some(hash_of(b"b"))));
++        // (an http address that leads to the https server of the same name: the person was asked about port 80)
++        assert_eq!(known(80).of("one.test"), Some(hash_of(b"c")));
++        assert_eq!(Known::default().of("one.test"), None);
++    }
++
++    #[test]
++    fn what_an_operation_has_gone_by_is_the_only_one_and_another_ends_it() {
++        let passed_over = PassedOver::default();
++        let mut known = known(443, &[("one.test", 443, b"a"), ("two.test", 443, b"b")], &passed_over);
++        known.hold("One.test", b"a");
++        assert!(!known.begins_again_without("one.test", hash_of(b"a")), "there is no way back");
++        assert!(passed_over.lock().unwrap().is_empty());
++        assert_eq!(known.of("one.test"), Some(hash_of(b"a")), "a new session of the same operation");
++        assert_eq!(known.of("two.test"), None, "one certificate for an operation");
++        assert!(!known.begins_again_without("two.test", hash_of(b"b")), "nor at another server");
++    }
++
++    #[test]
++    fn another_certificate_at_first_is_begun_without_the_accepted_one_until_the_person_accepts_one() {
++        let passed_over = PassedOver::default();
++        let first = known(443, &[("one.test", 443, b"a"), ("two.test", 443, b"a")], &passed_over);
++        assert!(first.begins_again_without("One.test", hash_of(b"a")));
++        assert_eq!(first.of("one.test"), None, "in the same operation");
++        assert_eq!(first.of("two.test"), Some(hash_of(b"a")), "the same certificate at another server");
++        assert_eq!(known(443, &[("one.test", 443, b"a")], &passed_over).of("one.test"), None, "in the next one");
++        let accepted = known(443, &[("one.test", 443, b"b")], &passed_over);
++        assert_eq!(accepted.of("one.test"), Some(hash_of(b"b")), "another one that is accepted counts at once");
++    }
++}
+diff --git a/crates/sgd_core/src/network_conn.rs b/crates/sgd_core/src/network_conn.rs
+index 0439cdeaa..11d39fcea 100644
+--- a/crates/sgd_core/src/network_conn.rs
++++ b/crates/sgd_core/src/network_conn.rs
+@@ -604,6 +604,9 @@ impl<'a> Link<'a> {
+         } else if let Some(parsed) = Url::parse(url) {
+             link.host = parsed.host.clone();
+             link.port = parsed.port.or(parsed.default_port()).unwrap_or(0);
++            if cfg!(windows) {
++                link.waits.knows(git.network().known_certificates(link.port));
++            }
+         }
+         // (until a repository says more: [`Link::signs_in_for`])
+         link.state.scope.replace(Scope::of_nothing(config)?);
+@@ -1125,7 +1128,10 @@ impl<'a> Link<'a> {
+             let judged = judge(self.network(), &mut self.state.accepted_certificate.borrow_mut(), host, port, der);
+             match judged {
+                 Err(changed) => return Err(self.fail(changed, "another certificate was shown")),
+-                Ok(Judged::Trusted) => return Ok(CertificateCheckStatus::CertificateOk),
++                Ok(Judged::Trusted) => {
++                    self.waits.holds(host, der);
++                    return Ok(CertificateCheckStatus::CertificateOk);
++                }
+                 Ok(Judged::AskTheSystem) => {}
+             }
+             // The system's own verdict decides everything else (`valid` is not given here). If the connection then
+diff --git a/crates/sgd_core/src/network_ssh.rs b/crates/sgd_core/src/network_ssh.rs
+index 8ed80b759..4a951b18c 100644
+--- a/crates/sgd_core/src/network_ssh.rs
++++ b/crates/sgd_core/src/network_ssh.rs
+@@ -1190,6 +1190,11 @@ pub(crate) fn fingerprint(key: &[u8]) -> String {
+     format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(key)))
+ }
+ 
++/// The SHA-256 in what [`fingerprint`] has made.
++pub(crate) fn hash_in(fingerprint: &str) -> Option<[u8; 32]> {
++    STANDARD_NO_PAD.decode(fingerprint.strip_prefix("SHA256:")?).ok()?.try_into().ok()
++}
++
+ /// The key type written at the start of a key in wire format.
+ pub(crate) fn key_type_of(key: &[u8]) -> Option<String> {
+     let length = u32::from_be_bytes(key.get(..4)?.try_into().ok()?) as usize;
+diff --git a/crates/sgd_core/src/network_wait.rs b/crates/sgd_core/src/network_wait.rs
+index 3180f7390..790d6a419 100644
+--- a/crates/sgd_core/src/network_wait.rs
++++ b/crates/sgd_core/src/network_wait.rs
+@@ -10,12 +10,15 @@
+ //! A push over http tells here, too, what has become of its request (patch 54): nothing is out, it is being sent, all of it is
+ //! out. Only from its first byte on can a push that ends badly have changed the remote.
+ //!
++//! Before the first request to a server it asks here which certificate the person has accepted there (patch 157, Windows).
++//!
+ //! libgit2 asks on the thread that waits, which is the one that started the operation, so what it needs is kept per thread:
+ //! an operation that is cancelled stops no other one.
+ 
+ use crate::cancel::Cancel;
++use crate::network_certificates::{Hash, Known};
+ use std::cell::RefCell;
+-use std::ffi::c_int;
++use std::ffi::{CStr, c_char, c_int, c_uchar};
+ use std::sync::Once;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+@@ -32,6 +35,9 @@ const PUSH_ALONE: c_int = 9;
+ const LEAST_TLS: c_int = 10;
+ const NO_TLS: c_int = 11;
+ 
++const ACCEPTED_KNOWN: c_int = 0;
++const ACCEPTED_ANOTHER: c_int = 1;
++
+ /// What the server may have got of the request that carries a push.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum PushRequest {
+@@ -45,6 +51,7 @@ pub(crate) enum PushRequest {
+ 
+ unsafe extern "C" {
+     fn git_server_wait_set_callback(callback: Option<extern "C" fn(c_int, c_int) -> c_int>);
++    fn git_server_accepted_set_callback(callback: Option<extern "C" fn(c_int, *const c_char, *mut c_uchar) -> c_int>);
+ }
+ 
+ struct Waiting {
+@@ -64,6 +71,8 @@ struct Waiting {
+     least_tls: c_int,
+     /// The last connection failed because the server and this computer found no version of TLS for both.
+     no_tls: bool,
++    /// The certificates that the person has accepted.
++    known: Known,
+ }
+ 
+ thread_local! {
+@@ -108,6 +117,29 @@ extern "C" fn answer(what: c_int, value: c_int) -> c_int {
+         .unwrap_or(if matches!(what, LIMIT | PUSH_KEEP | LEAST_TLS) { value } else { 0 })
+ }
+ 
++/// libgit2 gives a name that ends in a NUL, and room for 32 bytes. (Never a panic into C, as above: then nothing is known.)
++extern "C" fn accepted(what: c_int, host: *const c_char, hash: *mut c_uchar) -> c_int {
++    if host.is_null() || hash.is_null() {
++        return 0;
++    }
++    // SAFETY: see above; both are there until this returns, and nobody else has them.
++    let (host, hash) = unsafe { (CStr::from_ptr(host), &mut *hash.cast::<Hash>()) };
++    let Ok(host) = host.to_str() else { return 0 };
++    let answer = WAITING.try_with(|waiting| {
++        let waiting = waiting.try_borrow().ok()?;
++        let known = &waiting.last()?.known;
++        match what {
++            ACCEPTED_KNOWN => {
++                *hash = known.of(host)?;
++                Some(true)
++            }
++            ACCEPTED_ANOTHER => Some(known.begins_again_without(host, *hash)),
++            _ => None,
++        }
++    });
++    c_int::from(answer.ok().flatten().unwrap_or(false))
++}
++
+ /// The answer of the engine, for a test that stands between libgit2 and it.
+ #[doc(hidden)]
+ pub fn server_wait_answer_for_tests(what: c_int, value: c_int) -> c_int {
+@@ -135,9 +167,12 @@ pub(crate) struct Waits {
+ pub(crate) fn begin(cancel: &Cancel, work_limit: Option<std::time::Duration>) -> Waits {
+     static CALLBACK: Once = Once::new();
+     static NEXT: AtomicU64 = AtomicU64::new(0);
+-    // SAFETY: a plain function that lives as long as the process; it is set before the first connection of any thread,
++    // SAFETY: two plain functions that live as long as the process; they are set before the first connection of any thread,
+     // as every connection begins here.
+-    CALLBACK.call_once(|| unsafe { git_server_wait_set_callback(Some(answer)) });
++    CALLBACK.call_once(|| unsafe {
++        git_server_wait_set_callback(Some(answer));
++        git_server_accepted_set_callback(Some(accepted));
++    });
+     let work_limit = work_limit.map_or(0, |limit| limit.as_millis().clamp(1, c_int::MAX as u128) as c_int);
+     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+     WAITING.with(|waiting| {
+@@ -151,6 +186,7 @@ pub(crate) fn begin(cancel: &Cancel, work_limit: Option<std::time::Duration>) ->
+             push_alone: false,
+             least_tls: 0,
+             no_tls: false,
++            known: Known::default(),
+         });
+     });
+     Waits { id, _here: std::marker::PhantomData }
+@@ -183,6 +219,16 @@ impl Waits {
+         self.with(|one| one.least_tls = 10 + c_int::from(minor));
+     }
+ 
++    /// The certificates that the person has accepted, for the first request to each server.
++    pub(crate) fn knows(&self, known: Known) {
++        self.with(|one| one.known = known);
++    }
++
++    /// The operation goes by this one (DER) from now on.
++    pub(crate) fn holds(&self, host: &str, der: &[u8]) {
++        self.with(|one| one.known.hold(host, der));
++    }
++
+     /// The last connection failed because the server and this computer found no version of TLS for both.
+     pub(crate) fn no_tls(&self) -> bool {
+         self.with(|one| one.no_tls).unwrap_or(false)
+@@ -271,6 +317,36 @@ mod tests {
+         );
+     }
+ 
++    /// What libgit2 gets, by its own way of asking.
++    fn asked(what: c_int, host: &CStr, mut hash: Hash) -> Option<Hash> {
++        (accepted(what, host.as_ptr(), hash.as_mut_ptr()) == 1).then_some(hash)
++    }
++
++    #[test]
++    fn the_accepted_certificate_is_asked_for_by_the_operation_that_connects() {
++        use crate::network_certificates::{Accepted, hash_of};
++        let (host, none) = (c"one.test", [0; 32]);
++        assert_eq!(asked(ACCEPTED_KNOWN, host, none), None, "nobody connects");
++        let a = Accepted { host: "one.test".into(), port: 8443, hash: hash_of(b"a") };
++        let known = || Known::new(8443, vec![a.clone()], Default::default());
++        let outer = begin(&Cancel::new(), None);
++        assert_eq!(asked(ACCEPTED_KNOWN, host, none), None, "nothing is accepted");
++        outer.knows(known());
++        assert_eq!(asked(ACCEPTED_KNOWN, host, none), Some(a.hash));
++        assert_eq!(asked(ACCEPTED_KNOWN, c"two.test", none), None);
++        assert_eq!(asked(ACCEPTED_KNOWN, c"\xff", none), None);
++        {
++            let _inner = begin(&Cancel::new(), None);
++            assert_eq!(asked(ACCEPTED_KNOWN, host, none), None, "an operation of its own");
++        }
++        outer.holds("one.test", b"a");
++        assert_eq!(asked(ACCEPTED_ANOTHER, host, a.hash), None, "it has gone by one: no way back");
++        assert_eq!(asked(ACCEPTED_KNOWN, host, none), Some(a.hash));
++        outer.knows(known());
++        assert_eq!(asked(ACCEPTED_ANOTHER, host, a.hash), Some(a.hash), "it had gone by none yet");
++        assert_eq!(asked(ACCEPTED_KNOWN, host, none), None);
++    }
++
+     #[test]
+     fn a_cancel_stops_the_waits_of_its_own_operation_only() {
+         let (one, other) = (Cancel::new(), Cancel::new());
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/streams/socket.c b/third_party/libgit2-sys/libgit2/src/libgit2/streams/socket.c
+index 3c1e720f7..b3d7e05fc 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/streams/socket.c
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/streams/socket.c
+@@ -59,6 +59,19 @@ int git_server_wait__ask(int what, int value)
+ 	return server_wait_callback ? server_wait_callback(what, value) : value;
+ }
+ 
++/* Simple Git Desktop: README.md, patch 157 */
++static git_server_accepted_cb server_accepted_callback;
++
++void git_server_accepted_set_callback(git_server_accepted_cb callback)
++{
++	server_accepted_callback = callback;
++}
++
++bool git_server_accepted__ask(int what, const char *host, unsigned char *sha256)
++{
++	return server_accepted_callback && host && server_accepted_callback(what, host, sha256) == 1;
++}
++
+ int git_server_wait__check(uint64_t waited, int limit)
+ {
+ 	if (server_wait_callback &&
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/streams/socket.h b/third_party/libgit2-sys/libgit2/src/libgit2/streams/socket.h
+index f4a6827a0..fca3faaf8 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/streams/socket.h
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/streams/socket.h
+@@ -70,6 +70,26 @@ GIT_EXTERN(void) git_server_wait_set_callback(git_server_wait_cb callback);
+ #define GIT_SERVER_WAIT_SLICE 50
+ 
+ extern bool git_server_wait__asks(void);
++
++/*
++ * Simple Git Desktop: README.md, patch 157. Which certificate of the server
++ * `host` has the person accepted? Asked on the thread of the operation, which
++ * is for one port. `sha256` has 32 bytes.
++ */
++enum {
++	/* Before the first request: 1 and its SHA-256, or 0 for none. */
++	GIT_SERVER_ACCEPTED_KNOWN = 0,
++	/* The server showed another one than `sha256`, and nothing was sent. 1 when
++	 * the operation may begin again without it, 0 when it has gone by it
++	 * before, and ends. */
++	GIT_SERVER_ACCEPTED_ANOTHER = 1
++};
++
++typedef int (*git_server_accepted_cb)(int what, const char *host, unsigned char *sha256);
++
++GIT_EXTERN(void) git_server_accepted_set_callback(git_server_accepted_cb callback);
++
++extern bool git_server_accepted__ask(int what, const char *host, unsigned char *sha256);
+ extern void git_server_wait__tell(int what);
+ /* For a question whose answer is a number; `value` when nobody answers. */
+ extern int git_server_wait__ask(int what, int value);
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/transports/winhttp.c b/third_party/libgit2-sys/libgit2/src/libgit2/transports/winhttp.c
+index a6af56d53..869678808 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/transports/winhttp.c
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/transports/winhttp.c
+@@ -121,6 +121,12 @@ typedef enum {
+  */
+ #define EXCHANGE_BUFFER_SIZE 65536
+ 
++#define CERTIFICATE_HASH_SIZE 32
++
++#ifndef CERT_SHA256_HASH_PROP_ID
++# define CERT_SHA256_HASH_PROP_ID 107
++#endif
++
+ /*
+  * The one switch: 0 is the synchronous session of before. Each call then waits
+  * by itself on the caller's thread, with WinHTTP's limits, and Cancel is seen
+@@ -151,11 +157,13 @@ typedef struct {
+ 	volatile LONG sending_request_reached;
+ 	volatile LONG another_certificate;
+ 	/*
+-	 * The certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
++	 * The certificate accepted for this request so far (its SHA-256), kept until the request has been answered: WinHTTP
+ 	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, after WinHttpReceiveResponse, and
+ 	 * the certificate of each connection is compared with it in winhttp_status. Written only while no call runs.
+ 	 */
+-	git_str accepted_certificate;
++	unsigned char accepted[CERTIFICATE_HASH_SIZE];
++	unsigned holds : 1, /* there is one */
++		eased : 1; /* no_check_cert_flags are set: that WinHTTP says nothing is no yes (README.md, patch 157) */
+ 	char buffer[EXCHANGE_BUFFER_SIZE];
+ } winhttp_exchange;
+ 
+@@ -204,6 +212,15 @@ typedef struct {
+ 
+ 	HINTERNET session;
+ 	HINTERNET connection;
++
++	/*
++	 * Simple Git Desktop: README.md, patch 157. The accepted certificate that
++	 * this session holds: the certificate of each connection is compared with
++	 * it before a request is sent there.
++	 */
++	unsigned char accepted[CERTIFICATE_HASH_SIZE];
++	bool holds;
++	bool asked; /* whether there is one was asked */
+ } winhttp_subtransport;
+ 
+ static int apply_userpass_credentials(HINTERNET request, DWORD target, int mechanisms, git_credential *cred)
+@@ -377,18 +394,35 @@ static int acquire_fallback_cred(
+ }
+ #endif
+ 
++/* Simple Git Desktop: README.md, patch 157. (It touches nothing but the certificate: winhttp_status calls it, too.) */
++static bool certificate_hash(unsigned char *out, PCCERT_CONTEXT cert_ctx)
++{
++	DWORD size = CERTIFICATE_HASH_SIZE;
++
++	return CertGetCertificateContextProperty(cert_ctx, CERT_SHA256_HASH_PROP_ID, out, &size) &&
++		size == CERTIFICATE_HASH_SIZE;
++}
++
++static int another_certificate(void)
++{
++	git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
++	return GIT_ECERTIFICATE;
++}
++
+ /*
+- * Simple Git Desktop: `accepted` holds the server certificate that the check of this request accepted first (DER). After
++ * Simple Git Desktop: the exchange holds the server certificate that the check of this request accepted first. After
+  * WinHTTP reported a certificate error and the check accepted the certificate anyway, send_request switches the
+  * request's certificate checks off and sends it again, on a new connection. That connection would be accepted
+  * whoever answers; so a certificate other than the accepted one fails the request.
+  */
+-static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
++static int certificate_check(winhttp_stream *s, int valid)
+ {
+ 	int error;
+ 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
++	winhttp_exchange *x = s->exchange;
+ 	PCERT_CONTEXT cert_ctx;
+ 	DWORD cert_ctx_size = sizeof(cert_ctx);
++	unsigned char hash[CERTIFICATE_HASH_SIZE];
+ 	git_cert_x509 cert;
+ 
+ 	/* If there is no override, we should fail if WinHTTP doesn't think it's fine */
+@@ -420,26 +454,40 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
+ 		return -1;
+ 	}
+ 
+-	if (accepted && accepted->size > 0 &&
+-	    (accepted->size != cert_ctx->cbCertEncoded ||
+-	     memcmp(accepted->ptr, cert_ctx->pbCertEncoded, accepted->size) != 0)) {
++	if (!certificate_hash(hash, cert_ctx)) {
++		git_error_set(GIT_ERROR_OS, "failed to get the checksum of the server's certificate");
+ 		CertFreeCertificateContext(cert_ctx);
+-		git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
+-		return GIT_ECERTIFICATE;
++		return -1;
++	}
++
++	if (x->holds && memcmp(x->accepted, hash, sizeof(hash)) != 0) {
++		CertFreeCertificateContext(cert_ctx);
++
++		/* Simple Git Desktop: this flag says, too, that nothing was sent: WinHTTP has refused the certificate */
++		if (!valid)
++			InterlockedExchange(&x->another_certificate, 1);
++
++		return another_certificate();
+ 	}
+ 
+ 	git_error_clear();
+ 	cert.parent.cert_type = GIT_CERT_X509;
+ 	cert.data = cert_ctx->pbCertEncoded;
+ 	cert.len = cert_ctx->cbCertEncoded;
++
++	/* Simple Git Desktop: README.md, patch 157. With the flags, WinHTTP has said nothing of it. */
++	if (x->eased)
++		valid = 0;
++
+ 	error = t->owner->connect_opts.callbacks.certificate_check((git_cert *) &cert, valid, t->server.url.host, t->owner->connect_opts.callbacks.payload);
+ 
+ 	if (error == GIT_PASSTHROUGH)
+ 		error = valid ? 0 : GIT_ECERTIFICATE;
+ 
+-	if (error == 0 && accepted && accepted->size == 0 &&
+-	    git_str_set(accepted, (const char *)cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) < 0)
+-		error = -1;
++	if (error == 0) {
++		memcpy(x->accepted, hash, sizeof(hash));
++		x->holds = 1;
++	}
+ 
+ 	CertFreeCertificateContext(cert_ctx);
+ 
+@@ -455,7 +503,6 @@ static void winhttp_exchange_release(winhttp_exchange *x)
+ 		return;
+ 
+ 	CloseHandle(x->completed);
+-	git_str_dispose(&x->accepted_certificate);
+ 	git__free(x);
+ }
+ 
+@@ -489,11 +536,9 @@ static int winhttp_leave_silence_to_us(HINTERNET request)
+ static int winhttp_exchange_new(winhttp_stream *s)
+ {
+ 	winhttp_exchange *x = git__calloc(1, sizeof(winhttp_exchange));
+-	git_str none = GIT_STR_INIT;
+ 	DWORD_PTR context = (DWORD_PTR)x;
+ 
+ 	GIT_ERROR_CHECK_ALLOC(x);
+-	x->accepted_certificate = none;
+ 	x->owners = 1;
+ 
+ 	if ((x->completed = CreateEventW(NULL, FALSE, FALSE, NULL)) == NULL) {
+@@ -1322,6 +1367,8 @@ static int winhttp_close_connection(winhttp_subtransport *t)
+ 		t->session = NULL;
+ 	}
+ 
++	t->holds = false;
++	t->asked = false;
+ 	return ret;
+ }
+ 
+@@ -1383,6 +1430,7 @@ static void CALLBACK winhttp_status(
+ 		case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: {
+ 			PCERT_CONTEXT cert_ctx = NULL;
+ 			DWORD cert_ctx_size = sizeof(cert_ctx);
++			unsigned char hash[CERTIFICATE_HASH_SIZE];
+ 
+ 			InterlockedExchange(&x->sending_request_reached, 1);
+ 
+@@ -1390,16 +1438,18 @@ static void CALLBACK winhttp_status(
+ 			 * Simple Git Desktop: when the request is sent again after a certificate was accepted (its checks are off then,
+ 			 * on a new connection), the certificate of that connection is read before anything is sent. If it is not
+ 			 * the accepted one, the request handle is closed here: no password, no header and no body reach that server.
+-			 * A proxy that has not opened TLS yet answers ERROR_WINHTTP_INCORRECT_HANDLE_STATE: nothing to compare
+-			 * then, and the check after the request stays.
++			 * The same when it can't be read (README.md, patch 157). Through a proxy this is said of the request itself,
++			 * inside the tunnel, not of the one for the tunnel.
+ 			 */
+-			if (x->accepted_certificate.size > 0 &&
+-			    WinHttpQueryOption(handle, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
+-			    cert_ctx) {
+-				int same = (x->accepted_certificate.size == cert_ctx->cbCertEncoded &&
+-					memcmp(x->accepted_certificate.ptr, cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) == 0);
+-
+-				CertFreeCertificateContext(cert_ctx);
++			if (x->holds) {
++				bool same = false;
++
++				if (WinHttpQueryOption(handle, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
++				    cert_ctx) {
++					same = certificate_hash(hash, cert_ctx) &&
++						memcmp(x->accepted, hash, sizeof(hash)) == 0;
++					CertFreeCertificateContext(cert_ctx);
++				}
+ 
+ 				if (!same) {
+ 					InterlockedExchange(&x->another_certificate, 1);
+@@ -1663,10 +1713,73 @@ static int do_send_request(winhttp_stream *s, size_t len, bool chunked)
+ 	return error;
+ }
+ 
+-static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
++static int ease_certificate_checks(winhttp_stream *s)
++{
++	DWORD ignore_flags = no_check_cert_flags;
++
++	if (!WinHttpSetOption(s->request, WINHTTP_OPTION_SECURITY_FLAGS, &ignore_flags, sizeof(ignore_flags))) {
++		git_error_set(GIT_ERROR_OS, "failed to set security options");
++		return -1;
++	}
++
++	s->exchange->eased = 1;
++	return 0;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 157. What the person has accepted for this
++ * server is asked once for a session, before its first request. With it, each
++ * request knows what to compare with before it is sent, so WinHTTP need not refuse
++ * the certificate first.
++ */
++static int hold_accepted(winhttp_stream *s)
++{
++	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
++	winhttp_exchange *x = s->exchange;
++
++	if (!t->owner->connect_opts.callbacks.certificate_check ||
++	    git__strcmp(t->server.url.scheme, "https") != 0)
++		return 0;
++
++	if (!t->asked) {
++		t->asked = true;
++		t->holds = git_server_accepted__ask(GIT_SERVER_ACCEPTED_KNOWN, t->server.url.host, t->accepted);
++	}
++
++	if (!t->holds)
++		return 0;
++
++	memcpy(x->accepted, t->accepted, sizeof(x->accepted));
++	x->holds = 1;
++	return ease_certificate_checks(s);
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 157. The first request of the operation
++ * was not sent, as the server showed another certificate than the accepted one.
++ * It begins again in a new session, as if none had been accepted: WinHTTP judges
++ * the certificate, and the person is asked about it. 1 when it may, else 0.
++ */
++static int begin_without_accepted(winhttp_stream *s)
+ {
++	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
++
++	if (s->verb != get_verb || !t->holds || !s->exchange || !s->exchange->another_certificate ||
++	    !git_server_accepted__ask(GIT_SERVER_ACCEPTED_ANOTHER, t->server.url.host, t->accepted))
++		return 0;
++
++	git_error_clear();
++	winhttp_stream_close(s);
++	winhttp_close_connection(t);
++	return winhttp_connect(t) < 0 ? -1 : 1;
++}
++
++static int send_request_loop(winhttp_stream *s, size_t len, bool chunked)
++{
++	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
++	winhttp_exchange *x = s->exchange;
+ 	int request_failed = 1, error = -1, attempts = 0;
+-	DWORD ignore_flags, send_request_error = 0;
++	DWORD send_request_error = 0;
+ 
+ 	git_error_clear();
+ 
+@@ -1688,10 +1801,8 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 					client_cert_requested = 1;
+ 					break;
+ 				default:
+-					if (s->exchange->another_certificate) {
+-						git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
+-						return GIT_ECERTIFICATE;
+-					}
++					if (x->another_certificate)
++						return another_certificate();
+ 
+ 					return winhttp_failure(error, "failed to send request", send_request_error);
+ 			}
+@@ -1705,7 +1816,7 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 		if (!cert_valid ||
+ 			(!request_failed && s->exchange->sending_request_reached)) {
+ 			git_error_clear();
+-			if ((error = certificate_check(s, cert_valid, accepted)) < 0) {
++			if ((error = certificate_check(s, cert_valid)) < 0) {
+ 				if (git_error_last()->klass == GIT_ERROR_NONE)
+ 					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
+ 
+@@ -1718,11 +1829,16 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 			return 0;
+ 
+ 		if (!cert_valid) {
+-			ignore_flags = no_check_cert_flags;
+-			if (!WinHttpSetOption(s->request, WINHTTP_OPTION_SECURITY_FLAGS, &ignore_flags, sizeof(ignore_flags))) {
+-				git_error_set(GIT_ERROR_OS, "failed to set security options");
++			/* (refused although the flags are set: for a reason that they are not for, which stays) */
++			if (x->eased)
++				break;
++
++			if (ease_certificate_checks(s) < 0)
+ 				return -1;
+-			}
++
++			/* Simple Git Desktop: README.md, patch 157 (see hold_accepted) */
++			memcpy(t->accepted, x->accepted, sizeof(t->accepted));
++			t->holds = true;
+ 		}
+ 
+ 		if (client_cert_requested) {
+@@ -1738,7 +1854,7 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 	}
+ 
+ 	/*
+-	 * Simple Git Desktop: README.md, patch 152. It failed each time, and
++	 * Simple Git Desktop: README.md, patch 152. It failed again, and
+ 	 * nothing was sent. Of a certificate that is accepted here, `error` is what
+ 	 * the check has said of it: 0, which upstream returned.
+ 	 */
+@@ -1752,8 +1868,10 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 
+ static int send_request(winhttp_stream *s, size_t len, bool chunked)
+ {
+-	/* each request starts with no accepted certificate (its exchange is new); what it accepts stays until it has been answered */
+-	return send_request_loop(s, len, chunked, &s->exchange->accepted_certificate);
++	/* (its exchange is new; what it accepts stays until it has been answered) */
++	int error = hold_accepted(s);
++
++	return error < 0 ? error : send_request_loop(s, len, chunked);
+ }
+ 
+ /*
+@@ -1976,7 +2094,12 @@ replay:
+ 		if (!s->sent_request && !s->is_push && !s->post_body) {
+ 			/* Simple Git Desktop: README.md, patch 132 */
+ 			if ((error = send_question(s)) < 0) {
+-				if ((error = ask_again(s, error)) < 0)
++				int again = begin_without_accepted(s);
++
++				if (again < 0)
++					return again;
++
++				if (!again && (error = ask_again(s, error)) < 0)
+ 					return error;
+ 
+ 				goto replay;

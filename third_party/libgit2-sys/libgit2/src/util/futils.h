@@ -206,6 +206,15 @@ extern int git_futils_rmdir_r(const char *path, const char *base, uint32_t flags
  */
 extern int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode);
 
+/*
+ * Simple Git Desktop: README.md, patch 155. The same. Where `movable` is true, the
+ * file can get another name while it is open (p_rename_open, on Windows), and it
+ * is false afterwards where the system doesn't allow that. `errno` has the reason
+ * of a failure.
+ */
+extern int git_futils_mktmp_movable(
+	git_str *path_out, const char *filename, mode_t mode, bool *movable);
+
 /**
  * Move a file on the filesystem, create the
  * destination path if it doesn't exist

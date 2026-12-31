@@ -54,7 +54,7 @@ struct Lines {
 
 fn build(dir: &Path, files: usize, lines: usize) {
     build_repository(dir, files, 20);
-    write(dir, FILE, &content(lines, &[]));
+    write(dir, FILE, &in_checkout(content(lines, &[])));
     git_ok(dir, &["add", FILE]);
     git_dated_ok(dir, T0 + 500, &["commit", "-q", "-m", "the long file"]);
     settle(dir);
@@ -75,7 +75,7 @@ fn first_hunk(patch: &str) -> String {
 impl Case for Lines {
     fn prepare(&mut self, pair: usize) {
         let version = pair + 1;
-        let text = content(self.lines, &[(FIRST, version), (self.lines - 20, version)]);
+        let text = in_checkout(content(self.lines, &[(FIRST, version), (self.lines - 20, version)]));
         let unstage = self.unstage;
         self.twins.both(|dir| {
             git_ok(dir, &["reset", "-q", "--", FILE]);

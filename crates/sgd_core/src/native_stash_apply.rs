@@ -51,6 +51,8 @@ use crate::native_write::hooks::{HookSet, RefTransaction, forget_auto_merge, ind
 use crate::native_write::identity::{self, Role};
 use crate::native_write::index_txn::{IndexTxn, PushedOut};
 use crate::native_write::integrate::{set_stages, stage_paths, worked_tree};
+use crate::native_write::kept_trees::{self, Folder, Trees};
+use crate::native_write::marks::mark;
 use crate::native_write::merge_compute::{self, MergedEntry};
 use crate::native_write::merge_state::{self, Labels};
 use crate::native_write::refs::HeadState;
@@ -202,18 +204,17 @@ fn refuse_unreadable(repo: &Repository, trees: [Oid; 2]) -> Result<()> {
     let mut read: HashSet<Oid> = HashSet::new();
     let mut waiting = trees.to_vec();
     let mut bad: Option<String> = None;
+    let store = Trees::of(repo).map_err(|e| native_write::fatal(&e))?;
     while let Some(id) = waiting.pop() {
         if !read.insert(id) {
             continue;
         }
-        for entry in repo.find_tree(id).map_err(|e| native_write::fatal(&e))?.iter() {
-            if entry.kind() == Some(ObjectType::Tree) {
-                waiting.push(entry.id());
+        Folder::open(repo, &store, id).map_err(|e| native_write::fatal(&e))?.for_each(|name, folder| {
+            waiting.extend(folder);
+            if std::str::from_utf8(name).is_err() {
+                bad = Some(String::from_utf8_lossy(name).into_owned());
             }
-            if entry.name().is_err() {
-                bad = Some(String::from_utf8_lossy(entry.name_bytes()).into_owned());
-            }
-        }
+        });
     }
     refuse_no_text(bad)
 }
@@ -846,6 +847,7 @@ pub(crate) fn apply_commit(
 
     let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
     let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
+    let _keeping = kept_trees::keep(&txn.repo);
     if txn.index.has_conflicts() {
         return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));
     }
@@ -867,7 +869,9 @@ pub(crate) fn apply_commit(
     }
     // (what is made from here on is on the disk before the index names it)
     let batch = native_write::flush::batch(&txn.repo);
+    let remembered = txn.index.tree_cache().map_err(|e| native_write::fatal(&e))?;
     let c_tree = txn.write_tree().map_err(|e| native_write::fatal(&e))?;
+    mark("index written as a tree");
 
     // the untracked files of the stash: written first by Git, and never over a file that is there
     let mut restored: BTreeMap<String, (Oid, u32)> = BTreeMap::new();
@@ -950,6 +954,7 @@ pub(crate) fn apply_commit(
         }
     }
 
+    mark("untracked files looked at");
     // the staged state of the stash, as `git apply --cached` of its diff would leave the index
     refuse_unreadable(&txn.repo, [b_tree, i_tree])?;
     let mut staged_paths: BTreeMap<String, Option<(Oid, u32)>> = BTreeMap::new();
@@ -957,9 +962,8 @@ pub(crate) fn apply_commit(
     let bring_back = staged && c_tree != i_tree;
     if bring_back {
         let settings = PatchSettings::read(&repo.config().map_err(|e| native_write::fatal(&e))?)?;
-        let tree = |id| txn.repo.find_tree(id).map_err(|e| native_write::fatal(&e));
         let mut uncertain: Option<String> = None;
-        for change in checkout_guards::changes_for(&txn.repo, Some(&tree(b_tree)?), &tree(i_tree)?, OP)? {
+        for change in checkout_guards::changes_of(&txn.repo, Some(b_tree), i_tree, OP)? {
             let Change { path, old: before, new: after } = change;
             let now = txn.index.get_path(Path::new(&path), 0).map(|entry| (entry.id, entry.mode));
             let why = match staged_again(&txn.repo, before, after, now, &settings)? {
@@ -1045,6 +1049,7 @@ pub(crate) fn apply_commit(
         }
         Err(error) => return Err(error),
     };
+    mark("merge computed");
     let conflicting = !computed.is_clean();
     if conflicting && on_conflict == OnConflict::Refuse {
         let names: Vec<String> =
@@ -1077,18 +1082,20 @@ pub(crate) fn apply_commit(
     } else {
         computed.write_tree(&txn.repo)?
     };
+    mark("merged tree written");
     batch.finish()?;
     let stages: Vec<&MergedEntry> = conflict_stages.iter().collect();
     let stage_names = stage_paths(&stages)?;
     cancel.check()?;
     // the move: from the index's tree to the merged one, and the untracked files as additions
-    let from = txn.repo.find_tree(c_tree).map_err(|e| native_write::fatal(&e))?;
-    let to = txn.repo.find_tree(merged).map_err(|e| native_write::fatal(&e))?;
-    let mut moves: Vec<Change> = checkout_guards::changes_for(&txn.repo, Some(&from), &to, OP)?;
-    if let Some(refusal) = merge_compute::case_clash(&txn.repo, &to, &moves)? {
+    for tree in [c_tree, merged] {
+        kept_trees::check(&txn.repo, tree).map_err(|e| native_write::fatal(&e))?;
+    }
+    let mut moves: Vec<Change> = checkout_guards::changes_of(&txn.repo, Some(c_tree), merged, OP)?;
+    mark("trees compared");
+    if let Some(refusal) = merge_compute::case_clash(&txn.repo, merged, &moves)? {
         return Err(refusal.into_error(OP));
     }
-    std::mem::drop((from, to));
     // (a folder of tracked files that the merge removes makes room for the file; whatever else is in it, the proof finds)
     let gone: BTreeSet<&[u8]> =
         moves.iter().filter(|change| change.new.is_none()).map(|change| change.path.as_bytes()).collect();
@@ -1162,6 +1169,18 @@ pub(crate) fn apply_commit(
     if let Some(border) = border.as_ref().filter(|_| conflicting) {
         border.refuse_conflicts_without_a_file(&txn, OP)?;
     }
+    // Untracked files are not in the index. Where the stash brings nothing else, nothing in it changes, and it stays the file
+    // that it is. (Each of 1,000 files was put into it and taken out again, which took a third of the time in a folder of
+    // 100,000.) An index that did not remember its trees is written with them.
+    let leaves_the_index = files_of_the_branch == 0
+        && !conflicting
+        && over.is_empty()
+        && set_aside.is_empty()
+        && stay_left_out.is_empty()
+        && border.is_none()
+        && (!with_staged_state || staged_paths.is_empty())
+        && txn.index.tree_cache().is_ok_and(|now| now == remembered);
+    mark("move planned");
     let opened = git.open(&workdir)?;
     let request = MoveRequest {
         git,
@@ -1195,7 +1214,7 @@ pub(crate) fn apply_commit(
     step("stash-apply:files")?;
     // the racily clean entries are compared with their files before the move, by the attributes the files were written
     // with: Git refreshes the index first and takes an entry found clean there as up to date
-    if let Err(error) = native_write::staging::smudge_racy_entries(&mut txn, git, OP) {
+    if !leaves_the_index && let Err(error) = native_write::staging::smudge_racy_entries(&mut txn, git, OP) {
         return Err(nothing_changed(format!("the index could not be compared with the files ({})", error.message())));
     }
     // AUTO_MERGE is written after the files, and the hook is asked before them: one that refuses stops the apply with the
@@ -1206,8 +1225,12 @@ pub(crate) fn apply_commit(
     } else {
         None
     };
+    mark("files as new as the index compared");
     let cancel = &round.last_look(cancel, &mut token)?;
     let mut notices = token.notices().to_vec();
+    if leaves_the_index {
+        token = token.without_the_index();
+    }
     let applied = match txn.move_files(token, None) {
         Ok(applied) => applied,
         Err(stopped) => {
@@ -1261,12 +1284,17 @@ pub(crate) fn apply_commit(
         Ok(())
     });
     written.transpose()?;
+    mark("files moved");
     // the files the write made are up to date, as Git marks them (a converted one keeps its size)
     txn.mark_fresh(applied.written.iter().cloned());
     // the index: the files the stash only changes stay as they were, the files it adds are staged, and the staged
     // state comes back where it could
     let restored_paths: BTreeSet<&String> = restored.keys().collect();
     let saved = failpoint("stash-apply:index").map_err(|e| e.to_string()).and_then(|()| {
+        if leaves_the_index {
+            txn.leave_unchanged();
+            return Ok(());
+        }
         if let Some(border) = &border {
             border.settle(&mut txn).map_err(|e| e.message().to_string())?;
         }
@@ -1338,6 +1366,7 @@ pub(crate) fn apply_commit(
             sparse_move::remove_empty_folders(&workdir, staged_again.filter(is_left_out), &[]);
         }
         if !conflicting {
+            mark("entries put back");
             // (nothing is staged by most of them, and then it is that tree)
             txn.write_tree_known_as(c_tree).map_err(|e| e.message().to_string())?;
         }

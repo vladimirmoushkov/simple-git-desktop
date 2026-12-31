@@ -121,6 +121,12 @@ typedef enum {
  */
 #define EXCHANGE_BUFFER_SIZE 65536
 
+#define CERTIFICATE_HASH_SIZE 32
+
+#ifndef CERT_SHA256_HASH_PROP_ID
+# define CERT_SHA256_HASH_PROP_ID 107
+#endif
+
 /*
  * The one switch: 0 is the synchronous session of before. Each call then waits
  * by itself on the caller's thread, with WinHTTP's limits, and Cancel is seen
@@ -151,11 +157,13 @@ typedef struct {
 	volatile LONG sending_request_reached;
 	volatile LONG another_certificate;
 	/*
-	 * The certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
+	 * The certificate accepted for this request so far (its SHA-256), kept until the request has been answered: WinHTTP
 	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, after WinHttpReceiveResponse, and
 	 * the certificate of each connection is compared with it in winhttp_status. Written only while no call runs.
 	 */
-	git_str accepted_certificate;
+	unsigned char accepted[CERTIFICATE_HASH_SIZE];
+	unsigned holds : 1, /* there is one */
+		eased : 1; /* no_check_cert_flags are set: that WinHTTP says nothing is no yes (README.md, patch 157) */
 	char buffer[EXCHANGE_BUFFER_SIZE];
 } winhttp_exchange;
 
@@ -184,7 +192,7 @@ typedef struct {
 		resend : 1, /* WinHTTP wants the request again, for its sign-in */
 		signed_in : 1, /* a sign-in was asked for, and there is one */
 		cut_off : 1, /* the push broke off once, and was looked into */
-		was_closed : 1, /* the last call failed, as a kept connection had ended (patch 132) */
+		was_closed : 1, /* the last call failed, as a kept connection had ended (patches 132 and 148) */
 		asked_again : 1; /* ... and the question went once more */
 } winhttp_stream;
 
@@ -204,6 +212,15 @@ typedef struct {
 
 	HINTERNET session;
 	HINTERNET connection;
+
+	/*
+	 * Simple Git Desktop: README.md, patch 157. The accepted certificate that
+	 * this session holds: the certificate of each connection is compared with
+	 * it before a request is sent there.
+	 */
+	unsigned char accepted[CERTIFICATE_HASH_SIZE];
+	bool holds;
+	bool asked; /* whether there is one was asked */
 } winhttp_subtransport;
 
 static int apply_userpass_credentials(HINTERNET request, DWORD target, int mechanisms, git_credential *cred)
@@ -377,18 +394,35 @@ static int acquire_fallback_cred(
 }
 #endif
 
+/* Simple Git Desktop: README.md, patch 157. (It touches nothing but the certificate: winhttp_status calls it, too.) */
+static bool certificate_hash(unsigned char *out, PCCERT_CONTEXT cert_ctx)
+{
+	DWORD size = CERTIFICATE_HASH_SIZE;
+
+	return CertGetCertificateContextProperty(cert_ctx, CERT_SHA256_HASH_PROP_ID, out, &size) &&
+		size == CERTIFICATE_HASH_SIZE;
+}
+
+static int another_certificate(void)
+{
+	git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
+	return GIT_ECERTIFICATE;
+}
+
 /*
- * Simple Git Desktop: `accepted` holds the server certificate that the check of this request accepted first (DER). After
+ * Simple Git Desktop: the exchange holds the server certificate that the check of this request accepted first. After
  * WinHTTP reported a certificate error and the check accepted the certificate anyway, send_request switches the
  * request's certificate checks off and sends it again, on a new connection. That connection would be accepted
  * whoever answers; so a certificate other than the accepted one fails the request.
  */
-static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
+static int certificate_check(winhttp_stream *s, int valid)
 {
 	int error;
 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+	winhttp_exchange *x = s->exchange;
 	PCERT_CONTEXT cert_ctx;
 	DWORD cert_ctx_size = sizeof(cert_ctx);
+	unsigned char hash[CERTIFICATE_HASH_SIZE];
 	git_cert_x509 cert;
 
 	/* If there is no override, we should fail if WinHTTP doesn't think it's fine */
@@ -420,26 +454,40 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
 		return -1;
 	}
 
-	if (accepted && accepted->size > 0 &&
-	    (accepted->size != cert_ctx->cbCertEncoded ||
-	     memcmp(accepted->ptr, cert_ctx->pbCertEncoded, accepted->size) != 0)) {
+	if (!certificate_hash(hash, cert_ctx)) {
+		git_error_set(GIT_ERROR_OS, "failed to get the checksum of the server's certificate");
 		CertFreeCertificateContext(cert_ctx);
-		git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
-		return GIT_ECERTIFICATE;
+		return -1;
+	}
+
+	if (x->holds && memcmp(x->accepted, hash, sizeof(hash)) != 0) {
+		CertFreeCertificateContext(cert_ctx);
+
+		/* Simple Git Desktop: this flag says, too, that nothing was sent: WinHTTP has refused the certificate */
+		if (!valid)
+			InterlockedExchange(&x->another_certificate, 1);
+
+		return another_certificate();
 	}
 
 	git_error_clear();
 	cert.parent.cert_type = GIT_CERT_X509;
 	cert.data = cert_ctx->pbCertEncoded;
 	cert.len = cert_ctx->cbCertEncoded;
+
+	/* Simple Git Desktop: README.md, patch 157. With the flags, WinHTTP has said nothing of it. */
+	if (x->eased)
+		valid = 0;
+
 	error = t->owner->connect_opts.callbacks.certificate_check((git_cert *) &cert, valid, t->server.url.host, t->owner->connect_opts.callbacks.payload);
 
 	if (error == GIT_PASSTHROUGH)
 		error = valid ? 0 : GIT_ECERTIFICATE;
 
-	if (error == 0 && accepted && accepted->size == 0 &&
-	    git_str_set(accepted, (const char *)cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) < 0)
-		error = -1;
+	if (error == 0) {
+		memcpy(x->accepted, hash, sizeof(hash));
+		x->holds = 1;
+	}
 
 	CertFreeCertificateContext(cert_ctx);
 
@@ -455,7 +503,6 @@ static void winhttp_exchange_release(winhttp_exchange *x)
 		return;
 
 	CloseHandle(x->completed);
-	git_str_dispose(&x->accepted_certificate);
 	git__free(x);
 }
 
@@ -489,11 +536,9 @@ static int winhttp_leave_silence_to_us(HINTERNET request)
 static int winhttp_exchange_new(winhttp_stream *s)
 {
 	winhttp_exchange *x = git__calloc(1, sizeof(winhttp_exchange));
-	git_str none = GIT_STR_INIT;
 	DWORD_PTR context = (DWORD_PTR)x;
 
 	GIT_ERROR_CHECK_ALLOC(x);
-	x->accepted_certificate = none;
 	x->owners = 1;
 
 	if ((x->completed = CreateEventW(NULL, FALSE, FALSE, NULL)) == NULL) {
@@ -557,11 +602,19 @@ static void winhttp_stream_close(winhttp_stream *s)
  * came back. (Nor does it report a line that is no answer, or an answer that
  * ends within its head. So a question that got one on a kept connection goes
  * once more, too: once, and it changes nothing.)
+ *
+ * WinHTTP can also give up a kept connection by itself, and calls that a
+ * cancel (patch 148). One of the person, or of ours, does not come here with
+ * it: winhttp_wait has its own errors for those, and a connection with another
+ * certificate says so.
  */
 static int winhttp_ended(winhttp_stream *s, DWORD code)
 {
-	s->was_closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
-		!s->exchange->connecting && !s->exchange->answer_began;
+	bool given_up = (code == ERROR_WINHTTP_OPERATION_CANCELLED && !s->exchange->another_certificate);
+	bool closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
+		!s->exchange->answer_began;
+
+	s->was_closed = !s->exchange->connecting && (given_up || closed);
 
 	SetLastError(code);
 	return code ? -1 : 0;
@@ -1314,6 +1367,8 @@ static int winhttp_close_connection(winhttp_subtransport *t)
 		t->session = NULL;
 	}
 
+	t->holds = false;
+	t->asked = false;
 	return ret;
 }
 
@@ -1332,6 +1387,8 @@ static void set_secure_failure(DWORD status)
 		git_error_set(GIT_ERROR_HTTP, "certificate revocation check failed");
 	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED))
 		git_error_set(GIT_ERROR_HTTP, "SSL certificate was revoked");
+	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE))
+		git_error_set(GIT_ERROR_HTTP, "SSL certificate is not meant for a server");
 	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR))
 		git_error_set(GIT_ERROR_HTTP, "security libraries could not be loaded");
 	else
@@ -1373,6 +1430,7 @@ static void CALLBACK winhttp_status(
 		case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: {
 			PCERT_CONTEXT cert_ctx = NULL;
 			DWORD cert_ctx_size = sizeof(cert_ctx);
+			unsigned char hash[CERTIFICATE_HASH_SIZE];
 
 			InterlockedExchange(&x->sending_request_reached, 1);
 
@@ -1380,16 +1438,18 @@ static void CALLBACK winhttp_status(
 			 * Simple Git Desktop: when the request is sent again after a certificate was accepted (its checks are off then,
 			 * on a new connection), the certificate of that connection is read before anything is sent. If it is not
 			 * the accepted one, the request handle is closed here: no password, no header and no body reach that server.
-			 * A proxy that has not opened TLS yet answers ERROR_WINHTTP_INCORRECT_HANDLE_STATE: nothing to compare
-			 * then, and the check after the request stays.
+			 * The same when it can't be read (README.md, patch 157). Through a proxy this is said of the request itself,
+			 * inside the tunnel, not of the one for the tunnel.
 			 */
-			if (x->accepted_certificate.size > 0 &&
-			    WinHttpQueryOption(handle, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
-			    cert_ctx) {
-				int same = (x->accepted_certificate.size == cert_ctx->cbCertEncoded &&
-					memcmp(x->accepted_certificate.ptr, cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) == 0);
+			if (x->holds) {
+				bool same = false;
 
-				CertFreeCertificateContext(cert_ctx);
+				if (WinHttpQueryOption(handle, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
+				    cert_ctx) {
+					same = certificate_hash(hash, cert_ctx) &&
+						memcmp(x->accepted, hash, sizeof(hash)) == 0;
+					CertFreeCertificateContext(cert_ctx);
+				}
 
 				if (!same) {
 					InterlockedExchange(&x->another_certificate, 1);
@@ -1473,7 +1533,7 @@ static int winhttp_connect(
 	int default_connect_timeout =
 		git_socket_stream__connect_timeout > 0 ? git_socket_stream__connect_timeout : DEFAULT_CONNECT_TIMEOUT;
 	bool has_ua = true;
-	BOOL fast_fallback = TRUE;
+	BOOL fast_fallback = TRUE, own_connections = TRUE;
 	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
 	/* Simple Git Desktop: README.md, patch 128. 1.2 is the oldest for all */
 	bool only_newest = git_server_wait__ask(GIT_SERVER_WAIT_LEAST_TLS, 12) > 12;
@@ -1553,6 +1613,13 @@ static int winhttp_connect(
 	 * (README.md, patch 147). Systems before Windows 10 2004 do not have it.
 	 */
 	WinHttpSetOption(t->session, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
+
+	/*
+	 * Simple Git Desktop: the connections of a session are its own, and are
+	 * closed with it (README.md, patch 148). What does not know the option is
+	 * as before.
+	 */
+	WinHttpSetOption(t->session, 195 /* WINHTTP_OPTION_DISABLE_GLOBAL_POOLING */, &own_connections, sizeof(own_connections));
 
 	/*
 	 * Enable TLS 1.3 and 1.2. A Windows without TLS 1.3 refuses both.
@@ -1646,10 +1713,73 @@ static int do_send_request(winhttp_stream *s, size_t len, bool chunked)
 	return error;
 }
 
-static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
+static int ease_certificate_checks(winhttp_stream *s)
 {
-	int request_failed = 1, error, attempts = 0;
-	DWORD ignore_flags, send_request_error;
+	DWORD ignore_flags = no_check_cert_flags;
+
+	if (!WinHttpSetOption(s->request, WINHTTP_OPTION_SECURITY_FLAGS, &ignore_flags, sizeof(ignore_flags))) {
+		git_error_set(GIT_ERROR_OS, "failed to set security options");
+		return -1;
+	}
+
+	s->exchange->eased = 1;
+	return 0;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 157. What the person has accepted for this
+ * server is asked once for a session, before its first request. With it, each
+ * request knows what to compare with before it is sent, so WinHTTP need not refuse
+ * the certificate first.
+ */
+static int hold_accepted(winhttp_stream *s)
+{
+	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+	winhttp_exchange *x = s->exchange;
+
+	if (!t->owner->connect_opts.callbacks.certificate_check ||
+	    git__strcmp(t->server.url.scheme, "https") != 0)
+		return 0;
+
+	if (!t->asked) {
+		t->asked = true;
+		t->holds = git_server_accepted__ask(GIT_SERVER_ACCEPTED_KNOWN, t->server.url.host, t->accepted);
+	}
+
+	if (!t->holds)
+		return 0;
+
+	memcpy(x->accepted, t->accepted, sizeof(x->accepted));
+	x->holds = 1;
+	return ease_certificate_checks(s);
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 157. The first request of the operation
+ * was not sent, as the server showed another certificate than the accepted one.
+ * It begins again in a new session, as if none had been accepted: WinHTTP judges
+ * the certificate, and the person is asked about it. 1 when it may, else 0.
+ */
+static int begin_without_accepted(winhttp_stream *s)
+{
+	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+
+	if (s->verb != get_verb || !t->holds || !s->exchange || !s->exchange->another_certificate ||
+	    !git_server_accepted__ask(GIT_SERVER_ACCEPTED_ANOTHER, t->server.url.host, t->accepted))
+		return 0;
+
+	git_error_clear();
+	winhttp_stream_close(s);
+	winhttp_close_connection(t);
+	return winhttp_connect(t) < 0 ? -1 : 1;
+}
+
+static int send_request_loop(winhttp_stream *s, size_t len, bool chunked)
+{
+	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+	winhttp_exchange *x = s->exchange;
+	int request_failed = 1, error = -1, attempts = 0;
+	DWORD send_request_error = 0;
 
 	git_error_clear();
 
@@ -1671,10 +1801,8 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
 					client_cert_requested = 1;
 					break;
 				default:
-					if (s->exchange->another_certificate) {
-						git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
-						return GIT_ECERTIFICATE;
-					}
+					if (x->another_certificate)
+						return another_certificate();
 
 					return winhttp_failure(error, "failed to send request", send_request_error);
 			}
@@ -1688,7 +1816,7 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
 		if (!cert_valid ||
 			(!request_failed && s->exchange->sending_request_reached)) {
 			git_error_clear();
-			if ((error = certificate_check(s, cert_valid, accepted)) < 0) {
+			if ((error = certificate_check(s, cert_valid)) < 0) {
 				if (git_error_last()->klass == GIT_ERROR_NONE)
 					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
 
@@ -1701,11 +1829,16 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
 			return 0;
 
 		if (!cert_valid) {
-			ignore_flags = no_check_cert_flags;
-			if (!WinHttpSetOption(s->request, WINHTTP_OPTION_SECURITY_FLAGS, &ignore_flags, sizeof(ignore_flags))) {
-				git_error_set(GIT_ERROR_OS, "failed to set security options");
+			/* (refused although the flags are set: for a reason that they are not for, which stays) */
+			if (x->eased)
+				break;
+
+			if (ease_certificate_checks(s) < 0)
 				return -1;
-			}
+
+			/* Simple Git Desktop: README.md, patch 157 (see hold_accepted) */
+			memcpy(t->accepted, x->accepted, sizeof(t->accepted));
+			t->holds = true;
 		}
 
 		if (client_cert_requested) {
@@ -1720,13 +1853,25 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
 		}
 	}
 
-	return error;
+	/*
+	 * Simple Git Desktop: README.md, patch 152. It failed again, and
+	 * nothing was sent. Of a certificate that is accepted here, `error` is what
+	 * the check has said of it: 0, which upstream returned.
+	 */
+	if (!error) {
+		set_secure_failure(s->exchange->secure_failure);
+		return -1;
+	}
+
+	return winhttp_failure(error, "failed to send request", send_request_error);
 }
 
 static int send_request(winhttp_stream *s, size_t len, bool chunked)
 {
-	/* each request starts with no accepted certificate (its exchange is new); what it accepts stays until it has been answered */
-	return send_request_loop(s, len, chunked, &s->exchange->accepted_certificate);
+	/* (its exchange is new; what it accepts stays until it has been answered) */
+	int error = hold_accepted(s);
+
+	return error < 0 ? error : send_request_loop(s, len, chunked);
 }
 
 /*
@@ -1827,9 +1972,9 @@ static int post_redirected(winhttp_subtransport *t, const char *location)
 }
 
 /*
- * Simple Git Desktop: a new session has no connection of the old one. A server
- * that refuses a push may close its connection without a word, and the push must
- * not be sent into that.
+ * Simple Git Desktop: a new session has no connection of the old one, as each
+ * has its own (README.md, patch 148). A server that refuses a push may close
+ * its connection without a word, and the push must not be sent into that.
  */
 static int push_reconnect(winhttp_subtransport *t)
 {
@@ -1838,11 +1983,12 @@ static int push_reconnect(winhttp_subtransport *t)
 }
 
 /*
- * Simple Git Desktop: README.md, patch 132. The server had ended the kept
- * connection a question went on. As http.c does, it goes once more, on a new
- * one: 0, and winhttp_stream_read sends it, or `error`. A question changes
- * nothing: the list of references, also that before a push, and the one for
- * objects. What is pushed is none.
+ * Simple Git Desktop: README.md, patches 132 and 148. The server had ended the
+ * kept connection a question went on, or what came on it is no answer to the
+ * question. As http.c does, it goes once more, on a new one: 0, and
+ * winhttp_stream_read sends it, or `error`. A question changes nothing: the
+ * list of references, also that before a push, and the one for objects. What
+ * is pushed is none.
  */
 static int ask_again(winhttp_stream *s, int error)
 {
@@ -1948,7 +2094,12 @@ replay:
 		if (!s->sent_request && !s->is_push && !s->post_body) {
 			/* Simple Git Desktop: README.md, patch 132 */
 			if ((error = send_question(s)) < 0) {
-				if ((error = ask_again(s, error)) < 0)
+				int again = begin_without_accepted(s);
+
+				if (again < 0)
+					return again;
+
+				if (!again && (error = ask_again(s, error)) < 0)
 					return error;
 
 				goto replay;
@@ -2309,12 +2460,22 @@ replay:
 			&content_type, &content_type_length,
 			WINHTTP_NO_HEADER_INDEX)) {
 				git_error_set(GIT_ERROR_OS, "failed to retrieve response content-type");
-				return -1;
+				error = -1;
+		} else if (wcscmp(expected_content_type, content_type)) {
+			git_error_set(GIT_ERROR_HTTP, "received unexpected content-type");
+			error = -1;
+		} else {
+			error = 0;
 		}
 
-		if (wcscmp(expected_content_type, content_type)) {
-			git_error_set(GIT_ERROR_HTTP, "received unexpected content-type");
-			return -1;
+		/* Simple Git Desktop: is it the answer to this question? (README.md, patch 148) */
+		if (error < 0) {
+			s->was_closed = !s->exchange->connecting;
+
+			if ((error = ask_again(s, error)) < 0)
+				return error;
+
+			goto replay;
 		}
 
 received:

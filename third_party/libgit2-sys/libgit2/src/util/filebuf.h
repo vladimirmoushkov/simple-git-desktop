@@ -24,7 +24,14 @@
 #define GIT_FILEBUF_TEMPORARY           (1 << 4)
 #define GIT_FILEBUF_DO_NOT_BUFFER       (1 << 5)
 #define GIT_FILEBUF_FSYNC               (1 << 6)
-#define GIT_FILEBUF_DEFLATE_SHIFT       (7)
+/*
+ * Simple Git Desktop: README.md, patch 155. For a temporary file: it is made in the
+ * folder where it stays (GIT_ENOTFOUND when there is no such folder); and it gets
+ * its last name while it is still open, where the system can do that.
+ */
+#define GIT_FILEBUF_IN_PLACE            (1 << 7)
+#define GIT_FILEBUF_MOVABLE             (1 << 8)
+#define GIT_FILEBUF_DEFLATE_SHIFT       (9)
 
 #define GIT_FILELOCK_EXTENSION ".lock\0"
 #define GIT_FILELOCK_EXTLENGTH 6
@@ -61,10 +68,12 @@ struct git_filebuf {
 	/*
 	 * Simple Git Desktop: put a lock file in place with one rename, as Git
 	 * does, not with a link and an unlink (README.md, patch 28). A file
-	 * that's committed at another name (an object, a pack's index) keeps
-	 * p_rename.
+	 * that's committed at another name (a pack's index) keeps p_rename.
 	 */
 	bool plain_rename;
+	/* Simple Git Desktop: README.md, patch 155 */
+	bool in_place;
+	bool movable;
 	int last_error;
 };
 

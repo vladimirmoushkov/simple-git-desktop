@@ -44,10 +44,22 @@ impl<'a> Folder<'a> {
 /// `work`, and the files of `folder` whose blobs are pointers, looked for at the same time on another thread.
 pub(crate) fn beside<T>(folder: Folder<'_>, work: impl FnOnce() -> T) -> (T, Result<Vec<Entry>, String>) {
     std::thread::scope(|scope| {
-        let looking = std::thread::Builder::new().spawn_scoped(scope, || pointers(folder));
+        let looking = std::thread::Builder::new().spawn_scoped(scope, || {
+            crate::native_write::marks::start();
+            let found = pointers(folder);
+            crate::native_write::marks::mark("headers read");
+            (found, crate::native_write::marks::take())
+        });
         let done = work();
+        crate::native_write::marks::mark("proof: made");
         let found = match looking {
-            Ok(looking) => looking.join().unwrap_or_else(|_| Err("the look at its files stopped".to_string())),
+            Ok(looking) => {
+                let (found, steps) = looking
+                    .join()
+                    .unwrap_or_else(|_| (Err("the look at its files stopped".to_string()), String::new()));
+                crate::native_write::marks::mark(&format!("pointers waited for [{steps}]"));
+                found
+            }
             // (no thread to be had)
             Err(_) => pointers(folder),
         };
@@ -62,6 +74,7 @@ fn pointers(folder: Folder<'_>) -> Result<Vec<Entry>, String> {
     let repo = folder.open().map_err(git)?;
     let odb = repo.odb().map_err(git)?;
     let mut found = Vec::new();
+    crate::native_write::marks::mark("opened");
     for entry in repo.index().map_err(git)?.iter().filter(|entry| entry.mode & 0o170000 == 0o100000) {
         let (size, kind) = odb.read_header(entry.id).map_err(git)?;
         if kind != ObjectType::Blob || !(pointer::SHORTEST..pointer::LIMIT).contains(&size) {

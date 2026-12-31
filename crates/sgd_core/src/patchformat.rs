@@ -167,30 +167,25 @@ pub(crate) fn rebuild(libgit2_patch: &[u8], header: &str, old_content: &[u8]) ->
     let mut result = Vec::with_capacity(libgit2_patch.len() + 64);
     result.extend_from_slice(header.as_bytes());
     let mut position = first;
+    // `position` stands at a hunk's header. The lines of a hunk are taken over in one piece, up to the next header: no
+    // other line starts with "@@ ".
+    let next_header = memchr::memmem::Finder::new(b"\n@@ ");
     while position < libgit2_patch.len() {
-        let end = libgit2_patch[position..].iter().position(|byte| *byte == b'\n').map(|i| position + i);
-        let line_end = end.unwrap_or(libgit2_patch.len());
-        let line = &libgit2_patch[position..line_end];
-        if line.starts_with(b"@@ ") {
-            let hunk = parse_hunk(line)?;
-            // (without a line of the old file the hunk stands behind the line it names)
-            let name = names.above(hunk.old_start + i64::from(hunk.old_count == 0));
-            result.extend_from_slice(hunk.range);
-            if !name.is_empty() {
-                result.push(b' ');
-                result.extend_from_slice(name);
-            }
-            result.push(b'\n');
-        } else {
-            result.extend_from_slice(line);
-            if end.is_some() {
-                result.push(b'\n');
-            }
+        let rest = &libgit2_patch[position..];
+        let line_end = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+        let hunk = parse_hunk(&rest[..line_end])?;
+        // (without a line of the old file the hunk stands behind the line it names)
+        let name = names.above(hunk.old_start + i64::from(hunk.old_count == 0));
+        result.extend_from_slice(hunk.range);
+        if !name.is_empty() {
+            result.push(b' ');
+            result.extend_from_slice(name);
         }
-        match end {
-            None => break,
-            Some(end) => position = end + 1,
-        }
+        result.push(b'\n');
+        let after = &rest[line_end..];
+        let next = next_header.find(after).map_or(after.len(), |at| at + 1);
+        result.extend_from_slice(after.get(1..next).unwrap_or_default());
+        position += line_end + next;
     }
     Some(result)
 }
@@ -464,6 +459,25 @@ pub(crate) fn abbreviate(common_directory: &Path, packs: &[PathBuf], id: Oid, mi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_lines_of_every_hunk_are_taken_over_as_they_are() {
+        // hunks that follow each other, a line that holds "@@ " inside, the note about the last line feed, and a last
+        // line without one
+        let patch = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@ lost\n-a @@ x\n+b\n@@ -5,0 +6 @@\n+ @@ \n\\ No newline at end of file\n@@ -9 +11 @@\n-c\n+d";
+        let built = super::rebuild(patch, "H\n", b"").expect("a patch");
+        assert_eq!(
+            String::from_utf8(built).unwrap(),
+            "H\n@@ -1 +1 @@\n-a @@ x\n+b\n@@ -5,0 +6 @@\n+ @@ \n\\ No newline at end of file\n@@ -9 +11 @@\n-c\n+d"
+        );
+        // lines that end in CR LF, and the note on the old side only
+        let patch =
+            b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n-a\r\n\\ No newline at end of file\n+a\r\n+b\r\n";
+        let built = super::rebuild(patch, "H\n", b"").expect("a patch");
+        assert_eq!(built, b"H\n@@ -1 +1,2 @@\n-a\r\n\\ No newline at end of file\n+a\r\n+b\r\n");
+        // (a header alone, without a line feed, gets one)
+        assert_eq!(super::rebuild(b"@@ -1 +1 @@", "H\n", b""), Some(b"H\n@@ -1 +1 @@\n".to_vec()));
+    }
+
     use super::*;
 
     /// As `git diff -U0` shows it: a hunk that only adds lines stands behind the line it names.

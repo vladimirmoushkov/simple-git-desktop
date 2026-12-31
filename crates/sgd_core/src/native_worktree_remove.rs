@@ -488,15 +488,26 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     let fold = repo.config().ok().and_then(|config| config.get_bool("core.ignorecase").ok()).unwrap_or(false);
     let tracked: Vec<Vec<u8>> = index.iter().map(|entry| entry.path).collect();
     let composes = repo.config().is_ok_and(|config| crate::same_names::composes(&config));
-    let plan_it = || plan_leftovers(git, &opened, &resolved, &tracked, fold, composes);
+    let caller = std::thread::current().id();
+    let plan_it = || {
+        let of_this_thread = std::thread::current().id() != caller;
+        if of_this_thread {
+            native_write::marks::start();
+        }
+        let plan = plan_leftovers(git, &opened, &resolved, &tracked, fold, composes);
+        (plan, if of_this_thread { native_write::marks::take() } else { String::new() })
+    };
     let (plan, (proof, pointers)) = std::thread::scope(|scope| {
         let planning = std::thread::Builder::new().spawn_scoped(scope, plan_it);
         let done = only_here::beside(Folder::at(&resolved), || prove_move(&request, &repo, &index));
-        let plan = match planning {
-            Ok(planning) => planning.join().unwrap_or_else(|_| Err(nothing_changed("the look at the folder stopped"))),
+        let (plan, steps) = match planning {
+            Ok(planning) => planning
+                .join()
+                .unwrap_or_else(|_| (Err(nothing_changed("the look at the folder stopped")), String::new())),
             // (no thread to be had)
             Err(_) => plan_it(),
         };
+        native_write::marks::mark(&format!("folder's look waited for [{steps}]"));
         (plan, done)
     });
     if !trusted && !proof.as_ref().is_ok_and(|token| tracked_files_are_whole(token, &index, &changes)) {
@@ -832,6 +843,7 @@ fn plan_leftovers(
                 children.push(((relative, below(listed_dir, &name)), kind));
             }
         }
+        native_write::marks::mark("listed");
         if children.is_empty() {
             break;
         }
@@ -851,6 +863,7 @@ fn plan_leftovers(
                 answers[*at] = either(answers[*at].clone(), second);
             }
         }
+        native_write::marks::mark("rules asked");
         level = Vec::new();
         for (((path, listed), kind), answer) in children.into_iter().zip(answers) {
             match answer {

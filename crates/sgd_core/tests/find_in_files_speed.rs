@@ -102,12 +102,16 @@ impl Case for Search {
 #[ignore = "a measurement, not a check: run it with --ignored"]
 fn finding_in_files_against_git() {
     let mut ratios = Vec::new();
-    for (files, _) in sizes(&[(1_000, 0), (10_000, 0)]) {
+    // (each file is read)
+    for (files, _) in sizes(&[(1_000, 1_000), (10_000, 10_000)]) {
         let sandbox = Sandbox::new("cell_find");
         let repo = sandbox.path("repo");
         build_repository(&repo, files, 50);
         let old = git_ok(&repo, &["rev-parse", "HEAD~50"]).trim().to_string();
         for (place, commit) in [("checkout", None), ("old-commit", Some(old.clone()))] {
+            if commit.is_some() && has_crlf() {
+                continue; // (no file of the checkout is read)
+            }
             let mut search = Search {
                 repo: repo.clone(),
                 commit,

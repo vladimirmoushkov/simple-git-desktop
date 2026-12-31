@@ -25,11 +25,18 @@ final: no
 speed commit files=1000 staged=10
 speed commit files=10000 staged=10
 speed commit files=10000 staged=1000
+speed commit files=1000 new=1000
+speed commit files=10000 new=1000
+speed commit files=10000 new=10000
+speed commit-first files=1000
+speed commit-first files=10000
 speed cherry-pick files=1000 commits=1
 speed cherry-pick files=10000 commits=1
 speed cherry-pick files=10000 commits=10
+speed cherry-pick files=10000 changed=1000 commits=1
 speed undo files=1000 changed=10
 speed undo files=10000 changed=10
+speed undo files=10000 changed=1000
 speed squash files=1000 commits=3
 speed squash files=10000 commits=3
 
@@ -38,22 +45,74 @@ speed branch-create files=1000 branches=200
 speed branch-delete files=1000 branches=200
 speed branch-rename files=1000 branches=200
 
-# lines, stash
+# merges
+speed merge-fast-forward files=1000 changed=10
+speed merge-fast-forward files=10000 changed=10
+speed merge-fast-forward files=10000 changed=1000
+speed merge files=1000 changed=10
+speed merge files=10000 changed=10
+speed merge files=10000 changed=1000
+speed merge-conflict files=1000 changed=10 conflicts=5
+speed merge-conflict files=10000 changed=10 conflicts=5
+speed merge-conflict files=10000 changed=1000 conflicts=5
+speed merge-commit files=1000 changed=10 conflicts=5
+speed merge-commit files=10000 changed=10 conflicts=5
+speed merge-commit files=10000 changed=1000 conflicts=5
+speed merge-abort files=1000 changed=10 conflicts=5
+speed merge-abort files=10000 changed=10 conflicts=5
+speed merge-abort files=10000 changed=1000 conflicts=5
+
+# files, lines, stash
+speed stage-files files=1000 changed=100 warm
+speed stage-files files=1000 new=100 warm
+speed stage-files files=1000 changed=1000 warm
+speed stage-files files=1000 new=1000 warm
+speed stage-files files=10000 changed=100 warm
+speed stage-files files=10000 new=100 warm
+speed stage-files files=10000 changed=1000 warm
+speed stage-files files=10000 new=1000 warm
+speed stage-files files=10000 changed=10000 warm
+speed stage-files files=10000 new=10000 warm
+speed stage-files files=1000 changed=100 unread
+speed stage-files files=1000 new=100 unread
+speed stage-files files=1000 changed=1000 unread
+speed stage-files files=1000 new=1000 unread
+speed stage-files files=10000 changed=100 unread
+speed stage-files files=10000 new=100 unread
+speed stage-files files=10000 changed=1000 unread
+speed stage-files files=10000 new=1000 unread
+speed stage-files files=10000 changed=10000 unread
+speed stage-files files=10000 new=10000 unread
 speed stage-lines files=1000 lines=200
 speed stage-lines files=10000 lines=200
 speed stage-lines files=10000 lines=5000
 speed unstage-lines files=1000 lines=200
 speed unstage-lines files=10000 lines=200
 speed unstage-lines files=10000 lines=5000
+speed unstage-files files=1000 changed=1
+speed unstage-files files=1000 changed=100
+speed unstage-files files=1000 changed=1000
+speed unstage-files files=10000 changed=1
+speed unstage-files files=10000 changed=100
+speed unstage-files files=10000 changed=1000
+speed unstage-files files=10000 changed=10000
+speed unstage-files files=20000 changed=1
+speed unstage-files files=1000 new=100
+speed unstage-files files=10000 new=1000
 speed stash-apply files=1000 changed=10
 speed stash-apply files=10000 changed=10
 speed stash-apply files=10000 changed=1000
+speed stash-apply files=1000 new=10
+speed stash-apply files=10000 new=1000
 speed stash-pop files=1000 changed=10
 speed stash-pop files=10000 changed=10
 speed stash-pop files=10000 changed=1000
+speed stash-pop files=1000 new=10
+speed stash-pop files=10000 new=1000
 speed stash-drop files=1000 changed=10
 speed stash-drop files=10000 changed=10
-speed stash-push
+speed stash-push tracked
+speed stash-push with-untracked
 speed stash-push-u-ignored
 
 # worktrees, switching, conflicts
@@ -61,9 +120,12 @@ speed worktree-add files=1000
 speed worktree-add files=10000
 speed worktree-move files=1000
 speed worktree-move files=10000
-speed worktree-remove
-speed switch
-speed conflict-side
+speed worktree-remove clean
+speed worktree-remove forced
+speed switch 10 changed files in 10000
+speed switch 1000 changed files in 10000
+speed switch 10000 changed files in 10000
+speed conflict-side files=1000
 
 # transports, submodules
 speed fetch files=5000 changed=10
@@ -98,3 +160,89 @@ speed discard files=1000 changed=1
 speed discard files=1000 changed=1000
 speed discard files=10000 changed=1
 speed discard files=10000 changed=1000
+speed discard files=1000 new=1
+speed discard files=1000 new=1000
+speed discard files=10000 new=1000
+
+# Git has no command for this one: the nearest is measured
+speed discard-undo-beside-stash-pop files=1000 changed=1
+speed discard-undo-beside-stash-pop files=1000 changed=1000
+speed discard-undo-beside-stash-pop files=10000 changed=1000
+speed discard-undo-beside-stash-pop files=1000 new=1
+speed discard-undo-beside-stash-pop files=1000 new=1000
+speed discard-undo-beside-stash-pop files=10000 new=1000
+
+# The same with the line ends that the installer of Git for Windows chooses: CR LF in the checkout, core.autocrlf=true in both
+# copies (SGD_SPEED_ENDS=crlf)
+speed cherry-pick ends=crlf files=1000 commits=1
+speed cherry-pick ends=crlf files=10000 changed=1000 commits=1
+speed undo ends=crlf files=1000 changed=10
+speed undo ends=crlf files=10000 changed=1000
+speed merge-fast-forward ends=crlf files=1000 changed=10
+speed merge-fast-forward ends=crlf files=10000 changed=1000
+speed merge ends=crlf files=1000 changed=10
+speed merge ends=crlf files=10000 changed=1000
+speed merge-conflict ends=crlf files=1000 changed=10 conflicts=5
+speed merge-conflict ends=crlf files=10000 changed=1000 conflicts=5
+speed merge-commit ends=crlf files=1000 changed=10 conflicts=5
+speed merge-commit ends=crlf files=10000 changed=1000 conflicts=5
+speed merge-abort ends=crlf files=1000 changed=10 conflicts=5
+speed merge-abort ends=crlf files=10000 changed=1000 conflicts=5
+speed stage-lines ends=crlf files=1000 lines=200
+speed stage-lines ends=crlf files=10000 lines=5000
+speed unstage-lines ends=crlf files=1000 lines=200
+speed unstage-lines ends=crlf files=10000 lines=5000
+speed stage-files ends=crlf files=1000 changed=100 warm
+speed stage-files ends=crlf files=1000 new=100 warm
+speed stage-files ends=crlf files=1000 changed=1000 warm
+speed stage-files ends=crlf files=1000 new=1000 warm
+speed stage-files ends=crlf files=10000 changed=1000 warm
+speed stage-files ends=crlf files=10000 new=1000 warm
+speed stage-files ends=crlf files=10000 changed=10000 warm
+speed stage-files ends=crlf files=10000 new=10000 warm
+speed stage-files ends=crlf files=1000 changed=100 unread
+speed stage-files ends=crlf files=1000 new=100 unread
+speed stage-files ends=crlf files=1000 changed=1000 unread
+speed stage-files ends=crlf files=1000 new=1000 unread
+speed stage-files ends=crlf files=10000 changed=1000 unread
+speed stage-files ends=crlf files=10000 new=1000 unread
+speed unstage-files ends=crlf files=1000 changed=1
+speed unstage-files ends=crlf files=1000 changed=1000
+speed unstage-files ends=crlf files=10000 changed=1000
+speed unstage-files ends=crlf files=10000 changed=10000
+speed unstage-files ends=crlf files=1000 new=100
+speed unstage-files ends=crlf files=10000 new=1000
+speed stash-apply ends=crlf files=1000 changed=10
+speed stash-apply ends=crlf files=10000 changed=1000
+speed stash-apply ends=crlf files=1000 new=10
+speed stash-apply ends=crlf files=10000 new=1000
+speed stash-pop ends=crlf files=1000 changed=10
+speed stash-pop ends=crlf files=10000 changed=1000
+speed stash-pop ends=crlf files=1000 new=10
+speed stash-pop ends=crlf files=10000 new=1000
+speed stash-push ends=crlf tracked
+speed stash-push ends=crlf with-untracked
+speed worktree-add ends=crlf files=1000
+speed worktree-add ends=crlf files=10000
+speed worktree-remove ends=crlf clean
+speed worktree-remove ends=crlf forced
+speed switch ends=crlf 10 changed files in 10000
+speed switch ends=crlf 1000 changed files in 10000
+speed switch ends=crlf 10000 changed files in 10000
+speed conflict-side ends=crlf
+speed blame ends=crlf files=1000 case=usual
+speed blame ends=crlf files=1000 case=long
+speed find-in-files ends=crlf files=1000 place=checkout
+speed find-in-files ends=crlf files=10000 place=checkout
+speed discard ends=crlf files=1000 changed=1
+speed discard ends=crlf files=1000 changed=1000
+speed discard ends=crlf files=10000 changed=1000
+speed discard ends=crlf files=1000 new=1
+speed discard ends=crlf files=1000 new=1000
+speed discard ends=crlf files=10000 new=1000
+speed discard-undo-beside-stash-pop ends=crlf files=1000 changed=1
+speed discard-undo-beside-stash-pop ends=crlf files=1000 changed=1000
+speed discard-undo-beside-stash-pop ends=crlf files=10000 changed=1000
+speed discard-undo-beside-stash-pop ends=crlf files=1000 new=1
+speed discard-undo-beside-stash-pop ends=crlf files=1000 new=1000
+speed discard-undo-beside-stash-pop ends=crlf files=10000 new=1000

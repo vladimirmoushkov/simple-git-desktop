@@ -2,14 +2,12 @@
 //! changes a move would replace (Git refuses: "would be overwritten"), and the submodule folders a move would remove
 //! (Git leaves them in place). Every function here only reads; a refusal changes nothing.
 
+use super::kept_trees::{FOLDER, GITLINK, Raw, TreeText, Trees};
 use crate::errors::{git_error, unsupported_error};
 use crate::object_id::Format;
 use anyhow::Result;
 use git2::{Index, Oid, Repository, Tree};
 use std::path::Path;
-
-const GITLINK: u32 = 0o160000;
-const FOLDER: u32 = 0o040000;
 
 /// One path the move from one tree to another changes, with what each side has (id and mode; `None` when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,19 +24,28 @@ pub fn changes(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Res
 
 /// [`changes`] for another operation: `operation` names it in the refusal for a path that is not text ("pull").
 pub fn changes_for(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>, operation: &str) -> Result<Vec<Change>> {
+    changes_of(repo, from.map(Tree::id), to.id(), operation)
+}
+
+/// [`changes_for`] of two trees that nobody has read yet: libgit2 would take one with very many names apart for nothing.
+/// (Two that are the same are not looked at.)
+pub(crate) fn changes_of(repo: &Repository, from: Option<Oid>, to: Oid, operation: &str) -> Result<Vec<Change>> {
     let mut out = Vec::new();
     for (path, old, new) in differences(repo, from, to).map_err(|e| super::fatal(&e))? {
-        // a path that is not text is refused, never skipped: its working file and index entry would not be looked at
-        let Ok(path) = String::from_utf8(path) else {
-            return Err(unsupported_error(
-                operation,
-                "a path that is not valid UTF-8 text is in the way; this engine cannot look after such files; nothing was changed"
-                    .to_string(),
-            ));
-        };
-        out.push(Change { path, old, new });
+        out.push(Change { path: text_of(path, operation)?, old, new });
     }
     Ok(out)
+}
+
+/// A path that is not text is refused, never skipped: its working file and index entry would not be looked at.
+pub(super) fn text_of(path: Vec<u8>, operation: &str) -> Result<String> {
+    String::from_utf8(path).map_err(|_| {
+        unsupported_error(
+            operation,
+            "a path that is not valid UTF-8 text is in the way; this engine cannot look after such files; nothing was changed"
+                .to_string(),
+        )
+    })
 }
 
 /// What a tree has at a name: the id and the mode, as the index writes it.
@@ -49,17 +56,17 @@ pub(super) type Leaf = Option<(Oid, u32)>;
 /// (libgit2's comparison opens every folder: 85 ms for one changed file among 100,000).
 pub(super) fn differences(
     repo: &Repository,
-    from: Option<&Tree<'_>>,
-    to: &Tree<'_>,
+    from: Option<Oid>,
+    to: Oid,
 ) -> std::result::Result<Vec<(Vec<u8>, Leaf, Leaf)>, git2::Error> {
-    if from.is_some_and(|from| from.id() == to.id()) {
+    if from == Some(to) {
         return Ok(Vec::new());
     }
-    let odb = repo.odb()?;
+    let trees = Trees::of(repo)?;
     let mut files: Vec<(Vec<u8>, Leaf, Leaf)> = Vec::new();
     // the folders that differ, with what each side has there; a list, so that no depth of folders is too much
     // (only their ids wait there: of a whole repository a level can have very many folders)
-    let mut open: Vec<(Vec<u8>, Option<Oid>, Option<Oid>)> = vec![(Vec::new(), from.map(Tree::id), Some(to.id()))];
+    let mut open: Vec<(Vec<u8>, Option<Oid>, Option<Oid>)> = vec![(Vec::new(), from, Some(to))];
     while let Some((folder, old, new)) = open.pop() {
         let mut take = |path: Vec<u8>, is_folder: bool, old: Leaf, new: Leaf| {
             if old == new {
@@ -73,7 +80,7 @@ pub(super) fn differences(
             }
         };
         // (a file on one side and a link on the other are one change with both sides; a file and a folder are two)
-        let (old, new) = both_sides(repo, &odb, &folder, old, new)?;
+        let (old, new) = both_sides(repo, &trees, &folder, old, new)?;
         let (mut old, mut new) = (old.into_iter().peekable(), new.into_iter().peekable());
         loop {
             let order = match (old.peek(), new.peek()) {
@@ -98,122 +105,54 @@ pub(super) fn differences(
 /// [`side`] of both, without the entries that they have alike. Those are most of them, and they are passed over in the
 /// bytes of the trees, before a path is made. A tree that is not as Git writes it (an odd mode, another order, a name that
 /// is there twice, damaged) is left to [`side`], whose answer counts for it.
-fn both_sides(
-    repo: &Repository,
-    odb: &git2::Odb<'_>,
-    folder: &[u8],
-    old: Option<Oid>,
-    new: Option<Oid>,
-) -> std::result::Result<(Vec<Named>, Vec<Named>), git2::Error> {
+fn both_sides(repo: &Repository, trees: &Trees<'_>, folder: &[u8], old: Option<Oid>, new: Option<Oid>) -> BothSides {
     if let (Some(old), Some(new)) = (old, new) {
         let ids = Format::of_id(old);
-        let (old, new) = (odb.read(old)?, odb.read(new)?);
-        if old.kind() == git2::ObjectType::Tree
-            && new.kind() == git2::ObjectType::Tree
-            && let (Some(old), Some(new)) = (raw_entries(old.data(), ids), raw_entries(new.data(), ids))
+        if let (Some(old), Some(new)) = (trees.read(old)?, trees.read(new)?)
+            && let Some(found) = unlike(folder, ids, &old, &new)
         {
-            return unlike(folder, ids, &old, &new);
+            return found;
         }
     }
     Ok((side(repo, folder, old)?, side(repo, folder, new)?))
 }
 
-/// An entry in the bytes of a tree.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Raw<'t> {
-    mode: u32,
-    name: &'t [u8],
-    id: &'t [u8],
-}
-
-impl Raw<'_> {
-    /// The order of a tree: a folder's name counts with a slash behind it.
-    fn order(&self, other: &Raw<'_>) -> std::cmp::Ordering {
-        let end = |raw: &Raw<'_>| (raw.mode == FOLDER).then_some(b'/');
-        let shared = self.name.len().min(other.name.len());
-        self.name[..shared].cmp(&other.name[..shared]).then_with(|| {
-            let rest = |raw: &Raw<'_>| raw.name.get(shared).copied().or(end(raw));
-            rest(self).cmp(&rest(other)).then(self.name.len().cmp(&other.name.len()))
-        })
-    }
-}
-
-/// The entries of a tree whose modes, names and order are as Git writes them; None for every other one.
-fn raw_entries(mut data: &[u8], ids: Format) -> Option<Vec<Raw<'_>>> {
-    let length = ids.raw_len();
-    let mut found: Vec<Raw<'_>> = Vec::with_capacity(data.len() / (length + 16));
-    while !data.is_empty() {
-        let space = data.iter().take(7).position(|byte| *byte == b' ')?;
-        let mode = match &data[..space] {
-            b"100644" | b"100664" => 0o100644,
-            b"100755" => 0o100755,
-            b"120000" => 0o120000,
-            b"40000" => FOLDER,
-            b"160000" => GITLINK,
-            _ => return None,
-        };
-        data = &data[space + 1..];
-        let end = data.iter().position(|byte| *byte == 0)?;
-        let (name, rest) = (&data[..end], &data[end + 1..]);
-        if name.is_empty() || name.contains(&b'/') || rest.len() < length {
-            return None;
-        }
-        let entry = Raw { mode, name, id: &rest[..length] };
-        if found.last().is_some_and(|last| last.order(&entry).is_ge()) {
-            return None;
-        }
-        found.push(entry);
-        data = &rest[length..];
-    }
-    // (a file and a folder of one name do not stand side by side: `a`, `a.b`, `a/`)
-    let mut names: Vec<&[u8]> = found.iter().filter(|raw| raw.mode == FOLDER).map(|raw| raw.name).collect();
-    names.sort_unstable();
-    let twice =
-        !names.is_empty() && found.iter().any(|raw| raw.mode != FOLDER && names.binary_search(&raw.name).is_ok());
-    (!twice).then_some(found)
-}
-
-/// What only one of two trees has, or both but not alike, in the order that [`side`] gives.
-fn unlike(
-    folder: &[u8],
-    ids: Format,
-    old: &[Raw<'_>],
-    new: &[Raw<'_>],
-) -> std::result::Result<(Vec<Named>, Vec<Named>), git2::Error> {
-    let named = |raw: &Raw<'_>| -> std::result::Result<Named, git2::Error> {
+/// What only one of two trees has, or both but not alike, in the order that [`side`] gives. None: Git does not write such trees.
+fn unlike(folder: &[u8], ids: Format, old: &TreeText, new: &TreeText) -> Option<BothSides> {
+    let (mut old, mut new) = (old.entries()?.peekable(), new.entries()?.peekable());
+    let named = |raw: Raw<'_>| -> std::result::Result<Named, git2::Error> {
         Ok(((raw.mode == FOLDER, [folder, raw.name].concat()), ids.id_of(raw.id)?, raw.mode))
     };
     let (mut left, mut right) = (Vec::new(), Vec::new());
-    let (mut at, mut there) = (0, 0);
-    while at < old.len() || there < new.len() {
-        let order = match (old.get(at), new.get(there)) {
-            (Some(old), Some(new)) if old == new => {
-                (at, there) = (at + 1, there + 1);
+    loop {
+        let order = match (old.peek(), new.peek()) {
+            (Some(one), Some(other)) if one == other => {
+                old.next();
+                new.next();
                 continue;
             }
-            (Some(old), Some(new)) => old.order(new),
+            (Some(one), Some(other)) => one.order(other),
             (Some(_), None) => std::cmp::Ordering::Less,
-            _ => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => break,
         };
-        if order.is_le() {
-            left.push(named(&old[at])?);
-            at += 1;
-        }
-        if order.is_ge() {
-            right.push(named(&new[there])?);
-            there += 1;
-        }
+        left.extend(if order.is_le() { old.next() } else { None });
+        right.extend(if order.is_ge() { new.next() } else { None });
     }
-    left.sort_by(|a, b| a.0.cmp(&b.0));
-    right.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((left, right))
+    let sorted = |side: Vec<Raw<'_>>| {
+        let mut side = side.into_iter().map(named).collect::<std::result::Result<Vec<Named>, _>>()?;
+        side.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(side)
+    };
+    Some(sorted(left).and_then(|left| Ok((left, sorted(right)?))))
 }
 
 /// Whether it is a folder, and its path; what is there.
-type Named = ((bool, Vec<u8>), Oid, u32);
+pub(super) type Named = ((bool, Vec<u8>), Oid, u32);
+type BothSides = std::result::Result<(Vec<Named>, Vec<Named>), git2::Error>;
 
 /// What the tree `id` (none: nothing) has, with the paths below `folder`: the files, then the folders, each by name.
-fn side(repo: &Repository, folder: &[u8], id: Option<Oid>) -> std::result::Result<Vec<Named>, git2::Error> {
+pub(super) fn side(repo: &Repository, folder: &[u8], id: Option<Oid>) -> std::result::Result<Vec<Named>, git2::Error> {
     let Some(id) = id else { return Ok(Vec::new()) };
     let tree = repo.find_tree(id)?;
     let mut found: Vec<Named> = Vec::with_capacity(tree.len());
@@ -434,12 +373,12 @@ mod tests {
                     }
                     repo.odb().unwrap().write(git2::ObjectType::Tree, &bytes).unwrap()
                 });
-                let odb = repo.odb().unwrap();
-                match trees.map(|id| raw_entries(odb.read(id).unwrap().data(), format).is_some()) {
+                let store = Trees::of(&repo).unwrap();
+                match trees.map(|id| store.read(id).unwrap().unwrap().entries().is_some()) {
                     [true, true] => fast += 1,
                     _ => slow += 1,
                 }
-                let ours = both_sides(&repo, &odb, b"in/", Some(trees[0]), Some(trees[1]));
+                let ours = both_sides(&repo, &store, b"in/", Some(trees[0]), Some(trees[1]));
                 let whole =
                     side(&repo, b"in/", Some(trees[0])).and_then(|old| Ok((old, side(&repo, b"in/", Some(trees[1]))?)));
                 match (ours, whole) {
@@ -463,8 +402,8 @@ mod tests {
             let none = Oid::from_bytes(&vec![7; format.raw_len()]).unwrap();
             let tree = repo.odb().unwrap().write(git2::ObjectType::Tree, b"").unwrap();
             for other in [none, blobs[0]] {
-                let odb = repo.odb().unwrap();
-                let ours = both_sides(&repo, &odb, b"", Some(tree), Some(other)).unwrap_err();
+                let store = Trees::of(&repo).unwrap();
+                let ours = both_sides(&repo, &store, b"", Some(tree), Some(other)).unwrap_err();
                 assert_eq!(ours.code(), repo.find_tree(other).unwrap_err().code());
             }
             drop(repo);

@@ -20,13 +20,15 @@ use super::guards;
 use super::head::HeadLock;
 use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
-use super::index_txn::{IndexTxn, SeenIndex};
+use super::index_txn::{IndexTxn, SeenIndex, file_is_executable, stat_entry};
 use super::interrupted_merge::{Pending, Plan};
+use super::kept_trees;
 use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute_unless};
 use super::merge_state::{self, Labels, MergeStop, Style};
 use super::refs::{HeadState, subject};
 use super::signing::{self, ChangedMeanwhile, NewCommit, NotSigned, Signer, Waiting};
 use super::sparse_move::{self, Border, Conflicts};
+use super::staging::ConversionNames;
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::{rewrite, worktree_writer};
 use crate::ancestry::leads_to;
@@ -413,30 +415,34 @@ pub(super) fn land(
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Landed> {
-    let from = repo.find_tree(head_tree).map_err(|e| super::fatal(&e))?;
-    let to = repo.find_tree(worked).map_err(|e| super::fatal(&e))?;
+    let _keeping = kept_trees::keep(repo);
+    for tree in [head_tree, worked] {
+        kept_trees::check(repo, tree).map_err(|e| super::fatal(&e))?;
+    }
     // The merge takes a folder only one side changed without reading it, so this may be the first look into it: one that
     // cannot be read is a refusal by name, which leaves no trace of the operation
-    let changes: Vec<Change> = checkout_guards::changes_for(repo, Some(&from), &to, operation).map_err(|error| {
-        if error.downcast_ref::<crate::Unsupported>().is_some() {
-            return error;
-        }
-        crate::errors::unreadable_error(
-            operation,
-            format!(
-                "a folder of the result cannot be read ({}). Nothing was changed. {}",
-                error.to_string().trim_start_matches("fatal: "),
-                super::merge_compute::LOOK_FOR_DAMAGE
-            ),
-        )
-    })?;
+    let changes: Vec<Change> =
+        checkout_guards::changes_of(repo, Some(head_tree), worked, operation).map_err(|error| {
+            if error.downcast_ref::<crate::Unsupported>().is_some() {
+                return error;
+            }
+            crate::errors::unreadable_error(
+                operation,
+                format!(
+                    "a folder of the result cannot be read ({}). Nothing was changed. {}",
+                    error.to_string().trim_start_matches("fatal: "),
+                    super::merge_compute::LOOK_FOR_DAMAGE
+                ),
+            )
+        })?;
+    super::marks::mark("trees compared");
     // the result of a merge (a fast-forward moves to a commit as it is, like a switch)
     if auto_merge.is_some()
-        && let Some(refusal) = super::merge_compute::case_clash(repo, &to, &changes)?
+        && let Some(refusal) = super::merge_compute::case_clash(repo, worked, &changes)?
     {
         return Err(refusal.into_error(operation));
     }
-    drop((from, to));
+    super::marks::mark("capitals compared");
     land_changes(
         git,
         location,
@@ -455,35 +461,63 @@ pub(super) fn land(
     )
 }
 
-/// The index as a move that settles unmerged paths is to see it: each path of `adopt` (unmerged now) holds what the
-/// working folder has, as an ordinary entry, or nothing when the file is not there. The move then replaces or removes
-/// that file like any other tracked file, and nothing has been deleted before the proof of the whole move.
-pub(super) fn adopt_working_files(
+/// The index as a move that settles unmerged paths is to see it: `path` (unmerged now) holds what the working folder has, as an
+/// ordinary entry, or nothing when the file is not there. The move then replaces or removes that file like any other tracked
+/// file, and nothing has been deleted before the proof of the whole move.
+///
+/// `names`: a file is hashed before its object is written ([`enter_as_git_add`]). `may_be_large`: a file of which a version is a
+/// Git LFS pointer is taken over as one. Each version is read for that, so it is not asked where the attributes say no.
+pub(super) fn adopt_working_file(
     txn: &mut IndexTxn,
     workdir: &std::path::Path,
-    adopt: &[String],
+    path: &str,
+    may_be_large: bool,
+    names: Option<&ConversionNames>,
     reading: &crate::lfs::store::Reading,
 ) -> Result<()> {
-    for path in adopt {
-        let file = workdir.join(path);
-        let of_lfs = super::lfs_conflict::names_a_pointer(&txn.repo, &txn.index, path)
-            .then(|| super::lfs_conflict::Known::of(&txn.repo, &txn.index, path));
-        let _ = txn.index.conflict_remove(std::path::Path::new(path));
-        let _ = txn.index.remove(std::path::Path::new(path), 0);
-        match std::fs::symlink_metadata(&file) {
-            Ok(meta) if meta.is_file() && of_lfs.is_some() => {
-                let known = of_lfs.as_ref().expect("just asked");
-                let entered = super::lfs_conflict::enter(txn, &file, path, &meta, known, reading);
-                reading.check()?;
-                entered.map_err(|why| git_error(format!("fatal: {path} cannot be read ({why})"), 128))?;
-            }
-            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+    let file = workdir.join(path);
+    let of_lfs = (may_be_large && super::lfs_conflict::names_a_pointer(&txn.repo, &txn.index, path))
+        .then(|| super::lfs_conflict::Known::of(&txn.repo, &txn.index, path));
+    let _ = txn.index.conflict_remove(std::path::Path::new(path));
+    let _ = txn.index.remove(std::path::Path::new(path), 0);
+    match std::fs::symlink_metadata(&file) {
+        Ok(meta) if meta.is_file() && of_lfs.is_some() => {
+            let known = of_lfs.as_ref().expect("just asked");
+            let entered = super::lfs_conflict::enter(txn, &file, path, &meta, known, reading);
+            reading.check()?;
+            entered.map_err(|why| git_error(format!("fatal: {path} cannot be read ({why})"), 128))?;
+        }
+        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+            let entered = names.is_some_and(|names| enter_as_git_add(txn, names, workdir, path, reading.cancel()));
+            reading.check()?;
+            if !entered {
                 let _ = txn.index.add_path(std::path::Path::new(path));
             }
-            _ => {}
         }
+        _ => {}
     }
     Ok(())
+}
+
+/// Enters the working file at `path` as `git add` does: its content is hashed first, and an object that is there already gets a
+/// new time and is not written again (`an_abort_makes_what_a_file_in_conflict_holds_young_as_git_add_does`). What a merge wrote
+/// into a file is there. `add_path` makes a file for the object before it knows the id, and throws it away.
+///
+/// False, and nothing entered: `add_path` is to do it, and to say what is wrong.
+fn enter_as_git_add(
+    txn: &mut IndexTxn,
+    names: &ConversionNames,
+    workdir: &std::path::Path,
+    path: &str,
+    cancel: &Cancel,
+) -> bool {
+    let Some((id, meta)) = names.stored(&txn.repo, &txn.index, workdir, path, cancel) else { return false };
+    let mut entry = stat_entry(&meta, id);
+    let mode = if file_is_executable(&meta) { 0o100755 } else { 0o100644 };
+    entry.mode = crate::file_mode::staged(txn.settings, None, mode);
+    entry.path = path.as_bytes().to_vec();
+    // (an index that belongs to a repository opens the object that was just found or written)
+    txn.without_repository(|index| index.add(&entry)).is_ok()
 }
 
 /// The index as it was read for the question whether anything is staged, with the answer no: the proof of the move is made
@@ -503,6 +537,7 @@ impl NothingStaged {
         operation: &str,
         kept: Option<SeenIndex>,
     ) -> Result<std::result::Result<NothingStaged, Vec<String>>> {
+        super::marks::mark("merge asked for");
         let mut seen = match kept.filter(|kept| kept.is_still_there(repo)) {
             Some(kept) => kept,
             None => SeenIndex::read(repo, operation)?,
@@ -512,6 +547,7 @@ impl NothingStaged {
             true => Vec::new(),
             false => staged_in(repo, seen.index(), head_tree)?,
         };
+        super::marks::mark("nothing is staged");
         Ok(if staged.is_empty() { Ok(NothingStaged { seen, head_tree }) } else { Err(staged) })
     }
 }
@@ -585,6 +621,7 @@ pub(super) fn land_changes(
             };
             let proof = || worktree_guard::prove_move(&request, repo, seen.index());
             let first = proved(bring::asked(&request.reading, asks, proof), &mut question)?;
+            super::marks::mark("move proved");
             (Some(first), Some(seen))
         }
     };
@@ -1012,6 +1049,7 @@ fn merge_branch_run(
         let author = identity::signature(git, Role::Author, &identity::resolve(git, &config, None, Role::Author)?)?;
         (committer, author)
     };
+    let _keeping = kept_trees::keep(&repo);
     // a true merge needs the index to be HEAD's (Git: "Your local changes ... would be overwritten by merge")
     let nothing_staged = NothingStaged::read(&repo, head_tree, OP, None)?;
     if let Err(staged) = &nothing_staged {
@@ -1050,12 +1088,14 @@ fn merge_branch_run(
         }
         Err(refusal) => return Err(refusal.into_error(OP)),
     };
+    super::marks::mark("merge computed");
     let rerere = if computed.is_clean() { None } else { Some(merge_state::conflict_settings(&repo, OP)?) };
     let style = merge_state::conflict_style(&repo);
     let several = computed.bases.len() > 1;
     let base_short = computed.bases.first().copied();
     let labels = Labels::for_merge(&their_name, base_short, several, 7);
     let worked = worked_tree(&repo, &computed, &labels, style, OP)?;
+    super::marks::mark("merged tree written");
     batch.finish()?;
     let stages: Vec<&MergedEntry> = worked.stages.iter().collect();
     cancel.check()?;
@@ -1478,4 +1518,44 @@ fn finish_merge(
     let _ = subject(&text);
     let _ = hooks.run("post-merge", &["0".into()], None, &[], Strength::Reports, &Cancel::new());
     clear_merge_files(repo, hooks, cancel)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use git2::ObjectType;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    /// `add_path` makes a file in the object folder for a content that is there. Nothing but the time of that folder tells, so the
+    /// takeover is asked by itself: an abort writes other objects too.
+    #[test]
+    fn a_content_that_is_there_needs_no_file_in_the_object_folder() {
+        let git = crate::config_context::unit_test_git();
+        for (converted, end) in [("false", "\n"), ("true", "\r\n")] {
+            let top = std::env::temp_dir().join(format!("sgd-takeover-{}-{converted}", std::process::id()));
+            let repo = Rc::new(Repository::init(&top).unwrap());
+            repo.config().unwrap().set_str("core.autocrlf", converted).unwrap();
+            let there = repo.blob(b"there\n").unwrap();
+            let new = crate::object_id::Format::Sha1.hash(ObjectType::Blob, b"new\n").unwrap();
+            std::fs::write(top.join("there"), format!("there{end}")).unwrap();
+            std::fs::write(top.join("new"), format!("new{end}")).unwrap();
+            let mut txn = IndexTxn::begin_in(&repo, "test", None).unwrap();
+            let names = ConversionNames::new(&git, &repo, "test").ok();
+            let objects = std::fs::File::open(top.join(".git/objects")).unwrap();
+            let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            for (name, id, is_touched) in [("there", there, false), ("new", new, true)] {
+                objects.set_modified(old).unwrap();
+                let reading = crate::lfs::store::Reading::new(&Cancel::new());
+                adopt_working_file(&mut txn, &top, name, false, names.as_ref(), &reading).unwrap();
+                let entry = txn.index.get_path(Path::new(name), 0).expect("an entry");
+                assert_eq!((entry.id, entry.mode), (id, 0o100644), "{name}, {converted}");
+                assert!(repo.find_blob(id).is_ok(), "{name}, {converted}");
+                let now = objects.metadata().unwrap().modified().unwrap();
+                assert_eq!(now != old, is_touched, "{name}, {converted}");
+            }
+            drop(txn);
+            std::fs::remove_dir_all(&top).unwrap();
+        }
+    }
 }

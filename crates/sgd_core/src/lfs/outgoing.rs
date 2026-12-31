@@ -15,7 +15,7 @@ use crate::Cancel;
 use crate::native::check_tree_depth;
 use crate::native_write::worktree_writer::parallel_chunked;
 use anyhow::Result;
-use git2::{ErrorCode, ObjectType, Oid, Repository};
+use git2::{ErrorCode, ObjectType, OdbLookupFlags, Oid, PushObjects, Repository};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -110,6 +110,76 @@ pub(crate) fn pointers(
     published.history(&known, updates)?;
     found.retain(|file| published.wanted.contains(&file.blob));
     Ok((found, changed))
+}
+
+/// Whether the list of the objects that go out says by itself that [`pointers`] finds none. False: that has to look.
+///
+/// The list has the size of each object, so only the smallest files are read. It leaves out what the references lead to that the
+/// remote has just named, and [`pointers`] what the remote had as far as this repository heard of it. So the list has all that
+/// counts only when each of those references is where a tracking branch is, or leads to nothing that is here. An empty remote names
+/// none.
+pub(crate) fn none_listed(
+    repo: &Repository,
+    remote: &str,
+    updates: &[(Oid, Oid)],
+    objects: &PushObjects<'_>,
+    cancel: &Cancel,
+) -> Result<bool> {
+    let named = objects.remote_ids();
+    // (each may have to be looked for here: that is worth it only beside more objects)
+    if named.len() > objects.len() {
+        return Ok(false);
+    }
+    // (of a tag that leads to a tree, only the folder itself is listed)
+    let commit_of =
+        |id: Oid| repo.find_object(id, None).and_then(|object| object.peel_to_commit()).map(|commit| commit.id());
+    if updates.iter().any(|(old, new)| !new.is_zero() && old != new && commit_of(*new).is_err()) {
+        return Ok(false);
+    }
+    let known: HashSet<Oid> =
+        known_tips(repo, remote).map_err(failed)?.into_iter().chain(updates.iter().map(|(old, _)| *old)).collect();
+    let odb = repo.odb().map_err(failed)?;
+    let is_here = |id: Oid| odb.exists_ext(id, OdbLookupFlags::NO_REFRESH);
+    for id in named.filter(|id| !id.is_zero() && !known.contains(id)) {
+        cancel.check()?;
+        if is_here(id) && !commit_of(id).is_ok_and(|commit| known.contains(&commit)) {
+            return Ok(false);
+        }
+    }
+    let mut small = Vec::new();
+    let is_told = objects.foreach(|id, kind, size| {
+        if kind == Some(ObjectType::Blob) && (pointer::SHORTEST..pointer::LIMIT).contains(&size) {
+            small.push(id);
+        }
+        kind.is_some()
+    });
+    if !is_told {
+        return Ok(false);
+    }
+    let (stop, folder) = (AtomicBool::new(false), repo.path());
+    // (a file that can't be read is no answer)
+    let is_none = |own: &Result<Repository, git2::Error>, id: Oid| {
+        !cancel.is_cancelled()
+            && own
+                .as_ref()
+                .is_ok_and(|own| own.find_blob(id).is_ok_and(|blob| pointer::decode(blob.content()).is_none()))
+    };
+    let answers = parallel_chunked(
+        &small,
+        &stop,
+        || Repository::open(folder),
+        |own, id| {
+            let answer = is_none(own, *id);
+            if !answer {
+                stop.store(true, Ordering::Relaxed);
+            }
+            answer
+        },
+        &|| {},
+        JOBS_AT_ONCE,
+    );
+    cancel.check()?;
+    Ok(answers.into_iter().all(|answer| answer == Some(true)))
 }
 
 /// Exactly the commits that the remote does not have, as far as it is known here.
@@ -684,6 +754,161 @@ mod tests {
         }
         // (the premise: there was something to find, and both kinds of answers were seen)
         assert!(some > rounds / 4 && quick > rounds && too_many > 0, "{some} {quick} {too_many}");
+    }
+
+    /// Pushes by chance to remotes that have any of the commits at their references, with tracking branches of any of them. When
+    /// the list of what goes out says that there is no pointer, the look through the commits finds none, either. Without a
+    /// reference on the remote it says so each time that there is none.
+    #[test]
+    fn the_list_of_a_push_says_only_what_the_commits_say() {
+        let sandbox = Sandbox::new("outgoing_listed");
+        let folder = sandbox.init("repo");
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut chance = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let (rounds, length) = (240, 12);
+        let mut commits: Vec<Made> = Vec::new();
+        for round in 0..rounds {
+            for at in 0..length {
+                let number = round * length + at + 1;
+                let parents = match (at, chance(8)) {
+                    (0, _) | (_, 0) => vec![],
+                    (_, 1..=5) => vec![number - 1],
+                    _ if at == 1 => vec![number - 1],
+                    _ => vec![number - 1, number - 2],
+                };
+                let path = ["a", "b", "d/a", "d/e/b"][chance(4)].to_string();
+                let content = if chance(8) == 0 {
+                    pointer_text(chance(10))
+                } else {
+                    format!("{}\n", "a line that is no pointer\n".repeat(3 + chance(5)))
+                };
+                commits.push((number, parents, 1_700_000_000 + number as i64, vec![(path, content)]));
+            }
+        }
+        let ids = import(&folder, &commits);
+        let repo = Repository::open(&folder).unwrap();
+        run(&folder, &["tag", "-a", "-m", "x", "of-a-tree", "c1^{tree}"]);
+        let (mut by_the_list, mut by_the_commits, mut with_references) = (0, 0, 0);
+        for round in 0..rounds {
+            let mut one = || round * length + chance(length) + 1;
+            let bare = sandbox.path(&[&format!("bare-{round}")]);
+            run(&folder, &["init", "--quiet", "--bare", bare.to_str().unwrap()]);
+            std::fs::write(
+                bare.join("objects/info/alternates"),
+                format!("{}\n", folder.join(".git/objects").display()),
+            )
+            .unwrap();
+            let (tracking, new) = (folder.join(".git/refs/remotes").join(format!("r{round}")), one());
+            std::fs::create_dir_all(&tracking).unwrap();
+            let (known, has) = (one(), one());
+            let kind = round % 6;
+            // (nothing there; the same as here is known; another one; a tag of what is known; a tag of another one; not here)
+            if kind > 0 {
+                std::fs::write(tracking.join("k"), format!("{}\n", ids[&known])).unwrap();
+            }
+            match kind {
+                0 => {}
+                1 => drop(run(&bare, &["update-ref", "refs/heads/k", &ids[&known].to_string()])),
+                2 => drop(run(&bare, &["update-ref", "refs/heads/other", &ids[&has].to_string()])),
+                3 | 4 => {
+                    let of = if kind == 3 { known } else { has };
+                    run(&folder, &["tag", "-a", "-m", "x", &format!("t{round}"), &ids[&of].to_string()]);
+                    let tag = run(&folder, &["rev-parse", &format!("refs/tags/t{round}")]);
+                    run(&bare, &["update-ref", &format!("refs/tags/t{round}"), tag.trim()]);
+                }
+                _ => {
+                    let tree = run_input(&bare, "", &["mktree"]);
+                    let parent = ids[&has].to_string();
+                    let theirs =
+                        run(&bare, &["commit-tree", "-m", &format!("not here {round}"), "-p", &parent, tree.trim()]);
+                    run(&bare, &["update-ref", "refs/heads/not-here", theirs.trim()]);
+                }
+            }
+            let source = if round % 40 == 6 { "refs/tags/of-a-tree".into() } else { format!("refs/heads/c{new}") };
+            let mut asked = false;
+            let mut callbacks = git2::RemoteCallbacks::new();
+            callbacks.push_listed(|updates, objects| {
+                asked = true;
+                let cancel = Cancel::new();
+                let updates: Vec<(Oid, Oid)> = updates.iter().map(|update| (update.src(), update.dst())).collect();
+                let remote = format!("r{round}");
+                let none = none_listed(&repo, &remote, &updates, objects, &cancel).unwrap();
+                let (found, _) = pointers(&repo, &remote, &updates, false, &cancel).unwrap();
+                assert!(!none || found.is_empty(), "{round}: {found:?}");
+                if kind == 0 && round % 40 != 6 {
+                    assert_eq!(none, found.is_empty(), "{round}");
+                }
+                let all = none_listed(&repo, &remote, &updates, objects, &stopped());
+                assert!(all.is_err() || !all.unwrap(), "{round}: a cancel is no answer");
+                *(if none { &mut by_the_list } else { &mut by_the_commits }) += 1;
+                with_references += usize::from(none && kind > 0);
+                // (the remote stays as it is)
+                Err(git2::Error::from_str("seen"))
+            });
+            let mut options = git2::PushOptions::new();
+            options.remote_callbacks(callbacks);
+            let mut remote = repo.remote_anonymous(bare.to_str().unwrap()).unwrap();
+            let ended = remote.push(&[format!("+{source}:refs/heads/new")], Some(&mut options));
+            drop(options);
+            assert!(asked, "{round}: {ended:?}");
+        }
+        println!(
+            "EVIDENCE|listed: {by_the_list} by the list ({with_references} beside references), {by_the_commits} by the commits"
+        );
+        assert!(by_the_list > rounds / 8 && by_the_commits > rounds / 4 && with_references > 10);
+    }
+
+    /// A file as small as a pointer that can't be read, and one whose bytes are another file's: the list is no answer.
+    #[test]
+    fn a_small_file_that_cannot_be_read_is_no_answer() {
+        let sandbox = Sandbox::new("outgoing_unreadable");
+        let folder = sandbox.init("repo");
+        let texts = ["no pointer, and as long as one\n".repeat(5), "no pointer, but another one....\n".repeat(5)];
+        assert_eq!(texts[0].len(), texts[1].len() - 5);
+        std::fs::write(folder.join("a.txt"), &texts[0]).unwrap();
+        run(&folder, &["add", "a.txt"]);
+        run(&folder, &["commit", "--quiet", "-m", "one"]);
+        let blob = run(&folder, &["rev-parse", "HEAD:a.txt"]).trim().to_string();
+        let other = run_input(&folder, &texts[1][5..], &["hash-object", "-w", "--stdin"]).trim().to_string();
+        let file = |id: &str| folder.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let whole = std::fs::read(file(&blob)).unwrap();
+        let foreign = std::fs::read(file(&other)).unwrap();
+        for (what, bytes, expected) in [
+            ("whole", &whole[..], true),
+            ("cut", &whole[..whole.len() - 12], false),
+            ("another's", &foreign[..], false),
+        ] {
+            std::fs::remove_file(file(&blob)).unwrap();
+            std::fs::write(file(&blob), bytes).unwrap();
+            let repo = Repository::open(&folder).unwrap();
+            let bare = sandbox.path(&[&format!("bare-{}", bytes.len())]);
+            run(&folder, &["init", "--quiet", "--bare", bare.to_str().unwrap()]);
+            let mut seen = None;
+            let mut callbacks = git2::RemoteCallbacks::new();
+            callbacks.push_listed(|updates, objects| {
+                let updates: Vec<(Oid, Oid)> = updates.iter().map(|update| (update.src(), update.dst())).collect();
+                seen = Some(none_listed(&repo, "origin", &updates, objects, &Cancel::new()).unwrap());
+                Err(git2::Error::from_str("seen"))
+            });
+            let mut options = git2::PushOptions::new();
+            options.remote_callbacks(callbacks);
+            let mut remote = repo.remote_anonymous(bare.to_str().unwrap()).unwrap();
+            let ended = remote.push(&["HEAD:refs/heads/new"], Some(&mut options));
+            drop(options);
+            assert_eq!(seen, Some(expected), "{what}: {ended:?}");
+        }
+    }
+
+    /// A cancel that has come already.
+    fn stopped() -> Cancel {
+        let cancel = Cancel::new();
+        cancel.cancel();
+        cancel
     }
 
     /// 3,000 commits, of which one brings a pointer; the thread that looks at them is told to stop at many moments. What it

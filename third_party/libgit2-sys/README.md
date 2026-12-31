@@ -36342,6 +36342,304 @@ index 6c5a7323..fa8e1134 100644
  	/*
 ```
 
+### 149. pack-objects.c (what has to be compared for a pack is shared among the threads)
+
+The search for deltas is cut into pieces of about 256 objects of the list, the same ones for any number of threads (patch 31).
+An object that goes out whole from the pack that its neighbours are in, too, is not compared at all (patch 83), so in a push of
+packed objects most of the list costs nothing, and what has to be compared can lie close together: objects of one kind stand in the
+order of their names. In a real history with 9,700 objects, 375 of them to be made anew, the first of eleven pieces had 5.4 of the
+9.7 MB to compare and the second 2.6 MB; one thread worked on the first while the others had nothing left.
+
+Now a piece that has clearly more than a sixteenth of all bytes to compare is cut again (`cut_by_work`). The bytes to compare are
+the sizes of the objects that `try_delta` does not pass over. Pieces with less stay as they were, and with less than 1 MiB in all
+nothing changes. When there is nothing at all to compare, no thread is started and the list is not gone through.
+
+- **The pack is the same for any number of threads**, and for the same objects from the same packs, as before: only the list decides.
+- **Versions of one file stay together.** It is cut only where another name begins. A piece of very many versions of one file is cut
+  by number alone, as before.
+- **Little is lost at a cut.** What stands behind it can't be a delta of what stands before it. From where a sixteenth is reached
+  to where it is one and a half, the name whose first object has least to be compared is taken. The packs of that history, of the
+  same objects loose, and of those with three versions of a file of 42 MB beside them did not change by a byte.
+- **Memory**: each thread holds the objects of one window, as before: a peak of 116 MB instead of 115 in the first push of that
+  history with eight threads.
+
+`git_packbuilder__compared` and `git_packbuilder__compared_in_one` are for the test.
+
+Test: `cargo test -p sgd_core --test native_pack_reuse -- what_is_compared`.
+
+```diff
+diff --git a/libgit2/src/libgit2/pack-objects.c b/libgit2/src/libgit2/pack-objects.c
+index a25f922b..ee769947 100644
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -1995,2 +1995,4 @@ on_error:
+ #define PIECES_MOST 64
++#define SHARES 16 /* a piece that has clearly more than one of them of the work is cut again */
++#define WORK_LEAST (1024 * 1024)
+ 
+@@ -1999,3 +2001,3 @@ struct searchers {
+ 	git_pobject **list;
+-	size_t ends[PIECES_MOST];
++	size_t ends[PIECES_MOST + SHARES];
+ 	size_t nr_pieces, next, window, depth, at_work;
+@@ -2005,2 +2007,77 @@ struct searchers {
+ 
++/*
++ * How many bytes are to be compared for an object: none for one that goes out
++ * whole from the pack that all those before it in the window are in, too (see
++ * try_delta). `same` counts those; it begins with 0 for the first of the list.
++ */
++static size_t work_of(struct searchers *all, size_t i, size_t *same)
++{
++	git_pobject *po = all->list[i];
++
++	*same = (i && po->pack && po->pack == all->list[i - 1]->pack) ? *same + 1 : 0;
++
++	return po->pack && !po->remade && *same >= min(i, all->window - 1) ? 0 : po->size;
++}
++
++/* Of the last search that had enough for it: all that was to be compared, and the most that one piece had. For tests. */
++git_atomic_ssize git_packbuilder__compared, git_packbuilder__compared_in_one;
++
++/*
++ * README.md, patch 149: what has to be compared can lie close together in the
++ * list, and one thread would then have most of the work. A piece with much of
++ * it is cut again, only where a name begins, and there where the first object
++ * loses least when it can't be a delta of one before it.
++ */
++static void cut_by_work(struct searchers *all, size_t len)
++{
++	size_t by_number[PIECES_MOST], pieces = all->nr_pieces, same = 0, nth, i;
++	uint64_t work = 0, most = 0, share;
++
++	for (i = 0; i < len; i++)
++		work += work_of(all, i, &same);
++
++	/* (nothing can become a delta that isn't one) */
++	if (!work)
++		all->nr_pieces = 0;
++
++	if (work < WORK_LEAST)
++		return;
++
++	git_atomic_ssize_set(&git_packbuilder__compared, (ssize_t)work);
++	share = work / SHARES;
++	memcpy(by_number, all->ends, pieces * sizeof(*by_number));
++	all->nr_pieces = 0;
++
++	for (nth = 0, i = 0, same = 0; nth < pieces; nth++) {
++		size_t cut = 0, least = 0;
++		uint64_t before = 0;
++
++		for (work = 0; i < by_number[nth]; i++) {
++			git_pobject *po = all->list[i];
++			size_t own = work_of(all, i, &same);
++
++			if (work >= share && (!cut || own < least) &&
++			    (!po->hash || po->hash != all->list[i - 1]->hash)) {
++				cut = i;
++				least = own;
++				before = work;
++			}
++
++			work += own;
++
++			if (cut && work >= share + share / 2) {
++				all->ends[all->nr_pieces++] = cut;
++				most = max(most, before);
++				work -= before;
++				cut = 0;
++			}
++		}
++
++		all->ends[all->nr_pieces++] = by_number[nth];
++		most = max(most, work);
++	}
++
++	git_atomic_ssize_set(&git_packbuilder__compared_in_one, (ssize_t)most);
++}
++
+ static void cut_into_pieces(struct searchers *all, size_t len)
+@@ -2021,2 +2098,4 @@ static void cut_into_pieces(struct searchers *all, size_t len)
+ 	all->ends[all->nr_pieces++] = len;
++
++	cut_by_work(all, len);
+ }
+```
+
+### 150. push.c, pack-objects.c, include/git2/pack.h, include/git2/remote.h and lib.rs (what a push sends is told before it goes)
+
+Before a push sends anything, the app looks for pointers of Git LFS among the new files: their contents have to be uploaded first.
+It read every folder of every new commit for that, and right after it the list of the objects was made, for which every folder is
+read again. The list has the kind and the size of each object, and nearly every file is too large or too small for a pointer.
+
+- `git_remote_callbacks` has a callback more, `push_listed`. It comes after `push_negotiation`, when the list is made and before the
+  first byte of the pack goes out. It gets the updates once more, the references that the remote named, and the packbuilder. An
+  error ends the push, as with `push_negotiation`.
+- `git_packbuilder_foreach_object` tells the id, the kind and the size of each object in the list. No object is read.
+
+In git2 these are `RemoteCallbacks::push_listed` and `PushObjects` (`third_party/git2/PATCHED.md`). What the app makes of them, and
+when it reads the commits all the same, is in `crates/sgd_core/src/lfs/outgoing.rs` (`none_listed`).
+
+Test: `cargo test -p sgd_core --lib -- lfs::outgoing` and `cargo test -p sgd_core --test native_lfs_upload`.
+
+```diff
+diff --git a/lib.rs b/lib.rs
+index 82f5ac2d..9a0a780d 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -529,2 +529,4 @@ pub struct git_remote_callbacks {
+     pub push_negotiation: git_push_negotiation,
++    // Simple Git Desktop: README.md, patch 150
++    pub push_listed: git_push_listed_cb,
+     pub transport: git_transport_cb,
+@@ -621,2 +623,13 @@ pub type git_push_negotiation =
+ 
++pub type git_push_listed_cb = Option<
++    extern "C" fn(
++        *mut *const git_push_update,
++        size_t,
++        *mut *const git_remote_head,
++        size_t,
++        *mut git_packbuilder,
++        *mut c_void,
++    ) -> c_int,
++>;
++
+ pub type git_push_update_reference_cb =
+@@ -2299,2 +2312,5 @@ pub type git_packbuilder_foreach_cb =
+ 
++pub type git_packbuilder_object_cb =
++    Option<extern "C" fn(*const git_oid, git_object_t, size_t, *mut c_void) -> c_int>;
++
+ pub type git_odb_foreach_cb =
+@@ -4791,2 +4807,7 @@ extern "C" {
+     ) -> c_int;
++    pub fn git_packbuilder_foreach_object(
++        pb: *mut git_packbuilder,
++        cb: git_packbuilder_object_cb,
++        payload: *mut c_void,
++    ) -> c_int;
+     pub fn git_packbuilder_object_count(pb: *mut git_packbuilder) -> size_t;
+diff --git a/libgit2/include/git2/pack.h b/libgit2/include/git2/pack.h
+index b12ace6a..7f70b1d0 100644
+--- a/libgit2/include/git2/pack.h
++++ b/libgit2/include/git2/pack.h
+@@ -219,2 +219,23 @@ GIT_EXTERN(int) git_packbuilder_foreach(git_packbuilder *pb, git_packbuilder_for
+ 
++/**
++ * Simple Git Desktop: an object in the list of a packbuilder, with what the
++ * list knows of it. Anything but 0 ends the listing.
++ */
++typedef int GIT_CALLBACK(git_packbuilder_object_cb)(
++	const git_oid *id,
++	git_object_t type,
++	size_t size,
++	void *payload);
++
++/**
++ * Simple Git Desktop: tell each object in the list of the packbuilder. No
++ * object is read.
++ *
++ * @param pb the packbuilder
++ * @param cb the callback to call with each object
++ * @param payload the payload for the callback
++ * @return 0, or what the callback returned when that wasn't 0
++ */
++GIT_EXTERN(int) git_packbuilder_foreach_object(git_packbuilder *pb, git_packbuilder_object_cb cb, void *payload);
++
+ /**
+diff --git a/libgit2/include/git2/remote.h b/libgit2/include/git2/remote.h
+index eac5134c..6947e073 100644
+--- a/libgit2/include/git2/remote.h
++++ b/libgit2/include/git2/remote.h
+@@ -544,2 +544,22 @@ typedef int GIT_CALLBACK(git_push_negotiation)(
+ 
++/**
++ * Simple Git Desktop: callback for what a push sends, called when its objects
++ * are listed and before the first of them goes out.
++ *
++ * @param updates as for git_push_negotiation
++ * @param len number of elements in `updates`
++ * @param heads the references that the remote named
++ * @param heads_len number of elements in `heads`
++ * @param pack has the list of the objects; it must not be changed
++ * @param payload Payload provided by the caller
++ * @return 0 or an error code to stop the push
++ */
++typedef int GIT_CALLBACK(git_push_listed_cb)(
++	const git_push_update **updates,
++	size_t len,
++	const git_remote_head **heads,
++	size_t heads_len,
++	git_packbuilder *pack,
++	void *payload);
++
+ /**
+@@ -676,2 +696,8 @@ struct git_remote_callbacks {
+ 
++	/**
++	 * Simple Git Desktop: called once after `push_negotiation`, when
++	 * the objects that go out are listed.
++	 */
++	git_push_listed_cb push_listed;
++
+ 	/**
+diff --git a/libgit2/src/libgit2/pack-objects.c b/libgit2/src/libgit2/pack-objects.c
+index ee769947..361539eb 100644
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -2810,2 +2810,20 @@ cleanup:
+ 
++int git_packbuilder_foreach_object(git_packbuilder *pb, git_packbuilder_object_cb cb, void *payload)
++{
++	size_t i;
++	int error;
++
++	GIT_ASSERT_ARG(pb);
++	GIT_ASSERT_ARG(cb);
++
++	for (i = 0; i < pb->nr_objects; i++) {
++		git_pobject *po = pb->object_list + i;
++
++		if ((error = cb(&po->id, po->type, po->size, payload)) != 0)
++			return error;
++	}
++
++	return 0;
++}
++
+ size_t git_packbuilder_object_count(git_packbuilder *pb)
+diff --git a/libgit2/src/libgit2/push.c b/libgit2/src/libgit2/push.c
+index 528092a8..cdf23650 100644
+--- a/libgit2/src/libgit2/push.c
++++ b/libgit2/src/libgit2/push.c
+@@ -504,4 +504,21 @@ static int do_push(git_push *push)
+ 
+-	if ((error = queue_objects(push)) < 0 ||
+-	    (error = transport->push(transport, push)) < 0)
++	if ((error = queue_objects(push)) < 0)
++		goto on_error;
++
++	/* Simple Git Desktop: README.md, patch 150 */
++	if (callbacks && callbacks->push_listed) {
++		git_error_clear();
++
++		error = callbacks->push_listed(
++			(const git_push_update **)push->updates.contents, push->updates.length,
++			(const git_remote_head **)push->remote->refs.contents, push->remote->refs.length,
++			push->pb, callbacks->payload);
++
++		if (error < 0) {
++			git_error_set_after_callback_function(error, "push_listed");
++			goto on_error;
++		}
++	}
++
++	if ((error = transport->push(transport, push)) < 0)
+ 		goto on_error;
+```
+
 ## Upgrading libgit2-sys
 
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out

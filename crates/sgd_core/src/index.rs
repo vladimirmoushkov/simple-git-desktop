@@ -73,6 +73,8 @@ pub(crate) struct IndexFile {
     /// The seconds of the index file's own modification time when it was read (0 when unknown): an entry whose file
     /// changed in that second or later is "racy", and Git compares its content.
     pub timestamp: i64,
+    /// (Probe.)
+    pub timestamp_nanos: i128,
     /// The checksum at its end is right, or left out (`index.skipHash`). Git does not look at it when it reads.
     pub is_whole: bool,
     left_out_rules: std::sync::OnceLock<Vec<usize>>,
@@ -146,6 +148,7 @@ pub(crate) fn expand_sparse_dirs(
         extensions: index.extensions.clone(),
         trees: Vec::new(),
         timestamp: index.timestamp,
+        timestamp_nanos: index.timestamp_nanos,
         is_whole: index.is_whole,
         left_out_rules: Default::default(),
         folded: Default::default(),
@@ -173,6 +176,7 @@ impl IndexFile {
             extensions,
             trees,
             timestamp: 0,
+            timestamp_nanos: 0,
             is_whole: true,
             left_out_rules,
             folded,
@@ -197,7 +201,9 @@ impl IndexFile {
     /// The names whatever their capitals, as Git asks for them with `core.ignorecase`. Made once, when somebody asks: who has the
     /// same file from the [`IndexCache`] has the table, too. (Nobody edits an index that was read: it is shared.)
     fn folded(&self) -> &FoldedPaths {
-        self.folded.get_or_init(|| FoldedPaths::of(self.entries.len() as u32, |place| self.path_at(place)))
+        self.folded.get_or_init(|| {
+            crate::first_marks::FOLD.run(|| FoldedPaths::of(self.entries.len() as u32, |place| self.path_at(place)))
+        })
     }
 
     fn path_at(&self, place: u32) -> &[u8] {
@@ -337,7 +343,7 @@ pub(crate) fn read_index(path: &Path, ids: Format) -> Option<IndexFile> {
 /// The same; None also as soon as `stops` says so, which is asked all along (a million entries take most of a second).
 pub(crate) fn read_index_unless(path: &Path, ids: Format, stops: &dyn Fn() -> bool) -> Option<IndexFile> {
     let before = std::fs::metadata(path).ok()?;
-    let data = crate::held_file::read(path).ok()?;
+    let data = crate::first_marks::INDEX_FILE.run(|| crate::held_file::read(path)).ok()?;
     let after = std::fs::metadata(path).ok()?;
     if before.len() != data.len() as u64
         || after.len() != before.len()
@@ -348,10 +354,16 @@ pub(crate) fn read_index_unless(path: &Path, ids: Format, stops: &dyn Fn() -> bo
     let mut index = match data.len() < BYTES_FOR_A_THREAD {
         true => entries_then_checksum(&data, ids, stops),
         false => {
-            let checksum = |stops: &dyn Fn() -> bool| checksum_is_right(&data, ids, stops);
+            let checksum =
+                |stops: &dyn Fn() -> bool| crate::first_marks::CHECKSUM.run(|| checksum_is_right(&data, ids, stops));
             entries_beside_checksum(&data, ids, stops, std::thread::Builder::new(), checksum)
         }
     }?;
+    index.timestamp_nanos = before
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos() as i128);
     index.timestamp = before
         .modified()
         .ok()
@@ -403,7 +415,7 @@ fn entries_beside_checksum(
         };
         #[cfg(test)]
         CHECKSUM_THREADS.set(CHECKSUM_THREADS.get() + 1);
-        let mut index = entries_of(data, ids, stops);
+        let mut index = crate::first_marks::PARSE.run(|| entries_of(data, ids, stops));
         while index.is_some() {
             if stops() {
                 index = None;
@@ -548,6 +560,7 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
         extensions,
         trees,
         timestamp: 0,
+        timestamp_nanos: 0,
         is_whole: false,
         left_out_rules: Default::default(),
         folded: Default::default(),

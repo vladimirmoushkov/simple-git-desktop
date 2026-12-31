@@ -15,6 +15,8 @@
 //! Run through the build slot with SGD_MEASURE=1, from 19:00 to 06:45:
 //! `--ignored --nocapture --exact status_since_is_not_slower_than_git_with_its_speed_ups`.
 
+#![allow(clippy::type_complexity)]
+
 #[path = "common/mod.rs"]
 mod common;
 #[path = "native_local_writes/support.rs"]
@@ -408,4 +410,284 @@ fn status_since_is_not_slower_than_git_with_its_speed_ups() {
         "the copies differ"
     );
     assert!(worst <= limit, "the slowest case is {worst:.2} times Git's (at most {limit:.2})");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// (Probe, not for joining.)
+
+/// The median of each step over the turns: what the step itself took.
+fn steps_of(all: &[Vec<(String, f64)>]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for turn in all {
+        for (name, _) in turn {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    let mut told = String::new();
+    for name in names {
+        let mut took: Vec<f64> = Vec::new();
+        for turn in all {
+            let mut before = 0.0;
+            for (step, at) in turn {
+                if step == &name {
+                    took.push(at - before);
+                }
+                // (a step in brackets runs beside the others)
+                if !step.starts_with('(') {
+                    before = *at;
+                }
+            }
+        }
+        told += &format!("{name}: {:.1}; ", median(&mut took));
+    }
+    told
+}
+
+/// The first status after start in its steps, by turns with Git and with other ways of a step (`SGD_WAYS`, parted by `;`).
+#[test]
+#[ignore = "a probe, not a check"]
+fn the_first_status_in_steps() {
+    use sgd_core::first_marks;
+    let files = env_usize("SGD_STATUS_FILES", 100_000);
+    let reps = env_usize("SGD_SPEED_REPS", 9);
+    let ways = std::env::var("SGD_WAYS").unwrap_or_default();
+    let ways: Vec<&str> = ways.split(';').collect();
+    let sb = Sandbox::new("simplegit-first-status");
+    let (theirs, ours_dir) = build(&sb, files, 5_000.min(files));
+    let small = sb.path("small");
+    import(&small, 1_000, &path_of);
+    git_ok(&small, &["config", "core.untrackedCache", "true"]);
+    let _daemon = Daemon(theirs.clone());
+    let probe = git_try(&theirs, &["fsmonitor--daemon", "status"]);
+    let monitor = !probe.stderr.contains("not supported") && !probe.stderr.contains("not a git command");
+    if monitor {
+        git_ok(&theirs, &["config", "core.fsmonitor", "true"]);
+    }
+    git_ok(&theirs, &["config", "core.untrackedCache", "true"]);
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let processors = std::thread::available_parallelism().map_or(0, |n| n.get());
+    println!("PROBE|{files} files, {processors} processors, Git's file monitor {monitor}");
+    let with = |dir: &Path, words: &[&str], locks: &str| {
+        let started = Instant::now();
+        git_timed_ok(dir, &[("GIT_OPTIONAL_LOCKS".to_string(), locks.to_string())], words);
+        ms(started.elapsed())
+    };
+    let status = ["status", "--porcelain=v2", "--branch", "--untracked-files=all"];
+    for state in ["right after a switch of 5,000 files", "settled", "small, settled"] {
+        let (their_dir, our_dir) = match state {
+            "small, settled" => (small.as_path(), small.as_path()),
+            _ => (theirs.as_path(), ours_dir.as_path()),
+        };
+        if state.starts_with("right") {
+            for copy in [their_dir, our_dir] {
+                git_ok(copy, &["switch", "-q", "switched"]);
+                git_ok(copy, &["switch", "-q", "main"]);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(2_500));
+            git_ok(our_dir, &["update-index", "-q", "--refresh"]);
+            // (every entry is older than the file of the index)
+            git_ok(our_dir, &["update-index", "--force-write-index"]);
+        }
+        for _ in 0..3 {
+            git_status(their_dir);
+        }
+        let mut git_ms = vec![Vec::new(); 6];
+        let mut our_ms = vec![Vec::new(); ways.len()];
+        let mut again_ms = vec![Vec::new(); ways.len()];
+        let mut steps = vec![Vec::new(); ways.len()];
+        let mut clocks = vec![String::new(); ways.len()];
+        for turn in 0..reps {
+            git_ms[0].push(ms(git_status(their_dir)));
+            let off = ["-c", "core.fsmonitor=false"];
+            let none = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
+            // (without its locks: nothing of it is written)
+            git_ms[1].push(with(their_dir, &status, "0"));
+            git_ms[2].push(with(their_dir, &[&off[..], &status].concat(), "0"));
+            git_ms[3].push(with(our_dir, &[&none[..], &status].concat(), "0"));
+            git_ms[4].push(with(their_dir, &["rev-parse", "HEAD"], "0"));
+            git_ms[5].push(with(their_dir, &[&status[..], &["--ignore-submodules=all"]].concat(), "0"));
+            for at in 0..ways.len() {
+                let way = (at + turn) % ways.len();
+                first_marks::try_other(ways[way]);
+                first_marks::clocks();
+                first_marks::start();
+                let started = Instant::now();
+                let git = native();
+                first_marks::mark("engine made");
+                let location = git.open(our_dir).expect("open");
+                first_marks::mark("opened");
+                let mut fresh = Ours { git, location, position: 0 };
+                fresh.read(None);
+                first_marks::mark("answered");
+                our_ms[way].push(ms(started.elapsed()));
+                steps[way].push(first_marks::take());
+                clocks[way] = first_marks::clocks();
+                let again = Instant::now();
+                fresh.read(None);
+                again_ms[way].push(ms(again.elapsed()));
+            }
+        }
+        let told: Vec<String> = git_ms.iter_mut().map(|times| format!("{:.1}", median(times))).collect();
+        println!(
+            "PROBE|{state}|Git {} ms; without its locks {}; without the monitor {}; without both speed-ups {}; its start and end alone {}; without its locks and the submodules {}",
+            told[0], told[1], told[2], told[3], told[4], told[5]
+        );
+        for (way, name) in ways.iter().enumerate() {
+            let name = if name.is_empty() { "as it is" } else { name };
+            let (ours, git) = (median(&mut our_ms[way]), median(&mut git_ms[0]));
+            println!(
+                "PROBE|{state}|{name}|ours {ours:.1} ms, ratio {:.2}; the next full one of the same engine {:.1}",
+                ours / git,
+                median(&mut again_ms[way])
+            );
+            println!("STEPS|{state}|{name}|{}", steps_of(&steps[way]));
+            println!("CLOCKS|{state}|{name}|{}", clocks[way]);
+        }
+    }
+}
+
+/// Every folder of the checkout that a status lists, from the top.
+fn folders_of(top: &Path) -> Vec<std::path::PathBuf> {
+    let mut all = vec![top.to_path_buf()];
+    let mut at = 0;
+    while at < all.len() {
+        for entry in std::fs::read_dir(&all[at]).unwrap().map(Result::unwrap) {
+            let is_left_out = ["target", ".git", "subs"].iter().any(|name| entry.file_name() == *name);
+            if entry.file_type().unwrap().is_dir() && !is_left_out {
+                all.push(entry.path());
+            }
+        }
+        at += 1;
+    }
+    all
+}
+
+/// `work` for each of the things, shared among so many threads.
+fn shared<T: Sync>(threads: usize, all: &[T], work: impl Fn(&T) + Sync) -> f64 {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(one) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    work(one);
+                }
+            });
+        }
+    });
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+fn listed_by_std(folder: &std::path::PathBuf) {
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        bytes += entry.file_name().len();
+        #[cfg(windows)]
+        {
+            bytes += entry.metadata().unwrap().len() as usize;
+        }
+    }
+    std::hint::black_box(bytes);
+}
+
+/// One opening of the folder, and each question answers for as many entries as 64 KB hold.
+#[cfg(windows)]
+fn listed_by_handle(folder: &std::path::PathBuf, info: i32) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(file: *mut std::ffi::c_void, class: i32, buffer: *mut u64, size: u32) -> i32;
+    }
+    thread_local! { static BUFFER: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(vec![0; 8192]); }
+    // FILE_LIST_DIRECTORY; FILE_FLAG_BACKUP_SEMANTICS
+    let file = std::fs::OpenOptions::new().access_mode(1).custom_flags(0x0200_0000).open(folder).unwrap();
+    BUFFER.with_borrow_mut(|buffer| {
+        let mut bytes = 0usize;
+        // SAFETY: the buffer is aligned for the entries and as long as said.
+        while unsafe { GetFileInformationByHandleEx(file.as_raw_handle().cast(), info, buffer.as_mut_ptr(), 65_536) }
+            != 0
+        {
+            let mut at = 0usize;
+            loop {
+                let next = buffer[at / 8] as u32 as usize;
+                bytes += next;
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+        }
+        std::hint::black_box(bytes);
+    });
+}
+
+/// What the single steps of a listing cost, on so many threads.
+#[test]
+#[ignore = "a probe, not a check"]
+fn the_parts_of_a_listing() {
+    let files = env_usize("SGD_STATUS_FILES", 100_000);
+    let sb = Sandbox::new("simplegit-listing");
+    let top = sb.path("one");
+    import(&top, files, &path_of);
+    let folders = folders_of(&top);
+    let small: Vec<_> = (0..files.min(4_000)).map(|n| top.join(path_of(n * (files / files.min(4_000))))).collect();
+    println!("LISTING|{} folders, {} files to open", folders.len(), small.len());
+    type Way<'a> = (&'a str, Box<dyn Fn(usize) -> f64 + 'a>);
+    let mut ways: Vec<Way<'_>> = vec![
+        ("folders listed as now", Box::new(|threads| shared(threads, &folders, listed_by_std))),
+        (
+            "a .gitignore asked for that is not there",
+            Box::new(|threads| {
+                shared(threads, &folders, |folder| {
+                    drop(std::hint::black_box(std::fs::File::open(folder.join(".gitignore"))))
+                })
+            }),
+        ),
+        (
+            "files looked at by name",
+            Box::new(|threads| {
+                shared(threads, &small, |file| drop(std::hint::black_box(std::fs::symlink_metadata(file))))
+            }),
+        ),
+        (
+            "files opened and closed",
+            Box::new(|threads| shared(threads, &small, |file| drop(std::hint::black_box(std::fs::File::open(file))))),
+        ),
+        (
+            "files read",
+            Box::new(|threads| shared(threads, &small, |file| drop(std::hint::black_box(std::fs::read(file))))),
+        ),
+    ];
+    #[cfg(windows)]
+    {
+        // FileFullDirectoryInfo, FileIdBothDirectoryInfo
+        ways.push((
+            "folders listed by handle",
+            Box::new(|threads| shared(threads, &folders, |f| listed_by_handle(f, 14))),
+        ));
+        ways.push((
+            "the same with the files' numbers",
+            Box::new(|threads| shared(threads, &folders, |f| listed_by_handle(f, 10))),
+        ));
+    }
+    ways.push(("(nothing: the threads alone)", Box::new(|threads| shared(threads, &folders, |_| {}))));
+    let counts = [1, 2, 3, 4, 6, 8, 12, 16];
+    let mut took = vec![vec![Vec::new(); counts.len()]; ways.len()];
+    for _ in 0..env_usize("SGD_SPEED_REPS", 9) {
+        for (way, (_, run)) in ways.iter().enumerate() {
+            for (at, threads) in counts.iter().enumerate() {
+                took[way][at].push(run(*threads));
+            }
+        }
+    }
+    println!("LISTING|threads|{}", counts.map(|count| count.to_string()).join(" | "));
+    for (way, (name, _)) in ways.iter().enumerate() {
+        let told: Vec<String> = took[way].iter_mut().map(|times| format!("{:.1}", median(times))).collect();
+        println!("LISTING|{name}|{}", told.join(" | "));
+    }
 }

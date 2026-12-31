@@ -902,6 +902,7 @@ fn read_status_from(
     use crate::native_incremental as incremental;
     use crate::native_stale::Looked;
     checkpoint(stop)?;
+    crate::first_marks::mark("begun");
     git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
     let before = in_progress(git_directory).map_err(|error| Decline::new(error.to_string()))?;
@@ -931,6 +932,7 @@ fn read_status_from(
         }
         Some(index)
     };
+    crate::first_marks::mark("index");
     let (lease, moved);
     let repo = if rows == Rows::ReadSetAside {
         git.activate_search_paths()?;
@@ -948,6 +950,7 @@ fn read_status_from(
     {
         return Err(Decline::new("the repository is bare or opened somewhere else than it was found"));
     }
+    crate::first_marks::mark("repository opened");
     let config = crate::config_value::as_they_are(repo).or_decline("the configuration cannot be read")?;
     if let Some(decline) = unreadable_include(&config) {
         return Err(decline);
@@ -962,6 +965,7 @@ fn read_status_from(
         return Err(Decline::new(why));
     }
     status_settings_supported(&config)?;
+    crate::first_marks::mark("settings");
     let mut exceptions = IndexExceptions::default();
     // Which files are untracked and which are ignored is decided here, by Git's rules (`native_ignore`), not by libgit2's.
     let ignore =
@@ -976,6 +980,7 @@ fn read_status_from(
         &git.engine().notes,
         stop,
     );
+    crate::first_marks::mark("ignore and conversion rules");
     match &index {
         Some(index) => {
             let sparse = config_bool(&config, "core.sparsecheckout") == Some(true)
@@ -997,8 +1002,10 @@ fn read_status_from(
             }
         }
     }
+    crate::first_marks::mark("index looked through");
     let BranchState { tip, branch, upstream: upstream_name, ahead, behind, bad_rule } =
         branch_state(repo, &config, true, false, stop)?;
+    crate::first_marks::mark("branch");
     // The workspace status leaves the submodules' content out where no rule asks for it (what changed inside is read
     // apart, `Git::count_changes_inside`); inside a submodule (`Rows::Whole`) it is read.
     let leave_content =
@@ -1031,6 +1038,7 @@ fn read_status_from(
             leave_content,
         }
     });
+    crate::first_marks::mark("submodule settings and digests");
     // Only the journal's paths are read again when nothing else the rows depend on changed.
     let area = match (previous, &inputs) {
         (Some((kept, paths)), Some(inputs))
@@ -1122,7 +1130,13 @@ fn read_status_from(
     let mut walked = None;
     let scoped = match (scoped, index.as_deref()) {
         (None, Some(index)) if rows != Rows::Tracked && !full_scan_only() => {
-            let (scope, found) = walk_for_all(repo, directory, index, &config, tip, trees, &ignore, stop)?;
+            let (scope, found) =
+                walk_for_all(repo, directory, index, &config, tip, trees, &ignore, leave_content, stop)?;
+            crate::first_marks::mark(&format!(
+                "files not met, {} to ask, {} to read",
+                scope.as_ref().map_or(0, |s| s.pathspecs().count()),
+                found.stale.len()
+            ));
             walked = Some(found);
             match scope {
                 Some(scope) => {
@@ -1194,6 +1208,7 @@ fn read_status_from(
         facts.always = kept.always.clone();
         facts.staged = kept.staged.clone();
     }
+    crate::first_marks::mark("rows");
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || !in_progress(git_directory).is_ok_and(|now| now == before)
     {
@@ -1397,6 +1412,8 @@ fn stat_rules(config: &git2::Config, index: Option<&IndexFile>) -> crate::native
         trust_ctime: config_bool(config, "core.trustctime").unwrap_or(true),
         minimal: config.get_string("core.checkstat").is_ok_and(|value| value.eq_ignore_ascii_case("minimal")),
         index_time: index.map_or(0, |index| index.timestamp),
+        index_nanos: index.map_or(0, |index| index.timestamp_nanos),
+        by_nanos: crate::first_marks::tries("nanos"),
     }
 }
 
@@ -1441,11 +1458,13 @@ fn walk_for_all(
     tip: Option<Oid>,
     trees: Trees,
     ignore: &crate::native_ignore::Ignore,
+    leave_content: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<(Option<crate::native_incremental::Scope>, crate::native_ignore::Walked), Decline> {
     checkpoint(stop)?;
     let fold = config_bool(config, "core.ignorecase").unwrap_or(false);
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+    let threads = crate::first_marks::number("threads").unwrap_or(threads);
     let tracked = crate::native_ignore::Tracked::new(Some(index), fold)
         .with_stat(stat_rules(config, Some(index)))
         .with_every_file(
@@ -1454,7 +1473,12 @@ fn walk_for_all(
         );
     let staged = || crate::native_rows::staged(repo, index, tip, trees);
     let failed = || Err(Decline::new("the walk of the working folder failed"));
-    let walk = || ignore.walk(&tracked, threads);
+    let walk = || {
+        let walked = ignore.walk(&tracked, threads);
+        crate::first_marks::mark("(walk ended)");
+        walked
+    };
+    crate::first_marks::mark("walk prepared");
     let (walked, staged) = if index.entries.len() < FILES_FOR_A_THREAD {
         // one after the other: a thread's start can take longer than both
         let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(walk)).unwrap_or_else(|_| failed());
@@ -1463,11 +1487,13 @@ fn walk_for_all(
         std::thread::scope(|scope| {
             let walking = scope.spawn(walk);
             let staged = staged();
+            crate::first_marks::mark("(index compared with HEAD)");
             (walking.join().unwrap_or_else(|_| failed()), staged)
         })
     };
     let (mut walked, staged) = (walked?, staged?);
     checkpoint(stop)?;
+    crate::first_marks::mark("walk and comparison with HEAD");
     walked.every_file = true;
     let staged_is_text = staged.is_some();
     walked.known.staged = staged.unwrap_or_default();
@@ -1475,6 +1501,15 @@ fn walk_for_all(
     ask.extend(walked.known.to_ask().cloned());
     let mut folders = crate::native_rows::Folders::new(directory, fold, crate::same_names::composes(config));
     for entry in tracked.not_met() {
+        if entry.mode == 0o160000
+            && leave_content
+            && entry.stage == 0
+            && !walked.known.staged.contains_key(&entry.path)
+            && crate::first_marks::tries("submodules")
+            && is_at_the_recorded_commit(directory, Some(index), &entry.path)
+        {
+            continue;
+        }
         if entry.stage == 0 && !entry.intent_to_add {
             match folders.at(&entry.path) {
                 Found::Nothing if entry.is_regular_file() => {
@@ -1632,6 +1667,7 @@ fn collect_changes(
         Some(statuses) => Some(statuses.map_err(|error| unread_status(repo, &error))?),
         None => None,
     };
+    crate::first_marks::mark("libgit2 asked");
     let Some(mut walked) = walked? else { return Ok(None) };
     facts.through_links = !walked.through_links.is_empty();
     if area.is_some() && facts.through_links {
@@ -1669,6 +1705,7 @@ fn collect_changes(
         }
         None => HashMap::new(),
     };
+    crate::first_marks::mark("files read");
     let mut seen: HashSet<String> = HashSet::new();
     // Which stages each unmerged path has (1 base, 2 ours, 3 theirs): the letters of the `u` records.
     let mut stages: HashMap<&str, u8> = HashMap::new();
@@ -2233,7 +2270,7 @@ fn stale_verdicts(
             verdicts.insert(item.path, Verdict::Modified);
             continue;
         }
-        let plan = match rules.classify(&converter, &item.path) {
+        let plan = match crate::first_marks::CLASS.run(|| rules.classify(&converter, &item.path)) {
             // An LFS file is compared with its pointer, as for the rows libgit2 reports.
             Ok(Class::Lfs) => {
                 let verdict = match lfs_verdict(repo, Some(index), directory, &item.path, rules) {
@@ -2251,7 +2288,10 @@ fn stale_verdicts(
             }
         };
         let Ok(id) = index.oid(entry) else { continue };
-        let seen = item.seen.and_then(|seen| seen.settled(&directory.join(&item.path), rules.begun));
+        let together = crate::first_marks::tries("together") && !known.contains_key(&item.path);
+        let seen = item.seen.filter(|_| !together).and_then(|seen| {
+            crate::first_marks::SETTLED.run(|| seen.settled(&directory.join(&item.path), rules.begun))
+        });
         if let (Some(seen), Some(note)) = (seen, known.get(&item.path))
             && *note == (crate::native_notes::Note { seen, id, plan })
         {
@@ -2259,11 +2299,31 @@ fn stale_verdicts(
             verdicts.insert(item.path, Verdict::Clean);
             continue;
         }
+        let seen = if together { item.seen } else { seen };
         waiting.push(Compared { path: item.path, id, plan, size: u64::from(entry.stat.size), seen });
         // (all together otherwise, so that the threads are started once)
         if one_is_enough && waiting.len() == TOGETHER && compare(std::mem::take(&mut waiting), &mut verdicts)? {
             return Ok(verdicts);
         }
+    }
+    crate::first_marks::mark(&format!("files to read prepared, {} to hash", waiting.len()));
+    if crate::first_marks::tries("together") {
+        // (the change times are asked by all threads, not by one)
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+        let share = waiting.len().div_ceil(threads).max(1);
+        let begun = rules.begun;
+        std::thread::scope(|scope| {
+            for files in waiting.chunks_mut(share) {
+                scope.spawn(|| {
+                    for file in files {
+                        let full = directory.join(&file.path);
+                        file.seen =
+                            file.seen.and_then(|seen| crate::first_marks::SETTLED.run(|| seen.settled(&full, begun)));
+                    }
+                });
+            }
+        });
+        crate::first_marks::mark("change times asked");
     }
     let enough = compare(waiting, &mut verdicts)?;
     rules.notes.keep(directory, notes.take(), whole && !enough);
@@ -2371,9 +2431,11 @@ fn hashes_by(
                 continue;
             }
             let mut asked = false;
-            let hashed = hash_of(&full, converter, file, &mut || {
-                asked = true;
-                Err("the index's copy is needed".to_string())
+            let hashed = crate::first_marks::HASH.run(|| {
+                hash_of(&full, converter, file, &mut || {
+                    asked = true;
+                    Err("the index's copy is needed".to_string())
+                })
             });
             if !asked {
                 let _ = hashes[place].set(hashed);

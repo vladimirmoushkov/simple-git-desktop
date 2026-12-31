@@ -28,6 +28,9 @@ mod file_history;
 mod file_mode;
 mod file_text;
 mod filter_commands;
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
+pub mod first_marks;
 mod folded_names;
 mod grep;
 mod held_file;

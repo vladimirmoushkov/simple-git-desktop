@@ -253,7 +253,7 @@ impl Ignore {
                 .ok_or_else(|| Decline::new("a folder has a name that is not text"))?;
             self.worktree.join(folder).join(".gitignore")
         };
-        let rules = match (read_file(&file, true)?, self.left_out.get(directory)) {
+        let rules = match (crate::first_marks::RULES.run(|| read_file(&file, true))?, self.left_out.get(directory)) {
             (Some(bytes), _) => IgnoreRules::read(&bytes, self.fold),
             (None, Some(LeftOut::Bytes(bytes))) => IgnoreRules::read(bytes, self.fold),
             (None, Some(LeftOut::Unknown(decline))) => return Err(decline.clone()),
@@ -408,7 +408,8 @@ impl Ignore {
                             state.busy += 1;
                             break item;
                         }
-                        state = wake.wait(state).expect("the walk state is not poisoned");
+                        state =
+                            crate::first_marks::WAIT.run(|| wake.wait(state).expect("the walk state is not poisoned"));
                     }
                 };
                 let mut local = Walked::default();
@@ -481,8 +482,10 @@ impl Ignore {
         };
         let directory = to_list.directory.as_str();
         let folder = if directory.is_empty() { self.worktree.clone() } else { self.worktree.join(directory) };
-        let entries = match std::fs::read_dir(&folder) {
-            Ok(entries) => entries,
+        let listing =
+            crate::first_marks::LIST.run(|| std::fs::read_dir(&folder).map(|entries| entries.collect::<Vec<_>>()));
+        let entries = match listing {
+            Ok(entries) => entries.into_iter(),
             // (on Windows the same answer can be another program holding it)
             Err(error)
                 if cfg!(unix) && tracked.names_closed && error.kind() == std::io::ErrorKind::PermissionDenied =>
@@ -498,7 +501,7 @@ impl Ignore {
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
         if entries.len() < 2 * ENTRIES_FOR_A_PIECE {
-            return self.look_at(&to_list, entries, tracked, found, below);
+            return crate::first_marks::LOOK.run(|| self.look_at(&to_list, entries, tracked, found, below));
         }
         // (the last one is taken first: one worker alone keeps the order of the listing)
         let listed = Arc::new(to_list);

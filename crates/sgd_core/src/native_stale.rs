@@ -39,6 +39,9 @@ pub(crate) struct StatRules {
     pub minimal: bool,
     /// The modification time of the index file, in seconds (0: unknown, nothing is racy).
     pub index_time: i64,
+    /// (Probe.) The same to the nanosecond, and whether it is asked.
+    pub index_nanos: i128,
+    pub by_nanos: bool,
 }
 
 /// Whether a file's time is the one its entry has, to the nanosecond: a file that was written twice in one second to the same
@@ -71,7 +74,11 @@ fn compare(rules: &StatRules, entry: &IndexEntry, metadata: &Metadata) -> Option
     if size != stat.size && stat.size != 0 {
         return Some(true);
     }
-    let racy = rules.index_time != 0 && rules.index_time <= i64::from(stat.mtime);
+    let mut racy = rules.index_time != 0 && rules.index_time <= i64::from(stat.mtime);
+    if racy && rules.by_nanos && stat.mtime_nanos != 0 {
+        let written = i128::from(stat.mtime) * 1_000_000_000 + i128::from(stat.mtime_nanos);
+        racy = rules.index_nanos <= written + 100_000_000;
+    }
     let mut stale = racy || size != stat.size || !same_time(metadata.modified(), stat.mtime, stat.mtime_nanos);
     if !stale && rules.trust_ctime && !rules.minimal {
         stale = !same_time(change_time(metadata), stat.ctime, stat.ctime_nanos);

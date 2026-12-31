@@ -16,13 +16,18 @@ pub(crate) struct TreePaths<'r> {
 
 impl<'r> TreePaths<'r> {
     pub fn of(repo: &'r Repository, tree: Oid) -> Result<TreePaths<'r>, Error> {
-        Ok(TreePaths {
+        Ok(TreePaths::in_tree(repo, repo.find_tree(tree)?))
+    }
+
+    /// The paths of a tree that was read already.
+    pub fn in_tree(repo: &'r Repository, tree: Tree<'r>) -> TreePaths<'r> {
+        TreePaths {
             repo,
-            top: repo.find_tree(tree)?,
+            top: tree,
             open: Vec::new(),
             #[cfg(test)]
             read: 0,
-        })
+        }
     }
 
     /// The id and the mode at `path`, with the answers of `get_path`: a folder above it that cannot be read is an error.

@@ -499,6 +499,7 @@ impl<'a> Run<'a> {
                 Err(_) => return Err(pick_failed(staged_changes_in_the_way())),
             },
         };
+        let _keeping = super::kept_trees::keep(&self.repo);
         // (what the merge makes is on the disk before the index or a state file names it)
         let batch = super::flush::batch(&self.repo);
         let computed =

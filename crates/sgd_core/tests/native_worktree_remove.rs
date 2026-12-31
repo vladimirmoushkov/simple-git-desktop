@@ -675,6 +675,157 @@ fn what_the_person_writes_during_the_removal_is_never_deleted() {
     assert!(!wt.exists());
 }
 
+/// The checks have seen every file, and the first one is about to go: what another program does to a committed file now
+/// is not deleted. Its folder can also have become a link to another one, with a file of this name and of the same content in it.
+#[test]
+fn a_committed_file_that_another_program_changes_during_the_deletes_stays() {
+    let relative = "sub/deep/b.txt";
+    let same_time = |path: &Path, change: &dyn Fn()| {
+        let before = std::fs::metadata(path).unwrap().modified().unwrap();
+        change();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(before).unwrap();
+    };
+    for row in ["edited", "edited with its size and time as before", "its folder is a link", "gone", "held open"] {
+        if row == "held open" && !cfg!(windows) {
+            continue;
+        }
+        let s = sides(&format!("rm_during_{}", row.replace(' ', "_")), &["wts/one"]);
+        let wt = s.native_root.join("wts/one");
+        let content = std::fs::read(wt.join(relative)).unwrap();
+        let (outside, moved) = (s._sb.path("outside"), s._sb.path("moved"));
+        std::fs::create_dir_all(&outside).unwrap();
+        same_time(&wt.join(relative), &|| {});
+        std::fs::write(outside.join("b.txt"), &content).unwrap();
+        let time = std::fs::metadata(wt.join(relative)).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(outside.join("b.txt")).unwrap().set_modified(time).unwrap();
+        let other: Vec<u8> = content.iter().map(|byte| byte.to_ascii_uppercase()).collect();
+        assert_ne!(other, content, "fixture: the text has a letter to change");
+        let is_open = std::rc::Rc::new(std::cell::RefCell::new(None::<std::fs::File>));
+        let (file, to, away, new, hold) =
+            (wt.join(relative), outside.clone(), moved.clone(), other.clone(), is_open.clone());
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+            if at == "worktree:removals" {
+                let folder = file.parent().unwrap();
+                match row {
+                    "edited" => std::fs::write(&file, "a longer text that somebody writes\n").unwrap(),
+                    "gone" => std::fs::remove_file(&file).unwrap(),
+                    "its folder is a link" => {
+                        std::fs::rename(folder, &away).unwrap();
+                        link_to_folder(folder, &to);
+                    }
+                    "held open" => *hold.borrow_mut() = Some(without_sharing(&file)),
+                    _ => same_time(&file, &|| std::fs::write(&file, &new).unwrap()),
+                }
+            }
+            None
+        })));
+        let outcome = native_side(&s, "wts/one", 0);
+        sgd_core::native_write::set_failpoint(None);
+        drop(is_open.take());
+        assert_eq!(std::fs::read(outside.join("b.txt")).unwrap(), content, "{row}: {outcome:?}");
+        if row == "gone" {
+            assert_eq!(outcome, Outcome::Done, "{row}");
+            continue;
+        }
+        let Outcome::Partial(told) = &outcome else { panic!("{row}: {outcome:?}") };
+        let (there, expected) = match row {
+            "edited" => (wt.join(relative), b"a longer text that somebody writes\n".to_vec()),
+            "its folder is a link" => (moved.join("b.txt"), content),
+            "held open" => (wt.join(relative), content),
+            _ => (wt.join(relative), other),
+        };
+        assert_eq!(std::fs::read(there).unwrap(), expected, "{row}: {told}");
+        assert!(told.contains("sub/deep"), "{row}: {told}");
+        assert!(!wt.join("a.txt").exists(), "{row}: the other files are gone");
+        assert!(s.native.join(".git/worktrees/one").exists(), "{row}: it stays registered");
+    }
+}
+
+/// A folder whose files are being deleted cannot be exchanged for another one, nor can one above it.
+#[cfg(windows)]
+#[test]
+fn a_folder_cannot_be_moved_while_its_committed_files_are_deleted() {
+    let s = sides("rm_folder_held", &["wts/one"]);
+    let wt = s.native_root.join("wts/one");
+    let refused = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (root, answers, moved) = (wt.clone(), refused.clone(), s._sb.path("moved"));
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == "worktree:folder-held" {
+            // (the worktree's own folder is held for its first file, and so is each one below for its files)
+            let below = std::fs::rename(root.join("sub/deep"), &moved).map_err(|error| error.raw_os_error());
+            if below.is_ok() {
+                std::fs::rename(&moved, root.join("sub/deep")).unwrap();
+            }
+            let itself = std::fs::rename(&root, &moved).map_err(|error| error.raw_os_error());
+            answers.borrow_mut().push((below.is_err(), itself.is_err()));
+        }
+        None
+    })));
+    let outcome = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert_eq!(outcome, Outcome::Done);
+    let answers = refused.borrow();
+    assert!(answers.len() > 1 && answers.iter().all(|(_, itself)| *itself), "{answers:?}");
+    assert!(answers.iter().any(|(below, _)| *below), "{answers:?}");
+}
+
+/// While the folder is opened, a link stands above it, and when it is looked at, the real one is back: what was opened is a
+/// folder outside, with a file of the same name, size and time in it. That file stays, and the committed one goes.
+#[cfg(windows)]
+#[test]
+fn a_folder_that_was_opened_through_a_link_is_not_the_one_whose_files_are_deleted() {
+    let s = sides("rm_opened_through_link", &["wts/one"]);
+    let wt = s.native_root.join("wts/one");
+    let (outside, moved) = (s._sb.path("outside"), s._sb.path("moved"));
+    let content = std::fs::read(wt.join("sub/deep/b.txt")).unwrap();
+    let time = std::fs::metadata(wt.join("sub/deep/b.txt")).unwrap().modified().unwrap();
+    std::fs::create_dir_all(outside.join("deep")).unwrap();
+    std::fs::write(outside.join("deep/b.txt"), &content).unwrap();
+    std::fs::File::options().write(true).open(outside.join("deep/b.txt")).unwrap().set_modified(time).unwrap();
+    let exchanged = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (sub, to, is_exchanged) = (wt.join("sub"), outside.clone(), exchanged.clone());
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == "worktree:removals" {
+            std::fs::rename(&sub, &moved).unwrap();
+            junction(&sub, &to);
+        }
+        // (the first folder that is opened below the link)
+        if at == "worktree:folder-opened" && moved.exists() && std::fs::rename(&to, to.with_extension("free")).is_err()
+        {
+            std::fs::remove_dir(&sub).unwrap();
+            std::fs::rename(&moved, &sub).unwrap();
+            is_exchanged.set(true);
+        } else if to.with_extension("free").exists() {
+            std::fs::rename(to.with_extension("free"), &to).unwrap();
+        }
+        None
+    })));
+    let outcome = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(exchanged.get(), "a folder was opened through the link: {outcome:?}");
+    assert_eq!(std::fs::read(outside.join("deep/b.txt")).unwrap(), content);
+    assert_eq!(outcome, Outcome::Done);
+    assert!(!wt.exists());
+}
+
+#[cfg(unix)]
+fn link_to_folder(link: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_to_folder(link: &Path, target: &Path) {
+    junction(link, target);
+}
+
+/// Open as programs open a file that nobody else may read or delete meanwhile.
+fn without_sharing(path: &Path) -> std::fs::File {
+    let mut options = std::fs::File::options();
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    options.read(true).open(path).unwrap()
+}
+
 /// Git was told not to look at these files, so its status is silent about an edit in them: the removal looks itself.
 #[test]
 fn an_edit_in_a_file_git_does_not_look_at_stops_the_removal() {

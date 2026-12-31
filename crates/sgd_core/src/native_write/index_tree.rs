@@ -7,13 +7,15 @@
 //! same id and count. When all pass, all are right, from the innermost folder outwards. The nodes can be looked at in any
 //! order, so several threads do it. If one fails, nothing that was remembered counts.
 
+use super::kept_trees::{TreeText, Trees};
 use super::worktree_writer;
 use crate::Cancel;
 use crate::cache_tree::{MAX_DEPTH, Node, Nodes, parse};
 use crate::file_mode;
 use crate::object_id::Format;
-use git2::{Error, Index, IndexViews, ObjectType, Odb, OdbObject, Oid, Repository};
+use git2::{Error, Index, IndexViews, ObjectType, Odb, Oid, Repository};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const LINK: u32 = 0o120000;
@@ -214,7 +216,7 @@ pub(crate) fn remember(repo: &Repository, index: &mut Index, id: Oid) -> Result<
     let nodes = whole(&remembered, ids);
     let known = {
         let mut views = index.views()?;
-        match known_from(&repo.odb()?, ids, id, &entries_of(&mut views), nodes.as_ref().map(Nodes::root)) {
+        match known_from(&Trees::of(repo)?, ids, id, &entries_of(&mut views), nodes.as_ref().map(Nodes::root)) {
             Ok(known) => known,
             Err(Stop::NotATree) => return Ok(()),
             Err(Stop::Missing(error) | Stop::Failed(error)) => return Err(error),
@@ -232,13 +234,13 @@ struct Known {
 }
 
 /// A folder that [`known_from`] looks through.
-struct Looked<'e, 'n, 'o> {
+struct Looked<'e, 'n> {
     name: &'e [u8],
     entries: &'e [Entry<'e>],
     node: Option<Node<'n>>,
     id: Option<Oid>,
     /// The tree `id`, when there is one.
-    object: Option<OdbObject<'o>>,
+    object: Option<Rc<TreeText>>,
     /// The folders in it: where the name is, and the id.
     folders: Vec<(Range<usize>, Range<usize>)>,
     /// Where the search for the next folder goes on: both are in the order of a tree.
@@ -248,7 +250,7 @@ struct Looked<'e, 'n, 'o> {
     all_known: bool,
 }
 
-impl<'e, 'n> Looked<'e, 'n, '_> {
+impl<'e, 'n> Looked<'e, 'n> {
     fn next_folder(&mut self, ids: Format) -> Result<Option<Below<'e, 'n>>, Stop> {
         let Some((name, entries, cut)) = self.made.next_folder(|_| true)? else { return Ok(None) };
         let text = self.object.as_ref().map_or(&b""[..], |object| object.data());
@@ -295,9 +297,15 @@ fn as_node(name: &[u8], entries: &[Entry<'_>], folders: usize, id: Option<Oid>, 
 /// What is known of the folder with `entries`, by `root` and by the tree `id`: the tree of a folder is right when it holds,
 /// byte for byte, what the entries give. (The trees of an early Git, with other modes, are not remembered after a switch by Git
 /// either: its next commit makes them anew.)
-fn known_from(odb: &Odb, ids: Format, id: Oid, entries: &[Entry<'_>], root: Option<Node<'_>>) -> Result<Known, Stop> {
+fn known_from(
+    trees: &Trees<'_>,
+    ids: Format,
+    id: Oid,
+    entries: &[Entry<'_>],
+    root: Option<Node<'_>>,
+) -> Result<Known, Stop> {
     let mut open = Vec::new();
-    let mut known = look(odb, ids, Below { name: b"", entries, cut: 0, node: root, id: Some(id) }, &mut open)?;
+    let mut known = look(trees, ids, Below { name: b"", entries, cut: 0, node: root, id: Some(id) }, &mut open)?;
     loop {
         if let Some(known) = known.take() {
             let Some(last) = open.last_mut() else { return Ok(known) };
@@ -306,18 +314,18 @@ fn known_from(odb: &Odb, ids: Format, id: Oid, entries: &[Entry<'_>], root: Opti
             last.made.give(known.id.unwrap_or(ids.zero()), |_| true)?;
         }
         known = match open.last_mut().map(|last| last.next_folder(ids)).transpose()?.flatten() {
-            Some(folder) => look(odb, ids, folder, &mut open)?,
+            Some(folder) => look(trees, ids, folder, &mut open)?,
             None => open.pop().map(Looked::end),
         };
     }
 }
 
 /// What is known of a folder without a look into it, or it is put on the list.
-fn look<'e, 'n, 'o>(
-    odb: &'o Odb,
+fn look<'e, 'n>(
+    trees: &Trees<'_>,
     ids: Format,
     Below { name, entries, cut, node, id }: Below<'e, 'n>,
-    open: &mut Vec<Looked<'e, 'n, 'o>>,
+    open: &mut Vec<Looked<'e, 'n>>,
 ) -> Result<Option<Known>, Stop> {
     if let Some(node) = node.filter(|node| node.entries() >= 0) {
         let mut out = Vec::new();
@@ -327,7 +335,7 @@ fn look<'e, 'n, 'o>(
     if open.len() > MAX_DEPTH {
         return Err(Stop::NotATree);
     }
-    let object = id.and_then(|id| odb.read(id).ok()).filter(|object| object.kind() == ObjectType::Tree);
+    let object = id.and_then(|id| trees.read(id).ok().flatten());
     let text = object.as_ref().map_or(&b""[..], |object| object.data());
     let (mut folders, mut rest) = (Vec::new(), text);
     while let Some((mode, name_and_id)) = next_in_tree(&mut rest, ids.raw_len()) {
@@ -353,12 +361,12 @@ pub(crate) fn is_known_as(repo: &Repository, index: &Index, id: Oid) -> Result<b
     if root.entries() >= 0 {
         return Ok(root.id() == id.as_bytes());
     }
-    holds(&repo.odb()?, ids, id, &entries_of(&mut index.views()?), root)
+    holds(&Trees::of(repo)?, ids, id, &entries_of(&mut index.views()?), root)
 }
 
 /// A folder that [`holds`] compares.
-struct Compared<'e, 'n, 'o> {
-    tree: OdbObject<'o>,
+struct Compared<'e, 'n> {
+    tree: Rc<TreeText>,
     /// How much of the tree was compared, how many entries, and how many folders there were.
     read: usize,
     at: usize,
@@ -370,13 +378,13 @@ struct Compared<'e, 'n, 'o> {
 }
 
 /// Whether `entries` are what the tree `id` holds.
-fn holds(odb: &Odb, ids: Format, id: Oid, entries: &[Entry<'_>], root: Node<'_>) -> Result<bool, Error> {
+fn holds(trees: &Trees<'_>, ids: Format, id: Oid, entries: &[Entry<'_>], root: Node<'_>) -> Result<bool, Error> {
     let mut open: Vec<Compared> = Vec::new();
     let mut next = Some((id, entries, 0, root));
     loop {
         if let Some((id, entries, cut, node)) = next.take() {
-            let Ok(tree) = odb.read(id) else { return Ok(false) };
-            if tree.kind() != ObjectType::Tree || open.len() > MAX_DEPTH {
+            let Ok(Some(tree)) = trees.read(id) else { return Ok(false) };
+            if open.len() > MAX_DEPTH {
                 return Ok(false);
             }
             open.push(Compared { tree, read: 0, at: 0, folders: 0, entries, cut, node });

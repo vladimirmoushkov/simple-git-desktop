@@ -1,4 +1,4 @@
-//! A clone's files written by the engine's own writer (`SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT=writer`), compared with what the
+//! A clone's files written by the engine's own writer (the default route), compared with what the
 //! installed Git's own clone leaves: the files, links, folders and their modes, the index's entries, the status, and
 //! nothing left behind in `.git`. Every tree is cloned with one writer and with eight. Then the failures: a clone whose
 //! checkout fails has no index and names the files, and what another program put there stays.
@@ -376,10 +376,10 @@ fn created_by_the_writer(body: impl FnOnce()) -> Vec<String> {
     seen.take()
 }
 
-/// The control of every twin here: with the switch on, the files come from the engine's writer; without it, from the
-/// checkout of before.
+/// The control of every twin here: with the switch on, the files come from the engine's writer; with it off, from
+/// libgit2's checkout. Without it the writer writes them.
 #[test]
-fn the_switch_decides_who_writes_the_files_and_is_off_by_default() {
+fn the_switch_decides_who_writes_the_files_and_is_on_by_default() {
     let _turn = Turn::take();
     let sandbox = Sandbox::new("clone_writer_route");
     let remote = remote(&sandbox, "r", &[file("a.txt", "a\n"), file("b/c.txt", "c\n")]);
@@ -392,7 +392,7 @@ fn the_switch_decides_who_writes_the_files_and_is_off_by_default() {
     assert_eq!(route(Some(true), "on"), ["a.txt", "b/c.txt"]);
     assert_eq!(route(Some(false), "off"), Vec::<String>::new());
     if std::env::var_os("SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT").is_none() {
-        assert_eq!(route(None, "default"), Vec::<String>::new());
+        assert_eq!(route(None, "default"), ["a.txt", "b/c.txt"]);
     }
 }
 
@@ -717,14 +717,89 @@ fn a_forbidden_name_stops_the_clone_before_the_first_file() {
         assert!(said.contains("invalid path") && said.contains("checkout failed"), "{said}");
         failed_without_an_index(&ours, &[]);
     }
-    // A stated difference (docs/ARCHITECTURE.md): with the protection turned off Git writes such a name, and the writer
-    // still does not
+}
+
+/// With `core.protectNTFS` off Git writes a name such as `GIT~1`, which the writer never does: such a tree goes the way of
+/// libgit2's checkout, and ends as Git's. On Windows that is the short name of `.git`, and Git cannot write it: the clone
+/// is refused by both routes, and nothing in `.git` is changed by the checkout.
+#[test]
+fn a_name_only_the_writer_refuses_is_cloned_by_libgit2() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_unprotected");
     turn.global("[core]\n\tprotectNTFS = false\n");
-    let source = remote_with_refused_name(&sandbox, "off", &[file("a", "a")], "GIT~1");
-    let ours = sandbox.path(&["ours-off"]);
-    let said = format!("{:#}", clone(&source, &ours).expect_err("GIT~1"));
-    assert!(said.contains("GIT~1") && said.contains("core.protectNTFS"), "{said}");
-    failed_without_an_index(&ours, &[]);
+    let mut entries = others(30);
+    entries.push(file("GIT~1", "x\n"));
+    let source = remote(&sandbox, "off", &entries);
+    if cfg!(windows) {
+        return refused_with_gits_folder_untouched(&sandbox, &source);
+    }
+    let oracle = sandbox.path(&["git"]);
+    git_clone(&sandbox, &source, &oracle);
+    let ours = sandbox.path(&["ours"]);
+    let created = created_by_the_writer(|| {
+        clone(&source, &ours).expect("GIT~1");
+    });
+    assert_eq!(created, Vec::<String>::new());
+    // (libgit2 gives a file 0644 under any umask, where Git gives it 0664 under 002: the modes are left out)
+    let without_modes = |clone: &Path| {
+        disk(clone)
+            .iter()
+            .map(|line| line.replace(" 100664 ", " 100644 ").replace(" 40775", " 40755"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(without_modes(&ours), without_modes(&oracle));
+}
+
+/// Every file of `.git` but the objects, with its content.
+fn gits_folder(clone: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut folders = vec![clone.join(".git")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.ends_with("objects") {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let content = std::fs::read(&path).unwrap();
+                found.push((path, content));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Git refuses the checkout of `source`, and so does the engine by both routes: `.git` is after it what it was before.
+fn refused_with_gits_folder_untouched(sandbox: &Sandbox, source: &Path) {
+    let oracle = sandbox.path(&["git"]);
+    let status = common::command()
+        .current_dir(&sandbox.root)
+        .args(["clone", "--quiet", "--no-hardlinks", &text(source), &text(&oracle)])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "Git clones it");
+    for (writer, name) in [(true, "writer"), (false, "libgit2")] {
+        set_clone_own_writer_for_tests(Some(writer));
+        let ours = sandbox.path(&[name]);
+        let before = Rc::new(RefCell::new(Vec::new()));
+        let (seen, at) = (before.clone(), ours.clone());
+        set_failpoint(Some(Box::new(move |step: &str| {
+            if step == "clone:checkout" {
+                *seen.borrow_mut() = gits_folder(&at);
+            }
+            None
+        })));
+        let said = format!("{:#}", clone(source, &ours).expect_err(name));
+        set_failpoint(None);
+        assert!(said.contains("checkout failed"), "{name}: {said}");
+        assert!(!before.borrow().is_empty(), "{name}");
+        assert_eq!(gits_folder(&ours), *before.borrow(), "{name}");
+        failed_without_an_index(&ours, &[]);
+    }
 }
 
 /// Names the writer cannot take: the clone goes the way of before, and ends as Git's.
@@ -906,6 +981,87 @@ fn a_writer_that_panics_fails_the_clone_and_releases_the_index() {
 const KILLED: &str = "SGD_TEST_CLONE_KILLED";
 
 /// The part of the next test that dies: a clone in a process of its own, ended while the index is locked.
+/// The writer says how far it is, as libgit2's checkout did: "Updating files", by the files, with no Cancel (the clone's
+/// Cancel ends with the transfer).
+#[test]
+fn the_checkout_reports_its_files_and_offers_no_cancel() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_progress");
+    let source = remote(&sandbox, "r", &others(40));
+    let seen = RefCell::new(Vec::new());
+    let report = |progress: sgd_core::Progress| {
+        if progress.phase == "Updating files" {
+            seen.borrow_mut().push((progress.completed, progress.total, progress.can_cancel));
+        }
+    };
+    let ours = sandbox.path(&["ours"]);
+    engine().clone_repository_noticing(&text(&source), &ours, Some(&report), &Cancel::new(), None).unwrap();
+    let seen = seen.into_inner();
+    assert_eq!(seen.last(), Some(&(Some(40), Some(40), false)), "{seen:?}");
+    assert!(seen.iter().all(|(_, total, can_cancel)| *total == Some(40) && !can_cancel), "{seen:?}");
+}
+
+/// A path too long for Windows without `core.longpaths` is said before the first file; with the setting it is written.
+#[cfg(windows)]
+#[test]
+fn a_path_too_long_for_windows_is_said_before_the_first_file() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_long");
+    let long = format!("{}/{}", "d".repeat(120), "f".repeat(200));
+    let mut entries = others(10);
+    entries.push(file(&long, "x\n"));
+    let source = remote(&sandbox, "r", &entries);
+    turn.global("[core]\n\tlongpaths = false\n");
+    let ours = sandbox.path(&["ours"]);
+    let said = format!("{:#}", clone(&source, &ours).expect_err("too long"));
+    assert!(said.contains("core.longpaths") && said.contains("checkout failed"), "{said}");
+    failed_without_an_index(&ours, &[]);
+    turn.global("[core]\n\tlongpaths = true\n");
+    clone(&source, &sandbox.path(&["long"])).unwrap();
+}
+
+/// The template's `post-checkout`, which runs when a clone's files are there, finds the same files and the same index
+/// whoever wrote them: what Git's finds.
+#[test]
+fn the_hook_of_the_template_finds_the_same_checkout_by_both_routes() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_hook");
+    let mut entries = others(20);
+    entries.push(program("run.sh", "#!/bin/sh\n"));
+    entries.push(file(".gitattributes", "*.crlf text eol=crlf\n"));
+    entries.push(file("lines.crlf", "one\ntwo\n"));
+    let source = remote(&sandbox, "r", &entries);
+    let (template, seen) = (sandbox.path(&["template"]), sandbox.path(&["seen"]));
+    std::fs::create_dir_all(template.join("hooks")).unwrap();
+    std::fs::create_dir_all(&seen).unwrap();
+    let hook = format!(
+        "#!/bin/sh\nset -e\necho \"$@\" > '{seen}/arguments'\ncp .git/index '{seen}/index'\n\
+         find . -path ./.git -prune -o -type f -print | LC_ALL=C sort > '{seen}/files'\n",
+        seen = text(&seen)
+    );
+    common::write_hook(template.join("hooks").join("post-checkout"), hook).unwrap();
+    turn.global(&format!("[init]\n\ttemplateDir = {}\n", text(&template)));
+    let found = |clone: &Path| {
+        let read = |name: &str| std::fs::read_to_string(seen.join(name)).expect("the hook ran");
+        let copy = seen.join("index");
+        let listed = run_with(&[("GIT_INDEX_FILE", &text(&copy))], clone, &["ls-files", "--stage"]);
+        let found = (read("arguments"), read("files"), listed);
+        for name in ["arguments", "files", "index"] {
+            std::fs::remove_file(seen.join(name)).unwrap();
+        }
+        found
+    };
+    let theirs = sandbox.path(&["theirs"]);
+    git_clone(&sandbox, &source, &theirs);
+    let expected = found(&theirs);
+    for (writer, name) in [(true, "writer"), (false, "libgit2")] {
+        set_clone_own_writer_for_tests(Some(writer));
+        let ours = sandbox.path(&[name]);
+        clone(&source, &ours).unwrap();
+        assert_eq!(found(&ours), expected, "{name}");
+    }
+}
+
 #[test]
 fn killed_clone_child() {
     let Some(paths) = std::env::var_os(KILLED) else { return };

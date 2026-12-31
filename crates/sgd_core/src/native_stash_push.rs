@@ -478,7 +478,12 @@ pub(crate) fn push(
     let gone: Vec<&str> = gone.filter(|path| *path == ".gitattributes" || path.ends_with("/.gitattributes")).collect();
     let reading = crate::lfs::store::Reading::new(cancel);
     let new: &[&str] = if include_untracked { &untracked } else { &[] };
-    let storing = Storing { takes_extended: false, ..Storing::new(&reading, progress) };
+    let mut storing = Storing { takes_extended: false, ..Storing::new(&reading, progress) };
+    // On Windows one thread is faster than several: with 100, 1,000 and 10,000 changed files four took about twice as long, and
+    // longer than Git, and with 1,000 two took longer too (`native_stash_push_speed`, on a computer without a virus scanner).
+    if cfg!(windows) {
+        storing.at_once = 1;
+    }
     // Git saves the untracked files first, so a refusal that both kinds meet is the untracked file's
     if include_untracked {
         txn.check_paths(git, OP, new, StashRules::None, cancel)

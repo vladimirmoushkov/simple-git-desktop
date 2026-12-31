@@ -87,6 +87,11 @@ Between 1.0.0-rc.1 and this version the app's own Git engine took the place of t
 - A push, and a fetch or clone from a folder, reads each folder of the history once: the list of what has to go is ready sooner and needs a quarter of the memory in a large repository.
 - A push of objects that are not in a pack yet is quicker: several threads read them at the same time.
 - Cloning a repository with many tags is quicker.
+- A clone's files are written by the engine's own writer, once each, instead of by libgit2 with a second pass for what the attributes ask: about two thirds of the time of `git clone` for 6,000 and 20,000 files on Windows. libgit2 still writes a tree with a name the writer does not take and Git does.
+- Switching on Windows asks the listing of a folder for the size and the time of its files instead of opening each file: with 10,000 files, a switch that changes 10 takes about 23 ms instead of 73 (Git: 39), one that changes 1,000 about 153 instead of 200 (Git: 236).
+- A stash on Windows stores its objects with one thread, since several wait for each other there: 1,000 files take about 0.7 of Git's time instead of 1.6.
+- Aborting a merge or a cherry-pick flushes what it replaces once, reads the last commit's folder once less and hashes a file in conflict before it writes its object.
+- A diff that is only shown or exported is read as `git diff` reads it, without comparing the name of each object with its content: a diff of a 7 MiB file takes about two thirds of Git's time on Linux. A damaged object is shown as it is; a merge, a switch and the staging of single lines still refuse it.
 - A clone or fetch from a folder reads each commit and folder of the history once before it starts, so one with many branches is quicker. A damaged object there is named in the message, and a good second copy of it is used.
 - Staging a file, a small commit, a small switch and a small merge are a little quicker in a large repository: each about 0.02 s with 100,000 files.
 - Staging or unstaging one file, staging single lines and a small commit are a little faster once more in a very large repository.
@@ -121,6 +126,8 @@ Between 1.0.0-rc.1 and this version the app's own Git engine took the place of t
 - Opening a repository reads its own settings once instead of twice, which counts where they name thousands of branches.
 - A merge in a large repository is faster: the index is read once less (100,000 files: 386 to 331 ms).
 - Switching, merging, stashing, applying a stash and aborting a merge are faster where many files of one very large folder change: the folder is read once instead of once per thread, and at the end of a stash and of its way back the objects of its other files are not looked for again (1,000 files in a folder of 100,000: a switch 701 to 408 ms, a merge 1,203 to 943, a stash 1,024 to 690, its way back 686 to 367, an abort 1,163 to 890).
+- The same operations do less in one very large folder: the lists of its files that the commits have are read once in an operation, not up to three times, and a switch reads the two of them at once. On Linux the names of the files that do not change are not read, except where `core.ignorecase` is on or a name has an accent.
+- Applying a stash that brings only new files leaves the index as it is, with what Git remembers in it (its untracked-files cache). It was written anew each time.
 - A commit of very many new files is faster (20,000 files: 237 to 90 ms). When the object of a staged file is missing or of the wrong type, the commit is refused as before, but now no object is left behind and the message names the whole path. An object that is missing from a folder with no change since the last commit does not stop the commit.
 - A conflict in a file that the last commit does not have cannot be unstaged any more, as with Git: the conflict was gone without a word.
 - Undoing a commit keeps the skip-worktree marks of files the commit did not change, and the record of resolved conflicts. Before, both were lost without a word. It is also faster (a commit of 5 files among 20,000: 49 to 26 ms).

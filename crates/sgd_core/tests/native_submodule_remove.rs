@@ -1555,3 +1555,34 @@ fn an_edit_that_no_time_tells_is_counted_and_kept() {
     write(&sub, "a.bin", "hello\n");
     assert_eq!(engine.remove_submodule(&at, PATH, &nothing()).unwrap(), Vec::<String>::new(), "Git LFS");
 }
+
+/// On Windows the listing of a folder learns late of a change that was made through another name of the file (a hard link), or by
+/// a program that still has it open, and the status with it. The removal reads the files, so it counts both, and keeps them until
+/// they are confirmed. (The status itself: `native_refresh.rs`.)
+#[test]
+fn a_change_that_the_listing_learns_late_is_counted_and_kept() {
+    use std::io::Write as _;
+    for (name, is_open) in [("through a hard link", false), ("by a program that has it open", true)] {
+        let t = twins("sub_remove_late", |_| {});
+        let (sub, engine, at) = (t.ours.join(PATH), native(), location(&t.ours));
+        let (file, other_name) = (sub.join("o.txt"), t.ours.join("..").join("other-name"));
+        std::fs::hard_link(&file, &other_name).unwrap();
+        git_try(&sub, &["status"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let mut open = None;
+        if is_open {
+            let opened = open.insert(std::fs::File::options().write(true).open(&file).unwrap());
+            opened.write_all(b"one, and more\n").unwrap();
+        } else {
+            std::fs::write(&other_name, "one, and more\n").unwrap();
+        }
+        // (first of all, before anything opens the file by its own name)
+        assert_eq!(engine.count_lost_with_submodule(&at, PATH).unwrap(), 1, "{name}");
+        refused(&t.ours, name, "consent: o.txt.", || engine.remove_submodule(&at, PATH, &nothing()));
+        drop(open);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one, and more\n", "{name}");
+        engine.remove_submodule(&at, PATH, &all_of(&t.ours, PATH)).unwrap();
+        assert!(!sub.exists(), "{name}: confirmed");
+        std::fs::remove_file(&other_name).unwrap();
+    }
+}

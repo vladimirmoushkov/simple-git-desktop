@@ -37,10 +37,10 @@ Part 1: components that are not crates, and source code
     src/libgit2/streams: openssl.c, socket.c, socket.h
     src/libgit2/transports: credential.c, http.c, httpclient.c, httpclient.h, httpparser.c, httpparser.h,
       local.c, smart.c, smart.h, smart_pkt.c, smart_protocol.c, ssh_libssh2.c, winhttp.c
-    src/util: filebuf.c, filebuf.h, futils.c, hash.c, hash.h, net.c, posix.c, posix.h, sortedcache.c,
-      tsort.c, wildmatch.c, wildmatch.h, zstream.c
+    src/util: filebuf.c, filebuf.h, futils.c, futils.h, hash.c, hash.h, net.c, posix.c, posix.h,
+      sortedcache.c, tsort.c, wildmatch.c, wildmatch.h, zstream.c
     src/util/hash: win32.c
-    src/util/win32: posix_w32.c
+    src/util/win32: posix.h, posix_w32.c
   Files added to it (8):
     src/libgit2: pack_outside.c, pack_outside.h, pack_resolve.c, pack_resolve.h
     src/util: interrupt.c, interrupt.h

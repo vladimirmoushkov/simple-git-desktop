@@ -44,6 +44,7 @@ use super::head::{HeadLock, LogEntry, now_line};
 use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident};
 use super::index_txn::{IndexTxn, SeenIndex};
+use super::kept_trees;
 use super::lock_owner::SwitchOwner;
 use super::marks::mark;
 use super::new_branch::{self, Follows};
@@ -1412,6 +1413,8 @@ pub(crate) fn switch_branch_in_round(
     const OP: &str = SWITCH;
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
+    let _keeping = kept_trees::keep(&repo);
+    mark("repository opened");
     super::interrupted_merge::before_write(&repo, OP)?;
     super::stopped_switch::refuse_another(git, &repo, name, cancel)?;
     guards::refuse_state_for_switch(&repo)?;
@@ -1450,11 +1453,15 @@ pub(crate) fn switch_branch_in_round(
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let new_commit = repo.find_commit(target_id).map_err(|e| super::fatal(&e))?;
-    let new_tree = new_commit.tree().map_err(|e| super::fatal(&e))?;
     let old_commit = head.commit().and_then(|id| repo.find_commit(id).ok());
-    let old_tree = old_commit.as_ref().and_then(|c| c.tree().ok());
-    let changes: Vec<Change> = checkout_guards::changes(&repo, old_tree.as_ref(), &new_tree)?;
-    drop((new_tree, old_tree, new_commit, old_commit));
+    let both: Vec<Oid> =
+        [Some(&new_commit), old_commit.as_ref()].into_iter().flatten().map(|commit| commit.tree_id()).collect();
+    kept_trees::read_ahead(&repo, &both);
+    let new_tree = kept_trees::check(&repo, new_commit.tree_id()).map_err(|e| super::fatal(&e))?;
+    let old_tree = old_commit.as_ref().and_then(|commit| kept_trees::check(&repo, commit.tree_id()).ok());
+    let changes: Vec<Change> = checkout_guards::changes_of(&repo, old_tree, new_tree, "switch branches")?;
+    drop((new_commit, old_commit));
+    mark("trees compared");
     let request = MoveRequest {
         git,
         location,
@@ -1484,6 +1491,7 @@ pub(crate) fn switch_branch_in_round(
             let seen = SeenIndex::read(&repo, OP)?;
             let first = bring::prove(&request, &repo, seen.index(), &from, round)
                 .map_err(|error| super::stopped_switch::explained(git, &repo, name, error))?;
+            mark("move proved");
             (Some(first), Some(seen))
         }
     };

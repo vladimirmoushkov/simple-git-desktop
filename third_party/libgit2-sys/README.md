@@ -5445,7 +5445,7 @@ libgit2 put a finished lock file in place with a link and then removed the lock'
 link fails, because the file is there or the file system has no links, it renames). A process that ended between the two left the new file and its lock, and every
 later change of that file was refused as locked. Git renames every lock file (`rename_tempfile`), and so does this now: references,
 `HEAD`, `packed-refs`, the configuration, the index. A file that is committed at another name than it was opened for (a loose
-object, a pack's index) keeps `p_rename`, and so does a pack. Windows is unchanged: `p_rename` is one rename there. It is also one
+object before patch 155, a pack's index) keeps `p_rename`, and so does a pack. Windows is unchanged: `p_rename` is one rename there. It is also one
 call less for each new reference (on a network folder 0.29 instead of 0.53 ms).
 
 Test: `cargo test -p sgd_core --test native_replaced_files` (`a_lock_never_stays_beside_the_file_it_became`: Linux on x86-64, the
@@ -36340,6 +36340,491 @@ index 6c5a7323..fa8e1134 100644
 +	WinHttpSetOption(t->session, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
 +
  	/*
+```
+
+### 155. odb_loose.c, util/filebuf.c and filebuf.h, util/futils.c and futils.h, win32/posix_w32.c and posix.h (an object is made where it stays)
+
+A new loose object was written as `objects/tmp_object_git2_<16 hex digits>`, closed, and put into its folder `objects/xx` by its
+name. All threads and programs that store objects make and remove names in that one folder and wait for each other there. On
+Windows, a virus scanner looks at the file when it is closed, and the renaming, which opens the file once more, waits for that.
+
+- **Where:** `loose_backend__write`, which knows the id from the start, makes the file in `objects/xx`. Only when that folder is not
+  there it is made, and then the file once more; before, two calls for each object asked for it. A stream (`loose_backend__writestream`)
+  learns the id at its end and begins in `objects` as before.
+- **The name** there is `tmp_obj_git2_<16 hex digits>`. Of what a stopped program leaves in `objects/xx`, `git prune` and `git gc`
+  2.56.1 remove `tmp_obj_*` when it is old enough; `tmp_object_git2_*` stays there for good, and they call it a bad file. (In
+  `objects` they remove both.)
+- **The last name** is given with one `rename` in the same folder, on Linux and macOS after the file is closed, as before. Before, it was a
+  link and an unlink.
+- **On Windows** the file is opened with the right to delete, too, and gets its last name while it is open
+  (`SetFileInformationByHandle`, `FileRenameInfo`), a stream's file as well. Only a file that has been flushed, or written out,
+  gets it then: what an error of the closing could cut off would have the name of an object already. This renaming never takes
+  the place of a file.
+- **The way back** is the old one, and what goes wrong there is what is told. When the file cannot be made in `objects/xx`, it
+  is made in `objects`, once. When Windows refuses the right to delete, the file is opened without it, and this open store does
+  not ask again. When it refuses the renaming, also because another program has stored the same object meanwhile, the file is
+  closed and renamed as before, which replaces that one.
+- `git_futils_mktmp` tries another name only when the name is taken. It tried 32 names whatever was wrong, on Windows for
+  50 ms each where the folder is refused.
+
+What is flushed, how, and when, the rights of the file (read-only) and those of a shared repository are as before.
+
+An object can be stored now where `objects/xx` can be written and `objects` cannot; Git does that too.
+
+Tests: `cargo test -p sgd_core --test native_objects_in_place --test close_errors --test native_flush_rules --test native_no_space`.
+
+```diff
+diff --git a/libgit2/src/libgit2/odb_loose.c b/libgit2/src/libgit2/odb_loose.c
+index 42ea5da6f..5c194700c 100644
+--- a/libgit2/src/libgit2/odb_loose.c
++++ b/libgit2/src/libgit2/odb_loose.c
+@@ -49,6 +49,9 @@ typedef struct loose_backend {
+ 	git_odb_backend_loose_options options;
+ 	size_t oid_hexsize;
+ 
++	/* Simple Git Desktop: README.md, patch 155. The disk doesn't let an open file be renamed */
++	git_atomic32 not_movable;
++
+ 	size_t objects_dirlen;
+ 	char objects_dir[GIT_FLEX_ARRAY];
+ } loose_backend;
+@@ -944,20 +947,51 @@ static int filebuf_flags(loose_backend *backend)
+ 	return flags;
+ }
+ 
+-/* Simple Git Desktop: README.md, patch 34 */
+-static int filebuf_open(git_filebuf *file, const char *path, loose_backend *backend)
++/* Simple Git Desktop: README.md, patches 34 and 155. `where`: 0 or GIT_FILEBUF_IN_PLACE */
++static int filebuf_open(git_filebuf *file, const char *path, loose_backend *backend, int where)
+ {
+ 	int libgit2 = (backend->options.flags & GIT_ODB_BACKEND_LOOSE_FSYNC) ||
+ 		git_repository__fsync_gitdir ? P_FSYNC_HOW_LIBGIT2 : 0;
++	int movable = git_atomic32_get(&backend->not_movable) ? 0 : GIT_FILEBUF_MOVABLE;
++	int error;
+ 
+-	if (git_filebuf_open(file, path, filebuf_flags(backend),
+-			backend->options.file_mode) < 0)
+-		return -1;
++	if ((error = git_filebuf_open(file, path, filebuf_flags(backend) | where | movable,
++			backend->options.file_mode)) < 0)
++		return error;
++
++	if (movable && !file->movable)
++		git_atomic32_set(&backend->not_movable, 1);
+ 
+ 	file->fsync_how = p_fsync_wanted(P_FSYNC_OBJECT, libgit2);
+ 	return 0;
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. Makes the file of an object in the
++ * folder where it stays. Of what a stopped program leaves there, `git gc` removes
++ * tmp_obj_* and nothing else.
++ */
++static int open_in_place(git_filebuf *file, const git_str *final_path, loose_backend *backend)
++{
++	git_str path = GIT_STR_INIT;
++	int error;
++
++	if ((error = git_str_set(&path, final_path->ptr,
++			final_path->size - (backend->oid_hexsize - 2))) < 0 ||
++	    (error = git_str_puts(&path, "tmp_obj")) < 0)
++		goto done;
++
++	error = filebuf_open(file, path.ptr, backend, GIT_FILEBUF_IN_PLACE);
++
++	/* (the first object of this folder) */
++	if (error == GIT_ENOTFOUND && (error = object_mkdir(final_path, backend)) == 0)
++		error = filebuf_open(file, path.ptr, backend, GIT_FILEBUF_IN_PLACE);
++
++done:
++	git_str_dispose(&path);
++	return error;
++}
++
+ static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backend *_backend, git_object_size_t length, git_object_t type)
+ {
+ 	loose_backend *backend;
+@@ -987,7 +1021,7 @@ static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backe
+ 	stream->stream.mode = GIT_STREAM_WRONLY;
+ 
+ 	if (git_str_joinpath(&tmp_path, backend->objects_dir, "tmp_object") < 0 ||
+-		filebuf_open(&stream->fbuf, tmp_path.ptr, backend) < 0 ||
++		filebuf_open(&stream->fbuf, tmp_path.ptr, backend, 0) < 0 ||
+ 		stream->stream.write((git_odb_stream *)stream, hdr, hdrlen) < 0)
+ 	{
+ 		git_filebuf_cleanup(&stream->fbuf);
+@@ -1194,7 +1228,8 @@ done:
+ static int loose_backend__write(git_odb_backend *_backend, const git_oid *oid, const void *data, size_t len, git_object_t type)
+ {
+ 	int error = 0;
+-	git_str final_path = GIT_STR_INIT;
++	bool is_in_place;
++	git_str final_path = GIT_STR_INIT, tmp_path = GIT_STR_INIT;
+ 	char header[MAX_HEADER_LEN];
+ 	size_t header_len;
+ 	git_filebuf fbuf = GIT_FILEBUF_INIT;
+@@ -1207,18 +1242,28 @@ static int loose_backend__write(git_odb_backend *_backend, const git_oid *oid, c
+ 		header, sizeof(header), len, type)) < 0)
+ 		goto cleanup;
+ 
+-	if (git_str_joinpath(&final_path, backend->objects_dir, "tmp_object") < 0 ||
+-		filebuf_open(&fbuf, final_path.ptr, backend) < 0)
+-	{
+-		error = -1;
++	/* Simple Git Desktop: README.md, patch 155 */
++	if ((error = object_file_name(&final_path, backend, oid)) < 0)
+ 		goto cleanup;
++
++	is_in_place = !open_in_place(&fbuf, &final_path, backend);
++
++	if (!is_in_place) {
++		/* (once more in the folder above, and what goes wrong there is told) */
++		git_error_clear();
++
++		if (git_str_joinpath(&tmp_path, backend->objects_dir, "tmp_object") < 0 ||
++			filebuf_open(&fbuf, tmp_path.ptr, backend, 0) < 0)
++		{
++			error = -1;
++			goto cleanup;
++		}
+ 	}
+ 
+ 	git_filebuf_write(&fbuf, header, header_len);
+ 	git_filebuf_write(&fbuf, data, len);
+ 
+-	if (object_file_name(&final_path, backend, oid) < 0 ||
+-		object_mkdir(&final_path, backend) < 0 ||
++	if ((!is_in_place && object_mkdir(&final_path, backend) < 0) ||
+ 		git_filebuf_commit_at(&fbuf, final_path.ptr) < 0)
+ 		error = -1;
+ 
+@@ -1226,6 +1271,7 @@ cleanup:
+ 	if (error < 0)
+ 		git_filebuf_cleanup(&fbuf);
+ 	git_str_dispose(&final_path);
++	git_str_dispose(&tmp_path);
+ 	return error;
+ }
+ 
+diff --git a/libgit2/src/util/filebuf.c b/libgit2/src/util/filebuf.c
+index 427cd8b7e..734265fb4 100644
+--- a/libgit2/src/util/filebuf.c
++++ b/libgit2/src/util/filebuf.c
+@@ -374,10 +374,16 @@ int git_filebuf_open_withsize(git_filebuf *file, const char *path, int flags, mo
+ 	if (flags & GIT_FILEBUF_TEMPORARY) {
+ 		git_str tmp_path = GIT_STR_INIT;
+ 
++		/* Simple Git Desktop: README.md, patch 155 */
++		file->in_place = !!(flags & GIT_FILEBUF_IN_PLACE);
++		file->movable = !!(flags & GIT_FILEBUF_MOVABLE);
++
+ 		/* Open the file as temporary for locking */
+-		file->fd = git_futils_mktmp(&tmp_path, path, mode);
++		file->fd = git_futils_mktmp_movable(&tmp_path, path, mode, &file->movable);
+ 
+ 		if (file->fd < 0) {
++			if (file->in_place && errno == ENOENT)
++				error = GIT_ENOTFOUND;
+ 			git_str_dispose(&tmp_path);
+ 			goto cleanup;
+ 		}
+@@ -449,7 +455,7 @@ int git_filebuf_commit_at(git_filebuf *file, const char *path)
+ 	git__free(file->path_original);
+ 	file->path_original = git__strdup(path);
+ 	GIT_ERROR_CHECK_ALLOC(file->path_original);
+-	file->plain_rename = false;
++	file->plain_rename = file->in_place;
+ 
+ 	return git_filebuf_commit(file);
+ }
+@@ -471,11 +477,22 @@ int git_filebuf_commit(git_filebuf *file)
+ 		goto on_error;
+ 	}
+ 
++#ifdef GIT_WIN32
++	/*
++	 * Simple Git Desktop: README.md, patch 155. Only what is flushed gets its last
++	 * name before it is closed: no error of the closing can cut it off then.
++	 */
++	if (file->movable && (file->fsync_how & P_FSYNC_HOW_FILE) &&
++	    !p_rename_open(file->fd, file->path_original))
++		file->did_rename = true;
++#endif
++
+ 	/* Simple Git Desktop: README.md, patch 127 (after the flush: when that fails, git_filebuf_cleanup closes the file) */
+ 	file->fd_is_open = false;
+ 
+ 	if (p_close(file->fd) < 0) {
+-		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'", file->path_lock);
++		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'",
++			file->did_rename ? file->path_original : file->path_lock);
+ 		goto on_error;
+ 	}
+ 
+@@ -483,7 +500,7 @@ int git_filebuf_commit(git_filebuf *file)
+ 
+ #ifdef GIT_WIN32
+ 	/* (p_rename is one rename here) */
+-	if (p_rename(file->path_lock, file->path_original) < 0) {
++	if (!file->did_rename && p_rename(file->path_lock, file->path_original) < 0) {
+ #else
+ 	/* Simple Git Desktop: README.md, patch 28 */
+ 	if ((file->plain_rename ?
+diff --git a/libgit2/src/util/filebuf.h b/libgit2/src/util/filebuf.h
+index 34f3dfb0e..051174d3c 100644
+--- a/libgit2/src/util/filebuf.h
++++ b/libgit2/src/util/filebuf.h
+@@ -24,7 +24,14 @@
+ #define GIT_FILEBUF_TEMPORARY           (1 << 4)
+ #define GIT_FILEBUF_DO_NOT_BUFFER       (1 << 5)
+ #define GIT_FILEBUF_FSYNC               (1 << 6)
+-#define GIT_FILEBUF_DEFLATE_SHIFT       (7)
++/*
++ * Simple Git Desktop: README.md, patch 155. For a temporary file: it is made in the
++ * folder where it stays (GIT_ENOTFOUND when there is no such folder); and it gets
++ * its last name while it is still open, where the system can do that.
++ */
++#define GIT_FILEBUF_IN_PLACE            (1 << 7)
++#define GIT_FILEBUF_MOVABLE             (1 << 8)
++#define GIT_FILEBUF_DEFLATE_SHIFT       (9)
+ 
+ #define GIT_FILELOCK_EXTENSION ".lock\0"
+ #define GIT_FILELOCK_EXTLENGTH 6
+@@ -61,10 +68,12 @@ struct git_filebuf {
+ 	/*
+ 	 * Simple Git Desktop: put a lock file in place with one rename, as Git
+ 	 * does, not with a link and an unlink (README.md, patch 28). A file
+-	 * that's committed at another name (an object, a pack's index) keeps
+-	 * p_rename.
++	 * that's committed at another name (a pack's index) keeps p_rename.
+ 	 */
+ 	bool plain_rename;
++	/* Simple Git Desktop: README.md, patch 155 */
++	bool in_place;
++	bool movable;
+ 	int last_error;
+ };
+ 
+diff --git a/libgit2/src/util/futils.c b/libgit2/src/util/futils.c
+index c80322ad4..e9b9f6fbf 100644
+--- a/libgit2/src/util/futils.c
++++ b/libgit2/src/util/futils.c
+@@ -24,11 +24,41 @@ int git_futils_mkpath2file(const char *file_path, const mode_t mode)
+ }
+ 
+ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
++{
++	bool movable = false;
++
++	return git_futils_mktmp_movable(path_out, filename, mode, &movable);
++}
++
++/* Simple Git Desktop: README.md, patch 155 */
++static int make_new(const char *path, mode_t mode, bool *movable)
+ {
+ 	const int open_flags = O_RDWR | O_CREAT | O_EXCL | O_BINARY | O_CLOEXEC;
+-	unsigned int tries = 32;
++
++#ifdef GIT_WIN32
+ 	int fd;
+ 
++	if (*movable) {
++		if ((fd = p_creat_movable(path, mode)) >= 0 ||
++		    errno == EEXIST || errno == ENOENT)
++			return fd;
++
++		*movable = false;
++	}
++#else
++	*movable = false;
++#endif
++
++	/* Note that we open with O_CREAT | O_EXCL */
++	return p_open(path, open_flags, mode);
++}
++
++int git_futils_mktmp_movable(
++	git_str *path_out, const char *filename, mode_t mode, bool *movable)
++{
++	unsigned int tries = 32;
++	int fd, reason = 0;
++
+ 	while (tries--) {
+ 		uint64_t rand = git_rand_next();
+ 
+@@ -39,8 +69,7 @@ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
+ 		if (git_str_oom(path_out))
+ 			return -1;
+ 
+-		/* Note that we open with O_CREAT | O_EXCL */
+-		if ((fd = p_open(path_out->ptr, open_flags, mode)) >= 0) {
++		if ((fd = make_new(path_out->ptr, mode, movable)) >= 0) {
+ 			/* Simple Git Desktop: README.md, patch 41 */
+ 			if (p_made(fd, path_out->ptr) < 0) {
+ 				git_error_set(GIT_ERROR_OS,
+@@ -53,11 +82,18 @@ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
+ 
+ 			return fd;
+ 		}
++
++		/* Simple Git Desktop: README.md, patch 155. Another name helps when this one is taken */
++		reason = errno;
++
++		if (reason != EEXIST && reason != EINTR)
++			break;
+ 	}
+ 
+ 	git_error_set(GIT_ERROR_OS,
+ 		"failed to create temporary file '%s'", path_out->ptr);
+ 	git_str_dispose(path_out);
++	errno = reason;
+ 	return -1;
+ }
+ 
+diff --git a/libgit2/src/util/futils.h b/libgit2/src/util/futils.h
+index 38894dafd..8058c8258 100644
+--- a/libgit2/src/util/futils.h
++++ b/libgit2/src/util/futils.h
+@@ -206,6 +206,15 @@ extern int git_futils_rmdir_r(const char *path, const char *base, uint32_t flags
+  */
+ extern int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode);
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. The same. Where `movable` is true, the
++ * file can get another name while it is open (p_rename_open, on Windows), and it
++ * is false afterwards where the system doesn't allow that. `errno` has the reason
++ * of a failure.
++ */
++extern int git_futils_mktmp_movable(
++	git_str *path_out, const char *filename, mode_t mode, bool *movable);
++
+ /**
+  * Move a file on the filesystem, create the
+  * destination path if it doesn't exist
+diff --git a/libgit2/src/util/win32/posix.h b/libgit2/src/util/win32/posix.h
+index 03fa2ac52..65d0c9556 100644
+--- a/libgit2/src/util/win32/posix.h
++++ b/libgit2/src/util/win32/posix.h
+@@ -17,6 +17,15 @@
+ extern unsigned long git_win32__createfile_sharemode;
+ extern int git_win32__retries;
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. For tests: they take MADE or RENAMED
++ * away, and DONE says that a file was renamed while it was open.
++ */
++#define GIT_WIN32_MOVABLE_MADE    (1 << 0)
++#define GIT_WIN32_MOVABLE_RENAMED (1 << 1)
++#define GIT_WIN32_MOVABLE_DONE    (1 << 2)
++extern volatile long git_win32__movable;
++
+ typedef SOCKET GIT_SOCKET;
+ 
+ #define p_lseek(f,n,w) _lseeki64(f, n, w)
+@@ -34,6 +43,10 @@ extern int p_link(const char *old, const char *new);
+ extern int p_unlink(const char *path);
+ extern int p_mkdir(const char *path, mode_t mode);
+ extern int p_fsync(int fd);
++
++/* Simple Git Desktop: README.md, patch 155 */
++extern int p_creat_movable(const char *path, mode_t mode);
++extern int p_rename_open(int fd, const char *to);
+ extern char *p_realpath(const char *orig_path, char *buffer);
+ 
+ extern int p_recv(GIT_SOCKET socket, void *buffer, size_t length, int flags);
+diff --git a/libgit2/src/util/win32/posix_w32.c b/libgit2/src/util/win32/posix_w32.c
+index 53f4364b3..b11fb0416 100644
+--- a/libgit2/src/util/win32/posix_w32.c
++++ b/libgit2/src/util/win32/posix_w32.c
+@@ -43,6 +43,7 @@
+ unsigned long git_win32__createfile_sharemode =
+  FILE_SHARE_READ | FILE_SHARE_WRITE;
+ int git_win32__retries = 10;
++volatile long git_win32__movable = GIT_WIN32_MOVABLE_MADE | GIT_WIN32_MOVABLE_RENAMED;
+ 
+ /*
+  * Simple Git Desktop: README.md, patch 126. How long this thread still waits
+@@ -615,6 +616,36 @@ int p_open(const char *path, int flags, ...)
+ 		0);
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. A new file with the right to give it
++ * another name while it is open (p_rename_open). It is tried once: whoever is
++ * refused makes the file with p_open, and that says the reason.
++ */
++int p_creat_movable(const char *path, mode_t mode)
++{
++	git_win32_path wpath;
++	struct open_opts opts = {0};
++	int fd;
++
++	if (git_win32_path_from_utf8(wpath, path) < 0)
++		return -1;
++
++	open_opts_from_posix(&opts, O_RDWR | O_CREAT | O_EXCL, mode);
++	opts.access |= DELETE;
++
++	if (!(git_win32__movable & GIT_WIN32_MOVABLE_MADE)) {
++		errno = EACCES;
++		return -1;
++	}
++
++	if ((fd = open_once(wpath, &opts)) == GIT_RETRY) {
++		set_errno();
++		return -1;
++	}
++
++	return fd;
++}
++
+ int p_creat(const char *path, mode_t mode)
+ {
+ 	return p_open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+@@ -965,6 +996,42 @@ int p_rename(const char *from, const char *to)
+ 	do_with_retries(rename_once(wfrom, wto), ensure_writable(wto));
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. Gives the open file, which
++ * p_creat_movable made, another name on the same drive. It never takes the place
++ * of a file. One try, and no error is told: whoever is refused closes the file and
++ * calls p_rename.
++ */
++int p_rename_open(int fd, const char *to)
++{
++	union {
++		FILE_RENAME_INFO info;
++		char room[sizeof(FILE_RENAME_INFO) + sizeof(git_win32_path)];
++	} place;
++	git_win32_path wto;
++	size_t len;
++
++	if (!(git_win32__movable & GIT_WIN32_MOVABLE_RENAMED) ||
++	    git_win32_path_from_utf8(wto, to) < 0)
++		return -1;
++
++	len = wcslen(wto) * sizeof(wchar_t);
++
++	memset(&place.info, 0, sizeof(place.info));
++	place.info.ReplaceIfExists = FALSE;
++	place.info.FileNameLength = (DWORD)len;
++	memcpy(place.info.FileName, wto, len + sizeof(wchar_t));
++
++	if (!SetFileInformationByHandle((HANDLE)_get_osfhandle(fd), FileRenameInfo,
++			&place, (DWORD)(sizeof(place.info) + len)))
++		return -1;
++
++	if (!(git_win32__movable & GIT_WIN32_MOVABLE_DONE))
++		InterlockedOr(&git_win32__movable, GIT_WIN32_MOVABLE_DONE);
++
++	return 0;
++}
++
+ int p_recv(GIT_SOCKET socket, void *buffer, size_t length, int flags)
+ {
+ 	if ((size_t)((int)length) != length)
 ```
 
 ## Upgrading libgit2-sys

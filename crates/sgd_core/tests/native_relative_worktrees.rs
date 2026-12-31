@@ -66,6 +66,13 @@ fn slashed(path: &Path) -> String {
     real.trim_start_matches("//?/").to_string()
 }
 
+/// The engine, in a program that trusts the folders on a share: Git and the engine go into one only when they are told that it is
+/// safe. (Each test begins with it, before it makes a repository: see `common::begin_with`.)
+fn native() -> Git {
+    common::begin_with("[safe]\n\tdirectory = *\n");
+    common::native([])
+}
+
 fn asked(repo: &Path, args: &[&str]) -> (bool, String) {
     let output = command().current_dir(repo).args(args).output().unwrap();
     let said = [output.stdout, output.stderr].concat();
@@ -97,7 +104,7 @@ fn worktree(git: &Git, here: &RepositoryLocation, branch: &str) -> Worktree {
 
 #[test]
 fn it_is_listed_with_its_place_from_every_worktree() {
-    let git = common::native([]);
+    let git = native();
     let scene = Scene::new("relative_list");
     let plain = scene.sandbox.path(&["plain"]);
     for from in [&scene.main, &scene.linked, &plain] {
@@ -122,7 +129,7 @@ fn it_is_listed_with_its_place_from_every_worktree() {
 
 #[test]
 fn every_form_of_the_path_is_read_as_git_reads_it() {
-    let git = common::native([]);
+    let git = native();
     let scene = Scene::new("relative_forms");
     std::fs::create_dir_all(scene.sandbox.path(&["deep"])).unwrap();
     let mut forms = vec![
@@ -158,7 +165,7 @@ fn every_form_of_the_path_is_read_as_git_reads_it() {
 /// The folders moved together keep their places to each other, and a repository without the extension is read alike.
 #[test]
 fn a_repository_that_was_moved_with_its_worktrees_and_one_without_the_extension() {
-    let git = common::native([]);
+    let git = native();
     let scene = Scene::new("relative_moved");
     run(&scene.main, &["config", "--unset", "extensions.relativeWorktrees"]);
     run(&scene.main, &["config", "core.repositoryFormatVersion", "0"]);
@@ -180,7 +187,7 @@ fn a_repository_that_was_moved_with_its_worktrees_and_one_without_the_extension(
 /// Status, stage, commit, a new branch and a fetch in the worktree and in the main one, each checked by Git.
 #[test]
 fn the_everyday_actions_work_in_both() {
-    let git = common::native([]);
+    let git = native();
     let scene = Scene::new("relative_everyday");
     let server = scene.sandbox.path(&["server"]);
     run(&scene.sandbox.root, &["clone", "--quiet", "--bare", &slashed(&scene.main), &slashed(&server)]);
@@ -204,7 +211,7 @@ fn the_everyday_actions_work_in_both() {
 /// What Git refuses because the branch is checked out there is refused here, with the place of the folder in the words.
 #[test]
 fn its_branch_is_in_use_and_the_words_name_its_place() {
-    let git = common::native([]);
+    let git = native();
     let scene = Scene::new("relative_in_use");
     let place = slashed(&scene.linked);
     let here = git.open(&scene.main).unwrap();
@@ -239,7 +246,7 @@ type Ours = fn(&Git, &RepositoryLocation, &Scene) -> anyhow::Result<()>;
 
 #[test]
 fn lock_unlock_remove_and_move_end_as_with_git() {
-    let git = common::native([]);
+    let git = native();
     fn there(git: &Git, here: &RepositoryLocation) -> Worktree {
         worktree(git, here, "there")
     }
@@ -294,7 +301,7 @@ fn lock_unlock_remove_and_move_end_as_with_git() {
 
 #[test]
 fn a_removal_with_changes_in_it_is_refused() {
-    let git = common::native([]);
+    let git = native();
     let scene = Scene::new("relative_changed");
     std::fs::write(scene.linked.join("a"), "mine\n").unwrap();
     let here = git.open(&scene.main).unwrap();
@@ -310,7 +317,7 @@ fn a_removal_with_changes_in_it_is_refused() {
 /// that is offered again: the same move then ends as Git's.
 #[test]
 fn a_move_that_fails_or_is_stopped_leaves_a_worktree_that_works() {
-    let git = common::native([]);
+    let git = native();
     let done = Scene::new("relative_stop_git");
     std::fs::create_dir_all(done.sandbox.path(&["deep/er"])).unwrap();
     run(&done.main, &["worktree", "move", "../linked", "../deep/er/moved"]);
@@ -356,7 +363,7 @@ fn a_move_that_fails_or_is_stopped_leaves_a_worktree_that_works() {
 /// each other as after `git worktree repair`.
 #[test]
 fn a_folder_that_was_moved_by_hand_is_found_where_it_is_now() {
-    let git = common::native([]);
+    let git = native();
     // (and one that is registered by a whole path)
     for (to, is_whole) in [("moved", false), ("deep/er/moved", false), ("moved", true)] {
         let [gits, engine] = ["relative_hand_git", "relative_hand_us"].map(|name| {
@@ -434,9 +441,7 @@ fn all_are_read(git: &Git, from: &Path, what: &str) {
     assert_eq!(ours, gits, "{what}");
     for line in gits.iter().filter(|line| !line.ends_with("missing") && !line.contains(" - ")) {
         let folder = PathBuf::from(line.split(' ').next().unwrap());
-        // (Git goes into a folder on a share only when it is told that it is safe: said for this command, in no file)
-        let safe: &[&str] = if line.starts_with("//") { &["-c", "safe.directory=*"] } else { &[] };
-        let (works, said) = asked(&folder, &[safe, &["status", "--porcelain", "--untracked-files=no"]].concat());
+        let (works, said) = asked(&folder, &["status", "--porcelain", "--untracked-files=no"]);
         assert!(works && said.is_empty(), "{what}: {line}: {said}");
         assert!(git.status(&git.open(&folder).unwrap()).unwrap().changes.iter().all(|one| one.is_untracked), "{what}");
     }
@@ -455,7 +460,7 @@ enum Act {
 /// each other and the settings of the repository are those that Git writes, byte for byte.
 #[test]
 fn with_the_setting_on_the_files_are_those_of_git() {
-    let git = common::native([]);
+    let git = native();
     type Before = fn(&Sandbox, &Path);
     fn nothing(_: &Sandbox, _: &Path) {}
     fn relative(sandbox: &Sandbox, main: &Path) {
@@ -621,7 +626,7 @@ fn refuse_while_a_program_is_in_it(git: &Git, gits: &Sandbox, engines: &Sandbox,
 /// worktree. (From the repository itself the app makes none.)
 #[test]
 fn a_bare_repository_gets_relative_worktrees_as_from_git() {
-    let git = common::native([]);
+    let git = native();
     let [gits, engines] = ["relative_bare_git", "relative_bare_us"].map(|name| {
         let (sandbox, main) = with_the_setting(name, |text| text);
         run(&sandbox.root, &["clone", "--quiet", "--bare", &slashed(&main), "bare.git"]);
@@ -647,7 +652,7 @@ fn a_bare_repository_gets_relative_worktrees_as_from_git() {
 /// The setting is the one of the worktree in which it is asked, as with Git.
 #[test]
 fn a_worktree_with_the_setting_for_itself_makes_relative_ones() {
-    let git = common::native([]);
+    let git = native();
     let [gits, engines] = ["relative_own_git", "relative_own_us"].map(|name| {
         let (sandbox, main) = with_the_setting(name, |text| text);
         run(&main, &["config", "--remove-section", "worktree"]);
@@ -677,7 +682,7 @@ fn a_worktree_with_the_setting_for_itself_makes_relative_ones() {
 /// not open afterwards.
 #[test]
 fn a_repository_that_gets_version_1_is_one_that_can_be_opened_with_it() {
-    let git = common::native([]);
+    let git = native();
     type Edit = Box<dyn Fn(String) -> String>;
     fn version(new: &'static str) -> Edit {
         Box::new(move |text| text.replace("repositoryformatversion = 0", new))
@@ -771,7 +776,7 @@ const STAYS: &str = "Left behind: the setting extensions.relativeWorktrees";
 /// the error says so. Whatever stops the write, and wherever, Git and the engine read what is there.
 #[test]
 fn a_write_that_fails_or_is_stopped_leaves_what_git_and_the_engine_read() {
-    let git = common::native([]);
+    let git = native();
     use Act::{Add, Move};
     // (the step, how often it is passed before, and whether the settings are in their place by then)
     let steps: [(&str, usize, bool, Act); 14] = [
@@ -866,7 +871,7 @@ fn a_write_that_fails_or_is_stopped_leaves_what_git_and_the_engine_read() {
 #[test]
 fn a_failure_leaves_the_settings_that_git_leaves() {
     use std::os::unix::fs::PermissionsExt;
-    let git = common::native([]);
+    let git = native();
     let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     for (what, is_move, to, stays) in [
         ("a hook says no to HEAD", false, "new", true),
@@ -920,7 +925,7 @@ fn a_failure_leaves_the_settings_that_git_leaves() {
 /// after the same move is asked for again.
 #[test]
 fn a_folder_that_can_not_be_moved_back_works_with_whole_paths() {
-    let git = common::native([]);
+    let git = native();
     for step in ["close:gitdir", "config:written"] {
         let (sandbox, main) = with_the_setting("relative_back", |text| text);
         let here = git.open(&main).unwrap();
@@ -944,7 +949,7 @@ fn a_folder_that_can_not_be_moved_back_works_with_whole_paths() {
 /// Another program has the settings open: nothing is begun.
 #[test]
 fn with_the_settings_locked_nothing_is_written() {
-    let git = common::native([]);
+    let git = native();
     let (sandbox, main) = with_the_setting("relative_locked", |text| text);
     let here = git.open(&main).unwrap();
     let before = written(&sandbox.root, &main.join(".git"));
@@ -963,7 +968,7 @@ fn with_the_settings_locked_nothing_is_written() {
 /// A word that says neither stops both, as with Git.
 #[test]
 fn a_setting_that_can_not_be_read_stops_a_new_worktree_and_a_move() {
-    let git = common::native([]);
+    let git = native();
     let (sandbox, main) = with_the_setting("relative_unreadable", |text| text);
     run(&main, &["config", "worktree.useRelativePaths", "perhaps"]);
     let here = git.open(&main).unwrap();
@@ -982,7 +987,7 @@ fn a_setting_that_can_not_be_read_stops_a_new_worktree_and_a_move() {
 #[test]
 fn a_name_that_is_no_text_is_refused_with_nothing_written() {
     use std::os::unix::ffi::OsStrExt;
-    let git = common::native([]);
+    let git = native();
     let (sandbox, main) = with_the_setting("relative_bytes", |text| text);
     let here = git.open(&main).unwrap();
     let before = written(&sandbox.root, &main.join(".git"));
@@ -1047,7 +1052,7 @@ fn carried(from: &str, to: &str) {
 #[test]
 fn a_worktree_on_another_drive_or_a_share_has_the_files_of_git() {
     use Act::{Add, Follow, Move};
-    let git = common::native([]);
+    let git = native();
     let rows = [
         "add",
         "add the second",
@@ -1143,7 +1148,7 @@ fn a_worktree_on_another_drive_or_a_share_has_the_files_of_git() {
 /// names the repository, and every path is whole. Git and the engine read it at each step, and it can be asked for again.
 #[test]
 fn a_stop_on_the_way_to_another_drive_leaves_what_git_and_the_engine_read() {
-    let git = common::native([]);
+    let git = native();
     let rows = [
         "add, config:written",
         "add, add:links",
@@ -1197,7 +1202,7 @@ fn a_stop_on_the_way_to_another_drive_leaves_what_git_and_the_engine_read() {
 /// The refresh reads the list again only when this value is another one.
 #[test]
 fn the_stamp_tells_when_the_folder_goes_and_comes_back() {
-    let git = common::native([]);
+    let git = native();
     let scene = Scene::new("relative_stamp");
     let here = git.open(&scene.main).unwrap();
     let stamp = || git.read_repository_stamp(&here).worktrees;

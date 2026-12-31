@@ -475,8 +475,6 @@ static void winhttp_exchange_close(winhttp_exchange *x)
 static int winhttp_leave_silence_to_us(HINTERNET request)
 {
 	DWORD none = INFINITE;
-	/* (as in socket.c; older systems do not have it: the machine that is gone is noticed later there) */
-	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
 
 	if (!WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_TIMEOUT, &none, sizeof(none)) ||
 	    !WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &none, sizeof(none))) {
@@ -484,7 +482,6 @@ static int winhttp_leave_silence_to_us(HINTERNET request)
 		return -1;
 	}
 
-	WinHttpSetOption(request, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
 	return 0;
 }
 
@@ -1476,6 +1473,8 @@ static int winhttp_connect(
 	int default_connect_timeout =
 		git_socket_stream__connect_timeout > 0 ? git_socket_stream__connect_timeout : DEFAULT_CONNECT_TIMEOUT;
 	bool has_ua = true;
+	BOOL fast_fallback = TRUE;
+	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
 	/* Simple Git Desktop: README.md, patch 128. 1.2 is the oldest for all */
 	bool only_newest = git_server_wait__ask(GIT_SERVER_WAIT_LEAST_TLS, 12) > 12;
 	DWORD protocols =
@@ -1539,6 +1538,36 @@ static int winhttp_connect(
 		git_error_set(GIT_ERROR_OS, "failed to init WinHTTP");
 		goto on_error;
 	}
+
+	/*
+	 * Simple Git Desktop: when the first address of the server is IPv6 and
+	 * does not answer, go on with the first IPv4 one after 300 ms. Windows
+	 * has it from 10 1903 on; what is older says that it does not know it,
+	 * and is as before (README.md, patch 146).
+	 */
+	/* Probe: SGD_PROBE_OPTIONS says which of the two options the session gets (none, 140, 152 or both) */
+	{
+		static volatile LONG told;
+		wchar_t way[8] = L"";
+		int fast, alive;
+
+		GetEnvironmentVariableW(L"SGD_PROBE_OPTIONS", way, 8);
+		fast = !wcscmp(way, L"both") || !wcscmp(way, L"140");
+		alive = !wcscmp(way, L"both") || !wcscmp(way, L"152");
+
+		if (fast)
+			fast = WinHttpSetOption(t->session, 140 /* WINHTTP_OPTION_IPV6_FAST_FALLBACK */, &fast_fallback, sizeof(fast_fallback)) ? 1 : -1;
+		if (alive)
+			alive = WinHttpSetOption(t->session, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes)) ? 1 : -1;
+		if (!InterlockedExchange(&told, 1))
+			fprintf(stderr, "PROBE %ls: fast fallback %d, keepalive %d\n", way, fast, alive);
+	}
+
+	/*
+	 * Simple Git Desktop: as in socket.c, so that a machine that is gone is
+	 * noticed. Only a session takes it, and only before its first connection
+	 * (README.md, patch 147). Systems before Windows 10 2004 do not have it.
+	 */
 
 	/*
 	 * Enable TLS 1.3 and 1.2. A Windows without TLS 1.3 refuses both.

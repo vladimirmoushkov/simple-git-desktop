@@ -603,7 +603,14 @@ impl<'a> DiffFile<'a> {
             raw::GIT_FILEMODE_BLOB_EXECUTABLE => FileMode::BlobExecutable,
             raw::GIT_FILEMODE_LINK => FileMode::Link,
             raw::GIT_FILEMODE_COMMIT => FileMode::Commit,
-            mode => panic!("unknown mode: {}", mode),
+            // Simple Git Desktop: PATCHED.md. A tree can have any mode; Git reads it as the nearest of the six
+            mode => match mode & 0o170000 {
+                0o040000 => FileMode::Tree,
+                0o100000 if mode & 0o100 != 0 => FileMode::BlobExecutable,
+                0o100000 => FileMode::Blob,
+                0o120000 => FileMode::Link,
+                _ => FileMode::Commit,
+            },
         }
     }
 }

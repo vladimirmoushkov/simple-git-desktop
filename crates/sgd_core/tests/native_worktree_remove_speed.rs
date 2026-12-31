@@ -90,7 +90,7 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
             let shown = git_path.display().to_string();
             args.push("--");
             args.push(&shown);
-            git_ok(&git_repo, &args);
+            git_timed_ok(&git_repo, &[], &args);
             git_times.push(started.elapsed());
             let git = native();
             let location = location(&our_repo);
@@ -196,6 +196,7 @@ fn where_a_clean_removal_spends_its_time() {
         .arg(&repo)
         .args(["worktree", "remove", "--", &shown])
         .env("GIT_TRACE2_PERF", &trace)
+        .envs(common::as_installed::variables().iter().cloned())
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

@@ -28,6 +28,8 @@
 //! with `serial()`, and gated.
 #![allow(dead_code)]
 
+#[path = "../common/as_installed.rs"]
+pub mod as_installed;
 #[path = "../common/no_ssh.rs"]
 pub mod no_ssh;
 
@@ -1009,6 +1011,13 @@ pub fn oracle_command(dir: &Path) -> Command {
 }
 
 /// Runs the harness's Git (the oracle) and returns its output; panics on failure.
+/// As [`oracle_command`], for a Git that is timed: on Windows with what the installer sets (`as_installed`).
+pub fn timed_command(dir: &Path) -> Command {
+    let mut command = oracle_command(dir);
+    command.envs(as_installed::variables().iter().cloned());
+    command
+}
+
 pub fn run_git(dir: &Path, args: &[&str]) -> String {
     let output = oracle_command(dir).args(args).output().expect("run git");
     assert!(

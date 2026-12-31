@@ -819,7 +819,9 @@ static int get_entry(
 		res = backend->get(backend, key, &be);
 
 		if (res != GIT_ENOTFOUND) {
-			*out = &be->entry;
+			/* Simple Git Desktop: README.md, patch 110 */
+			if (!res)
+				*out = &be->entry;
 			break;
 		}
 	}

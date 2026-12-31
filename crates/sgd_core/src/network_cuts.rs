@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// The commits at which the history of the repository in `folder` is cut off.
 pub(crate) fn ends_of(folder: &Path) -> HashSet<Oid> {
-    let Ok(repo) = Repository::open(folder) else { return HashSet::new() };
+    let Ok(repo) = Repository::open_source(folder) else { return HashSet::new() };
     let (Ok(text), Ok(ids)) = (std::fs::read(repo.commondir().join("shallow")), Format::of(&repo)) else {
         return HashSet::new();
     };
@@ -33,7 +33,7 @@ pub(crate) fn behind_an_end(
     here: &Repository,
     cancel: &Cancel,
 ) -> Result<HashSet<String>> {
-    let Ok(there) = Repository::open(folder) else { return Ok(HashSet::new()) };
+    let Ok(there) = Repository::open_source(folder) else { return Ok(HashSet::new()) };
     let commit_of = |repo: &Repository, id: Oid| Some(repo.find_object(id, None).ok()?.peel_to_commit().ok()?.id());
 
     let mut has: HashSet<Oid> = HashSet::new();

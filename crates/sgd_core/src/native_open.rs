@@ -43,6 +43,75 @@ pub(crate) fn ownership_message(top_level: &Path) -> String {
     )
 }
 
+/// What the person is told is on another computer: the folder a checkout was found in, or the repository that its `.git` file
+/// leads to. On Windows such a folder isn't trusted by its owner, as with Git; on other systems nobody asks where it is.
+fn on_another_computer(top_level: &Path) -> Option<&'static str> {
+    use crate::speed_up::is_network_path;
+    if !cfg!(windows) {
+        return None;
+    }
+    // (Git follows a link that leads there, too)
+    if is_network_path(top_level) || is_network_path(&crate::native_write::resolved_folder(top_level)) {
+        return Some("The folder");
+    }
+    let file = crate::held_file::read(top_level.join(".git")).ok()?;
+    let repository = crate::paths::from_bytes(file.trim_ascii_end().strip_prefix(b"gitdir: ")?)?;
+    is_network_path(&top_level.join(repository)).then_some("The repository of the folder")
+}
+
+/// Why the repository of `top_level` is not opened that is on another computer and has no entry in `safe.directory`.
+pub(crate) fn untrusted(top_level: &Path) -> Option<String> {
+    on_another_computer(top_level).map(|what| untrusted_share(what, &name_for_the_list(top_level)))
+}
+
+/// Why a push to `folder` is refused that an entry of `safe.directory` would allow. None where its name does not begin with two
+/// slashes: by the letter of a connected drive only the owner is asked, as with Git (libgit2 patch 130).
+pub(crate) fn untrusted_target(folder: &Path) -> Option<String> {
+    let folder = name_for_the_list(folder);
+    let is_named = cfg!(windows) && folder.to_str()?.starts_with("//") && crate::speed_up::is_network_path(&folder);
+    is_named.then(|| untrusted_share("The folder", &folder))
+}
+
+/// `folder` as the list has to name it.
+fn untrusted_share(what: &str, folder: &Path) -> String {
+    let line = line_to_type(folder).map(|line| format!("\n{line}")).unwrap_or_default();
+    format!(
+        "{what} {} is on another computer, so it is not trusted by itself. If you trust it, add it to the safe.directory list in \
+         your Git configuration.{line}",
+        folder.display()
+    )
+}
+
+/// `folder` as an entry of `safe.directory` has to name it: with slashes, the long form of a share (`//?/UNC/host/x`) as
+/// `//host/x`, and a drive by its letter.
+fn name_for_the_list(folder: &Path) -> PathBuf {
+    let folder = PathBuf::from(crate::native_write::hooks::with_slashes(folder));
+    let Some(long) = folder.to_str().and_then(|text| text.strip_prefix("//?/")) else { return folder };
+    match long.strip_prefix("UNC/") {
+        Some(share) => PathBuf::from(format!("//{share}")),
+        None if long.as_bytes().get(1) == Some(&b':') => PathBuf::from(long),
+        None => folder,
+    }
+}
+
+/// The command that puts `folder` on the list, if it can be typed as it stands: between double quotes no shell acts on a sign of
+/// the name. The `$` of a drive (`C$/`) stays a sign.
+fn line_to_type(folder: &Path) -> Option<String> {
+    let name = folder.to_str()?;
+    let mut rest = name.chars().peekable();
+    while let Some(sign) = rest.next() {
+        let acts = match sign {
+            '`' | '%' | '!' | '"' | '\\' | '\u{201c}'..='\u{201f}' => true,
+            '$' => rest.peek().is_some_and(|next| *next != '/'),
+            _ => sign.is_control(),
+        };
+        if acts {
+            return None;
+        }
+    }
+    Some(format!("git config --global --add safe.directory \"{name}\""))
+}
+
 /// What the repository's own configuration says about `core.worktree`, for a repository found in `folder`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WorktreeSetting {
@@ -330,9 +399,13 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
 fn open_error(directory: &Path, ceilings: &[&Path], error: &git2::Error) -> anyhow::Error {
     match error.code() {
         ErrorCode::NotFound => git_error("fatal: not a git repository (or any of the parent directories): .git", 128),
-        // (the folder's real name, as Git gives it: an entry of `safe.directory` is compared with that)
         ErrorCode::Owner => {
-            let folder = crate::native_write::resolved_folder(&top_level_of(directory, ceilings));
+            let top_level = top_level_of(directory, ceilings);
+            if let Some(why) = untrusted(&top_level) {
+                return git_error(why, 128);
+            }
+            // (the folder's real name, as Git gives it: an entry of `safe.directory` is compared with that)
+            let folder = crate::native_write::resolved_folder(&top_level);
             git_error(ownership_message(Path::new(&crate::native_write::hooks::with_slashes(&folder))), 128)
         }
         _ if ["extension", "repositoryformatversion", "object format"]
@@ -367,6 +440,48 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_list_names_a_folder_as_libgit2_does() {
+        for (folder, name) in [
+            ("//?/UNC/host/share/x", "//host/share/x"),
+            ("//host/share/x", "//host/share/x"),
+            ("S:/x", "S:/x"),
+            ("//?/S:/x", "S:/x"),
+            ("//?/Volume{1}/x", "//?/Volume{1}/x"),
+            ("/srv/x", "/srv/x"),
+        ] {
+            assert_eq!(name_for_the_list(Path::new(folder)), PathBuf::from(name), "{folder}");
+        }
+        #[cfg(windows)]
+        assert_eq!(name_for_the_list(Path::new(r"\\?\UNC\host\share\x")), PathBuf::from("//host/share/x"));
+    }
+
+    #[test]
+    fn a_line_to_type_is_only_given_for_a_name_that_no_shell_acts_on() {
+        for name in
+            ["//host/share/x", "//localhost/C$/x", "//host/C$", "S:/a b/x", "//host/share/\u{e9}t\u{e9} (1) & 'x'"]
+        {
+            let line = format!("git config --global --add safe.directory \"{name}\"");
+            assert_eq!(line_to_type(Path::new(name)), Some(line), "{name}");
+        }
+        for name in [
+            "//host/share/$(calc)",
+            "//host/share/$HOME",
+            "//host/share/a$b",
+            "//host/share/$$/x",
+            "//host/share/`calc`",
+            "//host/share/%PATH%",
+            "//host/share/x!",
+            "//host/share/a\"b",
+            "//host/share/a\u{201d}; calc; \u{201c}b",
+            "//host/share/a\u{201e}b",
+            "//host/share/a\nb",
+            "//host/share/a\\",
+        ] {
+            assert_eq!(line_to_type(Path::new(name)), None, "{name}");
+        }
+    }
 
     /// Git reads `extensions.*` from the repository's own `config` only: a value in the user's file is no extension.
     #[test]

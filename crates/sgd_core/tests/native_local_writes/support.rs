@@ -158,6 +158,14 @@ pub fn git_ok(dir: &Path, args: &[&str]) -> String {
     out.stdout
 }
 
+/// As [`git_ok`] with the variables `env`, for a Git that is timed: on Windows with what the installer sets
+/// (`common::as_installed`).
+pub fn git_timed_ok(dir: &Path, env: &[(String, String)], args: &[&str]) -> String {
+    let out = git_try_env(dir, &[env, super::common::as_installed::variables()].concat(), args);
+    assert!(out.ok(), "git {} failed: {}", args.join(" "), out.text());
+    out.stdout
+}
+
 pub fn git_dated_try(dir: &Path, time: i64, args: &[&str]) -> Out {
     git_try_env(dir, &dated(time), args)
 }

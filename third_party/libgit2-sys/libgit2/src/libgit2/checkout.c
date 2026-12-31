@@ -2887,6 +2887,13 @@ static int checkout_data_init(
 			;
 		else if (error)
 			goto cleanup;
+		/* Simple Git Desktop: Git stops at a setting without a value (README.md, patch 24). */
+		else if (!conflict_style->value) {
+			git_error_set(GIT_ERROR_CONFIG, "missing value for 'merge.conflictstyle'");
+			error = -1;
+			git_config_entry_free(conflict_style);
+			goto cleanup;
+		}
 		else if (strcmp(conflict_style->value, "merge") == 0)
 			data->opts.checkout_strategy |= GIT_CHECKOUT_CONFLICT_STYLE_MERGE;
 		else if (strcmp(conflict_style->value, "diff3") == 0)

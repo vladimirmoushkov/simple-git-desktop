@@ -176,6 +176,35 @@ impl Repository {
         }
     }
 
+    /// Simple Git Desktop: `open` for a repository that is only read because an address names it, as the source of a fetch or
+    /// clone. A folder on another computer (Windows) needs no entry in `safe.directory` then, as with Git. Never for one that
+    /// something is written to.
+    pub fn open_source<P: AsRef<Path>>(path: P) -> Result<Repository, Error> {
+        crate::init();
+        // Normal file path OK (does not need Windows conversion).
+        let path = path.as_ref().into_c_string()?;
+        let mut ret = ptr::null_mut();
+        unsafe {
+            try_call!(raw::git_repository__open_source(&mut ret, path));
+            crate::opened(&crate::REPOSITORIES_OPENED);
+            Ok(Binding::from_raw(ret))
+        }
+    }
+
+    /// Simple Git Desktop: `open` for a repository that a push goes to. On Windows a folder needs an entry in `safe.directory`
+    /// where its name begins with two slashes, and none by the letter of a connected drive, as with Git.
+    pub fn open_target<P: AsRef<Path>>(path: P) -> Result<Repository, Error> {
+        crate::init();
+        // Normal file path OK (does not need Windows conversion).
+        let path = path.as_ref().into_c_string()?;
+        let mut ret = ptr::null_mut();
+        unsafe {
+            try_call!(raw::git_repository__open_target(&mut ret, path));
+            crate::opened(&crate::REPOSITORIES_OPENED);
+            Ok(Binding::from_raw(ret))
+        }
+    }
+
     /// Attempt to open an already-existing bare repository at `path`.
     ///
     /// The path can point to only a bare repository.
@@ -3635,6 +3664,58 @@ impl Binding for Repository {
 impl Drop for Repository {
     fn drop(&mut self) {
         unsafe { raw::git_repository_free(self.raw) }
+    }
+}
+
+/// Simple Git Desktop: a Git folder that an operation works in until this is dropped: a new one that it has made, or the one of a
+/// linked worktree of a repository that it has open. While it lives, that folder and its checkout are opened without the question
+/// whose they are: Git doesn't ask it there either, on another computer or on a disk that gives new files another owner.
+///
+/// A folder that was there before is never taken for a new one.
+#[derive(Debug)]
+pub struct AtWork {
+    id: size_t,
+}
+
+impl AtWork {
+    /// [`Repository::init_opts`] for a repository that is not there yet. The error is [`crate::ErrorCode::Exists`] when it is.
+    pub fn init<P: AsRef<Path>>(path: P, opts: &RepositoryInitOptions) -> Result<(Repository, AtWork), Error> {
+        crate::init();
+        // Normal file path OK (does not need Windows conversion).
+        let path = path.as_ref().into_c_string()?;
+        let mut ret = ptr::null_mut();
+        let mut id = 0;
+        unsafe {
+            let mut opts = opts.raw();
+            try_call!(raw::git_repository__init_at_work(&mut ret, &mut id, path, &mut opts));
+            Ok((Binding::from_raw(ret), AtWork { id }))
+        }
+    }
+
+    /// The linked worktree of `repo` with this name: that of its folder below `worktrees`.
+    pub fn worktree(repo: &Repository, name: &str) -> Result<AtWork, Error> {
+        let name = CString::new(name)?;
+        let mut id = 0;
+        unsafe {
+            try_call!(raw::git_repository__worktree_at_work(&mut id, repo.raw(), name));
+        }
+        Ok(AtWork { id })
+    }
+
+    /// The new Git folder was moved, and is `git_folder` now. An error when there is still something at its old place.
+    pub fn moved<P: AsRef<Path>>(&mut self, git_folder: P) -> Result<(), Error> {
+        // Normal file path OK (does not need Windows conversion).
+        let git_folder = git_folder.as_ref().into_c_string()?;
+        unsafe {
+            try_call!(raw::git_repository__at_work_moved(self.id, git_folder));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        unsafe { raw::git_repository__at_work_end(self.id) }
     }
 }
 

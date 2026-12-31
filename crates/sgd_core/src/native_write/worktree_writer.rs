@@ -15,9 +15,10 @@
 //! looks at the folders above its files again at least every 16 files and at each look at the working folder's root.
 //!
 //! **When one file fails,** the move goes on, as Git's does, and the file is named in a notice; a file that changed
-//! between the proof and the write is kept as it is and named too. Only what really stops the move (a full disk) leaves
-//! the move halfway; the paths it meant to write are then in a record (`sgd-written` in the Git folder), so that the
-//! same move, tried again, accepts the files that already hold the target's content.
+//! between the proof and the write is kept as it is and named too. Only what really stops the move (a full disk, a file
+//! whose content is damaged in the repository) leaves the move halfway; the paths it meant to write are then in a record
+//! (`sgd-written` in the Git folder), so that the same move, tried again, accepts the files that already hold the target's
+//! content.
 
 use super::index_txn::Settings;
 use super::path_removal::reason;
@@ -692,6 +693,8 @@ pub struct Stopped {
     pub cancelled: bool,
     /// The disk is full: once there is room, the same move goes on.
     pub disk_full: bool,
+    /// The content of a file is damaged in the repository: a move without that file goes on.
+    pub unreadable: bool,
     /// The entries of the files that were written whole before it stopped.
     pub written: Box<[IndexEntry]>,
 }
@@ -1324,6 +1327,8 @@ enum Outcome {
     Cancelled,
     /// The object of a large file changed after the proof; the file that was there still is. The move stops.
     ObjectChanged(String),
+    /// The content of a file cannot be read, with the words for it; the file that was there still is. The move stops.
+    Unreadable(String),
     /// The working folder was replaced by another one: the move stops, nothing more is removed.
     Replaced,
 }
@@ -1331,7 +1336,7 @@ enum Outcome {
 impl Outcome {
     /// Whether no other file is written after it.
     fn ends_writing(&self) -> bool {
-        matches!(self, Outcome::Full(_) | Outcome::Cancelled | Outcome::ObjectChanged(_))
+        matches!(self, Outcome::Full(_) | Outcome::Cancelled | Outcome::ObjectChanged(_) | Outcome::Unreadable(_))
     }
 }
 
@@ -1736,6 +1741,24 @@ impl<'a> Worker<'a> {
         Ok(self.odb.get().expect("opened"))
     }
 
+    /// The content of a file cannot be read. A damaged object stops the move, as it stops Git
+    /// (`native_pack_checks`). The move goes on without a file whose object went missing after the proof or is of another
+    /// kind, as Git's switch does, or has the content of another, which Git would write (`native_wrong_blob`). A clone names
+    /// each file that it could not write.
+    fn no_content(&self, job: &Job, id: Oid, error: &git2::Error) -> Outcome {
+        let another_kind = || {
+            let header = self.odb().ok().and_then(|odb| odb.read_header(id).ok());
+            header.is_some_and(|(_, kind)| kind != git2::ObjectType::Blob)
+        };
+        if self.prepared.first_checkout
+            || matches!(error.code(), git2::ErrorCode::NotFound | git2::ErrorCode::HashsumMismatch)
+            || another_kind()
+        {
+            return Outcome::Failed(format!("{} was not written ({})", job.path, error.message()));
+        }
+        Outcome::Unreadable(format!("the content of {} cannot be read ({})", job.path, error.message()))
+    }
+
     fn target(&self, job: &Job) -> PathBuf {
         self.prepared.workdir.join(&job.path)
     }
@@ -1951,6 +1974,10 @@ impl<'a> Worker<'a> {
         if mode != SYMLINK {
             return self.write_in_place(job, &path, id, mode);
         }
+        let unreadable = self.odb().ok().and_then(|odb| super::find_blob(odb, id).err());
+        if let Some(error) = unreadable {
+            return self.no_content(job, id, &error);
+        }
         let temporary = parent.join(temp_name_for(std::process::id(), &job.path));
         let made = self.make_temporary(job, &temporary, id, mode);
         let made = match made {
@@ -2060,9 +2087,9 @@ impl<'a> Worker<'a> {
     /// was written of the new one goes again ([`Worker::take_back`]), so that the next try finds nothing in its way.
     fn write_in_place(&self, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
         // (the blob's bytes are read in place, copied only where the conversion changes them)
-        let read = self.odb().and_then(|odb| super::find_blob(odb, id).map_err(|error| error.message().to_string()));
-        let blob = match read {
-            Ok(blob) => blob,
+        let blob = match self.odb().map(|odb| super::find_blob(odb, id)) {
+            Ok(Ok(blob)) => blob,
+            Ok(Err(error)) => return self.no_content(job, id, &error),
             Err(text) => return Outcome::Failed(format!("{} was not written ({text})", job.path)),
         };
         let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
@@ -2900,6 +2927,7 @@ fn apply_counting(
             created_folders: folders,
             cancelled: false,
             disk_full: false,
+            unreadable: false,
             written: Box::default(),
         }
     };
@@ -3144,10 +3172,14 @@ fn apply_counting(
     let mut written: Vec<Vec<u8>> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut object_changed = None;
+    let mut unreadable = None;
     let cancelled = done.iter().any(|(_, answer)| matches!(answer, Some(Outcome::Cancelled)));
     // (a file that is left as it is was not changed; a write that failed may have taken the old one)
     changed |= done.iter().any(|(_, answer)| {
-        !matches!(answer, None | Some(Outcome::Kept(_) | Outcome::Cancelled | Outcome::ObjectChanged(_)))
+        !matches!(
+            answer,
+            None | Some(Outcome::Kept(_) | Outcome::Cancelled | Outcome::ObjectChanged(_) | Outcome::Unreadable(_))
+        )
     });
     let left_out: HashSet<&str> = clashed.iter().map(String::as_str).collect();
     for (job, answer) in done {
@@ -3185,6 +3217,7 @@ fn apply_counting(
             }
             Some(Outcome::Full(text)) => full = Some(text),
             Some(Outcome::ObjectChanged(path)) => object_changed = Some(path),
+            Some(Outcome::Unreadable(cause)) => unreadable = Some(cause),
             Some(Outcome::Removed | Outcome::Replaced | Outcome::Cancelled) | None => {}
         }
     }
@@ -3206,10 +3239,11 @@ fn apply_counting(
             ..stopped(notices, format!("the disk is full ({cause})"), true)
         });
     }
-    if cancelled || object_changed.is_some() {
-        let cause = object_changed.map_or("it was cancelled".to_string(), |path| {
-            format!("the content of {path} in .git/lfs was changed after it had been checked")
-        });
+    if cancelled || object_changed.is_some() || unreadable.is_some() {
+        let object_changed = object_changed
+            .map(|path| format!("the content of {path} in .git/lfs was changed after it had been checked"));
+        let damaged = object_changed.is_none() && unreadable.is_some();
+        let cause = object_changed.or(unreadable).unwrap_or_else(|| "it was cancelled".to_string());
         let stopped = stopped(notices, cause, changed);
         if !changed {
             // the folders for the files that did not come
@@ -3217,7 +3251,7 @@ fn apply_counting(
                 let _ = std::fs::remove_dir(folder);
             }
         }
-        return Err(Stopped { cancelled, written: whole(entries, &written), ..stopped });
+        return Err(Stopped { cancelled, unreadable: damaged, written: whole(entries, &written), ..stopped });
     }
     if entries.len() < writes.len() {
         return Err(Stopped {

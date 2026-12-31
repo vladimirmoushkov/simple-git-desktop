@@ -22,6 +22,9 @@
 #include "worktree.h"
 #include "clone.h"
 #include "path.h"
+#ifdef GIT_WIN32
+#include "win32/path_w32.h"
+#endif
 
 #include "git2/config.h"
 #include "git2/sys/config.h"
@@ -114,7 +117,8 @@ static int find_by_path(const git_config_entry *entry, void *payload)
 {
 	fbp_data *data = payload;
 
-	if (!strcmp(entry->value, data->path)) {
+	/* Simple Git Desktop (patch 24). */
+	if (entry->value && !strcmp(entry->value, data->path)) {
 		const char *fdot, *ldot;
 		fdot = strchr(entry->name, '.');
 		ldot = strrchr(entry->name, '.');
@@ -225,6 +229,10 @@ static int load_submodule_names(git_submodule_namemap **out, git_repository *rep
 
 		fdot = strchr(entry->name, '.');
 		ldot = strrchr(entry->name, '.');
+
+		/* Simple Git Desktop (patch 24). */
+		if (!entry->value)
+			continue;
 
 		if (git_submodule_namemap_contains(names, entry->value)) {
 			git_error_set(GIT_ERROR_SUBMODULE,
@@ -1632,6 +1640,154 @@ out:
 	return error;
 }
 
+/* Simple Git Desktop (patch 24): limits on entering submodules (README.md). */
+#define SGD_SUBMODULE_DEPTH 24
+#define SGD_SUBMODULE_TOO_DEEP (-900)
+
+/*
+ * The number of a folder (links are followed). `file` stays 0 where it cannot be
+ * asked for. SIMPLE_GIT_DESKTOP_TEST_FOLDER_NUMBERS gives every folder that
+ * number, for tests.
+ */
+static void sgd_folder_number(uint64_t *volume, uint64_t *file, const char *path)
+{
+	git_str test = GIT_STR_INIT;
+#ifdef GIT_WIN32
+	git_win32_path wide;
+	BY_HANDLE_FILE_INFORMATION info;
+	HANDLE handle;
+#else
+	struct stat st;
+#endif
+
+	*volume = 0;
+	*file = 0;
+
+	if (git__getenv(&test, "SIMPLE_GIT_DESKTOP_TEST_FOLDER_NUMBERS") == 0) {
+		*file = (uint64_t)(test.ptr[0] - '0');
+		git_str_dispose(&test);
+		return;
+	}
+
+	git_str_dispose(&test);
+
+#ifdef GIT_WIN32
+	if (git_win32_path_from_utf8(wide, path) < 0)
+		return;
+
+	handle = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+
+	if (handle == INVALID_HANDLE_VALUE)
+		return;
+
+	if (GetFileInformationByHandle(handle, &info)) {
+		*volume = (uint64_t)info.dwVolumeSerialNumber;
+		*file = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+	}
+
+	CloseHandle(handle);
+#else
+	if (p_stat(path, &st) == 0) {
+		*volume = (uint64_t)st.st_dev;
+		*file = (uint64_t)st.st_ino;
+	}
+#endif
+}
+
+/*
+ * Assumed: where a file system gives numbers that differ between a folder and the
+ * one it is in, equal numbers mean one folder. Where they do not differ (some
+ * network and virtual file systems), the number counts as not known.
+ */
+static int sgd_folder_id(git_repository__folder_id *out, const char *path)
+{
+	git_str above = GIT_STR_INIT;
+	uint64_t volume, file;
+	int error = 0;
+
+	sgd_folder_number(&out->volume, &out->file, path);
+
+	/* (`path` is a Git folder and ends in a slash) */
+	if (out->file) {
+		if ((error = git_str_joinpath(&above, path, "..")) < 0)
+			goto done;
+
+		sgd_folder_number(&volume, &file, above.ptr);
+
+		if (volume == out->volume && file == out->file)
+			out->file = 0;
+	}
+
+	out->path = git__strdup(path);
+
+	if (!out->path)
+		error = -1;
+
+done:
+	git_str_dispose(&above);
+	return error;
+}
+
+/* Numbers where both are known, else the paths. */
+static bool sgd_same_folder(const git_repository__folder_id *a, const git_repository__folder_id *b)
+{
+	if (a->file && b->file)
+		return a->volume == b->volume && a->file == b->file;
+
+#ifdef GIT_WIN32
+	return git__strcasecmp(a->path, b->path) == 0;
+#else
+	return strcmp(a->path, b->path) == 0;
+#endif
+}
+
+static int sgd_enter_submodule(git_repository *sub, git_repository *super, const char *name)
+{
+	git_repository__folder_id own = { 0 }, *parents;
+	size_t i, depth = super->sgd_depth + 1;
+
+	if (depth > SGD_SUBMODULE_DEPTH) {
+		git_error_set(GIT_ERROR_SUBMODULE,
+			"submodules are nested more than %d deep at '%s'", SGD_SUBMODULE_DEPTH, name);
+		return SGD_SUBMODULE_TOO_DEEP;
+	}
+
+	parents = git__calloc(depth, sizeof(*parents));
+	GIT_ERROR_CHECK_ALLOC(parents);
+
+	for (i = 0; i < super->sgd_depth; i++) {
+		parents[i] = super->sgd_parents[i];
+
+		if ((parents[i].path = git__strdup(super->sgd_parents[i].path)) == NULL)
+			goto fail;
+	}
+
+	if (sgd_folder_id(&parents[depth - 1], super->gitdir) < 0 ||
+	    sgd_folder_id(&own, sub->gitdir) < 0)
+		goto fail;
+
+	for (i = 0; i < depth; i++) {
+		if (sgd_same_folder(&parents[i], &own)) {
+			git_error_set(GIT_ERROR_SUBMODULE,
+				"submodule '%s' is a repository that contains it", name);
+			goto fail;
+		}
+	}
+
+	git__free(own.path);
+	sub->sgd_parents = parents;
+	sub->sgd_depth = depth;
+	return 0;
+
+fail:
+	git__free(own.path);
+	for (i = 0; i < depth; i++)
+		git__free(parents[i].path);
+	git__free(parents);
+	return -1;
+}
+
 static int git_submodule__open(
 	git_repository **subrepo, git_submodule *sm, bool bare)
 {
@@ -1671,6 +1827,12 @@ static int git_submodule__open(
 			sm->flags |= GIT_SUBMODULE_STATUS__WD_OID_VALID;
 		else
 			git_error_clear();
+
+		/* (the commit it is at is known; what is inside is not looked at) */
+		if ((error = sgd_enter_submodule(*subrepo, sm->repo, sm->name)) < 0) {
+			git_repository_free(*subrepo);
+			*subrepo = NULL;
+		}
 	} else if (git_fs_path_exists(path.ptr)) {
 		sm->flags |= GIT_SUBMODULE_STATUS__WD_SCANNED |
 			GIT_SUBMODULE_STATUS_IN_WD;
@@ -1887,7 +2049,9 @@ int git_submodule__status(
 		else
 			git_repository_free(smrepo);
 		smrepo = NULL;
-	} else if (git_submodule_open(&smrepo, sm) < 0) {
+	} else if ((error = git_submodule_open(&smrepo, sm)) < 0) {
+		if (error == SGD_SUBMODULE_TOO_DEEP)
+			return error;
 		git_error_clear();
 		smrepo = NULL;
 	}
@@ -2058,12 +2222,22 @@ static int get_value(const char **out, git_config *cfg, git_str *buf, const char
 {
 	int error;
 
+	git_config_entry *entry = NULL;
+
 	git_str_clear(buf);
 
 	if ((error = git_str_printf(buf, "submodule.%s.%s", name, field)) < 0 ||
 	    (error = git_config_get_string(out, cfg, buf->ptr)) < 0)
 		return error;
 
+	/* Simple Git Desktop: errors as Git reports them (README.md, patch 24). */
+	if (strcmp(field, "fetchRecurseSubmodules") &&
+	    git_config_get_entry(&entry, cfg, buf->ptr) == 0 && !entry->value) {
+		git_error_set(GIT_ERROR_CONFIG, "missing value for '%s'", buf->ptr);
+		error = -1;
+	}
+
+	git_config_entry_free(entry);
 	return error;
 }
 
@@ -2073,6 +2247,15 @@ static bool looks_like_command_line_option(const char *s)
 		return true;
 
 	return false;
+}
+
+/* Simple Git Desktop (patch 24): which `path` values are taken. */
+static bool sgd_plain_path(git_repository *repo, const char *path)
+{
+	size_t len = strlen(path);
+
+	return len && path[0] != '/' && path[len - 1] != '/' && !strstr(path, "//") &&
+		git_path_is_valid(repo, path, 0, GIT_PATH_REJECT_WORKDIR_DEFAULTS) > 0;
 }
 
 static int submodule_read_config(git_submodule *sm, git_config *cfg)
@@ -2094,7 +2277,7 @@ static int submodule_read_config(git_submodule *sm, git_config *cfg)
 	 * TODO: if case insensitive filesystem, then the following strcmp
 	 * should be strcasecmp
 	 */
-			if (strcmp(sm->name, value) != 0) {
+			if (sgd_plain_path(sm->repo, value) && strcmp(sm->name, value) != 0) {
 				if (sm->path != sm->name)
 					git__free(sm->path);
 				sm->path = git__strdup(value);
@@ -2500,7 +2683,7 @@ static int submodule_get_wd_status(
 	/* perform index-to-workdir diff on submodule */
 	if ((error = git_diff_index_to_workdir(&diff, sm_repo, index, &opt)) < 0) {
 		/* a state that was not decided is never "unchanged" */
-		if (error == GIT_EMATCHLIMIT)
+		if (error == GIT_EMATCHLIMIT || error == SGD_SUBMODULE_TOO_DEEP)
 			return error;
 		git_error_clear();
 	} else {

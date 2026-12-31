@@ -638,11 +638,12 @@ const SERVER_HOOKS: [&str; 8] = [
 /// `source`: the repository that pushes.
 pub(crate) fn check_local_push_target(git: &Git, source: &Repository, path: &Path, name: &str) -> Result<LocalTarget> {
     let ids = Format::of(source)?;
-    let target = crate::other_repository::open_with(path, ids).map_err(|error| match error {
+    let target = crate::other_repository::open_target(path, ids).map_err(|error| match error {
         NotOpened::Format(format) => refused("local push", format!("The repository {name} {}.", format.reason())),
         NotOpened::Git(error) if error.code() == git2::ErrorCode::NotFound => {
             crate::network_native::is_missing_remote(name)
         }
+        NotOpened::Untrusted(why) => git_error(why, 128),
         NotOpened::Git(error) => {
             // (libgit2 names the folder as it is on the disk)
             let why = config_value::said(&error).replace(&path.display().to_string(), name);
@@ -652,7 +653,7 @@ pub(crate) fn check_local_push_target(git: &Git, source: &Repository, path: &Pat
     // libgit2 pushes into bare repositories only. A linked worktree is none, but the repository it belongs to can be one.
     let common = match target.is_worktree() {
         true => Some(
-            crate::other_repository::open_with(target.commondir(), ids)
+            crate::other_repository::open_target(target.commondir(), ids)
                 .map_err(|error| error.into_error("push", &format!("the repository of the worktree {name}")))?,
         ),
         false => None,

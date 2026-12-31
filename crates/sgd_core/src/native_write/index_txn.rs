@@ -1072,6 +1072,7 @@ impl IndexTxn {
             changed,
             cancelled: false,
             disk_full: false,
+            unreadable: false,
             created: done.created,
             created_folders: done.created_folders,
             written: Box::default(),

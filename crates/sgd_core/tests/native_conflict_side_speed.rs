@@ -66,8 +66,8 @@ fn taking_a_side_is_not_much_slower_than_git() {
         let started = Instant::now();
         for file in 0..CONFLICTS {
             let path = path_of(file);
-            git_ok(&git_repo, &["checkout", "--theirs", "--", &path]);
-            git_ok(&git_repo, &["add", "-A", "--", &path]);
+            git_timed_ok(&git_repo, &[], &["checkout", "--theirs", "--", &path]);
+            git_timed_ok(&git_repo, &[], &["add", "-A", "--", &path]);
         }
         git_times.push(started.elapsed());
         let git = native_dated(T0 + 100);

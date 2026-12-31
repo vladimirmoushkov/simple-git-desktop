@@ -98,6 +98,12 @@ const PLACES: &[Place] = &[
     ("sgd_core/src/submodule_details.rs", "read_submodule_declarations", 1, MODULES),
     ("sgd_core/src/submodule_details.rs", "find_superproject", 5, TOP),
     ("sgd_core/src/submodule_details.rs", "read_head", 1, GIT),
+    (
+        "sgd_core/src/submodule_native.rs",
+        "going_into",
+        1,
+        "a `SubmoduleFolder`, to which no link leads, and the checkout it is in",
+    ),
     ("sgd_core/src/submodule_native.rs", "works_in", 1, OTHERS),
     ("sgd_core/src/submodule_remove.rs", "*", 0, OTHERS),
     ("sgd_core/src/submodules.rs", "declared_gitlinks", 1, MODULES),

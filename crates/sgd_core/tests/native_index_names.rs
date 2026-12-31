@@ -281,6 +281,41 @@ fn the_map_is_made_when_many_names_are_looked_up() {
     assert!(index.is_mapped());
 }
 
+/// Names that differ in capitals only: after every removal, by the name in any spelling and in any order, each entry that
+/// stays is found, and nothing else.
+#[test]
+fn names_that_count_as_equal_stay_found_when_one_of_them_goes() {
+    let _alone = ALONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let spellings = ["dir/AB", "dir/Ab", "dir/aB", "dir/ab"];
+    let entries: Vec<_> = std::iter::once("dir/0")
+        .chain(spellings)
+        .chain(["dir/zz"])
+        .enumerate()
+        .map(|(at, name)| (name.to_string(), 0, at as u8 + 1))
+        .collect();
+    let bytes = file(&entries);
+    for map_after in [0, 2, c_int::MAX] {
+        for order in 0..256usize {
+            let (index, read) = Index::read(&bytes, map_after, true);
+            assert_eq!(read, 0);
+            for turn in 0..4 {
+                let asked = spellings[order >> (2 * turn) & 3];
+                assert_eq!(index.remove(asked, 0), 0, "map after {map_after}, order {order}, turn {turn}");
+                let stays = index.all();
+                assert_eq!(stays.len(), 5 - turn);
+                for name in spellings.into_iter().chain(["dir/0", "dir/zz"]) {
+                    let found = index.ask(name, 0);
+                    let there = stays.iter().any(|entry| entry.split(' ').next().unwrap().eq_ignore_ascii_case(name));
+                    assert_eq!(found.is_some(), there, "{name}: map after {map_after}, order {order}, turn {turn}");
+                    assert!(found.is_none_or(|found| stays.contains(&found)), "{name} is found and is not in the list");
+                }
+            }
+            assert_eq!(index.add("dir/aB", 0, 9), 0);
+            assert_eq!(index.ask("dir/AB", 0).as_deref(), Some("dir/aB 0 09"));
+        }
+    }
+}
+
 /// When memory runs out, an add leaves the index as it was (patch 111): with every piece of memory refused in turn, for lists of
 /// many lengths, in the list and in the map, also where the new name takes the place of a file or of a folder, and while somebody
 /// goes through the entries.

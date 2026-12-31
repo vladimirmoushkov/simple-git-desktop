@@ -26,10 +26,21 @@ fn time(pair: usize) -> i64 {
     T0 + 10_000 + 10 * pair as i64
 }
 
+/// The first `changed` files, by their folders when they fill them (100 files each): Git hands the names to a second Git on
+/// its command line, and 1,000 files are too long for one on Windows ("cannot spawn git: Filename too long").
+fn pathspecs(changed: usize) -> String {
+    let folder = |file| path_of(file).split_once('/').expect("a folder").0.to_string();
+    if changed.is_multiple_of(100) {
+        (0..changed).step_by(100).map(|file| folder(file) + "\n").collect()
+    } else {
+        (0..changed).map(|file| path_of(file) + "\n").collect()
+    }
+}
+
 struct Discard {
     twins: Twins,
     changed: usize,
-    /// The changed files, a line each.
+    /// What Git is asked to stash, a line each: see [`pathspecs`].
     names: String,
     engine: Option<(Git, RepositoryLocation, Vec<Change>)>,
 }
@@ -40,7 +51,6 @@ impl Case for Discard {
             change(dir, 0..self.changed, pair + 1_000);
             git_ok(dir, &["status", "--porcelain"]);
         });
-        self.names = (0..self.changed).map(|file| format!("{}\n", path_of(file))).collect::<String>();
         let git = native_dated(time(pair));
         let location = location(&self.twins.ours);
         let files = git.status(&location).expect("status").changes;
@@ -85,7 +95,7 @@ fn discarding_changes_against_git() {
         let mut discard = Discard {
             twins: Twins::repository("cell_discard", files, 50),
             changed,
-            names: String::new(),
+            names: pathspecs(changed),
             engine: None,
         };
         ratios.push(measure("discard", &format!("files={files} changed={changed}"), &mut discard));

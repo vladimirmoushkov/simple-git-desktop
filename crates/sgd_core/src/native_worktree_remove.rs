@@ -35,7 +35,7 @@ use crate::links::is_link;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_worktrees::{
-    Context, Registered, clean_os, context, find, lock_reason, real_text, refuse_submodules,
+    Context, Registered, at_work_in, clean_os, context, find, lock_reason, real_text, refuse_submodules,
 };
 use crate::native_write::checkout_guards::Change;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
@@ -136,8 +136,10 @@ pub(crate) fn remove(
         }
         _ => true,
     };
+    let mut at_work = None;
     if present {
         validate(&ctx, found, location, &folder)?;
+        at_work = at_work_in(&ctx, &found.admin);
         // Git opens the folder as a directory: a link there is followed and what it points to is deleted
         if see(&folder) == Kind::Link {
             return Err(unsupported_error(
@@ -184,6 +186,7 @@ pub(crate) fn remove(
         git.release_readers(location);
         step("worktree-remove:folder-gone", true)?;
     }
+    drop(at_work);
     remove_registration(git, location, &ctx, found, submodules_go)
 }
 

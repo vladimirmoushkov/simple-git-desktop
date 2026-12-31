@@ -27,6 +27,8 @@
 # include <sys/types.h>
 # include <sys/socket.h>
 # include <netinet/in.h>
+# include <arpa/inet.h>
+# include <netdb.h>
 #endif
 
 #ifndef GIT_HTTPS_OPENSSL_DYNAMIC
@@ -411,10 +413,105 @@ static int ssl_teardown(SSL *ssl)
 	return ret;
 }
 
-static bool check_host_name(const char *host, const char *name)
+typedef struct {
+	unsigned char bytes[sizeof(struct in6_addr)];
+	size_t len;
+	char text[INET6_ADDRSTRLEN];
+} host_address;
+
+/*
+ * Simple Git Desktop: README.md, patch 140. What the system takes for an address
+ * is one here, too, in every spelling. Answers GEN_IPADD, GEN_DNS or -1.
+ */
+static int host_type(host_address *out, const char *host)
 {
-	return !strcasecmp(host, name) ||
-	       git_net_hostname_matches_cert(host, name);
+	struct addrinfo hints = {0}, *info = NULL;
+	const void *bytes = NULL;
+	size_t len = strlen(host);
+	char *name;
+
+	name = git__strndup(host, (len && host[len - 1] == '.') ? len - 1 : len);
+	GIT_ERROR_CHECK_ALLOC(name);
+
+	hints.ai_flags = AI_NUMERICHOST;
+	hints.ai_socktype = SOCK_STREAM;
+	out->len = 0;
+
+	if (*name && p_getaddrinfo(name, NULL, &hints, &info) == 0 && info) {
+		if (info->ai_family == AF_INET) {
+			bytes = &((struct sockaddr_in *)info->ai_addr)->sin_addr;
+			out->len = sizeof(struct in_addr);
+		} else if (info->ai_family == AF_INET6) {
+			bytes = &((struct sockaddr_in6 *)info->ai_addr)->sin6_addr;
+			out->len = sizeof(struct in6_addr);
+		}
+
+		if (bytes) {
+			memcpy(out->bytes, bytes, out->len);
+
+			if (!inet_ntop(info->ai_family, bytes, out->text, sizeof(out->text)))
+				out->text[0] = '\0';
+		}
+
+		p_freeaddrinfo(info);
+	}
+
+	git__free(name);
+	return out->len > 0 ? GEN_IPADD : GEN_DNS;
+}
+
+/*
+ * One name of a certificate, as it stands there: it counts as a whole or not at
+ * all. An address has to be the same.
+ */
+static bool name_matches(
+	const char *host, int type, const unsigned char *name, int len)
+{
+	char *str;
+	bool matches;
+
+	if (!name || len <= 0 || memchr(name, '\0', len) ||
+	    (str = git__strndup((const char *)name, len)) == NULL)
+		return false;
+
+	matches = (type == GEN_IPADD) ?
+		!git__strcasecmp(host, str) :
+		git_net_hostname_matches_cert(host, str);
+
+	git__free(str);
+	return matches;
+}
+
+/* The last one, when there are several */
+static bool common_name_matches(X509 *cert, const char *host, int type)
+{
+	X509_NAME *subject = X509_get_subject_name(cert);
+	ASN1_STRING *str;
+	unsigned char *utf8 = NULL;
+	bool matches;
+	int i = -1, j, len;
+
+	if (!subject)
+		return false;
+
+	while ((j = X509_NAME_get_index_by_NID(subject, NID_commonName, i)) >= 0)
+		i = j;
+
+	if (i < 0 ||
+	    (str = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, i))) == NULL)
+		return false;
+
+	/* Work around a bug in OpenSSL whereby ASN1_STRING_to_UTF8 fails if it's already in utf-8 */
+	if (ASN1_STRING_type(str) == V_ASN1_UTF8STRING)
+		return name_matches(host, type,
+			ASN1_STRING_get0_data(str), ASN1_STRING_length(str));
+
+	if ((len = ASN1_STRING_to_UTF8(&utf8, str)) < 0)
+		return false;
+
+	matches = name_matches(host, type, utf8, len);
+	OPENSSL_free(utf8);
+	return matches;
 }
 
 #ifdef GIT_HTTPS_APPLE_SECTRUST
@@ -524,135 +621,73 @@ static bool chain_trusted(SSL *ssl, const char *host)
 
 static int verify_server_cert(SSL *ssl, const char *host)
 {
-	X509 *cert = NULL;
-	X509_NAME *peer_name;
-	ASN1_STRING *str;
-	unsigned char *peer_cn = NULL;
-	int matched = -1, type = GEN_DNS;
+	X509 *cert;
 	GENERAL_NAMES *alts;
-	struct in6_addr addr6;
-	struct in_addr addr4;
-	void *addr = NULL;
-	size_t addrlen = 0;
-	int i = -1, j, error = 0;
+	host_address addr;
+	int type, found = -1, i;
+	bool matched = false, has_names;
 
 	if (!chain_trusted(ssl, host)) {
 		git_error_set(GIT_ERROR_SSL, "the SSL certificate is invalid");
 		return GIT_ECERTIFICATE;
 	}
 
-	/* Try to parse the host as an IP address to see if it is */
-	if (p_inet_pton(AF_INET, host, &addr4)) {
-		type = GEN_IPADD;
-		addr = &addr4;
-		addrlen = sizeof(addr4);
-	} else {
-		if (p_inet_pton(AF_INET6, host, &addr6)) {
-			type = GEN_IPADD;
-			addr = &addr6;
-			addrlen = sizeof(addr6);
-		}
-	}
+	if ((type = host_type(&addr, host)) < 0)
+		return -1;
 
+	if (type == GEN_IPADD)
+		host = addr.text;
 
 	cert = SSL_get_peer_certificate(ssl);
 	if (!cert) {
-		error = -1;
 		git_error_set(GIT_ERROR_SSL, "the server did not provide a certificate");
-		goto cleanup;
+		return -1;
 	}
 
-	/* Check the alternative names */
-	alts = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
-	if (alts) {
-		int num;
+	/*
+	 * The alternative names. A host name counts only against host names, an
+	 * address only against addresses. With one of either kind the common name
+	 * says nothing any more, nor with names that can't be read.
+	 */
+	alts = X509_get_ext_d2i(cert, NID_subject_alt_name, &found, NULL);
+	has_names = (!alts && found != -1);
 
-		num = sk_GENERAL_NAME_num(alts);
-		for (i = 0; i < num && matched != 1; i++) {
-			const GENERAL_NAME *gn = sk_GENERAL_NAME_value(alts, i);
-			const char *name = (char *) ASN1_STRING_get0_data(gn->d.ia5);
-			size_t namelen = (size_t) ASN1_STRING_length(gn->d.ia5);
+	for (i = 0; alts && i < sk_GENERAL_NAME_num(alts) && !matched; i++) {
+		const GENERAL_NAME *gn = sk_GENERAL_NAME_value(alts, i);
+		const unsigned char *name;
+		int len;
 
-			/* Skip any names of a type we're not looking for */
-			if (gn->type != type)
-				continue;
+		if (gn->type != GEN_DNS && gn->type != GEN_IPADD)
+			continue;
 
-			if (type == GEN_DNS) {
-				/* If it contains embedded NULs, don't even try */
-				if (memchr(name, '\0', namelen))
-					continue;
+		has_names = true;
 
-				matched = !!check_host_name(host, name);
-			} else if (type == GEN_IPADD) {
-				/* Here name isn't so much a name but a binary representation of the IP */
-				matched = (addr && namelen == addrlen && memcmp(name, addr, namelen) == 0);
-			}
-		}
+		if (gn->type != type)
+			continue;
+
+		name = ASN1_STRING_get0_data(gn->d.ia5);
+		len = ASN1_STRING_length(gn->d.ia5);
+
+		if (type == GEN_DNS)
+			matched = name_matches(host, type, name, len);
+		else
+			matched = (len >= 0 && (size_t)len == addr.len &&
+			           memcmp(name, addr.bytes, addr.len) == 0);
 	}
+
 	GENERAL_NAMES_free(alts);
 
-	if (matched == 0)
-		goto cert_fail_name;
+	if (!has_names)
+		matched = common_name_matches(cert, host, type);
 
-	if (matched == 1) {
-		goto cleanup;
-	}
-
-	/* If no alternative names are available, check the common name */
-	peer_name = X509_get_subject_name(cert);
-	if (peer_name == NULL)
-		goto on_error;
-
-	if (peer_name) {
-		/* Get the index of the last CN entry */
-		while ((j = X509_NAME_get_index_by_NID(peer_name, NID_commonName, i)) >= 0)
-			i = j;
-	}
-
-	if (i < 0)
-		goto on_error;
-
-	str = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(peer_name, i));
-	if (str == NULL)
-		goto on_error;
-
-	/* Work around a bug in OpenSSL whereby ASN1_STRING_to_UTF8 fails if it's already in utf-8 */
-	if (ASN1_STRING_type(str) == V_ASN1_UTF8STRING) {
-		int size = ASN1_STRING_length(str);
-
-		if (size > 0) {
-			peer_cn = OPENSSL_malloc(size + 1);
-			GIT_ERROR_CHECK_ALLOC(peer_cn);
-			memcpy(peer_cn, ASN1_STRING_get0_data(str), size);
-			peer_cn[size] = '\0';
-		} else {
-			goto cert_fail_name;
-		}
-	} else {
-		int size = ASN1_STRING_to_UTF8(&peer_cn, str);
-		GIT_ERROR_CHECK_ALLOC(peer_cn);
-		if (memchr(peer_cn, '\0', size))
-			goto cert_fail_name;
-	}
-
-	if (!check_host_name(host, (char *)peer_cn))
-		goto cert_fail_name;
-
-	goto cleanup;
-
-cert_fail_name:
-	error = GIT_ECERTIFICATE;
-	git_error_set(GIT_ERROR_SSL, "hostname does not match certificate");
-	goto cleanup;
-
-on_error:
-	error = ssl_set_error(ssl, 0);
-	goto cleanup;
-
-cleanup:
 	X509_free(cert);
-	OPENSSL_free(peer_cn);
-	return error;
+
+	if (!matched) {
+		git_error_set(GIT_ERROR_SSL, "hostname does not match certificate");
+		return GIT_ECERTIFICATE;
+	}
+
+	return 0;
 }
 
 /*

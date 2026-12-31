@@ -3794,20 +3794,33 @@ fn unread_status(repo: &Repository, error: &git2::Error) -> Decline {
     if error.is_match_limit() {
         return Decline::new(crate::errors::MATCH_LIMIT_READ);
     }
+    // (the patched libgit2's own words: a number and the name of a submodule)
+    if error.class() == git2::ErrorClass::Submodule && error.message().starts_with("submodules are nested more than ") {
+        return Decline::new(error.message().to_string());
+    }
     let modules = repo.workdir().map(|top| top.join(".gitmodules")).filter(|file| file.is_file());
     let bytes = match modules.as_ref().map(std::fs::read) {
         Some(Err(reason)) => return Decline::new(format!("the file .gitmodules cannot be read ({reason})")),
         Some(Ok(bytes)) => bytes,
         None => Vec::new(),
     };
-    match modules.and_then(|file| git2::Config::open(&file).err()) {
-        Some(mistake) => {
+    let modules = match modules.map(|file| git2::Config::open(&file)).transpose() {
+        Err(mistake) => {
             let line = line_of_mistake(mistake.message(), &bytes);
             let place = line.map(|line| format!(", line {line}")).unwrap_or_default();
-            Decline::new(format!("the file .gitmodules has a mistake in it{place}"))
+            return Decline::new(format!("the file .gitmodules has a mistake in it{place}"));
         }
-        None => Decline::new(format!("libgit2 could not read the status ({:?}, {:?})", error.class(), error.code())),
+        Ok(modules) => modules,
+    };
+    // (the patched libgit2's own words: the name of a setting)
+    let named = error.message().strip_prefix("missing value for '").and_then(|rest| rest.strip_suffix('\''));
+    if let (Some(modules), Some(name)) = (modules, named)
+        && let Ok(Some(setting)) = crate::config_value::setting(&modules, name)
+        && setting.value.is_none()
+    {
+        return Decline::new(format!("the file .gitmodules has a setting without a value: {}", setting.name));
     }
+    Decline::new(format!("libgit2 could not read the status ({:?}, {:?})", error.class(), error.code()))
 }
 
 /// The line libgit2 stopped at. It says `(in <file>:<line>`, but not for a `\` that starts no escape.
@@ -3845,6 +3858,15 @@ mod unread_status_tests {
         let modules = root.join(".gitmodules");
         std::fs::write(&modules, "[a]\n\tb = c\\d\n").unwrap();
         assert_eq!(said(), "the file .gitmodules has a mistake in it, line 2");
+        // (a setting is named only where the file has it, without a value)
+        let missing = git2::Error::from_str("missing value for 'submodule.m.path'");
+        for (text, reason) in [
+            ("[submodule \"m\"]\n\tpath\n", "the file .gitmodules has a setting without a value: submodule.m.path"),
+            ("[submodule \"m\"]\n\tpath = m\n", "libgit2 could not read the status (None, GenericError)"),
+        ] {
+            std::fs::write(&modules, text).unwrap();
+            assert_eq!(super::unread_status(&repo, &missing).reason(), reason);
+        }
         std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&modules).is_err() {
             let said = said();

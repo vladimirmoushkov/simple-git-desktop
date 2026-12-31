@@ -47,7 +47,7 @@ use crate::native_write::{worktree_guard, worktree_writer};
 use crate::object_id::{Format, zero_beside};
 use crate::worktree_place;
 use anyhow::Result;
-use git2::{ErrorCode, Oid, Repository};
+use git2::{AtWork, ErrorCode, Oid, Repository};
 use std::path::{Path, PathBuf};
 
 const ADD: &str = "create a worktree";
@@ -623,6 +623,13 @@ fn base_name(path: &str) -> String {
     trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).to_string()
 }
 
+/// Git writes and removes the files of a linked worktree wherever its folder is, and asks for an entry in `safe.directory` only
+/// when it is opened by itself. The one registered in `admin` is opened without while the value lives. (None: with the whole
+/// question.)
+pub(crate) fn at_work_in(ctx: &Context, admin: &Path) -> Option<AtWork> {
+    AtWork::worktree(&ctx.repo, admin.file_name()?.to_str()?).ok()
+}
+
 /// What this call made, so that a failure takes exactly that away.
 #[derive(Default)]
 struct Journal {
@@ -634,6 +641,8 @@ struct Journal {
     /// An existing empty folder the worktree is made in: its contents go on undo, the folder stays.
     emptied: Option<PathBuf>,
     admin: Option<PathBuf>,
+    /// Until the call ends the worktree is opened as one that this repository makes ([`at_work_in`]).
+    at_work: Option<AtWork>,
     branch: Option<(String, Oid)>,
     /// The branch whose settings were set, and that edit.
     settings: Option<(String, Written)>,
@@ -1085,6 +1094,7 @@ fn build(
         }
     };
     journal.admin = Some(admin.clone());
+    journal.at_work = at_work_in(ctx, &admin);
     // Git makes the (empty) `refs` folder of a linked worktree
     sharing::create_folders(&admin.join("refs")).map_err(|e| io_fatal(&e))?;
     let making = half_made::begin(&admin, request.path_text, full_branch).map_err(|e| io_fatal(&e))?;

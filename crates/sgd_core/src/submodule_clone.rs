@@ -416,7 +416,8 @@ impl Git {
                     crate::submodule_unfinished::mark(folder).map_err(|error| io("could not prepare a clone", error))
                 };
                 marked(&stage)?;
-                let left_out = self.clone_to_stage(
+                // (opened as a new repository of ours until it is in place, and from then on like any other)
+                let (_at_work, left_out) = self.clone_to_stage(
                     place.url,
                     worktree,
                     &stage,

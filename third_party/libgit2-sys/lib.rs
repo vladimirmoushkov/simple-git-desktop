@@ -2613,6 +2613,23 @@ extern "C" {
     ) -> c_int;
     pub fn git_repository_free(repo: *mut git_repository);
     pub fn git_repository_open(repo: *mut *mut git_repository, path: *const c_char) -> c_int;
+    // Simple Git Desktop: README.md, patch 130 (internal to libgit2: a repository that a fetch reads, one that a push goes to)
+    pub fn git_repository__open_source(repo: *mut *mut git_repository, path: *const c_char) -> c_int;
+    pub fn git_repository__open_target(repo: *mut *mut git_repository, path: *const c_char) -> c_int;
+    // (and what an operation works in at this moment)
+    pub fn git_repository__init_at_work(
+        repo: *mut *mut git_repository,
+        id: *mut size_t,
+        path: *const c_char,
+        opts: *mut git_repository_init_options,
+    ) -> c_int;
+    pub fn git_repository__worktree_at_work(
+        id: *mut size_t,
+        repo: *const git_repository,
+        name: *const c_char,
+    ) -> c_int;
+    pub fn git_repository__at_work_moved(id: size_t, gitdir: *const c_char) -> c_int;
+    pub fn git_repository__at_work_end(id: size_t);
     pub fn git_repository_open_bare(repo: *mut *mut git_repository, path: *const c_char) -> c_int;
     pub fn git_repository_open_ext(
         repo: *mut *mut git_repository,

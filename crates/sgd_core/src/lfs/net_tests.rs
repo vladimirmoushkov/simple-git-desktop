@@ -178,11 +178,23 @@ fn server(tls: Vec<Arc<ServerConfig>>, status: &str, headers: &str) -> Peer {
 
 /// A proxy that connects to 127.0.0.1 at the port it is asked for, whatever the name.
 fn proxy() -> Peer {
-    peer(vec![], |head, mut stream, raw| {
+    proxy_with(b"", 0)
+}
+
+/// For `through_a_proxy_only_the_server_answers`.
+fn proxy_with(more: &'static [u8], late: u64) -> Peer {
+    peer(vec![], move |head, mut stream, raw| {
         let place = head.split_whitespace().nth(1).unwrap().to_string();
         let port = place.rsplit_once(':').unwrap().1.parse::<u16>().unwrap();
         let mut there = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        let answer: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
+        if late == 0 {
+            stream.write_all(&[answer, more].concat()).unwrap();
+        } else {
+            stream.write_all(answer).unwrap();
+            std::thread::sleep(Duration::from_millis(late));
+            stream.write_all(more).unwrap();
+        }
         let mut from = there.try_clone().unwrap();
         let mut back = raw.try_clone().unwrap();
         std::thread::spawn(move || std::io::copy(&mut from, &mut back));
@@ -405,6 +417,29 @@ fn the_sign_in_of_a_proxy_goes_to_that_proxy_only() {
     for head in first.iter().chain(&second) {
         assert!(!head.contains(PROXY_PAIR) && !head.to_lowercase().contains("proxy-"), "{head}");
     }
+}
+
+/// Behind a proxy an answer is the server's, or the connection is lost.
+#[test]
+fn through_a_proxy_only_the_server_answers() {
+    let folder = Folder::new("proxy-answers");
+    let git = git(&folder.0);
+    let Some((der, tls)) = folder.certificate("one") else { return };
+    let here = server(vec![tls], "200 OK", "Content-Type: application/vnd.git-lfs+json\r\n");
+    git.trust_certificate("localhost", here.port, &der);
+    let address = format!("https://localhost:{}/a", here.port);
+    let through = |proxy: &Peer| {
+        get(&Net::new(&git, &Cancel::new()), &address, ProxyChoice::Url(format!("http://127.0.0.1:{}", proxy.port)))
+    };
+    for late in [0, 60] {
+        let more = b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.git-lfs+json\r\nContent-Length: 2\r\n\r\n{}";
+        let between = proxy_with(more, late);
+        let answer = through(&between);
+        assert!(matches!(answer, Err(Trouble::Lost)), "{late} ms: {answer:?}");
+        assert_eq!((between.heads().len(), here.heads().len()), (1, 0));
+    }
+    assert!(through(&proxy()).is_ok());
+    assert_eq!(here.heads().len(), 1);
 }
 
 #[test]

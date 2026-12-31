@@ -518,7 +518,7 @@ fn download(
         }
         Place::Folder(address) => {
             let (path, shown) = folder::of_address(git, repo, config, &address)?;
-            let folder = Folder::open(&path, &shown).map_err(&refuse)?;
+            let folder = Folder::open_source(&path, &shown).map_err(&refuse)?;
             (shown, relayed(progress, |told| folder.fetch(&store, &wanted, cancel, told)))
         }
     };

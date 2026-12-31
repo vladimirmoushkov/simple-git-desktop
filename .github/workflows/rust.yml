@@ -167,16 +167,16 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, part: lint, cache: -lint, save: true, name: "Windows x64, clippy" }
-          - { os: windows-latest, part: core-1/8, tests_minutes: 95, cache: -core, save: true, name: "Windows x64, core tests 1 of 8" }
-          - { os: windows-latest, part: core-2/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 2 of 8" }
-          - { os: windows-latest, part: core-3/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 3 of 8" }
-          - { os: windows-latest, part: core-4/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 4 of 8" }
-          - { os: windows-latest, part: core-5/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 5 of 8" }
-          - { os: windows-latest, part: core-6/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 6 of 8" }
-          - { os: windows-latest, part: core-7/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 7 of 8" }
-          - { os: windows-latest, part: core-8/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 8 of 8" }
+          - { os: windows-latest, part: core-1/8, tests_minutes: 110, cache: -core, save: true, name: "Windows x64, core tests 1 of 8" }
+          - { os: windows-latest, part: core-2/8, tests_minutes: 110, cache: -core, save: false, name: "Windows x64, core tests 2 of 8" }
+          - { os: windows-latest, part: core-3/8, tests_minutes: 110, cache: -core, save: false, name: "Windows x64, core tests 3 of 8" }
+          - { os: windows-latest, part: core-4/8, tests_minutes: 110, cache: -core, save: false, name: "Windows x64, core tests 4 of 8" }
+          - { os: windows-latest, part: core-5/8, tests_minutes: 110, cache: -core, save: false, name: "Windows x64, core tests 5 of 8" }
+          - { os: windows-latest, part: core-6/8, tests_minutes: 110, cache: -core, save: false, name: "Windows x64, core tests 6 of 8" }
+          - { os: windows-latest, part: core-7/8, tests_minutes: 110, cache: -core, save: false, name: "Windows x64, core tests 7 of 8" }
+          - { os: windows-latest, part: core-8/8, tests_minutes: 110, cache: -core, save: false, name: "Windows x64, core tests 8 of 8" }
           - { os: windows-latest, part: rest, tests_minutes: 40, cache: -app, save: true, name: "Windows x64, app tests and self-check" }
-          - { os: ubuntu-24.04, part: all, tests_minutes: 70, cache: "", save: true, name: "Linux x64" }
+          - { os: ubuntu-24.04, part: all, tests_minutes: 90, cache: "", save: true, name: "Linux x64" }
           - { os: macos-15, part: core-1/3, tests_minutes: 75, cache: -core, save: true, name: "macOS arm64, core tests 1 of 3" }
           - { os: macos-15, part: core-2/3, tests_minutes: 75, cache: -core, save: false, name: "macOS arm64, core tests 2 of 3" }
           - { os: macos-15, part: core-3/3, tests_minutes: 75, cache: -core, save: false, name: "macOS arm64, core tests 3 of 3" }

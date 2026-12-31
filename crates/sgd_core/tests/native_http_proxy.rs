@@ -336,6 +336,57 @@ fn a_tunnel_gets_the_proxys_sign_in_and_not_the_servers() {
     }
 }
 
+/// The certificate of a server behind a proxy is asked about as that of any other: at once, by the server's name and with its own
+/// certificate, however often it is refused, and the operation goes on when the person trusts it.
+#[test]
+fn the_certificate_of_a_server_behind_a_proxy_is_asked_about() {
+    gated!();
+    let scratch = Scratch::new("hp_asked");
+    let secure = &init().servers.https_auth;
+    let (bare, tip) = seeded(secure, &scratch, "hp-asked");
+    let shown = harness::der_of(&init().root.join("tls").join("cert.pem"));
+    let other = harness::der_of(&harness::certificate("hp-asked-other").0);
+    let target = "https://git.example.test/hp-asked.git/info/refs?service=git-upload-pack";
+    let moved = harness::fixture("hp-asked-moved", &["--mode", "redirect", "--to", target]);
+    let (http, https) = (format!("80:{}", moved.port), format!("443:{}", secure.port));
+    for keep in [false, true] {
+        let mut options = vec!["--log-heads", "--map-port", &http, "--map-port", &https];
+        options.extend(keep.then_some("--keep-alive"));
+        let proxy = harness::proxy(&format!("hp-asked-{keep}"), &options);
+        let at = format!("http://127.0.0.1:{}", proxy.port);
+        let address = format!("https://{USER}:{PASSWORD}@git.example.test:{}/hp-asked.git", secure.port);
+        let (_, ours) = pair(&scratch, &address, &at);
+        let git = engine(&[]);
+        let location = git.open(&ours).unwrap();
+        run_git(&ours, &["checkout", "--quiet", "-b", &format!("asked-{keep}")]);
+        let asked = |what: &str, ended: anyhow::Result<()>| {
+            let error = ended.unwrap_err();
+            let asks = untrusted_certificate(&error).unwrap_or_else(|| panic!("{what}, keep-alive {keep}: {error:#}"));
+            assert_eq!((asks.host.as_str(), &asks.der), ("git.example.test", &shown), "{what}, keep-alive {keep}");
+            asks.port
+        };
+        let fetch = || no_launch(|| git.fetch(&location, &Cancel::new(), None)).map(drop);
+        let push = || no_launch(|| git.push(&location, &format!("asked-{keep}"), Some("origin"), None)).map(drop);
+        for _ in 0..20 {
+            assert_eq!(asked("a fetch", fetch()), secure.port);
+        }
+        assert_eq!(asked("a push", push()), secure.port);
+        // a server that shows another certificate than the one that is trusted
+        git.trust_certificate("git.example.test", secure.port, &other);
+        asked("another certificate", fetch());
+        // an http address that leads to this server
+        run_git(&ours, &["remote", "set-url", "origin", "http://git.example.test/hp-asked.git"]);
+        asked("a redirect", fetch());
+        assert!(requests(&proxy).iter().all(|request| request.authorization.is_none()), "{:?}", requests(&proxy));
+        run_git(&ours, &["remote", "set-url", "origin", &address]);
+        git.trust_certificate("git.example.test", secure.port, &shown);
+        fetch().unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(run_git(&ours, &["rev-parse", "refs/remotes/origin/main"]), tip);
+        push().unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(run_git(&bare, &["rev-parse", &format!("asked-{keep}")]), run_git(&ours, &["rev-parse", "HEAD"]));
+    }
+}
+
 /// A proxy that closes the connection after its question for a sign-in and does not say so. Git (libcurl) does not ask for the
 /// tunnel again: "Proxy CONNECT aborted". Neither does the engine; nothing went past the proxy.
 #[test]
@@ -481,13 +532,22 @@ fn https_proxy_child() {
 
             let git = engine(&[]);
             let der = harness::der_of(&init().root.join("tls").join("cert.pem"));
+            if works && secure {
+                let error = git.fetch(&git.open(&ours).unwrap(), &Cancel::new(), None).unwrap_err();
+                let asks = untrusted_certificate(&error).unwrap_or_else(|| panic!("{what}: {error:#}"));
+                assert_eq!(
+                    (asks.host.as_str(), asks.port, &asks.der),
+                    ("git.example.test", server.port, &der),
+                    "{what}"
+                );
+            }
             git.trust_certificate("git.example.test", server.port, &der);
             // what the person trusts for a server does not count for a proxy
             git.trust_certificate(host, proxy.port, &harness::der_of(Path::new(&cert)));
             let location = git.open(&ours).unwrap();
-            let after_git = server.header_log().len();
+            let (after_git, before) = (server.header_log().len(), requests(&proxy).len());
             let outcome = no_launch(|| git.fetch(&location, &Cancel::new(), None));
-            let mine = requests(&proxy)[gits.len()..].to_vec();
+            let mine = requests(&proxy)[before..].to_vec();
             assert_eq!(essence(&mine), essence(&gits), "{what}: {outcome:?}");
             if works {
                 outcome.unwrap_or_else(|error| panic!("{what}: {error:#}"));

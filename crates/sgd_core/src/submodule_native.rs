@@ -84,6 +84,27 @@ impl<'a> Call<'a> {
     }
 }
 
+/// How deep a walk goes into submodules inside submodules (as deep as the patched libgit2 reads them).
+const NESTED_AT_MOST: usize = 24;
+
+/// The folders a walk is inside once it goes from the repository at `location` into `folder`; `above` are the ones
+/// that repository is inside. None: the walk is in `folder` already, and does not enter it again.
+fn going_into(above: &[PathBuf], location: &RepositoryLocation, folder: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut inside = above.to_vec();
+    inside.extend(location.worktree_path.as_deref().map(resolved));
+    if inside.contains(&resolved(folder)) {
+        return Ok(None);
+    }
+    if inside.len() > NESTED_AT_MOST {
+        return Err(unsupported(
+            "update submodules",
+            format!("submodules are nested more than {NESTED_AT_MOST} deep at {}", named(folder)),
+        ));
+    }
+    Ok(Some(inside))
+}
+
 /// Where a submodule's superproject is going while the pre-walk looks at what is below it: nowhere (the index says what
 /// is recorded), to a commit (its tree says), or to a commit that is not here yet (nothing says).
 #[derive(Clone, Copy)]
@@ -291,8 +312,8 @@ impl Git {
     ) -> Result<Vec<String>> {
         cancel.check()?;
         let call = Call::new(progress, cancel, init);
-        self.refuse_what_needs_files(location, None, paths, &call, Moving::No)?;
-        self.update_in(location, None, paths, &call)?;
+        self.refuse_what_needs_files(location, None, paths, &call, Moving::No, &[])?;
+        self.update_in(location, None, paths, &call, &[])?;
         call.finished()
     }
 
@@ -395,9 +416,9 @@ impl Git {
     /// `sync --recursive -- <path>`.
     pub(crate) fn native_sync_submodule(&self, location: &RepositoryLocation, path: &str) -> Result<()> {
         let path = submodule_path(path)?;
-        self.refuse_unread_before_sync(location, None, std::slice::from_ref(&path))?;
+        self.refuse_unread_before_sync(location, None, std::slice::from_ref(&path), &[])?;
         let mut done = Vec::new();
-        self.sync_in(location, None, &[path], "", &mut done).map_err(|error| {
+        self.sync_in(location, None, &[path], &[], "", &mut done).map_err(|error| {
             // (the first file could not be written: nothing was changed, and the error is Git's)
             if done.is_empty() {
                 return error;
@@ -681,6 +702,7 @@ impl Git {
         paths: &[String],
         call: &Call<'_>,
         moving: Moving,
+        above: &[PathBuf],
     ) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
@@ -778,13 +800,14 @@ impl Git {
                     ));
                 }
             }
+            let Some(inside) = going_into(above, location, &folder)? else { continue };
             let nested = self.open_submodule(&folder)?;
             let nested_moving = match recorded {
                 Some(at) if head == Some(at) => Moving::No,
                 Some(at) => Moving::To(at),
                 None => Moving::Unknown,
             };
-            self.refuse_what_needs_files(&nested, Some(&folder), &[], call, nested_moving)
+            self.refuse_what_needs_files(&nested, Some(&folder), &[], call, nested_moving, &inside)
                 .map_err(|error| seen_from_above(error, &link.path))?;
         }
         Ok(())
@@ -800,6 +823,7 @@ impl Git {
         around: Option<&SubmoduleFolder>,
         paths: &[String],
         call: &Call<'_>,
+        above: &[PathBuf],
     ) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
         let modules = Self::modules_of(&repo, location)?;
@@ -841,7 +865,7 @@ impl Git {
         let mut failures = Vec::new();
         for link in &selected {
             call.cancel.check()?;
-            match self.update_one((location, around), &repo, &modules, &config, link, call) {
+            match self.update_one((location, around), &repo, &modules, &config, link, call, above) {
                 Ok(()) => {}
                 Err(error) if keeps_going(&error) => failures.push(error),
                 Err(error) => return Err(error),
@@ -851,6 +875,7 @@ impl Git {
     }
 
     /// The update of one submodule, and of the ones inside it.
+    #[allow(clippy::too_many_arguments)]
     fn update_one(
         &self,
         (location, around): (&RepositoryLocation, Option<&SubmoduleFolder>),
@@ -859,6 +884,7 @@ impl Git {
         config: &Config,
         link: &Link,
         call: &Call<'_>,
+        above: &[PathBuf],
     ) -> Result<()> {
         let Some(entry) = modules.by_path(&link.raw_path) else { return Ok(()) };
         if !Self::is_active(&InUse::of(repo, config), modules, link)? {
@@ -874,6 +900,7 @@ impl Git {
         }
         let folder = Self::folder_of(location, around, link)?;
         self.resume_initialize(location, &entry.name, link, &folder)?;
+        let Some(inside) = going_into(above, location, &folder)? else { return Ok(()) };
         let nested_location = if Self::is_populated(&folder) {
             let nested = self.open_submodule(&folder)?;
             // decided here, after the superproject moved: the commit it recorded is the one of the tree it is at now
@@ -919,7 +946,8 @@ impl Git {
                 Err(error) => return Err(created.undo_after(error)),
             }
         };
-        self.update_in(&nested_location, Some(&folder), &[], call).map_err(|error| recursing_from(error, &link.path))
+        self.update_in(&nested_location, Some(&folder), &[], call, &inside)
+            .map_err(|error| recursing_from(error, &link.path))
     }
 
     /// Clears the way after a process that was killed while it initialized this submodule. When it had written no file yet, the
@@ -1049,6 +1077,7 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         location: &RepositoryLocation,
         around: Option<&SubmoduleFolder>,
         paths: &[String],
+        above: &[PathBuf],
     ) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
@@ -1066,12 +1095,13 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
             if !Self::is_populated(&folder) {
                 continue;
             }
+            let Some(inside) = going_into(above, location, &folder)? else { continue };
             match self.open_submodule(&folder) {
                 Ok(nested) => {
                     let nested_repo = self.open_for_submodules(&nested)?;
                     let config = nested_repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
                     Self::default_remote_of(&nested_repo, &config).unsupported("sync submodules")?;
-                    self.refuse_unread_before_sync(&nested, Some(&folder), &[])
+                    self.refuse_unread_before_sync(&nested, Some(&folder), &[], &inside)
                         .map_err(|error| seen_from_above(error, &link.path))?
                 }
                 Err(error)
@@ -1087,14 +1117,15 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
         Ok(())
     }
 
-    /// `above` is the path from the topmost repository to this one (`libs/lib/`), and `done` gets a name for each file that
+    /// `place` is the path from the topmost repository to this one (`libs/lib/`), and `done` gets a name for each file that
     /// was written.
     fn sync_in(
         &self,
         location: &RepositoryLocation,
         around: Option<&SubmoduleFolder>,
         paths: &[String],
-        above: &str,
+        above: &[PathBuf],
+        place: &str,
         done: &mut Vec<String>,
     ) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
@@ -1125,14 +1156,15 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
                 &format!("submodule.{}.url", entry.name),
                 Some(&super_url),
             )?;
-            let shown = format!("{above}{}", link.path);
-            done.push(match above.strip_suffix('/') {
+            let shown = format!("{place}{}", link.path);
+            done.push(match place.strip_suffix('/') {
                 None => format!("the settings of this repository (for '{shown}')"),
-                Some(above) => format!("the settings of '{above}' (for '{shown}')"),
+                Some(folder) => format!("the settings of '{folder}' (for '{shown}')"),
             });
             if !Self::is_populated(&folder) {
                 continue;
             }
+            let Some(inside) = going_into(above, location, &folder)? else { continue };
             let nested = self.open_submodule(&folder)?;
             let nested_repo = self.open_for_submodules(&nested)?;
             let nested_config = nested_repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
@@ -1142,8 +1174,8 @@ keep out of the folder '{0}', remove the folder, and initialize the submodule ag
             set_config(self, Some(&nested), ConfigScope::Local, &format!("remote.{remote}.url"), Some(&origin))?;
             drop(nested_repo);
             done.push(format!("'{shown}' itself"));
-            let above = format!("{shown}/");
-            self.sync_in(&nested, Some(&folder), &[], &above, done)
+            let place = format!("{shown}/");
+            self.sync_in(&nested, Some(&folder), &[], &inside, &place, done)
                 .map_err(|error| seen_from_above(error, &link.path))?;
         }
         Ok(())

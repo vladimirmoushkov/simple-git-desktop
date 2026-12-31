@@ -67,6 +67,10 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
 - `src/merge.rs`: `MergeOptions::default_driver` (new) sets the field of that name, so that libgit2 does not read `merge.default` itself;
   no C source changes for this.
 
+- `src/odb.rs`: `Odb::read_header` and `Odb::reader` check the type of an object, and one that isn't known is an error. Test:
+  `native_pack_checks.rs`.
+- `src/diff.rs`: `DiffFile::mode()` gives one of Git's six modes for every mode, the one that Git reads it as. Test: the same file.
+
 Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,
 `.gitignore`, `FUNDING.json`, `triagebot.toml`, `.cargo_vcs_info.json` and `Cargo.lock` were left out. The workspace
 `Cargo.toml` replaces the crates.io copy through `[patch.crates-io]`; `Cargo.lock` lists git2 without a registry source for
@@ -109,6 +113,12 @@ of `third_party/libgit2-sys`).
 
 `src/repo.rs`: `Repository::forget_index` (new) is the first half of `read_index`: the repository lets go of its index, and
 reads the file again when somebody asks for it.
+
+`src/repo.rs`: `Repository::open_source` (new) opens the repository that a fetch or clone reads from, `Repository::open_target`
+(new) one that a push goes to. They call libgit2's internal `git_repository__open_source` and `git_repository__open_target`, which
+the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 130). `AtWork` (new) is a Git folder that an operation has
+just made, or that of a linked worktree of an open repository, for as long as it works in it: it is opened then without the question
+whose it is (`git_repository__init_at_work` and the three functions beside it).
 
 `src/odb.rs`: `Odb::read_unchecked` (new) reads an object without the look whether its content is that of its name, and puts
 it into no cache, for reads that show something; it calls `git_odb__read_unchecked` (patch 98 of `third_party/libgit2-sys`

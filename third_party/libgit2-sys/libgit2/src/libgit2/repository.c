@@ -35,6 +35,7 @@
 #include "submodule.h"
 #include "worktree.h"
 #include "path.h"
+#include "runtime.h"
 
 #ifdef GIT_WIN32
 # include "win32/w32_util.h"
@@ -42,6 +43,11 @@
 
 bool git_repository__validate_ownership = true;
 bool git_repository__fsync_gitdir = false;
+
+/* Simple Git Desktop: README.md, patch 130. A flag of ours for
+ * git_repository_open_ext, away from the public ones */
+#define OPEN_AS_SOURCE (1u << 30)
+#define OPEN_AS_TARGET (1u << 29)
 
 static const struct {
     git_repository_item_t parent;
@@ -186,6 +192,9 @@ void git_repository_free(git_repository *repo)
 	git_array_clear(repo->reserved_names);
 
 	git__free(repo->gitlink);
+	while (repo->sgd_depth)
+		git__free(repo->sgd_parents[--repo->sgd_depth].path);
+	git__free(repo->sgd_parents);
 	git__free(repo->gitdir);
 	git__free(repo->commondir);
 	git__free(repo->workdir);
@@ -453,6 +462,13 @@ static int load_workdir(
 
 		git_str_attach(&worktree, gitlink, 0);
 
+		/* Simple Git Desktop: README.md, patch 130 */
+		if (!repo->gitlink &&
+		    (repo->gitlink = git__strdup(worktree.ptr)) == NULL) {
+			error = -1;
+			goto cleanup;
+		}
+
 		if ((git_fs_path_dirname_r(&worktree, worktree.ptr)) < 0 ||
 		    git_fs_path_to_dir(&worktree) < 0) {
 			error = -1;
@@ -545,19 +561,13 @@ static size_t find_ceiling_dir_offset(
 	return (max_len <= min_len ? min_len : max_len);
 }
 
-/*
- * Read the contents of `file_path` and set `path_out` to the repo dir that
- * it points to.  Before calling, set `path_out` to the base directory that
- * should be used if the contents of `file_path` are a relative path.
- */
-static int read_gitfile(git_str *path_out, const char *file_path)
+/* Simple Git Desktop: README.md, patch 130. The first half of read_gitfile, for one
+ * who has to know the text before anybody looks where it leads. */
+static int read_gitfile_text(git_str *text_out, const char *file_path)
 {
 	int     error = 0;
 	git_str file = GIT_STR_INIT;
 	size_t  prefix_len = strlen(GIT_FILE_CONTENT_PREFIX);
-
-	GIT_ASSERT_ARG(path_out);
-	GIT_ASSERT_ARG(file_path);
 
 	if (git_futils_readbuffer(&file, file_path) < 0)
 		return -1;
@@ -573,23 +583,201 @@ static int read_gitfile(git_str *path_out, const char *file_path)
 			"the `.git` file at '%s' is malformed", file_path);
 		error = -1;
 	}
-	else if ((error = git_fs_path_dirname_r(path_out, file_path)) >= 0) {
+	else {
 		const char *gitlink = git_str_cstr(&file) + prefix_len;
 		while (*gitlink && git__isspace(*gitlink)) gitlink++;
 
-		error = git_fs_path_prettify_dir(
-			path_out, gitlink, git_str_cstr(path_out));
+		error = git_str_sets(text_out, gitlink);
 	}
 
 	git_str_dispose(&file);
 	return error;
 }
 
+/*
+ * Read the contents of `file_path` and set `path_out` to the repo dir that
+ * it points to.  Before calling, set `path_out` to the base directory that
+ * should be used if the contents of `file_path` are a relative path.
+ */
+static int read_gitfile(git_str *path_out, const char *file_path)
+{
+	int error;
+	git_str text = GIT_STR_INIT;
+
+	GIT_ASSERT_ARG(path_out);
+	GIT_ASSERT_ARG(file_path);
+
+	if ((error = read_gitfile_text(&text, file_path)) == 0 &&
+	    (error = git_fs_path_dirname_r(path_out, file_path)) >= 0)
+		error = git_fs_path_prettify_dir(
+			path_out, text.ptr, git_str_cstr(path_out));
+
+	git_str_dispose(&text);
+	return error;
+}
+
+struct repo_paths {
+	git_str gitdir;
+	git_str workdir;
+	git_str gitlink;
+	git_str commondir;
+
+	/* Simple Git Desktop: README.md, patch 130. The Git folder itself was
+	 * opened, not the folder that holds it or its `.git` file. */
+	bool by_itself;
+};
+
+#define REPO_PATHS_INIT { GIT_STR_INIT }
+
+GIT_INLINE(void) repo_paths_dispose(struct repo_paths *paths)
+{
+	git_str_dispose(&paths->gitdir);
+	git_str_dispose(&paths->workdir);
+	git_str_dispose(&paths->gitlink);
+	git_str_dispose(&paths->commondir);
+}
+
 typedef struct {
 	const char *repo_path;
+	const char *repo_real;
 	git_str tmp;
+	git_str real;
 	bool *is_safe;
 } validate_ownership_data;
+
+/*
+ * Simple Git Desktop: README.md, patch 130. The name of a folder that is there,
+ * without a link in it, and on Windows with `//host/share` in the place of the
+ * letter of a connected drive. It ends in a slash.
+ */
+static int real_name(git_str *out, const char *path)
+{
+#ifdef GIT_WIN32
+	git_win32_path name;
+	git_win32_utf8_path utf8;
+	HANDLE folder;
+	DWORD len;
+
+	if (git_win32_path_from_utf8(name, path) < 0)
+		return -1;
+
+	folder = CreateFileW(name, 0,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+
+	if (folder == INVALID_HANDLE_VALUE)
+		return -1;
+
+	len = GetFinalPathNameByHandleW(folder, name, GIT_WIN_PATH_UTF16,
+		FILE_NAME_NORMALIZED);
+	CloseHandle(folder);
+
+	if (!len || len >= GIT_WIN_PATH_UTF16)
+		return -1;
+
+	git_win32_path_remove_namespace(name, len);
+
+	if (git_win32_path_to_utf8(utf8, name) < 0)
+		return -1;
+
+	git_fs_path_mkposix(utf8);
+
+	if (git_str_sets(out, utf8) < 0)
+		return -1;
+
+	return git_fs_path_to_dir(out);
+#else
+	return git_fs_path_prettify_dir(out, path, NULL);
+#endif
+}
+
+/* The same, or the name as it is given where the system doesn't tell: on Windows
+ * the driver of a disk may not know the question */
+static int real_or_given_name(git_str *out, const char *path)
+{
+	if (real_name(out, path) == 0)
+		return 0;
+
+	git_error_clear();
+
+	if (git_str_sets(out, path) < 0)
+		return -1;
+
+	git_fs_path_mkposix(out->ptr);
+	return git_fs_path_to_dir(out);
+}
+
+/*
+ * The name that a Git folder is compared by. On Windows the engine opens the same
+ * folder by the letter of a connected drive and by its real name. (Elsewhere the
+ * paths of a repository are real names already.)
+ */
+static int name_to_compare(git_str *out, const char *path)
+{
+#ifdef GIT_WIN32
+	return real_or_given_name(out, path);
+#else
+	return git_str_sets(out, path);
+#endif
+}
+
+/*
+ * Simple Git Desktop: README.md, patches 75 and 76. Whether the repository is
+ * `folder` (which ends in a slash), or with `below` one inside it.
+ */
+static bool entry_covers(const char *repo_path, const char *folder, bool below)
+{
+	if (!below)
+		return strcmp(folder, repo_path) == 0;
+
+	return git__prefixcmp(repo_path, folder) == 0 &&
+		repo_path[strlen(folder)] != '\0';
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 76. The real name of the folder that an
+ * entry gives as a full path or below `~/`, with a slash at its end. False for
+ * any other entry, and when the folder cannot be resolved: the entry then
+ * stands for nothing but its own text.
+ */
+static bool entry_real_name(git_str *out, const char *folder)
+{
+	git_str home = GIT_STR_INIT;
+	bool found = false;
+
+#ifdef GIT_WIN32
+	/* not known what Git for Windows makes of these */
+	if (strchr(folder, '\\') != NULL)
+		return false;
+#endif
+
+	if (folder[0] == '~' && folder[1] == '/') {
+		if (git_sysdir_expand_homedir_file(&home, folder + 2) == 0)
+			folder = home.ptr;
+	}
+
+	if (git_fs_path_root(folder) >= 0)
+		found = git_fs_path_prettify_dir(out, folder, NULL) == 0;
+
+#ifdef GIT_WIN32
+	/* patch 130: a link there, or a connected drive. (One that names another
+	 * computer stands for its text.) */
+	if (found && !git_fs_path_is_dirsep(out->ptr[0])) {
+		git_str real = GIT_STR_INIT;
+
+		if (real_name(&real, out->ptr) == 0)
+			git_str_swap(out, &real);
+
+		git_str_dispose(&real);
+	}
+#endif
+
+	if (!found)
+		git_error_clear();
+
+	git_str_dispose(&home);
+	return found;
+}
 
 static int validate_ownership_cb(const git_config_entry *entry, void *payload)
 {
@@ -615,15 +803,9 @@ static int validate_ownership_cb(const git_config_entry *entry, void *payload)
 			git_str_shorten(&data->tmp, 1);
 		}
 
-		if (!git_fs_path_is_root(data->tmp.ptr)) {
-			/* Input must not have trailing backslash. */
-			if (!data->tmp.size ||
-			    (!is_prefix && data->tmp.ptr[data->tmp.size - 1] == '/'))
-				return 0;
-
-			if (!is_prefix && git_fs_path_to_dir(&data->tmp) < 0)
-				return -1;
-		}
+		/* (one that ends in a slash already is kept: patch 76) */
+		if (!is_prefix && git_fs_path_to_dir(&data->tmp) < 0)
+			return -1;
 
 		test_path = data->tmp.ptr;
 
@@ -653,9 +835,13 @@ static int validate_ownership_cb(const git_config_entry *entry, void *payload)
 		if (strncmp(test_path, "%(prefix)//", strlen("%(prefix)//")) == 0)
 			test_path += strlen("%(prefix)/");
 
-		match = is_prefix ?
-			(git__prefixcmp(data->repo_path, test_path) == 0) :
-			(strcmp(test_path, data->repo_path) == 0);
+		match = entry_covers(data->repo_path, test_path, is_prefix) ||
+			(data->repo_real &&
+			 entry_covers(data->repo_real, test_path, is_prefix)) ||
+			(entry_real_name(&data->real, test_path) &&
+			 (entry_covers(data->repo_path, data->real.ptr, is_prefix) ||
+			  (data->repo_real &&
+			   entry_covers(data->repo_real, data->real.ptr, is_prefix))));
 
 		if (match)
 			*data->is_safe = true;
@@ -666,17 +852,24 @@ static int validate_ownership_cb(const git_config_entry *entry, void *payload)
 
 static int validate_ownership_config(
 	bool *is_safe,
-	const char *path,
-	bool use_env)
+	git_config *config,
+	const char *path)
 {
 	validate_ownership_data ownership_data = {
-		path, GIT_STR_INIT, is_safe
+		path, NULL, GIT_STR_INIT, GIT_STR_INIT, is_safe
 	};
-	git_config *config;
+	git_str repo_real = GIT_STR_INIT;
 	int error;
 
-	if (load_global_config(&config, use_env) != 0)
-		return 0;
+	*is_safe = false;
+
+#ifdef GIT_WIN32
+	/* (elsewhere the paths of a repository are real names already) */
+	if (real_name(&repo_real, path) == 0)
+		ownership_data.repo_real = repo_real.ptr;
+	else
+		git_error_clear();
+#endif
 
 	error = git_config_get_multivar_foreach(config,
 		"safe.directory", NULL,
@@ -686,22 +879,367 @@ static int validate_ownership_config(
 	if (error == GIT_ENOTFOUND)
 		error = 0;
 
-	git_config_free(config);
 	git_str_dispose(&ownership_data.tmp);
+	git_str_dispose(&ownership_data.real);
+	git_str_dispose(&repo_real);
 
 	return error;
 }
 
-static int validate_ownership_path(bool *is_safe, const char *path)
+/*
+ * Simple Git Desktop: README.md, patch 130. What the text of a path says on
+ * Windows: 1 for a folder on another computer, 0 for one that isn't, and else the
+ * letter of its drive, because only the system knows where that is. (Every system
+ * has the function, for its test.)
+ */
+int git_repository__place_of(const char *path)
+{
+#define IS_SEP(c) ((c) == '/' || (c) == '\\')
+	bool is_long = IS_SEP(path[0]) && IS_SEP(path[1]);
+
+	if (is_long) {
+		if (path[2] != '?' || !IS_SEP(path[3]))
+			return 1;
+
+		path += 4;
+	}
+#undef IS_SEP
+
+	if (git__isalpha(path[0]) && path[1] == ':')
+		return path[0];
+
+	/* `//?/UNC/host`, and devices, some of which lead to another computer, too;
+	 * but not a disk of this one by the name of its volume */
+	return is_long && git__prefixcmp_icase(path, "Volume{") != 0;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 130. Windows: which folders on another
+ * computer are not trusted by their owner, who is the other computer's word.
+ */
+typedef enum {
+	/* each: a repository that is opened */
+	SHARES_ALL = 0,
+	/* one that is named with two slashes, but none by the letter of a
+	 * connected drive: what a push goes to, as with Git */
+	SHARES_BY_NAME,
+	/* none: what a fetch takes from, and the checkout of a Git folder here */
+	SHARES_NONE
+} which_shares;
+
+static bool is_on_a_share(const char *path, which_shares which)
+{
+#ifdef GIT_WIN32
+	wchar_t root[] = L"?:\\";
+	int place;
+
+	if (which == SHARES_NONE)
+		return false;
+
+	place = git_repository__place_of(path);
+
+	if (place <= 1 || which == SHARES_BY_NAME)
+		return place == 1;
+
+	root[0] = (wchar_t)place;
+	return GetDriveTypeW(root) == DRIVE_REMOTE;
+#else
+	GIT_UNUSED(path);
+	GIT_UNUSED(which);
+	return false;
+#endif
+}
+
+/* Whether a folder on this computer is there only by a link to another one */
+static bool leads_to_a_share(const char *path)
+{
+#ifdef GIT_WIN32
+	git_str real = GIT_STR_INIT;
+	bool found = false;
+
+	if (real_name(&real, path) == 0)
+		found = is_on_a_share(real.ptr, SHARES_ALL);
+	else
+		git_error_clear();
+
+	git_str_dispose(&real);
+	return found;
+#else
+	GIT_UNUSED(path);
+	return false;
+#endif
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 130. Windows: whether `path` names another
+ * computer, or a link on its way or at its end leads to one. Each part is looked at
+ * by itself, and a link is read as text. What isn't there or can't be told counts as
+ * such a path, too. (Every system has the function, for its test.)
+ */
+int git_repository__share_on_the_way(const char *path)
+{
+	git_str whole = GIT_STR_INIT, part = GIT_STR_INIT, next = GIT_STR_INIT;
+	char goal[GIT_PATH_MAX];
+	struct stat st;
+	size_t end;
+	int root, len, links, found = 1;
+
+	if (git_str_sets(&whole, path) < 0)
+		goto done;
+
+	/* (Windows follows 63 links) */
+	for (links = 0; links < 64; links++) {
+		git_fs_path_mkposix(whole.ptr);
+
+		if (git_repository__place_of(whole.ptr) == 1 ||
+		    is_on_a_share(whole.ptr, SHARES_ALL))
+			goto done;
+
+		if (!git__prefixcmp(whole.ptr, "//?/"))
+			git_str_consume_bytes(&whole, 4);
+
+		if ((root = git_fs_path_root(whole.ptr)) < 0 ||
+		    git_fs_path_resolve_relative(&whole, root + 1) < 0)
+			goto done;
+
+		/* up to the first link */
+		for (end = root + 1; ; end++) {
+			end += strcspn(whole.ptr + end, "/");
+
+			/* (can't be told) */
+			if (strchr(". ", whole.ptr[end - 1]) ||
+			    memchr(whole.ptr + root, ':', end - root) ||
+			    git_str_set(&part, whole.ptr, end) < 0 ||
+			    p_lstat(part.ptr, &st) < 0)
+				goto done;
+
+			if (S_ISLNK(st.st_mode))
+				break;
+
+			if (!whole.ptr[end] || !whole.ptr[end + 1]) {
+				found = 0;
+				goto done;
+			}
+		}
+
+		if ((len = p_readlink(part.ptr, goal, sizeof(goal) - 1)) <= 0)
+			goto done;
+
+		goal[len] = '\0';
+		git_fs_path_mkposix(goal);
+		git_str_clear(&next);
+
+		/* `/x` is on the drive of the link, and `x` beside it */
+		if (goal[0] == '/' && goal[1] != '/')
+			git_str_set(&next, whole.ptr, root);
+		else if (goal[0] != '/' && git_fs_path_root(goal) < 0)
+			git_str_set(&next, whole.ptr, git_str_rfind(&part, '/') + 1);
+
+		git_str_puts(&next, goal);
+		git_str_puts(&next, whole.ptr + end);
+
+		if (git_str_oom(&next))
+			goto done;
+
+		git_str_swap(&whole, &next);
+	}
+
+done:
+	git_error_clear();
+	git_str_dispose(&whole);
+	git_str_dispose(&part);
+	git_str_dispose(&next);
+	return found;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 130. The Git folders that an operation of
+ * this process works in at this moment, by their real names: one that it has
+ * just made, or the one of a linked worktree of a repository that it has open.
+ * Git makes a repository without an entry on another computer and on a disk that
+ * gives new files another owner, and writes and removes the checkout of such a
+ * worktree there. So these are opened without a question. No name puts a folder
+ * in here that was there before: a new one is put in by the function that makes
+ * it, a worktree by the repository it belongs to.
+ */
+typedef struct at_work {
+	struct at_work *next;
+	size_t id;
+	char *gitdir;
+} at_work;
+
+static at_work *at_work_first;
+static size_t at_work_last_id;
+
+#if defined(GIT_THREADS) && defined(GIT_WIN32)
+static git_rwlock at_work_lock; /* (all zeroes is a free SRWLOCK) */
+#else
+static git_rwlock at_work_lock = GIT_RWLOCK_STATIC_INIT;
+#endif
+
+static int at_work_add(size_t *id, const char *gitdir)
+{
+	git_str real = GIT_STR_INIT;
+	at_work *one;
+
+	*id = 0;
+
+	if (real_or_given_name(&real, gitdir) < 0)
+		return -1;
+
+	one = git__calloc(1, sizeof(at_work));
+
+	if (!one || git_rwlock_wrlock(&at_work_lock) < 0) {
+		git__free(one);
+		git_str_dispose(&real);
+		return -1;
+	}
+
+	one->gitdir = git_str_detach(&real);
+	one->id = *id = ++at_work_last_id;
+	one->next = at_work_first;
+	at_work_first = one;
+
+	git_rwlock_wrunlock(&at_work_lock);
+	return 0;
+}
+
+static bool is_at_work(const char *gitdir)
+{
+	git_str real = GIT_STR_INIT;
+	const at_work *one;
+	bool any, found = false;
+
+	if (git_rwlock_rdlock(&at_work_lock) < 0)
+		return false;
+
+	any = at_work_first != NULL;
+	git_rwlock_rdunlock(&at_work_lock);
+
+	if (!any)
+		return false;
+
+	if (real_or_given_name(&real, gitdir) < 0)
+		git_error_clear();
+	else if (git_rwlock_rdlock(&at_work_lock) == 0) {
+		for (one = at_work_first; one && !found; one = one->next)
+			found = !strcmp(one->gitdir, real.ptr);
+
+		git_rwlock_rdunlock(&at_work_lock);
+	}
+
+	git_str_dispose(&real);
+	return found;
+}
+
+void git_repository__at_work_end(size_t id)
+{
+	at_work **at, *one = NULL;
+
+	if (!id || git_rwlock_wrlock(&at_work_lock) < 0)
+		return;
+
+	for (at = &at_work_first; *at && !one; ) {
+		if ((*at)->id == id) {
+			one = *at;
+			*at = one->next;
+		} else {
+			at = &(*at)->next;
+		}
+	}
+
+	git_rwlock_wrunlock(&at_work_lock);
+
+	if (one) {
+		git__free(one->gitdir);
+		git__free(one);
+	}
+}
+
+int git_repository__at_work_moved(size_t id, const char *gitdir)
+{
+	git_str real = GIT_STR_INIT;
+	at_work *one;
+	struct stat st;
+	int error = -1;
+
+	/* (the folder itself, not what a link leads to) */
+	if (p_lstat(gitdir, &st) < 0 || !S_ISDIR(st.st_mode) ||
+	    real_or_given_name(&real, gitdir) < 0 ||
+	    git_rwlock_wrlock(&at_work_lock) < 0)
+		goto done;
+
+	for (one = at_work_first; one && one->id != id; one = one->next)
+		/* the next one */;
+
+	/* what was moved is not where it was */
+	if (one && p_lstat(one->gitdir, &st) < 0) {
+		char *before = one->gitdir;
+
+		one->gitdir = git_str_detach(&real);
+		git__free(before);
+		error = 0;
+	}
+
+	git_rwlock_wrunlock(&at_work_lock);
+
+done:
+	if (error < 0)
+		git_error_set(GIT_ERROR_REPOSITORY,
+			"'%s' is not the new repository that was moved", gitdir);
+
+	git_str_dispose(&real);
+	return error;
+}
+
+int git_repository__worktree_at_work(
+	size_t *id,
+	const git_repository *repo,
+	const char *name)
+{
+	git_str path = GIT_STR_INIT;
+	struct stat st;
+	int error;
+
+	*id = 0;
+
+	if (!*name || !strcmp(name, ".") || !strcmp(name, "..") ||
+	    strchr(name, '/') || strchr(name, '\\')) {
+		git_error_set(GIT_ERROR_WORKTREE, "'%s' names no worktree", name);
+		return -1;
+	}
+
+	if ((error = git_str_join3(&path, '/', repo->commondir, "worktrees", name)) < 0)
+		return error;
+
+	if (p_lstat(path.ptr, &st) < 0 || !S_ISDIR(st.st_mode)) {
+		git_error_set(GIT_ERROR_WORKTREE, "there is no worktree '%s'", name);
+		error = GIT_ENOTFOUND;
+	} else {
+		error = at_work_add(id, path.ptr);
+	}
+
+	git_str_dispose(&path);
+	return error;
+}
+
+static int validate_ownership_path(
+	bool *is_safe,
+	const char *path,
+	which_shares which)
 {
 	git_fs_path_owner_t owner_level =
 		GIT_FS_PATH_OWNER_CURRENT_USER |
 		GIT_FS_PATH_USER_IS_ADMINISTRATOR |
 		GIT_FS_PATH_OWNER_RUNNING_SUDO;
-	int error = 0;
+	int error;
 
-	if (path)
-		error = git_fs_path_owner_is(is_safe, path, owner_level);
+	if (is_on_a_share(path, which)) {
+		*is_safe = false;
+		return 0;
+	}
+
+	error = git_fs_path_owner_is(is_safe, path, owner_level);
 
 	if (error == GIT_ENOTFOUND) {
 		*is_safe = true;
@@ -714,74 +1252,494 @@ static int validate_ownership_path(bool *is_safe, const char *path)
 	return error;
 }
 
-static int validate_ownership(git_repository *repo)
+/*
+ * Simple Git Desktop: README.md, patch 130. The checkouts that were opened
+ * because `safe.directory` has them. A Git folder that is opened by itself later
+ * may not say which checkout it belongs to (a submodule's, a separate one, the
+ * common one of a linked worktree); this list does. It allows nothing: at each
+ * use the setting is asked again for the checkout, and its links are followed
+ * again. The oldest goes when the list is full.
+ */
+#define KNOWN_CHECKOUTS_MAX 64
+
+typedef struct {
+	char *worktree;
+	char *gitdir;
+	char *commondir;
+} known_checkout;
+
+static known_checkout known_checkouts[KNOWN_CHECKOUTS_MAX];
+static size_t known_checkouts_len;
+static bool known_checkouts_shutdown;
+
+#if defined(GIT_THREADS) && defined(GIT_WIN32)
+static git_rwlock known_checkouts_lock; /* (all zeroes is a free SRWLOCK) */
+#else
+static git_rwlock known_checkouts_lock = GIT_RWLOCK_STATIC_INIT;
+#endif
+
+static void known_checkout_dispose(known_checkout *known)
 {
-	const char *validation_paths[3] = { NULL }, *path = NULL;
-	size_t validation_len = 0, i;
-	bool is_safe = false;
-	int error = 0;
+	git__free(known->worktree);
+	git__free(known->gitdir);
+	git__free(known->commondir);
+	memset(known, 0, sizeof(*known));
+}
 
-	/*
-	 * If there's a worktree, validate the permissions to it *and*
-	 * the git directory, and use the worktree as the configuration
-	 * key for allowlisting the directory. In a bare setup, only
-	 * look at the gitdir and use that as the allowlist. So we
-	 * examine all `validation_paths` but use only the first as
-	 * the configuration lookup.
-	 */
+static int known_checkout_dup(known_checkout *out, const known_checkout *from)
+{
+	out->worktree = git__strdup(from->worktree);
+	out->gitdir = git__strdup(from->gitdir);
+	out->commondir = git__strdup(from->commondir);
 
-	if (repo->workdir)
-		validation_paths[validation_len++] = repo->workdir;
+	if (out->worktree && out->gitdir && out->commondir)
+		return 0;
 
-	if (repo->gitlink)
-		validation_paths[validation_len++] = repo->gitlink;
+	known_checkout_dispose(out);
+	return -1;
+}
 
-	validation_paths[validation_len++] = repo->gitdir;
+static bool known_checkout_same(const known_checkout *a, const known_checkout *b)
+{
+	return !strcmp(a->worktree, b->worktree) &&
+		!strcmp(a->gitdir, b->gitdir) &&
+		!strcmp(a->commondir, b->commondir);
+}
 
-	for (i = 0; i < validation_len; i++) {
-		path = validation_paths[i];
+/* (the lock is held) */
+static void known_checkouts_remove(size_t i)
+{
+	known_checkout_dispose(&known_checkouts[i]);
+	known_checkouts_len--;
+	memmove(&known_checkouts[i], &known_checkouts[i + 1],
+		(known_checkouts_len - i) * sizeof(known_checkout));
+	memset(&known_checkouts[known_checkouts_len], 0, sizeof(known_checkout));
+}
 
-		if ((error = validate_ownership_path(&is_safe, path)) < 0)
+static void known_checkouts_global_shutdown(void)
+{
+	if (git_rwlock_wrlock(&known_checkouts_lock) < 0)
+		return;
+
+	while (known_checkouts_len)
+		known_checkouts_remove(known_checkouts_len - 1);
+
+	known_checkouts_shutdown = false;
+	git_rwlock_wrunlock(&known_checkouts_lock);
+}
+
+static int known_checkouts_add(
+	const char *worktree,
+	const char *gitdir,
+	const char *commondir)
+{
+	known_checkout known, copy;
+	git_str gitdir_name = GIT_STR_INIT, commondir_name = GIT_STR_INIT;
+	size_t i;
+	int error;
+
+	if ((error = name_to_compare(&gitdir_name, gitdir)) == 0 &&
+	    (error = name_to_compare(&commondir_name, commondir)) == 0) {
+		known.worktree = (char *)worktree;
+		known.gitdir = gitdir_name.ptr;
+		known.commondir = commondir_name.ptr;
+		error = known_checkout_dup(&copy, &known);
+	}
+
+	git_str_dispose(&gitdir_name);
+	git_str_dispose(&commondir_name);
+
+	if (error < 0)
+		return error;
+
+	if (git_rwlock_wrlock(&known_checkouts_lock) < 0) {
+		git_error_set(GIT_ERROR_OS, "failed to lock the known checkouts");
+		known_checkout_dispose(&copy);
+		return -1;
+	}
+
+	if (!known_checkouts_shutdown) {
+		if ((error = git_runtime_shutdown_register(known_checkouts_global_shutdown)) < 0)
 			goto done;
 
-		if (!is_safe)
+		known_checkouts_shutdown = true;
+	}
+
+	/* a checkout is there once, and the one opened last at the end */
+	for (i = 0; i < known_checkouts_len; i++) {
+		if (!strcmp(known_checkouts[i].worktree, copy.worktree)) {
+			known_checkouts_remove(i);
 			break;
+		}
 	}
 
-	if (is_safe ||
-	    (error = validate_ownership_config(
-			&is_safe, validation_paths[0], repo->use_env)) < 0)
-		goto done;
+	if (known_checkouts_len == KNOWN_CHECKOUTS_MAX)
+		known_checkouts_remove(0);
 
-	if (!is_safe) {
-		size_t path_len = git_fs_path_is_root(path) ?
-			strlen(path) : git_fs_path_dirlen(path);
-
-		git_error_set(GIT_ERROR_CONFIG,
-			"repository path '%.*s' is not owned by current user",
-			(int)min(path_len, INT_MAX), path);
-		error = GIT_EOWNER;
-	}
+	known_checkouts[known_checkouts_len++] = copy;
+	memset(&copy, 0, sizeof(copy));
 
 done:
+	git_rwlock_wrunlock(&known_checkouts_lock);
+	known_checkout_dispose(&copy);
 	return error;
 }
 
-struct repo_paths {
-	git_str gitdir;
-	git_str workdir;
-	git_str gitlink;
-	git_str commondir;
-};
-
-#define REPO_PATHS_INIT { GIT_STR_INIT }
-
-GIT_INLINE(void) repo_paths_dispose(struct repo_paths *paths)
+static void known_checkouts_forget(const known_checkout *known)
 {
-	git_str_dispose(&paths->gitdir);
-	git_str_dispose(&paths->workdir);
-	git_str_dispose(&paths->gitlink);
-	git_str_dispose(&paths->commondir);
+	size_t i;
+
+	if (git_rwlock_wrlock(&known_checkouts_lock) < 0)
+		return;
+
+	for (i = 0; i < known_checkouts_len; i++) {
+		if (known_checkout_same(&known_checkouts[i], known)) {
+			known_checkouts_remove(i);
+			break;
+		}
+	}
+
+	git_rwlock_wrunlock(&known_checkouts_lock);
+}
+
+/*
+ * Whether `gitdir` is the Git folder of a submodule in `commondir`: below its
+ * folder `modules` by its real name, without a link on the way.
+ */
+static bool is_submodule_gitdir(const char *commondir, const char *gitdir)
+{
+	size_t at = strlen(commondir), modules = CONST_STRLEN("modules/");
+	git_str path = GIT_STR_INIT;
+	struct stat st;
+	bool found = false;
+	char *slash;
+
+	if (git__prefixcmp(gitdir, commondir) != 0 ||
+	    git__prefixcmp(gitdir + at, "modules/") != 0 ||
+	    gitdir[at + modules] == '\0')
+		return false;
+
+	if (git_str_sets(&path, gitdir) < 0)
+		goto done;
+
+	while ((slash = strchr(path.ptr + at, '/')) != NULL) {
+		*slash = '\0';
+
+		if (p_lstat(path.ptr, &st) < 0 || !S_ISDIR(st.st_mode))
+			goto done;
+
+		*slash = '/';
+		at = (slash - path.ptr) + 1;
+	}
+
+	found = true;
+
+done:
+	git_str_dispose(&path);
+	return found;
+}
+
+/* Copies of the known checkouts that `gitdir` may belong to, the last one first */
+static int known_checkouts_of(
+	known_checkout out[KNOWN_CHECKOUTS_MAX],
+	size_t *out_len,
+	const char *gitdir)
+{
+	size_t i;
+	int error = 0;
+
+	*out_len = 0;
+
+	if (git_rwlock_rdlock(&known_checkouts_lock) < 0)
+		return 0;
+
+	for (i = known_checkouts_len; i > 0 && !error; i--) {
+		const known_checkout *known = &known_checkouts[i - 1];
+
+		if (strcmp(known->gitdir, gitdir) != 0 &&
+		    git__prefixcmp(gitdir, known->commondir) != 0)
+			continue;
+
+		if ((error = known_checkout_dup(&out[*out_len], known)) == 0)
+			(*out_len)++;
+	}
+
+	git_rwlock_rdunlock(&known_checkouts_lock);
+	return error;
+}
+
+static bool same_git_folder(const char *one, const char *other)
+{
+	git_str a = GIT_STR_INIT, b = GIT_STR_INIT;
+	bool same = !strcmp(one, other);
+
+#ifdef GIT_WIN32
+	if (!same)
+		same = name_to_compare(&a, one) == 0 &&
+			name_to_compare(&b, other) == 0 && !strcmp(a.ptr, b.ptr);
+#endif
+
+	git_str_dispose(&a);
+	git_str_dispose(&b);
+	return same;
+}
+
+/*
+ * Whether `worktree` holds the Git folder `gitdir`, or a `.git` file that leads
+ * to it. (Both end in a slash.)
+ */
+static bool worktree_leads_to(const char *worktree, const char *gitdir)
+{
+	git_str path = GIT_STR_INIT, link = GIT_STR_INIT;
+	struct stat st;
+	const char *to = NULL;
+	bool found = false;
+
+	if (git_str_joinpath(&path, worktree, DOT_GIT) == 0 &&
+	    p_stat(path.ptr, &st) == 0) {
+		if (S_ISDIR(st.st_mode) && git_fs_path_to_dir(&path) == 0)
+			to = path.ptr;
+		else if (S_ISREG(st.st_mode) && read_gitfile(&link, path.ptr) == 0)
+			to = link.ptr;
+	}
+
+	if (to)
+		found = same_git_folder(to, gitdir);
+	else
+		git_error_clear();
+
+	git_str_dispose(&path);
+	git_str_dispose(&link);
+	return found;
+}
+
+#ifdef GIT_WIN32
+/*
+ * Whether the file `gitdir` of a linked worktree here, `dot_git`, or the `.git` file
+ * it names leads to another computer.
+ */
+static bool worktree_asks_a_share(const char *dot_git)
+{
+	git_str text = GIT_STR_INIT, path = GIT_STR_INIT;
+	struct stat st;
+	bool asks = true;
+
+	if (git_repository__share_on_the_way(dot_git) || p_stat(dot_git, &st) < 0)
+		goto done;
+
+	if (S_ISREG(st.st_mode)) {
+		if (read_gitfile_text(&text, dot_git) < 0)
+			goto done;
+
+		/* (as read_gitfile takes it) */
+		if (git_fs_path_root(text.ptr) < 0 &&
+		    (git_fs_path_dirname_r(&path, dot_git) < 0 ||
+		     git_str_putc(&path, '/') < 0))
+			goto done;
+
+		if (git_str_puts(&path, text.ptr) < 0 ||
+		    git_repository__share_on_the_way(path.ptr))
+			goto done;
+	}
+
+	asks = false;
+
+done:
+	git_str_dispose(&text);
+	git_str_dispose(&path);
+	return asks;
+}
+#endif
+
+/*
+ * The folder of the linked worktree with the Git folder `gitdir`. Its file
+ * `gitdir` only says where to look: the folder counts when it leads back here.
+ */
+static bool linked_worktree_of(git_str *out, const char *gitdir)
+{
+	git_str path = GIT_STR_INIT;
+	struct stat st;
+	char *link = NULL;
+	bool found = false;
+
+	/* (it is a file) */
+	if (git_str_joinpath(&path, gitdir, GIT_GITDIR_FILE) < 0 ||
+	    p_lstat(path.ptr, &st) < 0 || !S_ISREG(st.st_mode))
+		goto done;
+
+	if ((link = git_worktree__read_link(gitdir, GIT_GITDIR_FILE)) == NULL ||
+	    git__suffixcmp(link, "/" DOT_GIT) != 0)
+		goto done;
+
+#ifdef GIT_WIN32
+	/* (a folder on another computer is no such worktree) */
+	if (worktree_asks_a_share(link))
+		goto done;
+#endif
+
+	found = git_fs_path_dirname_r(&path, link) >= 0 &&
+		git_fs_path_prettify_dir(out, path.ptr, NULL) == 0 &&
+		worktree_leads_to(out->ptr, gitdir);
+
+done:
+	if (!found)
+		git_error_clear();
+
+	git__free(link);
+	git_str_dispose(&path);
+	return found;
+}
+
+static int known_checkout_allows(
+	bool *allowed,
+	git_config *config,
+	const known_checkout *known,
+	const char *gitdir)
+{
+	git_str path = GIT_STR_INIT, commondir = GIT_STR_INIT;
+	bool separate;
+	int error;
+
+	if (strcmp(known->gitdir, gitdir) != 0 &&
+	    strcmp(known->commondir, gitdir) != 0 &&
+	    !is_submodule_gitdir(known->commondir, gitdir))
+		return 0;
+
+	if ((error = validate_ownership_config(allowed, config, known->worktree)) < 0 ||
+	    !*allowed)
+		return error;
+
+	if ((error = git_str_sets(&path, known->gitdir)) < 0)
+		return error;
+
+	*allowed = worktree_leads_to(known->worktree, known->gitdir) &&
+		lookup_commondir(&separate, &commondir, &path, 0) == 0 &&
+		same_git_folder(commondir.ptr, known->commondir);
+
+	if (!*allowed) {
+		git_error_clear();
+		known_checkouts_forget(known);
+	}
+
+	git_str_dispose(&path);
+	git_str_dispose(&commondir);
+	return 0;
+}
+
+/*
+ * Whether `safe.directory` has the repository. Found by its folder or by a
+ * `.git` file there, the name is that folder. Of a Git folder that was opened by
+ * itself it is its own name; the folder that holds it when it is called `.git`;
+ * and the checkout that leads to it.
+ */
+static int is_allowed(
+	bool *allowed,
+	const git_repository *repo,
+	const char *worktree)
+{
+	known_checkout known[KNOWN_CHECKOUTS_MAX];
+	size_t known_len = 0, i;
+	git_str name = GIT_STR_INIT;
+	git_config *config;
+	int error;
+
+	*allowed = false;
+
+	if (load_global_config(&config, repo->use_env) != 0)
+		return 0;
+
+	if (worktree) {
+		error = validate_ownership_config(allowed, config, worktree);
+		goto done;
+	}
+
+	if ((error = validate_ownership_config(allowed, config, repo->gitdir)) < 0 ||
+	    *allowed)
+		goto done;
+
+	if (git__suffixcmp(repo->gitdir, "/" DOT_GIT "/") == 0) {
+		if ((error = git_fs_path_dirname_r(&name, repo->gitdir)) < 0 ||
+		    (error = git_fs_path_to_dir(&name)) < 0 ||
+		    (error = validate_ownership_config(allowed, config, name.ptr)) < 0 ||
+		    *allowed)
+			goto done;
+	}
+
+	if (repo->is_worktree && linked_worktree_of(&name, repo->gitdir)) {
+		if ((error = validate_ownership_config(allowed, config, name.ptr)) < 0 ||
+		    *allowed)
+			goto done;
+	}
+
+	if ((error = name_to_compare(&name, repo->gitdir)) < 0 ||
+	    (error = known_checkouts_of(known, &known_len, name.ptr)) < 0)
+		goto done;
+
+	for (i = 0; i < known_len && !error && !*allowed; i++)
+		error = known_checkout_allows(allowed, config, &known[i], name.ptr);
+
+done:
+	for (i = 0; i < known_len; i++)
+		known_checkout_dispose(&known[i]);
+
+	git_str_dispose(&name);
+	git_config_free(config);
+	return error;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 130. Asks for the owner of `paths`, up to
+ * the first that belongs to somebody else, and then whether the repository is
+ * allowed all the same. `worktree` is the folder it was found in, NULL when the
+ * Git folder was opened by itself. `which` are the folders on another computer
+ * whose owner counts for nothing.
+ */
+static int validate_ownership(
+	bool *by_entry,
+	const git_repository *repo,
+	const char *worktree,
+	const char **paths,
+	size_t paths_len,
+	which_shares which)
+{
+	const char *path = NULL;
+	bool is_safe = true;
+	size_t i, path_len;
+	int error;
+
+	*by_entry = false;
+
+	for (i = 0; i < paths_len && is_safe; i++) {
+		path = paths[i];
+
+		if ((error = validate_ownership_path(&is_safe, path, which)) < 0)
+			return error;
+	}
+
+	/* (what a folder here leads to; the Git folder is mostly in the other) */
+	if (is_safe && which == SHARES_ALL) {
+		path = repo->gitdir;
+		is_safe = !leads_to_a_share(path);
+
+		if (is_safe && worktree && repo->gitlink) {
+			path = worktree;
+			is_safe = !leads_to_a_share(path);
+		}
+	}
+
+	if (is_safe)
+		return 0;
+
+	if ((error = is_allowed(by_entry, repo, worktree)) < 0 || *by_entry)
+		return error;
+
+	path_len = git_fs_path_is_root(path) ?
+		strlen(path) : git_fs_path_dirlen(path);
+
+	git_error_set(GIT_ERROR_CONFIG,
+		"repository path '%.*s' is not owned by current user",
+		(int)min(path_len, INT_MAX), path);
+	return GIT_EOWNER;
 }
 
 static int find_repo_traverse(
@@ -851,8 +1809,10 @@ static int find_repo_traverse(
 					    (error = git_str_set(&out->gitdir, path.ptr, path.size)) < 0)
 						goto out;
 
-					if ((error = git_str_attach(&out->gitlink, git_worktree__read_link(path.ptr, GIT_GITDIR_FILE), 0)) < 0)
-						goto out;
+					/* (what the file `gitdir` of a linked
+					 * worktree says is read by load_workdir) */
+					out->by_itself = !in_dot_git ||
+						(flags & GIT_REPOSITORY_OPEN_NO_DOTGIT);
 
 					git_str_swap(&common_link, &out->commondir);
 
@@ -1191,11 +2151,19 @@ int git_repository_open_ext(
 	struct repo_paths paths = { GIT_STR_INIT };
 	git_repository *repo = NULL;
 	git_config *config = NULL;
+	git_str worktree = GIT_STR_INIT;
+	const char *asked[3];
+	size_t asked_len = 0;
+	bool validate = git_repository__validate_ownership, by_entry = false;
+	which_shares which = (flags & OPEN_AS_SOURCE) ? SHARES_NONE :
+		(flags & OPEN_AS_TARGET) ? SHARES_BY_NAME : SHARES_ALL;
 	unsigned is_worktree;
 	int error;
 
 	if (repo_ptr)
 		*repo_ptr = NULL;
+
+	flags &= ~(OPEN_AS_SOURCE | OPEN_AS_TARGET);
 
 	error = find_repo(&paths, start_path, ceiling_dirs, flags);
 
@@ -1223,6 +2191,35 @@ int git_repository_open_ext(
 		goto cleanup;
 
 	repo->is_worktree = is_worktree;
+
+	/* (an operation works in it: made by it, or registered in a repository
+	 * that was asked for. For what a fetch takes from that says nothing.) */
+	if (validate && which != SHARES_NONE && is_at_work(repo->gitdir))
+		validate = false;
+
+	/*
+	 * Simple Git Desktop: README.md, patch 130. Whose the folder is in which
+	 * the repository was found, its `.git` file and its Git folder. Nothing
+	 * else of the repository has been read, and nothing is before this is
+	 * answered.
+	 */
+	if (validate) {
+		if (!paths.by_itself && paths.workdir.size) {
+			if ((error = git_str_set(&worktree, paths.workdir.ptr, paths.workdir.size)) < 0)
+				goto cleanup;
+
+			asked[asked_len++] = worktree.ptr;
+
+			if (repo->gitlink)
+				asked[asked_len++] = repo->gitlink;
+		}
+
+		asked[asked_len++] = repo->gitdir;
+
+		if ((error = validate_ownership(&by_entry, repo, worktree.size ? worktree.ptr : NULL,
+				asked, asked_len, which)) < 0)
+			goto cleanup;
+	}
 
 	error = read_repository_format(repo);
 	if (error < 0)
@@ -1254,15 +2251,30 @@ int git_repository_open_ext(
 		goto cleanup;
 
 	/*
-	 * Ensure that the git directory and worktree are
-	 * owned by the current user.
+	 * Simple Git Desktop: README.md, patch 130. A Git folder that was opened
+	 * by itself, and is ours, has now said which checkout it works on: that
+	 * has to be ours, too. (Git does not ask. On another computer its owner
+	 * is enough: a worktree that was made there belongs to a repository here,
+	 * and needs an entry only when it is opened by its folder.)
 	 */
-	if (git_repository__validate_ownership &&
-	    (error = validate_ownership(repo)) < 0)
-		goto cleanup;
+	if (validate && !by_entry && !worktree.size && repo->workdir) {
+		asked_len = 0;
+		asked[asked_len++] = repo->workdir;
+
+		if (repo->gitlink)
+			asked[asked_len++] = repo->gitlink;
+
+		if ((error = validate_ownership(&by_entry, repo, NULL,
+				asked, asked_len, SHARES_NONE)) < 0)
+			goto cleanup;
+	}
+
+	if (by_entry && worktree.size)
+		error = known_checkouts_add(worktree.ptr, repo->gitdir, repo->commondir);
 
 cleanup:
 	repo_paths_dispose(&paths);
+	git_str_dispose(&worktree);
 	git_config_free(config);
 	forget_format_config(repo);
 
@@ -1278,6 +2290,20 @@ int git_repository_open(git_repository **repo_out, const char *path)
 {
 	return git_repository_open_ext(
 		repo_out, path, GIT_REPOSITORY_OPEN_NO_SEARCH, NULL);
+}
+
+/* Simple Git Desktop: README.md, patch 130 */
+int git_repository__open_source(git_repository **repo_out, const char *path)
+{
+	return git_repository_open_ext(
+		repo_out, path, GIT_REPOSITORY_OPEN_NO_SEARCH | OPEN_AS_SOURCE, NULL);
+}
+
+/* Simple Git Desktop: README.md, patch 130 */
+int git_repository__open_target(git_repository **repo_out, const char *path)
+{
+	return git_repository_open_ext(
+		repo_out, path, GIT_REPOSITORY_OPEN_NO_SEARCH | OPEN_AS_TARGET, NULL);
 }
 
 int git_repository_open_from_worktree(git_repository **repo_out, git_worktree *wt)
@@ -2086,6 +3112,13 @@ static int load_objectformat(git_repository *repo, git_config *config)
 		goto done;
 	}
 
+	/* Simple Git Desktop: Git stops at a setting without a value with these words (README.md, patch 24). */
+	if (!entry->value) {
+		git_error_set(GIT_ERROR_CONFIG, "missing value for 'extensions.objectformat'");
+		error = -1;
+		goto done;
+	}
+
 	if ((repo->oid_type = git_oid_type_fromstr(entry->value)) == 0) {
 		git_error_set(GIT_ERROR_REPOSITORY,
 			"unknown object format '%s'", entry->value);
@@ -2156,6 +3189,13 @@ static int load_refstorage_format(git_repository *repo, git_config *config)
 			error = 0;
 		}
 
+		goto done;
+	}
+
+	/* Simple Git Desktop: see load_objectformat (README.md, patch 24). */
+	if (!entry->value) {
+		git_error_set(GIT_ERROR_CONFIG, "missing value for 'extensions.refstorage'");
+		error = -1;
 		goto done;
 	}
 
@@ -2996,8 +4036,9 @@ int git_repository_init(
 	return git_repository_init_ext(repo_out, path, &opts);
 }
 
-int git_repository_init_ext(
+static int init_ext(
 	git_repository **out,
+	size_t *at_work_id,
 	const char *given_repo,
 	git_repository_init_options *opts)
 {
@@ -3107,6 +4148,11 @@ int git_repository_init_ext(
 			goto out;
 	}
 
+	/* Simple Git Desktop: README.md, patch 130. (One that was there has gone
+	 * out with an error above, by GIT_REPOSITORY_INIT_NO_REINIT.) */
+	if (at_work_id && (error = at_work_add(at_work_id, repo_path.ptr)) < 0)
+		goto out;
+
 	if ((error = git_repository_open(out, repo_path.ptr)) < 0)
 		goto out;
 
@@ -3124,6 +4170,40 @@ out:
 	git_str_dispose(&wd_path);
 	git_str_dispose(&path);
 	git__free(initial_head);
+
+	return error;
+}
+
+int git_repository_init_ext(
+	git_repository **out,
+	const char *given_repo,
+	git_repository_init_options *opts)
+{
+	return init_ext(out, NULL, given_repo, opts);
+}
+
+/* Simple Git Desktop: README.md, patch 130 */
+int git_repository__init_at_work(
+	git_repository **out,
+	size_t *id,
+	const char *given_repo,
+	git_repository_init_options *opts)
+{
+	int error;
+
+	GIT_ASSERT_ARG(out);
+	GIT_ASSERT_ARG(opts);
+
+	*out = NULL;
+	*id = 0;
+	opts->flags |= GIT_REPOSITORY_INIT_NO_REINIT;
+
+	if ((error = init_ext(out, id, given_repo, opts)) < 0) {
+		git_repository__at_work_end(*id);
+		git_repository_free(*out);
+		*out = NULL;
+		*id = 0;
+	}
 
 	return error;
 }
@@ -3322,7 +4402,8 @@ int git_repository_initialbranch(git_str *out, git_repository *repo)
 		return error;
 
 	if ((error = git_config_get_entry(&entry, config, "init.defaultbranch")) == 0 &&
-		*entry->value) {
+		/* Simple Git Desktop: without a value it is the default branch, as in Git's clone (patch 24). */
+		entry->value && *entry->value) {
 		branch = entry->value;
 	}
 	else if (!error || error == GIT_ENOTFOUND) {

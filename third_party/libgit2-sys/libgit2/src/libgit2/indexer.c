@@ -59,6 +59,8 @@ struct git_indexer {
 	off64_t off;
 	off64_t entry_start;
 	git_object_t entry_type;
+	size_t entry_size; /* what its head says; README.md, patch 46 */
+	size_t entry_read; /* what has come out of it so far */
 	git_str entry_data;
 	git_packfile_stream stream;
 	size_t nr_objects;
@@ -291,6 +293,22 @@ static int hash_header(git_hash_ctx *ctx, off64_t len, git_object_t type)
 	return git_hash_update(ctx, buffer, hdrlen);
 }
 
+/* Simple Git Desktop: README.md, patch 46. An object is as long as its head says. */
+static int count_entry_data(git_indexer *idx, size_t read, bool done)
+{
+	idx->entry_read += read;
+
+	if (idx->entry_read > idx->entry_size ||
+	    (done && idx->entry_read != idx->entry_size)) {
+		git_error_set(GIT_ERROR_INDEXER,
+			"the pack is damaged: the object at offset %" PRId64
+			" is not as long as it says", (int64_t)idx->entry_start);
+		return -1;
+	}
+
+	return 0;
+}
+
 static int hash_object_stream(git_indexer*idx, git_packfile_stream *stream)
 {
 	ssize_t read;
@@ -301,6 +319,9 @@ static int hash_object_stream(git_indexer*idx, git_packfile_stream *stream)
 	do {
 		if ((read = git_packfile_stream_read(stream, idx->objbuf, sizeof(idx->objbuf))) < 0)
 			break;
+
+		if (count_entry_data(idx, read, read == 0) < 0)
+			return -1;
 
 		if ((idx->do_verify || (idx->outside && idx->entry_type != GIT_OBJECT_BLOB)) &&
 		    git_str_put(&idx->entry_data, idx->objbuf, read) < 0)
@@ -344,6 +365,9 @@ static int read_object_stream(git_indexer *idx, git_packfile_stream *stream)
 
 	do {
 		read = git_packfile_stream_read(stream, idx->objbuf, sizeof(idx->objbuf));
+
+		if (read >= 0 && count_entry_data(idx, read, read == 0) < 0)
+			return -1;
 	} while (read > 0);
 
 	if (read < 0)
@@ -365,7 +389,8 @@ static int crc_object(uint32_t *crc_out, git_mwindow_file *mwf, off64_t start, o
 		if (ptr == NULL)
 			return -1;
 
-		len = min(left, (unsigned int)size);
+		/* (README.md, patch 45: the size in its full width) */
+		len = (off64_t)left < size ? left : (unsigned int)size;
 		crc = crc32(crc, ptr, len);
 		size -= len;
 		start += len;
@@ -426,7 +451,7 @@ static int check_object_connectivity(git_indexer *idx, const git_rawobj *obj)
 	 * we assume that the ODB has a complete graph.
 	 */
 	if (idx->odb && git_odb_exists(idx->odb, &object->cached.oid))
-		return 0;
+		goto out;
 
 	switch (obj->type) {
 		case GIT_OBJECT_TREE:
@@ -501,6 +526,14 @@ static int note_object(
 		&idx->pack->idx_cache, &pentry->id, type, data, len);
 }
 
+/* Simple Git Desktop: README.md, patch 45 */
+static int refuse_twice(const git_oid *id)
+{
+	git_error_set(GIT_ERROR_INDEXER,
+		"the pack has the object %s twice; such a pack is refused", git_oid_tostr_s(id));
+	return -1;
+}
+
 static int store_object(git_indexer *idx)
 {
 	int i, error;
@@ -540,21 +573,17 @@ static int store_object(git_indexer *idx)
 		    idx->entry_type
 		};
 
-		if ((error = check_object_connectivity(idx, &rawobj)) < 0)
+		if ((error = check_object_connectivity(idx, &rawobj)) < 0) {
+			git__free(pentry);
 			goto on_error;
+		}
 	}
 
 	git_oid_cpy(&pentry->id, &oid);
 	pentry->offset = entry_start;
 
 	if (git_pack_oidmap_contains(&idx->pack->idx_cache, &pentry->id)) {
-		const char *idstr = git_oid_tostr_s(&pentry->id);
-
-		if (!idstr)
-			git_error_set(GIT_ERROR_INDEXER, "failed to parse object id");
-		else
-			git_error_set(GIT_ERROR_INDEXER, "duplicate object %s found in pack", idstr);
-
+		error = refuse_twice(&pentry->id);
 		git__free(pentry);
 		goto on_error;
 	}
@@ -590,11 +619,15 @@ on_error:
 	return -1;
 }
 
-GIT_INLINE(bool) has_entry(git_indexer *idx, git_oid *id)
+GIT_INLINE(bool) has_entry(git_indexer *idx, const git_oid *id)
 {
 	return git_pack_oidmap_contains(&idx->pack->idx_cache, id);
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 45. Both entries are in the lists
+ * afterwards, or neither is: after an error they belong to the caller.
+ */
 static int save_entry(git_indexer *idx, struct entry *entry, struct git_pack_entry *pentry, off64_t entry_start)
 {
 	int i;
@@ -615,8 +648,10 @@ static int save_entry(git_indexer *idx, struct entry *entry, struct git_pack_ent
 	}
 
 	/* Add the object to the list */
-	if (git_vector_insert(&idx->objects, entry) < 0)
+	if (git_vector_insert(&idx->objects, entry) < 0) {
+		git_pack_oidmap_remove(&idx->pack->idx_cache, &pentry->id);
 		return -1;
+	}
 
 	for (i = entry->oid.id[0]; i < 256; ++i) {
 		idx->fanout[i]++;
@@ -625,6 +660,7 @@ static int save_entry(git_indexer *idx, struct entry *entry, struct git_pack_ent
 	return 0;
 }
 
+/* (the data of the object stays the caller's, whatever happens) */
 static int hash_and_save(git_indexer *idx, git_rawobj *obj, off64_t entry_start)
 {
 	git_object_id_options id_opts = GIT_OBJECT_ID_OPTIONS_INIT;
@@ -644,6 +680,12 @@ static int hash_and_save(git_indexer *idx, git_rawobj *obj, off64_t entry_start)
 		goto on_error;
 	}
 
+	/* Simple Git Desktop: README.md, patch 45 */
+	if (has_entry(idx, &oid)) {
+		refuse_twice(&oid);
+		goto on_error;
+	}
+
 	pentry = git__calloc(1, sizeof(struct git_pack_entry));
 	GIT_ERROR_CHECK_ALLOC(pentry);
 
@@ -656,14 +698,14 @@ static int hash_and_save(git_indexer *idx, git_rawobj *obj, off64_t entry_start)
 		goto on_error;
 
 	if (save_entry(idx, entry, pentry, entry_start) < 0)
-		return -1;
+		goto on_error;
 
+	/* (the entries are in the lists now, also when this fails) */
 	return note_object(idx, pentry, obj->type, obj->data, obj->len);
 
 on_error:
 	git__free(pentry);
 	git__free(entry);
-	git__free(obj->data);
 	return -1;
 }
 
@@ -852,7 +894,25 @@ static int read_stream_object(git_indexer *idx, git_indexer_progress *stats)
 			return -1;
 		}
 
+		/* Simple Git Desktop: README.md, patch 46 */
+		if (type == GIT_PACKFILE_REF_DELTA || type == GIT_PACKFILE_OFS_DELTA) {
+			/* (the shortest one) */
+			if (entry_size < 4) {
+				git_error_set(GIT_ERROR_INDEXER,
+					"the pack is damaged: the delta at offset %" PRId64
+					" is too short", (int64_t)entry_start);
+				return -1;
+			}
+		} else if (!git_object_type_is_valid(type)) {
+			git_error_set(GIT_ERROR_INDEXER,
+				"the pack is damaged: the object at offset %" PRId64
+				" has the type %d, which does not exist", (int64_t)entry_start, (int)type);
+			return -1;
+		}
+
 		idx->entry_start = entry_start;
+		idx->entry_size = entry_size;
+		idx->entry_read = 0;
 		git_hash_init(&idx->hash_ctx);
 		git_str_clear(&idx->entry_data);
 
@@ -1198,8 +1258,11 @@ static int fix_thin_pack(git_indexer *idx, git_indexer_progress *stats)
 	git_oid_from_raw(&base, base_info, idx->oid_type);
 	git_mwindow_close(&w);
 
-	if (has_entry(idx, &base))
-		return 0;
+	/* Simple Git Desktop: README.md, patch 45 */
+	if (has_entry(idx, &base)) {
+		git_error_set(GIT_ERROR_INDEXER, "a delta cannot be resolved");
+		return -1;
+	}
 
 	if (inject_object(idx, &base) < 0)
 		return -1;
@@ -1226,6 +1289,9 @@ struct resolving {
 	git_pack_resolve_root *roots;
 	size_t roots_size, objects; /* those that were roots */
 	bool declined;
+	/* patch 45: the object that the error names */
+	bool has_twice;
+	git_oid twice;
 };
 
 static off64_t entry_offset(const struct entry *entry)
@@ -1266,8 +1332,15 @@ static int save_resolved(const git_pack_resolved *object, void *payload)
 	struct git_pack_entry *pentry;
 	struct delta_info *delta;
 
-	if (git_pack_oidmap_contains(&idx->pack->idx_cache, &object->id))
-		return 1;
+	/*
+	 * Simple Git Desktop: README.md, patch 45. An error, not something for
+	 * the other way. (Its words stay in their thread; resolve_once finds them.)
+	 */
+	if (has_entry(idx, &object->id)) {
+		git_oid_cpy(&resolving->twice, &object->id);
+		resolving->has_twice = true;
+		return -1;
+	}
 
 	entry = git__calloc(1, sizeof(*entry));
 	pentry = git__calloc(1, sizeof(*pentry));
@@ -1282,8 +1355,11 @@ static int save_resolved(const git_pack_resolved *object, void *payload)
 	pentry->type = (unsigned char)object->type;
 	entry->crc = object->crc;
 
-	if (save_entry(idx, entry, pentry, object->at) < 0)
+	if (save_entry(idx, entry, pentry, object->at) < 0) {
+		git__free(entry);
+		git__free(pentry);
 		return -1;
+	}
 
 	if (idx->outside && git_pack_outside__note(idx->outside, &idx->pack->idx_cache,
 			&pentry->id, object->type, object->seen) < 0)
@@ -1422,6 +1498,9 @@ static int resolve_once(struct resolving *resolving)
 
 	error = git_pack_resolve_run(resolving->resolve, resolving->roots, count, end_of_objects(idx));
 	resolving->objects = idx->objects.length;
+	/* Simple Git Desktop: README.md, patch 45 */
+	if (error < 0 && resolving->has_twice)
+		return refuse_twice(&resolving->twice);
 	if (error <= 0)
 		return error;
 
@@ -1471,6 +1550,13 @@ static int resolve_deltas_one_by_one(
 	int progressed = 0, non_null = 0, progress_cb_result;
 
 	while (idx->deltas.length > 0) {
+		/*
+		 * Simple Git Desktop: README.md, patch 45. Each round asks whether
+		 * to go on. What cannot be stored is an error.
+		 */
+		if ((progress_cb_result = do_progress_callback(idx, stats)) < 0)
+			return progress_cb_result;
+
 		/* Simple Git Desktop: README.md, patch 26 */
 		if ((error = resolve_once(resolving)) < 0)
 			return error;
@@ -1500,14 +1586,14 @@ static int resolve_deltas_one_by_one(
 				return -1;
 			}
 
-			if (idx->do_verify && check_object_connectivity(idx, &obj) < 0)
-				/* TODO: error? continue? */
-				continue;
-
-			if (hash_and_save(idx, &obj, delta->delta_off) < 0)
-				continue;
-
+			/* (the data stays ours, whatever happens) */
+			error = idx->do_verify ? check_object_connectivity(idx, &obj) : 0;
+			if (!error)
+				error = hash_and_save(idx, &obj, delta->delta_off);
 			git__free(obj.data);
+			if (error < 0)
+				return -1;
+
 			stats->indexed_objects++;
 			stats->indexed_deltas++;
 			progressed = 1;

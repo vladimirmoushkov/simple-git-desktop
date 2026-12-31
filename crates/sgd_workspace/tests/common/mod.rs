@@ -32,6 +32,12 @@ use sgd_workspace::workflow::{
     WorkspaceController, WorkspaceView,
 };
 
+/// Says that a check did not run, and why (as in the engine's tests).
+pub fn not_run(what: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "NOT RUN {what}");
+}
+
 struct Environment {
     root: PathBuf,
     git: PathBuf,

@@ -76,14 +76,27 @@ enum Lost {
 }
 
 impl Folder {
-    /// The repository at `path`: its top folder, its Git folder, or a linked worktree of it. Err: why its large files can't
-    /// be had.
+    /// The repository at `path` that a push goes to: its top folder, its Git folder, or a linked worktree of it. Err: why its
+    /// large files can't be had.
     pub(crate) fn open(path: &Path, shown: &str) -> std::result::Result<Folder, String> {
+        Folder::of(Repository::open_target(path), path, shown)
+    }
+
+    /// The same for one that is only read, by a fetch.
+    pub(crate) fn open_source(path: &Path, shown: &str) -> std::result::Result<Folder, String> {
+        Folder::of(Repository::open_source(path), path, shown)
+    }
+
+    fn of(
+        opened: std::result::Result<Repository, git2::Error>,
+        path: &Path,
+        shown: &str,
+    ) -> std::result::Result<Folder, String> {
         let failed = |error: git2::Error| {
             let why = crate::config_value::said(&error);
             format!("the large files are in the repository {shown}, which can't be opened ({why})")
         };
-        let repo = Repository::open(path).map_err(failed)?;
+        let repo = opened.map_err(failed)?;
         let config = repo.config().and_then(|mut config| config.snapshot()).map_err(failed)?;
         if let Some(name) = settings::other_store(&config) {
             return Err(format!("{name} is set in the repository {shown}, which is not followed here yet"));
@@ -143,7 +156,7 @@ impl Folder {
         room_for(self.store.root(), wanted.iter().fold(0, |sum: u64, file| sum.saturating_add(file.pointer.size)))?;
         let _sharing = sharing::enter();
         let fatal = |error: git2::Error| crate::native_write::fatal(&error);
-        let repo = Repository::open(&self.path).map_err(fatal)?;
+        let repo = Repository::open_target(&self.path).map_err(fatal)?;
         let config = repo.config().and_then(|mut config| config.snapshot()).map_err(fatal)?;
         sharing::read(&repo, &config, "push")?;
         waiting::sweep(&self.store, SystemTime::now());

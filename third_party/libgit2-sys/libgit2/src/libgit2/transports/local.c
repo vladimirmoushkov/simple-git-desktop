@@ -352,7 +352,7 @@ static int open_folder(git_repository **out, const char *url)
 
 	/* 'url' may be a url or path; convert to a path */
 	if ((error = git_fs_path_from_url_or_path(&path, url)) == 0)
-		error = git_repository_open(out, git_str_cstr(&path));
+		error = git_repository__open_target(out, git_str_cstr(&path));
 
 	git_str_dispose(&path);
 	return error;
@@ -436,7 +436,13 @@ static int local_connect(
 	}
 	path = git_str_cstr(&buf);
 
-	error = git_repository_open(&repo, path);
+	/* Simple Git Desktop: README.md, patch 130. A folder on another computer
+	 * needs no entry in safe.directory to be fetched from, and none by the letter
+	 * of a connected drive to be pushed to, as with Git. */
+	if (direction == GIT_DIRECTION_FETCH)
+		error = git_repository__open_source(&repo, path);
+	else
+		error = git_repository__open_target(&repo, path);
 
 	git_str_dispose(&buf);
 
@@ -895,7 +901,7 @@ static int local_push(
 	}
 	path = git_str_cstr(&buf);
 
-	error = git_repository_open(&remote_repo, path);
+	error = git_repository__open_target(&remote_repo, path);
 
 	git_str_dispose(&buf);
 

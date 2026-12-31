@@ -1393,6 +1393,18 @@ impl<'a> Link<'a> {
                 ),
             );
         }
+        // (before TLS began, so nothing was read from the server and nothing was sent to it: libgit2 patch 124)
+        if http && message == "the proxy sent more than its answer" {
+            return git_error(
+                format!(
+                    "fatal: unable to access '{}': the proxy sent something that does not belong there before the secure \
+                     connection to {} began, so the connection was ended. Nothing was changed. Check the address of the \
+                     proxy, or ask the people who run it.",
+                    self.display_url, self.host
+                ),
+                128,
+            );
+        }
         if http && message.starts_with("proxy requires authentication") {
             return git_error(
                 format!(

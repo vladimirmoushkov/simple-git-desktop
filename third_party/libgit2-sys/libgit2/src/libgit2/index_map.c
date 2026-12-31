@@ -46,12 +46,46 @@ int git_index_entrymap_get(git_index_entry **out, git_index_entrymap *map, git_i
 		return git_index_entrymap_default_get(out, (git_index_entrymap_default *)map, e);
 }
 
-int git_index_entrymap_remove(git_index_entrymap *map, git_index_entry *e)
+/*
+ * Simple Git Desktop: takes exactly `e` out, the entry at this address. `instead` (or
+ * NULL) is an entry that stays and counts as equal: it gets the place when the map has
+ * no other for that name. See third_party/libgit2-sys/README.md, patch 103.
+ */
+int git_index_entrymap_remove_entry(git_index_entrymap *map, git_index_entry *e, git_index_entry *instead)
 {
-	if (map->ignore_case)
-		return git_index_entrymap_icase_remove((git_index_entrymap_icase *)map, e);
-	else
-		return git_index_entrymap_default_remove((git_index_entrymap_default *)map, e);
+	uint32_t hash, mask, start, i, step = 0;
+	git_index_entry *other;
+
+	if (!map->n_buckets)
+		return GIT_ENOTFOUND;
+
+	hash = git_index_entrymap_hash(e);
+	mask = map->n_buckets - 1;
+	start = i = hash & mask;
+
+	while (!GIT_HASHMAP_IS_EMPTY(map->flags, i) &&
+	       (GIT_HASHMAP_IS_DELETE(map->flags, i) || map->keys[i] != e)) {
+		i = (i + (++step)) & mask;
+
+		if (i == start)
+			return GIT_ENOTFOUND;
+	}
+
+	if (GIT_HASHMAP_IS_EMPTY(map->flags, i))
+		return GIT_ENOTFOUND;
+
+	GIT_HASHMAP_SET_DELETE_TRUE(map->flags, i);
+	--map->size;
+
+	if (instead && git_index_entrymap_hash(instead) == hash &&
+	    git_index_entrymap_get(&other, map, instead) != 0) {
+		map->keys[i] = instead;
+		map->vals[i] = instead;
+		GIT_HASHMAP_SET_DELETE_FALSE(map->flags, i);
+		++map->size;
+	}
+
+	return 0;
 }
 
 int git_index_entrymap_resize(git_index_entrymap *map, size_t count)

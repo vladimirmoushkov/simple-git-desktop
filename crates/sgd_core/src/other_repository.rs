@@ -46,6 +46,8 @@ impl UnwrittenFormat {
 #[derive(Debug)]
 pub(crate) enum NotOpened {
     Format(UnwrittenFormat),
+    /// It is on another computer and has no entry in `safe.directory`: the whole message.
+    Untrusted(String),
     Git(git2::Error),
 }
 
@@ -54,22 +56,35 @@ impl NotOpened {
     pub(crate) fn into_error(self, operation: &str, what: &str) -> anyhow::Error {
         match self {
             NotOpened::Format(format) => unsupported_error(operation, format!("{what} {}", format.reason())),
+            NotOpened::Untrusted(why) => git_error(why, 128),
             NotOpened::Git(error) => git_error(format!("fatal: {}", error.message()), 128),
+        }
+    }
+
+    fn from(error: git2::Error, untrusted: impl FnOnce() -> Option<String>) -> NotOpened {
+        match refused_format(&error) {
+            Some(format) => NotOpened::Format(format),
+            None if error.code() == git2::ErrorCode::Owner => {
+                untrusted().map_or(NotOpened::Git(error), NotOpened::Untrusted)
+            }
+            None => NotOpened::Git(error),
         }
     }
 }
 
 /// The repository at `folder` (or at the Git folder `folder`), or why it is not one the engine works in.
 pub(crate) fn open(folder: &Path) -> Result<Repository, NotOpened> {
-    open_with(folder, Format::Sha1)
+    let opened = Repository::open(folder);
+    worked_in(opened.map_err(|error| NotOpened::from(error, || crate::native_open::untrusted(folder)))?, Format::Sha1)
 }
 
-/// As [`open`], for a write that takes a repository with the object names `ids`: a push into a folder.
-pub(crate) fn open_with(folder: &Path, ids: Format) -> Result<Repository, NotOpened> {
-    let repository = Repository::open(folder).map_err(|error| match refused_format(&error) {
-        Some(format) => NotOpened::Format(format),
-        None => NotOpened::Git(error),
-    })?;
+/// As [`open`], for a push into the folder, from a repository with the object names `ids`.
+pub(crate) fn open_target(folder: &Path, ids: Format) -> Result<Repository, NotOpened> {
+    let opened = Repository::open_target(folder);
+    worked_in(opened.map_err(|error| NotOpened::from(error, || crate::native_open::untrusted_target(folder)))?, ids)
+}
+
+fn worked_in(repository: Repository, ids: Format) -> Result<Repository, NotOpened> {
     match special_format(&repository, ids).map_err(NotOpened::Git)? {
         Some(format) => Err(NotOpened::Format(format)),
         None => Ok(repository),

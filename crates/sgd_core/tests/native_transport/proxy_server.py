@@ -14,7 +14,7 @@ JSON list a line: the number of the connection, then the lines as they came (wit
 answer does not say so; with --close-late MS too, that long after the answer. --map-port FROM:TO sends a fictional name's port
 elsewhere, so an address without a port (80, 443) can be served. With --silent-after-an-end it says nothing to a CONNECT any more
 once a server has ended its tunnel before the client did, and logs `STALL`. Forwarded requests get a `Via` line: a server that sees none
-was reached without the proxy.
+was reached without the proxy. For native_push_connection/at_its_end.rs: --behind FILE, --behind-late MS.
 Targets are limited to loopback. Names given with --map-host (fictional, e.g. git.example.test) and 127.0.0.2 are
 forwarded to 127.0.0.1, so a client can be pointed at a non-loopback name without any DNS lookup.
 """
@@ -211,7 +211,14 @@ def handle_one(conn, number, data):
             return None
         upstream = socket.create_connection((up, mapped(host, port)))
         conn.sendall(INTERIM if ARGS.interim else b"")
-        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        behind = b""
+        if ARGS.behind:
+            with open(ARGS.behind, "rb") as f:
+                behind = f.read()
+        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n" + (b"" if ARGS.behind_late else behind))
+        if ARGS.behind_late:
+            time.sleep(ARGS.behind_late / 1000)
+            conn.sendall(behind)
         if rest:
             upstream.sendall(rest)
         if ARGS.cert:
@@ -293,6 +300,8 @@ def main():
     p.add_argument("--close-late", type=float, default=0)
     p.add_argument("--interim", action="store_true")
     p.add_argument("--silent-after-an-end", action="store_true")
+    p.add_argument("--behind")
+    p.add_argument("--behind-late", type=float, default=0)
     ARGS = p.parse_args()
     watch_parent()
     listener = socket.socket()

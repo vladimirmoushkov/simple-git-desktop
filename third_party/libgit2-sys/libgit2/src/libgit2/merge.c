@@ -2015,7 +2015,12 @@ static int merge_normalize_opts(
 	} else {
 		error = git_config_get_entry(&entry, cfg, "merge.default");
 
-		if (error == 0) {
+		/* Simple Git Desktop: Git stops at a setting without a value (README.md, patch 24). */
+		if (error == 0 && !entry->value) {
+			git_error_set(GIT_ERROR_CONFIG, "missing value for 'merge.default'");
+			error = -1;
+			goto done;
+		} else if (error == 0) {
 			opts->default_driver = git__strdup(entry->value);
 			GIT_ERROR_CHECK_ALLOC(opts->default_driver);
 		} else if (error == GIT_ENOTFOUND) {

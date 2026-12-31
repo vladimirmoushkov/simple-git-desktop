@@ -69,7 +69,7 @@ fn pushing_a_stash_is_not_much_slower_than_git() {
             if untracked {
                 args.push("--include-untracked");
             }
-            git_dated_ok(&git_repo, T0 + 100 + turn as i64, &args);
+            git_timed_ok(&git_repo, &dated(T0 + 100 + turn as i64), &args);
             git_times.push(started.elapsed());
             let git = native_dated(T0 + 100 + turn as i64);
             let location = location(&our_repo);
@@ -138,7 +138,7 @@ fn pushing_with_untracked_files_does_not_walk_a_large_ignored_folder() {
             std::fs::create_dir_all(dir.join(format!("empty{turn}/inner"))).unwrap();
         }
         let started = Instant::now();
-        git_dated_ok(&git_repo, T0 + 100 + turn as i64, &["stash", "push", "-q", "--include-untracked"]);
+        git_timed_ok(&git_repo, &dated(T0 + 100 + turn as i64), &["stash", "push", "-q", "--include-untracked"]);
         git_times.push(started.elapsed());
         let git = native_dated(T0 + 100 + turn as i64);
         let location = location(&our_repo);
@@ -220,7 +220,7 @@ fn large_files_next_to_git_with_git_lfs(stages: bool) {
             change(&our_repo, number);
             let started = Instant::now();
             let gits: &[&str] = if stages { &["add", "-A"] } else { &["stash", "push", "-q"] };
-            git_dated_ok(&git_repo, T0 + 100 + turn as i64, gits);
+            git_timed_ok(&git_repo, &dated(T0 + 100 + turn as i64), gits);
             let theirs = started.elapsed();
             let git = native_dated(T0 + 100 + turn as i64);
             let location = location(&our_repo);
@@ -292,7 +292,7 @@ fn asking_for_other_spellings_costs_a_stash_little() {
             let (git, location) = (native_dated(date), location(dir));
             let started = Instant::now();
             match who {
-                "git" => drop(git_dated_ok(dir, date, &["stash", "push", "-q", "--include-untracked"])),
+                "git" => drop(git_timed_ok(dir, &dated(date), &["stash", "push", "-q", "--include-untracked"])),
                 _ => assert!(git.stash(&location, None, true, &Cancel::new()).expect("the push").created),
             }
             times[at].push(started.elapsed());

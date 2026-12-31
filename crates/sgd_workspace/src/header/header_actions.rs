@@ -392,11 +392,13 @@ impl HeaderActions {
             let (operations, dialogs) = (operations.clone(), dialogs.clone());
             cx.new(|cx| CloseGuard::new(operations, Some(dialogs), cx))
         };
-        let subscription = cx.subscribe(&workspace, |this, _, event: &WorkspaceEvent, cx| {
-            if matches!(event, WorkspaceEvent::Opened) {
+        let subscription = cx.subscribe(&workspace, |this, _, event: &WorkspaceEvent, cx| match event {
+            WorkspaceEvent::Opened => {
                 this.on_opened(cx);
                 this.look_for_large_files(cx);
             }
+            WorkspaceEvent::OpenFailed(why) => this.on_open_failed(why, cx),
+            _ => {}
         });
         // (after every write: it may have left pointers, or filled them)
         let mut writing = false;
@@ -611,6 +613,20 @@ impl HeaderActions {
         if let Some(notice) = &pending.notice {
             self.show_notice(notice, cx);
         }
+    }
+
+    /// A repository that was cloned or made is there, also when it can't be opened (one on another computer first needs an entry
+    /// in `safe.directory`): the failure begins with that.
+    fn on_open_failed(&mut self, why: &str, cx: &mut Context<Self>) {
+        let Some(pending) = &mut self.pending_open else { return };
+        let Some(done) = pending.notice.take() else { return };
+        let done = done.trim_end_matches('.');
+        let shown = OperationError {
+            summary: format!("{done}. It could not be opened: {}", OperationError::headline(why)),
+            details: format!("{done}. It is in {} and could not be opened.\n\n{why}", pending.path),
+            operation: None,
+        };
+        self.operations.update(cx, |tracker, cx| tracker.report_error(shown, cx));
     }
 
     // ------------------------------------------------------------------ checks around a write

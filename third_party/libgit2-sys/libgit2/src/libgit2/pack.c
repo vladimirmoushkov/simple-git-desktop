@@ -612,6 +612,14 @@ static int unpack_header(
 		return error;
 	}
 
+	/* Simple Git Desktop: README.md, patch 43. The place has to be in the pack. */
+	if (*curpos < 0 || *curpos > (p->mwf.size - p->oid_size)) {
+		git_mutex_unlock(&p->lock);
+		git_mutex_unlock(&p->mwf.lock);
+		git_error_set(GIT_ERROR_ODB, "invalid pack file - it does not have the place of an object");
+		return GIT_EBUFS;
+	}
+
 	/* pack_window_open() assures us we have [base, base + oid_size)
 	 * available as a range that we can look at at. (It's actually
 	 * the hash size that is assured.) With our object header
@@ -632,6 +640,29 @@ opened:
 		return packfile_error("header length is zero");
 
 	*curpos += used;
+	return 0;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 47. The way from a delta over its bases
+ * has to lead to a whole object. The place of the 1st, 2nd, 4th, 8th... REF_DELTA
+ * on it is noted. (The base of an OFS_DELTA lies before it.)
+ */
+struct delta_walk {
+	off64_t noted;
+	size_t steps, next;
+};
+
+static int delta_walk_step(struct delta_walk *walk, off64_t offset)
+{
+	if (walk->steps && walk->noted == offset)
+		return packfile_error("a delta leads to no whole object");
+
+	if (walk->steps++ == walk->next) {
+		walk->noted = offset;
+		walk->next = walk->steps * 2 - 1;
+	}
+
 	return 0;
 }
 
@@ -660,6 +691,7 @@ static int resolve_header(
 	size_t size;
 	git_object_t type;
 	off64_t base_offset;
+	struct delta_walk walk = {0};
 	int error;
 
 	error = git_mutex_lock(&p->lock);
@@ -713,10 +745,19 @@ static int resolve_header(
 		if (type != GIT_PACKFILE_OFS_DELTA && type != GIT_PACKFILE_REF_DELTA)
 			break;
 
+		if (type == GIT_PACKFILE_REF_DELTA &&
+		    (error = delta_walk_step(&walk, base_offset)) < 0)
+			return error;
+
 		error = get_delta_base(&base_offset, p, window, &curpos, type, base_offset);
 		if (error < 0)
 			return error;
 	}
+
+	/* Simple Git Desktop: README.md, patch 46. As git_packfile_unpack() */
+	if (!git_object_type_is_valid(type))
+		return packfile_error("invalid packfile type in header");
+
 	*type_p = type;
 
 	return error;
@@ -756,6 +797,7 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
 	int error = 0, use_heap = 0;
 	size_t size, elem_pos;
 	git_object_t type;
+	struct delta_walk walk = {0};
 
 	elem_pos = 0;
 	while (true) {
@@ -805,6 +847,10 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
 
 		if (type != GIT_PACKFILE_OFS_DELTA && type != GIT_PACKFILE_REF_DELTA)
 			break;
+
+		if (type == GIT_PACKFILE_REF_DELTA &&
+		    (error = delta_walk_step(&walk, obj_offset)) < 0)
+			goto on_error;
 
 		error = get_delta_base(&base_offset, p, &w_curs, &curpos, type, obj_offset);
 		if (error < 0)

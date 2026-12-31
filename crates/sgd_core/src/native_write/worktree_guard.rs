@@ -95,15 +95,22 @@ type Header = std::result::Result<Option<u64>, NotLooked>;
 /// It is not known whether the object is there.
 struct NotLooked;
 
-/// Why an object that the move needs was not found, as far as its own file tells. (Whether it is found is not decided here: a
-/// folder of the object store that cannot be entered holds nothing, for Git too.)
-fn not_found(repo: &Repository, id: Oid) -> String {
-    let id = id.to_string();
+/// Why an object that the move needs was not found, as far as its own file tells, or the pack that has it. (Whether it is found
+/// is not decided here: a folder of the object store that cannot be entered holds nothing, for Git too.)
+fn not_found(repo: &Repository, object: Oid) -> String {
+    let id = object.to_string();
     let (folder, file) = id.split_at(2);
     let path = repo.commondir().join("objects").join(folder).join(file);
     match std::fs::File::open(&path) {
         Ok(_) => format!("the file of an object the move needs is damaged (objects/{folder}/{file})"),
-        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => crate::partial_clone::NOT_HERE.to_string(),
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => {
+            match repo.odb().and_then(|odb| odb.read_header(object)) {
+                Err(error) if error.code() != git2::ErrorCode::NotFound => {
+                    format!("the content of an object the move needs cannot be read ({})", error.message())
+                }
+                _ => crate::partial_clone::NOT_HERE.to_string(),
+            }
+        }
         Err(_) if path.symlink_metadata().is_ok() => {
             format!(
                 "the file of an object the move needs cannot be opened (objects/{folder}/{file}: permission denied)"

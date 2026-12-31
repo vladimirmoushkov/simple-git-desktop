@@ -155,6 +155,9 @@ struct git_http_client {
 	 */
 	unsigned has_stayed_open : 1;
 
+	/* Simple Git Desktop: the connection is not at the end of the answer (patch 124) */
+	unsigned has_more : 1;
+
 	/* Temporary buffers to avoid extra mallocs */
 	git_str request_msg;
 	git_str read_buf;
@@ -283,6 +286,10 @@ static int on_header_field(git_http_parser *parser, const char *str, size_t len)
 {
 	http_parser_context *ctx = (http_parser_context *) parser->data;
 
+	/* Simple Git Desktop: fields after a body are passed over (patch 124) */
+	if (!ctx->response)
+		return 0;
+
 	switch (ctx->parse_header_state) {
 	/*
 	 * We last saw a header value, process the name/value pair and
@@ -317,6 +324,9 @@ static int on_header_field(git_http_parser *parser, const char *str, size_t len)
 static int on_header_value(git_http_parser *parser, const char *str, size_t len)
 {
 	http_parser_context *ctx = (http_parser_context *) parser->data;
+
+	if (!ctx->response)
+		return 0;
 
 	switch (ctx->parse_header_state) {
 	case PARSE_HEADER_NAME:
@@ -495,7 +505,9 @@ static int on_message_complete(git_http_parser *parser)
 	http_parser_context *ctx = (http_parser_context *) parser->data;
 
 	ctx->client->state = DONE;
-	return 0;
+
+	/* Simple Git Desktop: the answer ends here (patch 124) */
+	return git_http_parser_pause(parser);
 }
 
 GIT_INLINE(int) stream_write(
@@ -1210,6 +1222,17 @@ static int proxy_connect(
 		goto done;
 	}
 
+	/*
+	 * Simple Git Desktop: the proxy's answer ends here, and from here on the
+	 * connection is the server's (README.md, patch 124).
+	 */
+	if (client->has_more) {
+		git_error_set(GIT_ERROR_HTTP, "the proxy sent more than its answer");
+		client->proxy_connected = 0;
+		error = -1;
+		goto done;
+	}
+
 	reset_parser(client);
 	client->state = NONE;
 
@@ -1310,8 +1333,10 @@ static bool may_reuse_connection(
 	git_stream *stream = client->server.stream;
 	uint64_t idle = git_time_monotonic() - client->last_read;
 
+	/* It has to be quiet before a request (patch 124). */
 	if (!request->new_connection)
-		return !request->is_question || idle <= GIT_HTTP_QUESTION_IDLE_MAX;
+		return (!request->is_question || idle <= GIT_HTTP_QUESTION_IDLE_MAX) &&
+		       !(stream && stream->has_answer && stream->has_answer(stream));
 
 	return (request->after_the_list ||
 	        (request->after_a_question && client->has_stayed_open)) &&
@@ -1345,6 +1370,9 @@ static int http_client_connect(
 	client->reused = 0;
 	client->connected = 0;
 	client->request_count = 0;
+
+	/* Simple Git Desktop: a new connection begins with an empty buffer (patch 124) */
+	git_str_clear(&client->read_buf);
 
 	close_stream(&client->server);
 	reset_auth_connection(&client->server);
@@ -1383,10 +1411,15 @@ static int http_client_connect(
 	return error;
 
 on_error:
+	/*
+	 * Simple Git Desktop: README.md, patch 137. The server first, and then
+	 * the proxy.
+	 */
+	close_stream(&client->server);
+
 	if (error != GIT_RETRY)
 		close_stream(&client->proxy);
 
-	close_stream(&client->server);
 	return error;
 }
 
@@ -1531,6 +1564,21 @@ GIT_INLINE(int) client_read_and_parse(git_http_client *client)
 }
 
 /*
+ * Simple Git Desktop: README.md, patch 124. The answer is read to its end. A
+ * connection that is not at that end is not used again. (After "not yet" the
+ * answer itself is still to come.)
+ */
+static void answer_ended(git_http_client *client)
+{
+	client->has_more = client->state == DONE && client->read_buf.size;
+
+	if (client->has_more) {
+		client->keepalive = 0;
+		git_str_clear(&client->read_buf);
+	}
+}
+
+/*
  * Try to consume any remaining response body. The client may have
  * decided that it did not need to consume the entire response body.
  * For example, the client saw a redirect in the header and ignored
@@ -1563,6 +1611,8 @@ static void complete_response_body(git_http_client *client)
 		git_error_clear();
 		client->connected = 0;
 	}
+
+	answer_ended(client);
 
 done:
 	client->parser.data = NULL;
@@ -1845,6 +1895,7 @@ int git_http_client_read_response(
 		memset(&client->early_response, 0, sizeof(git_http_response));
 		client->state = client->kept_state;
 		client->has_kept = 0;
+		answer_ended(client);
 		return 0;
 	}
 
@@ -1860,6 +1911,9 @@ int git_http_client_read_response(
 		if ((error = forget_interim(client, response)) < 0)
 			break;
 	}
+
+	if (!error)
+		answer_ended(client);
 
 	return error;
 }
@@ -1962,6 +2016,7 @@ done:
 	if (error < 0)
 		client->connected = 0;
 
+	answer_ended(client);
 	client->parser.data = NULL;
 
 	return error;
@@ -1998,6 +2053,7 @@ int git_http_client_skip_body(git_http_client *client)
 	if (error < 0)
 		client->connected = 0;
 
+	answer_ended(client);
 	client->parser.data = NULL;
 
 	return error;

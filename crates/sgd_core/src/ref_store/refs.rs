@@ -146,6 +146,9 @@ fn packed_entry(ids: Format, packed: &[u8], full: &str) -> Option<Oid> {
 
 /// How long to wait for `packed-refs.lock`: `core.packedRefsTimeout` in milliseconds, 0 for not at all, a second when it is
 /// not set. Git waits without end for -1; here a write must end, so that is a minute.
+///
+/// Whose the folder is has been asked before: whoever takes `packed-refs.lock` holds a repository that was opened with the
+/// question (`&Repository`), or has just opened it (`stash_log::drop_entry`).
 fn packed_timeout(common: &Path) -> Duration {
     let set = Repository::open_bare(common)
         .and_then(|repo| repo.config())

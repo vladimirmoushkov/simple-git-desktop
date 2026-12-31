@@ -44,6 +44,13 @@ impl<'repo> Drop for Odb<'repo> {
     }
 }
 
+/// Simple Git Desktop: PATCHED.md. The type of an object, or an error when it isn't known.
+fn known_type(raw: raw::git_object_t) -> Result<ObjectType, Error> {
+    ObjectType::from_raw(raw).ok_or_else(|| {
+        Error::new(crate::ErrorCode::GenericError, crate::ErrorClass::Odb, "the object has a type that does not exist")
+    })
+}
+
 impl<'repo> Odb<'repo> {
     /// Creates an object database without any backends.
     ///
@@ -103,7 +110,7 @@ impl<'repo> Odb<'repo> {
             Ok((
                 OdbReader::from_raw(out),
                 size,
-                ObjectType::from_raw(otype).unwrap(),
+                known_type(otype)?,
             ))
         }
     }
@@ -234,7 +241,7 @@ impl<'repo> Odb<'repo> {
                 oid.raw()
             ));
         }
-        Ok((size, ObjectType::from_raw(kind_id).unwrap()))
+        Ok((size, known_type(kind_id)?))
     }
 
     /// Write an object to the database.

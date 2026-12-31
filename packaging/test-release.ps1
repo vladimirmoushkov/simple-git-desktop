@@ -389,8 +389,97 @@ try {
     $fx.Head = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
     Set-SuiteRecord $fx $fx.Head; Set-BenchRecord $fx $fx.Head
     Fails 'a cell list that is not final fails' 'not marked final'
+
+    # cells that may be slower than Git: the list and the record of one commit, and what preflight says of them
+    $fast = "speed switch a`t0.90"
+    $slow = "speed commit files=1000 staged=10`t1.25"
+    function Get-Preflight([string[]] $Accepted, [string[]] $Record) {
+        Write-Text $cells ((@('final: yes', 'speed commit files=1000', 'speed switch') + $Accepted -join "`n") + "`n")
+        if (Invoke-FixtureGit $fx.Repo status --porcelain --untracked-files=no) { Invoke-FixtureGit $fx.Repo commit -qam 'the list of cells' | Out-Null }
+        $fx.Head = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
+        Set-SuiteRecord $fx $fx.Head; Set-BenchRecord $fx $fx.Head $Record
+        $result = Invoke-Release $fx $only
+        Remove-Item -LiteralPath (Join-Path $fx.Release 'state.json') -ErrorAction Ignore
+        $result
+    }
+    # exactly these problems, one for each pattern, and no other
+    function Refuses([string] $What, [string[]] $Patterns, [string[]] $Accepted, [string[]] $Record = @($slow, $fast)) {
+        Test-Problems $What $Patterns (Get-Preflight $Accepted $Record)
+    }
+    function Test-Problems([string] $What, [string[]] $Patterns, $result) {
+        $said = @(if ($result.Text -match '(?s)FAILED: preflight:\r?\n(?<problems>.*?)\r?\nNext: ') { $Matches['problems'] -split '\r?\n' | ForEach-Object { $_.Trim() } })
+        $right = $result.Code -eq 1 -and $said.Count -eq $Patterns.Count
+        foreach ($pattern in $Patterns) { if (-not ($said -match "^$pattern$")) { $right = $false } }
+        Check $What $right "wanted only /$($Patterns -join '/ and /')/`n$($result.Text)"
+    }
+    $cell = 'speed commit files=1000 staged=10'
+    $why = 'the hooks are asked first'
+    $passes = Get-Preflight "accepted 1.30 $cell | $why" $slow, $fast
+    Check 'an accepted cell passes, and a note has its ratio, its limit and the reason' ($passes.Code -eq 0 -and
+        $passes.Text -match "(?m)^\s*slower than Git, accepted: $cell, ratio 1\.25, at most 1\.30: $why\r?$") $passes.Text
+    $passes = Get-Preflight "accepted 1.25 $cell | $why" $slow, $fast
+    Check 'the highest ratio itself passes' ($passes.Code -eq 0 -and $passes.Text -match 'ratio 1\.25, at most 1\.25') $passes.Text
+    Refuses 'a cell above its highest ratio fails' "slower than Git: $cell, ratio 1\.25, accepted up to 1\.20" "accepted 1.2 $cell | $why"
+    Refuses 'another slow cell is not covered' 'slower than Git: speed switch a, ratio 1\.01' "accepted 1.30 $cell | $why" $slow, "speed switch a`t1.01"
+    Refuses 'the beginning of a cell''s name accepts nothing' "slower than Git: $cell, ratio 1\.25", 'release-cells\.txt accepts a cell that the record does not have: speed commit files=1000' 'accepted 1.30 speed commit files=1000 | the hooks'
+    Refuses 'other capitals are another cell' "slower than Git: $cell, ratio 1\.25", 'release-cells\.txt accepts a cell that the record does not have: Speed commit files=1000 staged=10' 'accepted 1.30 Speed commit files=1000 staged=10 | the hooks'
+    Refuses 'an accepted cell that is not in the record fails' 'release-cells\.txt accepts a cell that the record does not have: speed fetch' "accepted 1.30 $cell | $why", 'accepted 1.10 speed fetch | the line is long'
+    foreach ($ratio in '1.00', '0.80') {
+        Refuses "an accepted cell with the ratio $ratio is not slower any more" "release-cells\.txt accepts a cell that is not slower than Git, ratio $([regex]::Escape($ratio)): $cell" "accepted 1.30 $cell | $why" "$cell`t$ratio", $fast
+    }
+    foreach ($limit in '1.00', '0.95') {
+        Refuses "a highest ratio of $limit accepts nothing" "release-cells\.txt: the highest ratio is not above 1\.00: accepted $([regex]::Escape($limit)) $cell \| $why", "slower than Git: $cell, ratio 1\.25" "accepted $limit $cell | $why"
+    }
+    foreach ($end in '', ' |', ' | ') {
+        Refuses "a line without a reason accepts nothing (it ends with '$end')" "release-cells\.txt: no reason: accepted 1\.30 $cell.*", "slower than Git: $cell, ratio 1\.25" "accepted 1.30 $cell$end"
+    }
+    Refuses 'the same cell twice fails' "release-cells\.txt: the cell is accepted twice: accepted 1\.40 $cell \| again" "accepted 1.30 $cell | $why", "accepted 1.40 $cell | again"
+    foreach ($line in 'accepted', "accepted $cell | $why", "accepted 1,30 $cell | $why", 'accepted 1.30 | the hooks') {
+        Refuses "a line that can't be read accepts nothing: $line" "release-cells\.txt: not `"accepted <highest ratio> <cell> \| <reason>`": $([regex]::Escape($line))", "slower than Git: $cell, ratio 1\.25" $line
+    }
+
+    # the list of cells changes after the records were made: only what asks for no cell may
+    $asked = 'final: yes', 'speed commit files=1000', 'speed switch'
+    $accepts = "accepted 1.30 $cell | $why"
+    function Get-LaterPreflight([string[]] $Then, [string[]] $Now, [string[]] $Record = @($slow, $fast), [string] $AlsoChanged) {
+        Get-ChildItem -LiteralPath $fx.Records -File | Remove-Item   # (an older record with the same cells would count)
+        Write-Text $cells (($Then -join "`n") + "`n")
+        Invoke-FixtureGit $fx.Repo commit --allow-empty -qam 'the list the records were made with' | Out-Null
+        $at = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
+        Set-SuiteRecord $fx $at; Set-BenchRecord $fx $at $Record
+        Write-Text $cells (($Now -join "`n") + "`n")
+        if ($AlsoChanged) { [IO.File]::AppendAllText((Join-Path $fx.Repo $AlsoChanged), "# later`n") }
+        Invoke-FixtureGit $fx.Repo commit -qam 'the list of the release' | Out-Null
+        $fx.Head = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
+        $result = Invoke-Release $fx $only
+        Remove-Item -LiteralPath (Join-Path $fx.Release 'state.json') -ErrorAction Ignore
+        $result
+    }
+    function StillCounts([string] $What, $Result) {
+        $notes = [regex]::Matches($Result.Text, '(?m)^\s*(suites|benchmarks): EXCEPTION: the record is of [0-9a-f]{8}, 1 commit\(s\) before HEAD; they change only: packaging/release-cells\.txt\r?$')
+        Check $What ($Result.Code -eq 0 -and $notes.Count -eq 2) $Result.Text
+    }
+    # both records are refused for this reason, and nothing else is wrong
+    function CountsNoMore([string] $What, [string] $Reason, $Result) {
+        $refused = "for [0-9a-f]{8}: the record of [0-9a-f]{8} does not count: $Reason"
+        Test-Problems $What "no record of passed suites $refused", "no benchmark record $refused" $Result
+    }
+    $later = Get-LaterPreflight $asked ($asked + $accepts)
+    StillCounts 'an accepted line added after the records passes, and the notes name the file' $later
+    Check 'the cell is judged by the line of HEAD' ($later.Text -match 'slower than Git, accepted: .*, ratio 1\.25, at most 1\.30') $later.Text
+    StillCounts 'an accepted line taken away after the records passes' (Get-LaterPreflight ($asked + $accepts) $asked "$cell`t0.90", $fast)
+    StillCounts '"final: yes" after the records passes' (Get-LaterPreflight (@('final: no') + $asked[1..2] + $accepts) ($asked + $accepts))
+    StillCounts 'other comments and empty lines pass' (Get-LaterPreflight ($asked + $accepts) (@('# later', '') + $asked + '' + $accepts + '# the end'))
+    Test-Problems 'a lower limit in HEAD counts, not the one of the records'' commit' "slower than Git: $cell, ratio 1\.25, accepted up to 1\.20" (Get-LaterPreflight ($asked + $accepts) ($asked + "accepted 1.20 $cell | $why"))
+    $says = "packaging/release-cells\.txt asks for other cells: '{0}', and in the record's commit '{1}'"
+    CountsNoMore 'a cell taken away after the records is refused' ($says -f '\(nothing\)', 'speed switch') (Get-LaterPreflight ($asked + $accepts) ($asked[0..1] + $accepts))
+    CountsNoMore 'a cell added after the records is refused' ($says -f 'speed switch a', '\(nothing\)') (Get-LaterPreflight ($asked + $accepts) ($asked + 'speed switch a' + $accepts))
+    CountsNoMore 'a cell changed after the records is refused' ($says -f 'speed commit', 'speed commit files=1000') (Get-LaterPreflight ($asked + $accepts) ('final: yes', 'speed commit', 'speed switch', $accepts))
+    CountsNoMore 'cells in another order are refused' ($says -f 'speed switch', 'speed commit files=1000') (Get-LaterPreflight ($asked + $accepts) ('final: yes', 'speed switch', 'speed commit files=1000', $accepts))
+    CountsNoMore 'a changed cell beside a new accepted line is refused, also when only its case changed' ($says -f 'speed Switch', 'speed switch') (Get-LaterPreflight $asked ('final: yes', 'speed commit files=1000', 'speed Switch', $accepts))
+    CountsNoMore 'another file of packaging beside the list is refused' 'later commits change packaging/verify-sums\.sh \(and 0 more\)' (Get-LaterPreflight $asked ($asked + $accepts) -AlsoChanged 'packaging/verify-sums.sh')
     Write-Text $cells "final: yes`nspeed commit files=1000`nspeed switch`n"
-    $null = Invoke-FixtureGit $fx.Repo commit -qam 'cells final'
+    $null = Invoke-FixtureGit $fx.Repo commit -qam 'cells final, and none accepted'
     $fx.Head = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
     Set-SuiteRecord $fx $fx.Head; Set-BenchRecord $fx $fx.Head
     $recorded = $fx.Head
@@ -407,7 +496,8 @@ try {
     foreach ($case in @(
             @('include_str! of a document', "pub const G: &str = include_str!(`"../../../docs/guide.md`");`n"),
             @('include_str! of the changelog by CARGO_MANIFEST_DIR', "pub const G: &str = include_str!(concat!(env!(`"CARGO_MANIFEST_DIR`"), `"/../../CHANGELOG.md`"));`n"),
-            @('#[path] is not needed: include! of a file under docs', "include!(`"../../../docs/table.rs`");`n"))) {
+            @('#[path] is not needed: include! of a file under docs', "include!(`"../../../docs/table.rs`");`n"),
+            @('include_str! of the list of cells', "pub const G: &str = include_str!(`"../../../packaging/release-cells.txt`");`n"))) {
         Write-Text $lib ($original + $case[1])
         $null = Invoke-FixtureGit $fx.Repo commit -qam 'compiles a document'
         $recorded = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
@@ -417,14 +507,16 @@ try {
         Fails "no exception with $($case[0])" 'documents are compiled into the app'
     }
     Write-Text $lib $original
-    Write-Text (Join-Path $fx.Repo 'crates/x/build.rs') "fn main() { println!(`"cargo:rerun-if-changed=../../docs/guide.md`"); }`n"
-    Invoke-FixtureGit $fx.Repo add -A | Out-Null
-    $null = Invoke-FixtureGit $fx.Repo commit -qm 'a build script reads a document'
-    $recorded = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
-    Set-SuiteRecord $fx $recorded; Set-BenchRecord $fx $recorded
-    Write-Text (Join-Path $fx.Repo 'docs/guide.md') "Once more.`n"
-    $null = Invoke-FixtureGit $fx.Repo commit -qam 'Docs only, a third time'
-    Fails 'no exception with a build script that names a document' 'documents are compiled into the app'
+    foreach ($read in 'docs/guide.md', 'packaging/release-cells.txt') {
+        Write-Text (Join-Path $fx.Repo 'crates/x/build.rs') "fn main() { println!(`"cargo:rerun-if-changed=../../$read`"); }`n"
+        Invoke-FixtureGit $fx.Repo add -A | Out-Null
+        $null = Invoke-FixtureGit $fx.Repo commit -qm 'a build script reads a document'
+        $recorded = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
+        Set-SuiteRecord $fx $recorded; Set-BenchRecord $fx $recorded
+        Write-Text (Join-Path $fx.Repo 'docs/guide.md') "Once more, beside $read.`n"
+        $null = Invoke-FixtureGit $fx.Repo commit -qam 'Docs only, a third time'
+        Fails "no exception with a build script that names $read" 'documents are compiled into the app'
+    }
     Write-Text (Join-Path $fx.Repo 'crates/x/src/more.rs') "// code after the record`n"
     $null = Invoke-FixtureGit $fx.Repo commit -qam 'Code'
     Fails 'the record of an earlier commit does not count after a code change' 'later commits change crates/x/src/more\.rs'

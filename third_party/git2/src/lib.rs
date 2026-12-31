@@ -138,7 +138,7 @@ pub use crate::remote::{
 };
 pub use crate::remote_callbacks::{CertificateCheckStatus, Credentials, RemoteCallbacks};
 pub use crate::remote_callbacks::{TransportMessage, UpdateTips};
-pub use crate::repo::{MergeBaseSearch, Repository, RepositoryInitOptions};
+pub use crate::repo::{AtWork, MergeBaseSearch, Repository, RepositoryInitOptions};
 pub use crate::revert::RevertOptions;
 pub use crate::revspec::Revspec;
 pub use crate::revwalk::Revwalk;

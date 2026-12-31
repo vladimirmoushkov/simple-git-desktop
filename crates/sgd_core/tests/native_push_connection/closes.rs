@@ -101,9 +101,10 @@ fn is_as_meant(ended: &anyhow::Result<()>, end: End) -> bool {
 #[test]
 fn no_connection_is_left_open() {
     gated!();
+    let proxy = harness::proxy("closes", &[]);
     let mut wrong = Vec::new();
     for (what, name, end, options) in ROWS {
-        for secure in [false, true] {
+        for (secure, tunnel) in [(false, false), (true, false), (true, true)] {
             if what == What::Untrusted && !secure {
                 continue;
             }
@@ -116,10 +117,13 @@ fn no_connection_is_left_open() {
             if what == What::PushCancelledAtOnce {
                 run_git(&place.work, &["config", "http.postBuffer", "1"]);
             }
+            if tunnel {
+                run_git(&place.work, &["config", "http.proxy", &format!("http://127.0.0.1:{}", proxy.port)]);
+            }
             let before = sockets();
             let ended = run(&place, what);
             let left = sockets().saturating_sub(before);
-            let line = format!("{what:?}, {name}, https {secure}: {left} left open");
+            let line = format!("{what:?}, {name}, https {secure}, through a tunnel {tunnel}: {left} left open");
             println!("EVIDENCE|open connections|{line}");
             if left > 0 || !is_as_meant(&ended, end) {
                 wrong.push(format!("{line}: {ended:?}"));

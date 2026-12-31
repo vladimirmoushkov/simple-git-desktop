@@ -228,7 +228,7 @@ fn verdicts(
 ) -> Result<Vec<c_int>> {
     let failed = |error: git2::Error| git_error(format!("fatal: {}", config_value::said(&error)), 128);
     // (opened now: its references as they are at this moment)
-    let repo = Repository::open(folder).map_err(failed)?;
+    let repo = Repository::open_target(folder).map_err(failed)?;
     let format = Format::of(&repo).map_err(failed)?;
     let odb = repo.odb().map_err(failed)?;
     if let Some((incoming, _)) = arrived {

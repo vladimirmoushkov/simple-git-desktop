@@ -134,7 +134,21 @@ enum {
 };
 
 /** Internal structure for repository object */
+/*
+ * Simple Git Desktop (patch 24): a folder by the number the file system gives it
+ * and by its path. `file` is 0 where the number is not known.
+ */
+typedef struct {
+	uint64_t volume;
+	uint64_t file;
+	char *path;
+} git_repository__folder_id;
+
 struct git_repository {
+	/* Simple Git Desktop (patch 24): for a submodule, the repositories it was entered from. */
+	git_repository__folder_id *sgd_parents;
+	size_t sgd_depth;
+
 	git_odb *_odb;
 	git_refdb *_refdb;
 	git_config *_config;
@@ -294,5 +308,29 @@ int git_repository__set_objectformat(
 int git_repository__config_files(
 	git_str paths[GIT_REPOSITORY_CONFIG_FILES],
 	const git_repository *repo);
+
+/* Simple Git Desktop: README.md, patch 130. Opens what a fetch takes its objects
+ * from. As git_repository_open, but a folder on another computer is asked for its
+ * owner like any other instead of being refused without an entry. */
+int git_repository__open_source(git_repository **out, const char *path);
+
+/* The same for what a push goes to: only a folder that is named with two slashes
+ * needs an entry, none by the letter of a connected drive. */
+int git_repository__open_target(git_repository **out, const char *path);
+
+/* While an operation works in a Git folder that it has just made, or in the one of
+ * a linked worktree of `repo`, that folder and its checkout are opened without
+ * the question whose they are, as Git does. `id` is for the end of it.
+ * git_repository__init_at_work makes a new repository and opens no other; when the
+ * operation has moved it, git_repository__at_work_moved says where to. */
+int git_repository__init_at_work(git_repository **out, size_t *id, const char *path, git_repository_init_options *opts);
+int git_repository__worktree_at_work(size_t *id, const git_repository *repo, const char *name);
+int git_repository__at_work_moved(size_t id, const char *gitdir);
+void git_repository__at_work_end(size_t id);
+
+/* What a name says about another computer, and whether a link leads there. For the
+ * tests, which every system runs. */
+int git_repository__place_of(const char *path);
+int git_repository__share_on_the_way(const char *path);
 
 #endif

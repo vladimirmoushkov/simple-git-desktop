@@ -12,6 +12,9 @@
 //! both copies into the state before the operation, making the engine instance and opening the location (the app holds
 //! both already), and comparing the copies. The engine instance is new in every pair, so nothing it cached in the pair
 //! before helps it.
+//!
+//! On Windows the timed Git has `core.fscache=true`, as the installer of Git for Windows sets it: the comparison is with the
+//! Git that a person has, and without that setting it is slower. [`git_read`] gives it; `common/as_installed.rs` says how.
 #![allow(dead_code)]
 
 use super::common;
@@ -130,6 +133,7 @@ pub fn git_read(dir: &Path, time: i64, args: &[&str], input: Option<&[u8]>) -> V
     for (name, value) in base_variables().into_iter().chain(dated(time)) {
         command.env(name, value);
     }
+    command.envs(common::as_installed::variables().iter().cloned());
     command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]

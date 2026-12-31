@@ -17,7 +17,7 @@ use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
 use crate::paths::full_path;
 use anyhow::Result;
-use git2::{Config, Repository, RepositoryInitOptions};
+use git2::{AtWork, Config, ErrorCode, Repository, RepositoryInitOptions};
 use std::path::Path;
 
 /// Creates (or reopens) the repository at `directory` with `initial_branch` as its first branch.
@@ -37,6 +37,20 @@ pub fn init_with_step(
     after_create: &mut dyn FnMut(&Path) -> Result<()>,
 ) -> Result<RepositoryLocation> {
     init_with(git, directory, initial_branch, after_create)
+}
+
+/// Makes the repository of `folder`. Git makes one wherever it is, and asks for an entry in `safe.directory` when it is opened
+/// the next time; so while the second value lives this one is opened without. (None: a template brought what looks like a whole
+/// repository. That is not taken for a new one.)
+pub(crate) fn make(
+    folder: &Path,
+    options: &RepositoryInitOptions,
+) -> std::result::Result<(Repository, Option<AtWork>), git2::Error> {
+    match AtWork::init(folder, options) {
+        Ok((repo, at_work)) => Ok((repo, Some(at_work))),
+        Err(error) if error.code() == ErrorCode::Exists => Ok((Repository::init_opts(folder, options)?, None)),
+        Err(error) => Err(error),
+    }
 }
 
 /// The folders of `path` (the deepest first) that do not exist yet, so a failure removes exactly those and no more.
@@ -163,6 +177,7 @@ fn init_with(
     let made_folders = missing_folders(&path);
     let _sharing = super::sharing::enter();
     let _patience = crate::held_file::patience();
+    let mut new = None;
     let result = (|| -> Result<RepositoryLocation> {
         std::fs::create_dir_all(&path)
             .map_err(|e| git_error(format!("fatal: cannot mkdir {}: {e}", path.display()), 128))?;
@@ -176,7 +191,8 @@ fn init_with(
             }
             // (where a test holds a file)
             let _ = super::failpoint("init:repository");
-            let made = Repository::init_opts(&path, &options).map_err(|e| super::fatal(&e))?;
+            let made;
+            (made, new) = make(&path, &options).map_err(|e| super::fatal(&e))?;
             super::sharing::new_repository(made.path(), "create a repository")?;
             drop(made);
             super::first_hooks::after_init(git, &path, &crate::Cancel::new())?;
@@ -208,5 +224,6 @@ fn init_with(
             }
         }
     }
+    drop(new);
     result
 }

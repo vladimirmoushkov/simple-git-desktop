@@ -1222,6 +1222,7 @@ fn open_embedded<'a>(workdir: &Path, ids: Format, paths: &'a [String]) -> Result
                     format!("the repository in {path} {}; nothing was changed", format.reason()),
                 ));
             }
+            Err(NotOpened::Untrusted(why)) => return Err(git_error(why, 128)),
             Err(NotOpened::Git(error)) => return Err(super::fatal(&error)),
         }
     }

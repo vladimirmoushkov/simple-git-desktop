@@ -503,10 +503,28 @@ static int name_put(git_index *index, git_index_entry *entry)
 		git_index_entrymap_put(&index->entries_map, entry) : 0;
 }
 
-static void name_remove(git_index *index, git_index_entry *entry)
+/*
+ * Before the entry at `pos` goes: exactly this entry leaves the map of the names. The
+ * list is sorted, so one that counts as equal and stays is beside it. See patch 103.
+ */
+static void name_remove(git_index *index, size_t pos)
 {
-	if (git_index__names_are_mapped(index))
-		git_index_entrymap_remove(&index->entries_map, entry);
+	git_index_entry *entry = git_vector_get(&index->entries, pos);
+	git_index_entry *beside[2], *instead = NULL;
+	size_t i;
+
+	if (!git_index__names_are_mapped(index))
+		return;
+
+	beside[0] = pos ? git_vector_get(&index->entries, pos - 1) : NULL;
+	beside[1] = git_vector_get(&index->entries, pos + 1);
+
+	for (i = 0; i < 2 && !instead; i++) {
+		if (beside[i] && index->entries._cmp(beside[i], entry) == 0)
+			instead = beside[i];
+	}
+
+	git_index_entrymap_remove_entry(&index->entries_map, entry, instead);
 }
 
 void git_index__set_ignore_case(git_index *index, bool ignore_case)
@@ -685,7 +703,7 @@ static int index_remove_entry(git_index *index, size_t pos)
 
 	if (entry != NULL) {
 		git_tree_cache_invalidate_path(index->tree, entry->path);
-		name_remove(index, entry);
+		name_remove(index, pos);
 	}
 
 	error = git_vector_remove(&index->entries, pos);
@@ -2179,12 +2197,6 @@ int git_index_remove(git_index *index, const char *path, int stage)
 {
 	int error;
 	size_t position;
-	git_index_entry remove_key = {{ 0 }};
-
-	remove_key.path = path;
-	GIT_INDEX_ENTRY_STAGE_SET(&remove_key, stage);
-
-	name_remove(index, &remove_key);
 
 	if (index_find(&position, index, path, 0, stage) < 0) {
 		git_error_set(

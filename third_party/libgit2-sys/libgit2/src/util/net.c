@@ -42,48 +42,43 @@ typedef struct {
 	size_t fragment_len;
 } git_net_url_parser;
 
+/* (a dot at the end only says that a name is complete) */
+static size_t hostname_length(const char *name)
+{
+	size_t len = strlen(name);
+
+	return (len > 0 && name[len - 1] == '.') ? len - 1 : len;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 140. A "*" is the whole leftmost label or
+ * it is nothing special. It stands for one label, and never for one directly
+ * below a top-level name.
+ */
 bool git_net_hostname_matches_cert(
 	const char *hostname,
 	const char *pattern)
 {
-	for (;;) {
-		char c = git__tolower(*pattern++);
+	size_t hostname_len = hostname_length(hostname);
+	size_t pattern_len = hostname_length(pattern);
 
-		if (c == '\0')
-			return *hostname ? false : true;
+	if (pattern_len > 2 && pattern[0] == '*' && pattern[1] == '.') {
+		const char *rest = memchr(hostname, '.', hostname_len);
 
-		if (c == '*') {
-			c = *pattern;
-
-			/* '*' at the end matches everything left */
-			if (c == '\0')
-				return true;
-
-			/*
-			 * We've found a pattern, so move towards the
-			 * next matching char. The '.' is handled
-			 * specially because wildcards aren't allowed
-			 * to cross subdomains.
-			 */
-			while(*hostname) {
-				char h = git__tolower(*hostname);
-
-				if (h == c)
-					return git_net_hostname_matches_cert(hostname++, pattern);
-				else if (h == '.')
-					return git_net_hostname_matches_cert(hostname, pattern);
-
-				hostname++;
-			}
-
+		if (!rest || rest == hostname ||
+		    !memchr(pattern + 2, '.', pattern_len - 2))
 			return false;
-		}
 
-		if (c != git__tolower(*hostname++))
-			return false;
+		hostname_len -= rest - hostname;
+		hostname = rest;
+
+		pattern_len--;
+		pattern++;
 	}
 
-	return false;
+	return pattern_len > 0 &&
+	       hostname_len == pattern_len &&
+	       !git__strncasecmp(hostname, pattern, pattern_len);
 }
 
 #define is_valid_scheme_char(c) \

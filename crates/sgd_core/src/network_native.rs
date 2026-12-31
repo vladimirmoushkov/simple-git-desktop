@@ -45,7 +45,7 @@ use crate::repository::require_worktree;
 use crate::transport::{AuthenticationProfiles, GitAuthentication, authentication_for};
 use anyhow::Result;
 use git2::build::CheckoutBuilder;
-use git2::{AutotagOption, Config, FetchOptions, Oid, PushOptions, Repository};
+use git2::{AtWork, AutotagOption, Config, FetchOptions, Oid, PushOptions, Repository};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -2657,13 +2657,17 @@ impl Git {
         let guard = crate::network_stage::Stage::create(&resolved_root)
             .map_err(|error| git_error(format!("Could not prepare a clone in {}. {error}", root.display()), -1))?;
         let stage = guard.folder().to_path_buf();
+        // (until this returns the clone is opened as what it is, a new repository of ours)
+        let mut at_work = None;
         let outcome = (|| -> Result<()> {
             // A clone is an empty repository and the engine's own fetch, as Git's clone is: one connection and one download
             // whatever the server's reference names are (libgit2's clone cannot write a name that is not text, not a file
             // name here, or that differs only in capitals from another, and fetching again after its failure would download
             // the pack twice).
             let options = CloneOptions { progress, cancel, profile, from_user: None, follow_format: true, above: None };
-            clone_notes.extend(self.clone_by_fetch(remote, parent, &stage, &options)?);
+            let (new, left_out) = self.clone_by_fetch(remote, parent, &stage, &options)?;
+            at_work = new;
+            clone_notes.extend(left_out);
             let report = |progress_value: Progress| {
                 if let Some(report) = progress {
                     report(progress_value);
@@ -2685,6 +2689,10 @@ impl Git {
                 }
                 git_error(format!("Could not move the cloned repository into {}. {error}", path.display()), -1)
             })?;
+            if let Some(new) = &mut at_work {
+                // (the clone is whole and in its place: where this fails, the new place is asked for like any other)
+                let _ = new.moved(path.join(".git"));
+            }
             Ok(())
         })()
         .map_err(|error| crate::held_file::told_new(&stage.join(".git"), error));
@@ -2867,19 +2875,21 @@ impl Git {
         base: &Path,
         stage: &Path,
         options: &CloneOptions<'_>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Option<AtWork>, Vec<String>)> {
         let CloneOptions { progress, cancel, profile, from_user, follow_format, .. } = *options;
         let address = clone_address(remote, base);
         let _sharing = crate::native_write::sharing::enter();
         let _patience = crate::held_file::patience();
         // (where a test holds a file)
         let before = |step: &str| drop(crate::native_write::failpoint(step));
+        let at_work;
         {
             let failed = |error: git2::Error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128);
             let mut made = git2::RepositoryInitOptions::new();
             crate::native_write::template::Template::chosen(self, base)?.prepare(&stage.join(".git"), &mut made)?;
             before("clone:repository");
-            let repo = Repository::init_opts(stage, &made).map_err(failed)?;
+            let repo;
+            (repo, at_work) = crate::native_write::init::make(stage, &made).map_err(failed)?;
             crate::native_write::sharing::new_repository(repo.path(), "clone a repository")?;
             // (hooks that cannot be run are refused before the connection)
             if follow_format {
@@ -3059,7 +3069,7 @@ impl Git {
         if from_user.is_none() {
             self.name_the_typed_account(repo, &engine.config, &address)?;
         }
-        Ok(notes)
+        Ok((at_work, notes))
     }
 
     /// Writes what was chosen for this clone into its settings. For a repository kept apart, the marker. The account into
@@ -3088,14 +3098,15 @@ impl Git {
 
     /// The transfer half of a submodule's clone: `stage` holds `.git` afterwards, with no file checked out and the address as
     /// typed in `remote "origin"`. The transports are checked before anything is made, with the `from_user` of the options (a
-    /// submodule's clone is not the person's own request: `Some(false)`). Returns what was left out, for the notice.
+    /// submodule's clone is not the person's own request: `Some(false)`). Returns what was left out, for the notice, and what lets
+    /// the new repository be opened until it is dropped ([`crate::native_write::init::make`]).
     pub(crate) fn clone_to_stage(
         &self,
         remote: &str,
         base: &Path,
         stage: &Path,
         options: &CloneOptions<'_>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Option<AtWork>, Vec<String>)> {
         let global = Config::open_default()
             .map_err(|error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128))?;
         // `url.<base>.insteadOf` decides where the engine connects; the repository keeps the address as typed.

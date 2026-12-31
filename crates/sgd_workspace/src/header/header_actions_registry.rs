@@ -300,7 +300,9 @@ impl HeaderActions {
                         // R32: a chosen authentication is saved for origin (or the first remote).
                         let remote = match &authentication {
                             Some(authentication) if authentication.kind != GitAuthenticationKind::GitDefaults => {
-                                let remotes = git.list_remotes(&location).unwrap_or_default();
+                                // (a clone on another computer may need an entry in `safe.directory` before it opens again)
+                                let remotes =
+                                    git.list_remotes(&location).unwrap_or_else(|_| vec!["origin".to_string()]);
                                 let remote = if remotes.iter().any(|remote| remote == "origin") {
                                     Some("origin".to_string())
                                 } else {

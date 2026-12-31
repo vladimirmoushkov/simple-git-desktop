@@ -323,6 +323,13 @@ check_includes:
 	}
 
 out:
+	/*
+	 * Simple Git Desktop: README.md, patch 110. The next question reads the
+	 * file again.
+	 */
+	if (error < 0)
+		git_futils_filestamp_set(&file->stamp, NULL);
+
 	git_str_dispose(&buf);
 
 	return error;
@@ -1375,6 +1382,12 @@ static int config_file_read(
 		goto out;
 
 out:
+	/* Simple Git Desktop: README.md, patch 110 */
+	if (error < 0) {
+		git_futils_filestamp_set(&file->stamp, NULL);
+		memset(file->checksum, 0, sizeof(file->checksum));
+	}
+
 	git_str_dispose(&contents);
 	return error;
 }

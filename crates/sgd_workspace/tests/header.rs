@@ -11,6 +11,9 @@
 mod common;
 #[path = "common/large.rs"]
 mod large;
+#[cfg(target_os = "linux")]
+#[path = "../../sgd_core/tests/common/other_owner.rs"]
+mod other_owner;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -1410,6 +1413,65 @@ fn what_a_clone_has_to_say_stays_when_it_is_opened(cx: &mut TestAppContext) {
     header.wait_for_checkout(cx, &copy);
     let notice = header.notice(cx).unwrap_or_default();
     assert!(notice.starts_with("Repository cloned. ") && notice.contains("note.enc"), "{notice}");
+}
+
+/// A clone that can't be opened (on another computer it needs an entry in `safe.directory` first) is there, and the failure says
+/// so. Here a `post-checkout` hook, the last thing that a clone runs, gives the new repository a format that nobody opens.
+#[cfg(unix)]
+#[gpui::test]
+fn a_clone_that_cannot_be_opened_is_not_called_a_failed_one(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("clone_unopened");
+    let (origin, _) = published(&sandbox, "cloneme");
+    let template = sandbox.path(&["template"]);
+    std::fs::create_dir_all(template.join("hooks")).unwrap();
+    let hook = template.join("hooks/post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\nprintf '[core]\\n\\trepositoryformatversion = 99\\n' >> .git/config\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let copy = sandbox.path(&["copy"]);
+    let git = Git::native([("GIT_TEMPLATE_DIR".to_string(), text_of(&template))]);
+    let details = clone_that_is_not_opened(cx, git, &origin, &copy);
+    assert!(details.contains("99"), "{details}");
+}
+
+/// The same on a disk that gives new files another owner: the message is the one for `safe.directory`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_clone_where_new_files_get_another_owner() {
+    other_owner::again("a_clone_that_belongs_to_another_user", 1);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+#[ignore = "started by a_clone_where_new_files_get_another_owner"]
+fn a_clone_that_belongs_to_another_user(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("clone_anothers");
+    let (origin, _) = published(&sandbox, "cloneme");
+    let copy = sandbox.path(&["disk", "copy"]);
+    std::fs::create_dir(sandbox.path(&["disk"])).unwrap();
+    other_owner::others(&[format!("{}/", text_of(&sandbox.path(&["disk"])))]);
+    let details = clone_that_is_not_opened(cx, Git::native([]), &origin, &copy);
+    let why = format!("The folder {} belongs to another user", text_of(&copy));
+    assert!(details.contains(&why) && details.contains("safe.directory"), "{details}");
+}
+
+/// Clones in the window into `copy`, which can't be opened then, and gives the details of the message.
+#[cfg(unix)]
+fn clone_that_is_not_opened(cx: &mut TestAppContext, git: Git, origin: &Path, copy: &Path) -> String {
+    let header = Header::with_git(cx, git);
+    assert!(header.execute(cx, ids::CLONE));
+    let dialog = header.dialog::<CloneDialog>(cx);
+    let (url, destination) = dialog.read_with(cx, |d, _| (d.url, d.destination));
+    header.set_text(cx, &dialog, url, &text_of(origin));
+    header.set_text(cx, &dialog, destination, &text_of(copy));
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert!(pump(cx, |cx| !header.error_summary(cx).is_empty()), "it cannot be opened");
+    let (summary, details) = (header.error_summary(cx), header.error_details(cx));
+    assert!(summary.starts_with("Repository cloned. It could not be opened: "), "{summary}");
+    assert!(details.contains(&format!("It is in {}", text_of(copy))), "{details}");
+    assert_eq!(cli(origin, &["ls-tree", "--name-only", "main"]).lines().find(|file| !copy.join(file).exists()), None);
+    assert!(copy.join(".git/HEAD").is_file(), "the clone stays");
+    details
 }
 
 #[gpui::test]

@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
 This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 (every changed file has its
-diff below: `grep '^+++ b/' README.md`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
+diff below: `grep '^+++ b/' README.md`) and declarations in the crate's `lib.rs` (patches 5, 9, 16 and 130); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -4773,6 +4773,473 @@ Test: `cargo test -p sgd_core --test native_transport` (`a_connection_sends_smal
  		error = connect_with_timeout(s, p->ai_addr,
  				(socklen_t)p->ai_addrlen,
  				st->parent.connect_timeout);
+```
+
+### 24. repository.c, repository.h, checkout.c, merge.c, remote.c and submodule.c (settings without a value are answered as Git answers them)
+
+A setting can stand in a configuration file without a value. What asks for one here answers as Git 2.56.1 does, mostly with Git's words, "missing value
+for '<name>'".
+
+| Setting without a value | Answer |
+| --- | --- |
+| `extensions.objectformat`, `extensions.refstorage` | Git's words |
+| `url.<base>.insteadOf`, `pushInsteadOf` | Git's words |
+| entries of `.gitmodules` | an error for that entry, or passed over as Git does |
+| `merge.default` | Git's words |
+| `merge.conflictstyle` | Git's words (a clone names its style itself and does not ask) |
+| `init.defaultbranch` | the default branch, as in Git's clone |
+| `remote.<name>.fetch`, `push` | Git's words |
+| `branch.<name>.remote` in renaming or deleting a remote | names no remote (the app does neither through libgit2) |
+
+Looked at too, with nothing to change: `fetchRecurseSubmodules`; `git_config_get_string`, which gives "" for no value (`remote.<name>.url` and `pushurl`,
+`branch.<name>.*`, `user.*`, `merge.ff`, `http.*`), `git_config__get_string_force` (status.c, diff_tform.c), the configuration maps and boolean and number
+parsers (config.c), attrcache.c (`core.attributesfile`, `core.excludesfile`), diff_driver.c, diff_generate.c (`diff.ignoresubmodules`),
+`remote.<name>.tagopt`, `core.worktree`, `safe.directory`, `init.templatedir` and mailmap's `mailmap.file`.
+
+`submodule.c` also says which submodules are entered and how deep (`repository.h` holds what that needs).
+
+Tests: `native_settings_as_git` (every setting with every kind of operation; staging, a commit and a clone beside Git), `native_settings_without_value`,
+`native_gitmodules_entries` and `native_gitmodules_paths`.
+
+```diff
+diff --git a/libgit2/src/libgit2/checkout.c b/libgit2/src/libgit2/checkout.c
+index b11f675e..d5b2a646 100644
+--- a/libgit2/src/libgit2/checkout.c
++++ b/libgit2/src/libgit2/checkout.c
+@@ -2887,6 +2887,13 @@ static int checkout_data_init(
+ 			;
+ 		else if (error)
+ 			goto cleanup;
++		/* Simple Git Desktop: Git stops at a setting without a value (README.md, patch 24). */
++		else if (!conflict_style->value) {
++			git_error_set(GIT_ERROR_CONFIG, "missing value for 'merge.conflictstyle'");
++			error = -1;
++			git_config_entry_free(conflict_style);
++			goto cleanup;
++		}
+ 		else if (strcmp(conflict_style->value, "merge") == 0)
+ 			data->opts.checkout_strategy |= GIT_CHECKOUT_CONFLICT_STYLE_MERGE;
+ 		else if (strcmp(conflict_style->value, "diff3") == 0)
+diff --git a/libgit2/src/libgit2/merge.c b/libgit2/src/libgit2/merge.c
+index ed885e4b..f01e7524 100644
+--- a/libgit2/src/libgit2/merge.c
++++ b/libgit2/src/libgit2/merge.c
+@@ -2015,7 +2015,12 @@ static int merge_normalize_opts(
+ 	} else {
+ 		error = git_config_get_entry(&entry, cfg, "merge.default");
+ 
+-		if (error == 0) {
++		/* Simple Git Desktop: Git stops at a setting without a value (README.md, patch 24). */
++		if (error == 0 && !entry->value) {
++			git_error_set(GIT_ERROR_CONFIG, "missing value for 'merge.default'");
++			error = -1;
++			goto done;
++		} else if (error == 0) {
+ 			opts->default_driver = git__strdup(entry->value);
+ 			GIT_ERROR_CHECK_ALLOC(opts->default_driver);
+ 		} else if (error == GIT_ENOTFOUND) {
+diff --git a/libgit2/src/libgit2/remote.c b/libgit2/src/libgit2/remote.c
+index 9272623a..a958547c 100644
+--- a/libgit2/src/libgit2/remote.c
++++ b/libgit2/src/libgit2/remote.c
+@@ -431,6 +431,13 @@ struct refspec_cb_data {
+ static int refspec_cb(const git_config_entry *entry, void *payload)
+ {
+ 	struct refspec_cb_data *data = (struct refspec_cb_data *)payload;
++
++	/* Simple Git Desktop: Git stops at a setting without a value (README.md, patch 24). */
++	if (!entry->value) {
++		git_error_set(GIT_ERROR_CONFIG, "missing value for '%s'", entry->name);
++		return -1;
++	}
++
+ 	return add_refspec(data->remote, entry->value, data->fetch);
+ }
+ 
+@@ -2414,7 +2421,8 @@ static int update_config_entries_cb(
+ {
+ 	struct update_data *data = (struct update_data *)payload;
+ 
+-	if (strcmp(entry->value, data->old_remote_name))
++	/* Simple Git Desktop: a setting without a value names no remote (README.md, patch 24). */
++	if (!entry->value || strcmp(entry->value, data->old_remote_name))
+ 		return 0;
+ 
+ 	return git_config_set_string(
+@@ -2808,7 +2816,8 @@ static int remove_branch_config_related_entries(
+ 		const char *branch;
+ 		size_t branch_len;
+ 
+-		if (strcmp(remote_name, entry->value))
++		/* Simple Git Desktop: a setting without a value names no remote (README.md, patch 24). */
++		if (!entry->value || strcmp(remote_name, entry->value))
+ 			continue;
+ 
+ 		if ((branch = name_offset(&branch_len, entry->name)) == NULL) {
+@@ -3145,6 +3154,14 @@ static int apply_insteadof(char **out, git_config *config, const char *url, int
+ 	while (git_config_next(&entry, iter) == 0) {
+ 		size_t n, replacement_length;
+ 
++		/* Simple Git Desktop: Git stops at a setting without a value (README.md, patch 24). */
++		if (!entry->value) {
++			git_error_set(GIT_ERROR_CONFIG, "missing value for '%s'", entry->name);
++			git__free(replacement);
++			git_config_iterator_free(iter);
++			return -1;
++		}
++
+ 		/* Check if entry value is a prefix of URL */
+ 		if (git__prefixcmp(url, entry->value))
+ 			continue;
+diff --git a/libgit2/src/libgit2/repository.c b/libgit2/src/libgit2/repository.c
+index 0d77676c..0d3337ca 100644
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -186,6 +186,9 @@ void git_repository_free(git_repository *repo)
+ 	git_array_clear(repo->reserved_names);
+ 
+ 	git__free(repo->gitlink);
++	while (repo->sgd_depth)
++		git__free(repo->sgd_parents[--repo->sgd_depth].path);
++	git__free(repo->sgd_parents);
+ 	git__free(repo->gitdir);
+ 	git__free(repo->commondir);
+ 	git__free(repo->workdir);
+@@ -2127,6 +2130,13 @@ static int load_objectformat(git_repository *repo, git_config *config)
+ 		goto done;
+ 	}
+ 
++	/* Simple Git Desktop: Git stops at a setting without a value with these words (README.md, patch 24). */
++	if (!entry->value) {
++		git_error_set(GIT_ERROR_CONFIG, "missing value for 'extensions.objectformat'");
++		error = -1;
++		goto done;
++	}
++
+ 	if ((repo->oid_type = git_oid_type_fromstr(entry->value)) == 0) {
+ 		git_error_set(GIT_ERROR_REPOSITORY,
+ 			"unknown object format '%s'", entry->value);
+@@ -2200,6 +2210,13 @@ static int load_refstorage_format(git_repository *repo, git_config *config)
+ 		goto done;
+ 	}
+ 
++	/* Simple Git Desktop: see load_objectformat (README.md, patch 24). */
++	if (!entry->value) {
++		git_error_set(GIT_ERROR_CONFIG, "missing value for 'extensions.refstorage'");
++		error = -1;
++		goto done;
++	}
++
+ 	if ((repo->refdb_type = git_refdb_type_fromstr(entry->value)) == 0) {
+ 		git_error_set(GIT_ERROR_REPOSITORY,
+ 			      "unknown refstorage format '%s'", entry->value);
+@@ -3363,7 +3380,8 @@ int git_repository_initialbranch(git_str *out, git_repository *repo)
+ 		return error;
+ 
+ 	if ((error = git_config_get_entry(&entry, config, "init.defaultbranch")) == 0 &&
+-		*entry->value) {
++		/* Simple Git Desktop: without a value it is the default branch, as in Git's clone (patch 24). */
++		entry->value && *entry->value) {
+ 		branch = entry->value;
+ 	}
+ 	else if (!error || error == GIT_ENOTFOUND) {
+diff --git a/libgit2/src/libgit2/repository.h b/libgit2/src/libgit2/repository.h
+index af8ab8e9..066219a6 100644
+--- a/libgit2/src/libgit2/repository.h
++++ b/libgit2/src/libgit2/repository.h
+@@ -134,7 +134,21 @@ enum {
+ };
+ 
+ /** Internal structure for repository object */
++/*
++ * Simple Git Desktop (patch 24): a folder by the number the file system gives it
++ * and by its path. `file` is 0 where the number is not known.
++ */
++typedef struct {
++	uint64_t volume;
++	uint64_t file;
++	char *path;
++} git_repository__folder_id;
++
+ struct git_repository {
++	/* Simple Git Desktop (patch 24): for a submodule, the repositories it was entered from. */
++	git_repository__folder_id *sgd_parents;
++	size_t sgd_depth;
++
+ 	git_odb *_odb;
+ 	git_refdb *_refdb;
+ 	git_config *_config;
+diff --git a/libgit2/src/libgit2/submodule.c b/libgit2/src/libgit2/submodule.c
+index 8400d09f..9bb586fa 100644
+--- a/libgit2/src/libgit2/submodule.c
++++ b/libgit2/src/libgit2/submodule.c
+@@ -22,6 +22,9 @@
+ #include "worktree.h"
+ #include "clone.h"
+ #include "path.h"
++#ifdef GIT_WIN32
++#include "win32/path_w32.h"
++#endif
+ 
+ #include "git2/config.h"
+ #include "git2/sys/config.h"
+@@ -114,7 +117,8 @@ static int find_by_path(const git_config_entry *entry, void *payload)
+ {
+ 	fbp_data *data = payload;
+ 
+-	if (!strcmp(entry->value, data->path)) {
++	/* Simple Git Desktop (patch 24). */
++	if (entry->value && !strcmp(entry->value, data->path)) {
+ 		const char *fdot, *ldot;
+ 		fdot = strchr(entry->name, '.');
+ 		ldot = strrchr(entry->name, '.');
+@@ -226,6 +230,10 @@ static int load_submodule_names(git_submodule_namemap **out, git_repository *rep
+ 		fdot = strchr(entry->name, '.');
+ 		ldot = strrchr(entry->name, '.');
+ 
++		/* Simple Git Desktop (patch 24). */
++		if (!entry->value)
++			continue;
++
+ 		if (git_submodule_namemap_contains(names, entry->value)) {
+ 			git_error_set(GIT_ERROR_SUBMODULE,
+ 				   "duplicated submodule path '%s'", entry->value);
+@@ -1632,6 +1640,154 @@ out:
+ 	return error;
+ }
+ 
++/* Simple Git Desktop (patch 24): limits on entering submodules (README.md). */
++#define SGD_SUBMODULE_DEPTH 24
++#define SGD_SUBMODULE_TOO_DEEP (-900)
++
++/*
++ * The number of a folder (links are followed). `file` stays 0 where it cannot be
++ * asked for. SIMPLE_GIT_DESKTOP_TEST_FOLDER_NUMBERS gives every folder that
++ * number, for tests.
++ */
++static void sgd_folder_number(uint64_t *volume, uint64_t *file, const char *path)
++{
++	git_str test = GIT_STR_INIT;
++#ifdef GIT_WIN32
++	git_win32_path wide;
++	BY_HANDLE_FILE_INFORMATION info;
++	HANDLE handle;
++#else
++	struct stat st;
++#endif
++
++	*volume = 0;
++	*file = 0;
++
++	if (git__getenv(&test, "SIMPLE_GIT_DESKTOP_TEST_FOLDER_NUMBERS") == 0) {
++		*file = (uint64_t)(test.ptr[0] - '0');
++		git_str_dispose(&test);
++		return;
++	}
++
++	git_str_dispose(&test);
++
++#ifdef GIT_WIN32
++	if (git_win32_path_from_utf8(wide, path) < 0)
++		return;
++
++	handle = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
++
++	if (handle == INVALID_HANDLE_VALUE)
++		return;
++
++	if (GetFileInformationByHandle(handle, &info)) {
++		*volume = (uint64_t)info.dwVolumeSerialNumber;
++		*file = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
++	}
++
++	CloseHandle(handle);
++#else
++	if (p_stat(path, &st) == 0) {
++		*volume = (uint64_t)st.st_dev;
++		*file = (uint64_t)st.st_ino;
++	}
++#endif
++}
++
++/*
++ * Assumed: where a file system gives numbers that differ between a folder and the
++ * one it is in, equal numbers mean one folder. Where they do not differ (some
++ * network and virtual file systems), the number counts as not known.
++ */
++static int sgd_folder_id(git_repository__folder_id *out, const char *path)
++{
++	git_str above = GIT_STR_INIT;
++	uint64_t volume, file;
++	int error = 0;
++
++	sgd_folder_number(&out->volume, &out->file, path);
++
++	/* (`path` is a Git folder and ends in a slash) */
++	if (out->file) {
++		if ((error = git_str_joinpath(&above, path, "..")) < 0)
++			goto done;
++
++		sgd_folder_number(&volume, &file, above.ptr);
++
++		if (volume == out->volume && file == out->file)
++			out->file = 0;
++	}
++
++	out->path = git__strdup(path);
++
++	if (!out->path)
++		error = -1;
++
++done:
++	git_str_dispose(&above);
++	return error;
++}
++
++/* Numbers where both are known, else the paths. */
++static bool sgd_same_folder(const git_repository__folder_id *a, const git_repository__folder_id *b)
++{
++	if (a->file && b->file)
++		return a->volume == b->volume && a->file == b->file;
++
++#ifdef GIT_WIN32
++	return git__strcasecmp(a->path, b->path) == 0;
++#else
++	return strcmp(a->path, b->path) == 0;
++#endif
++}
++
++static int sgd_enter_submodule(git_repository *sub, git_repository *super, const char *name)
++{
++	git_repository__folder_id own = { 0 }, *parents;
++	size_t i, depth = super->sgd_depth + 1;
++
++	if (depth > SGD_SUBMODULE_DEPTH) {
++		git_error_set(GIT_ERROR_SUBMODULE,
++			"submodules are nested more than %d deep at '%s'", SGD_SUBMODULE_DEPTH, name);
++		return SGD_SUBMODULE_TOO_DEEP;
++	}
++
++	parents = git__calloc(depth, sizeof(*parents));
++	GIT_ERROR_CHECK_ALLOC(parents);
++
++	for (i = 0; i < super->sgd_depth; i++) {
++		parents[i] = super->sgd_parents[i];
++
++		if ((parents[i].path = git__strdup(super->sgd_parents[i].path)) == NULL)
++			goto fail;
++	}
++
++	if (sgd_folder_id(&parents[depth - 1], super->gitdir) < 0 ||
++	    sgd_folder_id(&own, sub->gitdir) < 0)
++		goto fail;
++
++	for (i = 0; i < depth; i++) {
++		if (sgd_same_folder(&parents[i], &own)) {
++			git_error_set(GIT_ERROR_SUBMODULE,
++				"submodule '%s' is a repository that contains it", name);
++			goto fail;
++		}
++	}
++
++	git__free(own.path);
++	sub->sgd_parents = parents;
++	sub->sgd_depth = depth;
++	return 0;
++
++fail:
++	git__free(own.path);
++	for (i = 0; i < depth; i++)
++		git__free(parents[i].path);
++	git__free(parents);
++	return -1;
++}
++
+ static int git_submodule__open(
+ 	git_repository **subrepo, git_submodule *sm, bool bare)
+ {
+@@ -1671,6 +1827,12 @@ static int git_submodule__open(
+ 			sm->flags |= GIT_SUBMODULE_STATUS__WD_OID_VALID;
+ 		else
+ 			git_error_clear();
++
++		/* (the commit it is at is known; what is inside is not looked at) */
++		if ((error = sgd_enter_submodule(*subrepo, sm->repo, sm->name)) < 0) {
++			git_repository_free(*subrepo);
++			*subrepo = NULL;
++		}
+ 	} else if (git_fs_path_exists(path.ptr)) {
+ 		sm->flags |= GIT_SUBMODULE_STATUS__WD_SCANNED |
+ 			GIT_SUBMODULE_STATUS_IN_WD;
+@@ -1887,7 +2049,9 @@ int git_submodule__status(
+ 		else
+ 			git_repository_free(smrepo);
+ 		smrepo = NULL;
+-	} else if (git_submodule_open(&smrepo, sm) < 0) {
++	} else if ((error = git_submodule_open(&smrepo, sm)) < 0) {
++		if (error == SGD_SUBMODULE_TOO_DEEP)
++			return error;
+ 		git_error_clear();
+ 		smrepo = NULL;
+ 	}
+@@ -2058,12 +2222,22 @@ static int get_value(const char **out, git_config *cfg, git_str *buf, const char
+ {
+ 	int error;
+ 
++	git_config_entry *entry = NULL;
++
+ 	git_str_clear(buf);
+ 
+ 	if ((error = git_str_printf(buf, "submodule.%s.%s", name, field)) < 0 ||
+ 	    (error = git_config_get_string(out, cfg, buf->ptr)) < 0)
+ 		return error;
+ 
++	/* Simple Git Desktop: errors as Git reports them (README.md, patch 24). */
++	if (strcmp(field, "fetchRecurseSubmodules") &&
++	    git_config_get_entry(&entry, cfg, buf->ptr) == 0 && !entry->value) {
++		git_error_set(GIT_ERROR_CONFIG, "missing value for '%s'", buf->ptr);
++		error = -1;
++	}
++
++	git_config_entry_free(entry);
+ 	return error;
+ }
+ 
+@@ -2075,6 +2249,15 @@ static bool looks_like_command_line_option(const char *s)
+ 	return false;
+ }
+ 
++/* Simple Git Desktop (patch 24): which `path` values are taken. */
++static bool sgd_plain_path(git_repository *repo, const char *path)
++{
++	size_t len = strlen(path);
++
++	return len && path[0] != '/' && path[len - 1] != '/' && !strstr(path, "//") &&
++		git_path_is_valid(repo, path, 0, GIT_PATH_REJECT_WORKDIR_DEFAULTS) > 0;
++}
++
+ static int submodule_read_config(git_submodule *sm, git_config *cfg)
+ {
+ 	git_str key = GIT_STR_INIT;
+@@ -2094,7 +2277,7 @@ static int submodule_read_config(git_submodule *sm, git_config *cfg)
+ 	 * TODO: if case insensitive filesystem, then the following strcmp
+ 	 * should be strcasecmp
+ 	 */
+-			if (strcmp(sm->name, value) != 0) {
++			if (sgd_plain_path(sm->repo, value) && strcmp(sm->name, value) != 0) {
+ 				if (sm->path != sm->name)
+ 					git__free(sm->path);
+ 				sm->path = git__strdup(value);
+@@ -2500,7 +2683,7 @@ static int submodule_get_wd_status(
+ 	/* perform index-to-workdir diff on submodule */
+ 	if ((error = git_diff_index_to_workdir(&diff, sm_repo, index, &opt)) < 0) {
+ 		/* a state that was not decided is never "unchanged" */
+-		if (error == GIT_EMATCHLIMIT)
++		if (error == GIT_EMATCHLIMIT || error == SGD_SUBMODULE_TOO_DEEP)
+ 			return error;
+ 		git_error_clear();
+ 	} else {
 ```
 
 ### 25. streams/openssl.c (the certificates are read by the first connection that needs them)
@@ -32126,6 +32593,3199 @@ index a38a3ea5..e4b5c198 100644
   */
  static int push_write_chunked(
  	git_smart_subtransport_stream *stream,
+```
+
+### 43. pack.c (a place that a pack's index gives is checked before it is read)
+
+A pack's index gives the place of each object. `unpack_header` asks whether the pack has that place, as `pack_window_open` does for the rest of the object.
+When it hasn't, the answer is the one for a window that can't be opened, which the indexer takes as "more data is needed". The diff comes after that of
+patch 145. Tests: `native_pack_places.rs`.
+
+```diff
+diff --git a/libgit2/src/libgit2/pack.c b/libgit2/src/libgit2/pack.c
+index 665f46dc..0e29d9d8 100644
+--- a/libgit2/src/libgit2/pack.c
++++ b/libgit2/src/libgit2/pack.c
+@@ -612,6 +612,14 @@ static int unpack_header(
+ 		return error;
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 43. The place has to be in the pack. */
++	if (*curpos < 0 || *curpos > (p->mwf.size - p->oid_size)) {
++		git_mutex_unlock(&p->lock);
++		git_mutex_unlock(&p->mwf.lock);
++		git_error_set(GIT_ERROR_ODB, "invalid pack file - it does not have the place of an object");
++		return GIT_EBUFS;
++	}
++
+ 	/* pack_window_open() assures us we have [base, base + oid_size)
+ 	 * available as a range that we can look at at. (It's actually
+ 	 * the hash size that is assured.) With our object header
+```
+
+### 45. indexer.c (a pack is stored whole, or an error says why)
+
+`git_indexer_commit` resolves the changes of a pack in rounds. Each round asks the callback, so it can be cancelled, and a change that cannot be stored is an
+error, also on the threads of patch 26. The error for an object that a pack has twice is in plainer words. `crc_object` takes a size in its full width.
+
+Whose the parts are, on every way out: `save_entry` puts both entries of an object into the lists or neither, and after an error they are the caller's; the
+data of an object that was rebuilt stays the caller's in `hash_and_save` (patches 26 and 60). Tests: `native_pack_storing.rs`.
+
+```diff
+diff --git a/libgit2/src/libgit2/indexer.c b/libgit2/src/libgit2/indexer.c
+index 89614cc3..0cef98d9 100644
+--- a/libgit2/src/libgit2/indexer.c
++++ b/libgit2/src/libgit2/indexer.c
+@@ -365,7 +365,8 @@ static int crc_object(uint32_t *crc_out, git_mwindow_file *mwf, off64_t start, o
+ 		if (ptr == NULL)
+ 			return -1;
+ 
+-		len = min(left, (unsigned int)size);
++		/* (README.md, patch 45: the size in its full width) */
++		len = (off64_t)left < size ? left : (unsigned int)size;
+ 		crc = crc32(crc, ptr, len);
+ 		size -= len;
+ 		start += len;
+@@ -426,7 +427,7 @@ static int check_object_connectivity(git_indexer *idx, const git_rawobj *obj)
+ 	 * we assume that the ODB has a complete graph.
+ 	 */
+ 	if (idx->odb && git_odb_exists(idx->odb, &object->cached.oid))
+-		return 0;
++		goto out;
+ 
+ 	switch (obj->type) {
+ 		case GIT_OBJECT_TREE:
+@@ -501,6 +502,14 @@ static int note_object(
+ 		&idx->pack->idx_cache, &pentry->id, type, data, len);
+ }
+ 
++/* Simple Git Desktop: README.md, patch 45 */
++static int refuse_twice(const git_oid *id)
++{
++	git_error_set(GIT_ERROR_INDEXER,
++		"the pack has the object %s twice; such a pack is refused", git_oid_tostr_s(id));
++	return -1;
++}
++
+ static int store_object(git_indexer *idx)
+ {
+ 	int i, error;
+@@ -540,21 +549,17 @@ static int store_object(git_indexer *idx)
+ 		    idx->entry_type
+ 		};
+ 
+-		if ((error = check_object_connectivity(idx, &rawobj)) < 0)
++		if ((error = check_object_connectivity(idx, &rawobj)) < 0) {
++			git__free(pentry);
+ 			goto on_error;
++		}
+ 	}
+ 
+ 	git_oid_cpy(&pentry->id, &oid);
+ 	pentry->offset = entry_start;
+ 
+ 	if (git_pack_oidmap_contains(&idx->pack->idx_cache, &pentry->id)) {
+-		const char *idstr = git_oid_tostr_s(&pentry->id);
+-
+-		if (!idstr)
+-			git_error_set(GIT_ERROR_INDEXER, "failed to parse object id");
+-		else
+-			git_error_set(GIT_ERROR_INDEXER, "duplicate object %s found in pack", idstr);
+-
++		error = refuse_twice(&pentry->id);
+ 		git__free(pentry);
+ 		goto on_error;
+ 	}
+@@ -590,11 +595,15 @@ on_error:
+ 	return -1;
+ }
+ 
+-GIT_INLINE(bool) has_entry(git_indexer *idx, git_oid *id)
++GIT_INLINE(bool) has_entry(git_indexer *idx, const git_oid *id)
+ {
+ 	return git_pack_oidmap_contains(&idx->pack->idx_cache, id);
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 45. Both entries are in the lists
++ * afterwards, or neither is: after an error they belong to the caller.
++ */
+ static int save_entry(git_indexer *idx, struct entry *entry, struct git_pack_entry *pentry, off64_t entry_start)
+ {
+ 	int i;
+@@ -615,8 +624,10 @@ static int save_entry(git_indexer *idx, struct entry *entry, struct git_pack_ent
+ 	}
+ 
+ 	/* Add the object to the list */
+-	if (git_vector_insert(&idx->objects, entry) < 0)
++	if (git_vector_insert(&idx->objects, entry) < 0) {
++		git_pack_oidmap_remove(&idx->pack->idx_cache, &pentry->id);
+ 		return -1;
++	}
+ 
+ 	for (i = entry->oid.id[0]; i < 256; ++i) {
+ 		idx->fanout[i]++;
+@@ -625,6 +636,7 @@ static int save_entry(git_indexer *idx, struct entry *entry, struct git_pack_ent
+ 	return 0;
+ }
+ 
++/* (the data of the object stays the caller's, whatever happens) */
+ static int hash_and_save(git_indexer *idx, git_rawobj *obj, off64_t entry_start)
+ {
+ 	git_object_id_options id_opts = GIT_OBJECT_ID_OPTIONS_INIT;
+@@ -644,6 +656,12 @@ static int hash_and_save(git_indexer *idx, git_rawobj *obj, off64_t entry_start)
+ 		goto on_error;
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 45 */
++	if (has_entry(idx, &oid)) {
++		refuse_twice(&oid);
++		goto on_error;
++	}
++
+ 	pentry = git__calloc(1, sizeof(struct git_pack_entry));
+ 	GIT_ERROR_CHECK_ALLOC(pentry);
+ 
+@@ -656,14 +674,14 @@ static int hash_and_save(git_indexer *idx, git_rawobj *obj, off64_t entry_start)
+ 		goto on_error;
+ 
+ 	if (save_entry(idx, entry, pentry, entry_start) < 0)
+-		return -1;
++		goto on_error;
+ 
++	/* (the entries are in the lists now, also when this fails) */
+ 	return note_object(idx, pentry, obj->type, obj->data, obj->len);
+ 
+ on_error:
+ 	git__free(pentry);
+ 	git__free(entry);
+-	git__free(obj->data);
+ 	return -1;
+ }
+ 
+@@ -1198,8 +1216,11 @@ static int fix_thin_pack(git_indexer *idx, git_indexer_progress *stats)
+ 	git_oid_from_raw(&base, base_info, idx->oid_type);
+ 	git_mwindow_close(&w);
+ 
+-	if (has_entry(idx, &base))
+-		return 0;
++	/* Simple Git Desktop: README.md, patch 45 */
++	if (has_entry(idx, &base)) {
++		git_error_set(GIT_ERROR_INDEXER, "a delta cannot be resolved");
++		return -1;
++	}
+ 
+ 	if (inject_object(idx, &base) < 0)
+ 		return -1;
+@@ -1226,6 +1247,9 @@ struct resolving {
+ 	git_pack_resolve_root *roots;
+ 	size_t roots_size, objects; /* those that were roots */
+ 	bool declined;
++	/* patch 45: the object that the error names */
++	bool has_twice;
++	git_oid twice;
+ };
+ 
+ static off64_t entry_offset(const struct entry *entry)
+@@ -1266,8 +1290,15 @@ static int save_resolved(const git_pack_resolved *object, void *payload)
+ 	struct git_pack_entry *pentry;
+ 	struct delta_info *delta;
+ 
+-	if (git_pack_oidmap_contains(&idx->pack->idx_cache, &object->id))
+-		return 1;
++	/*
++	 * Simple Git Desktop: README.md, patch 45. An error, not something for
++	 * the other way. (Its words stay in their thread; resolve_once finds them.)
++	 */
++	if (has_entry(idx, &object->id)) {
++		git_oid_cpy(&resolving->twice, &object->id);
++		resolving->has_twice = true;
++		return -1;
++	}
+ 
+ 	entry = git__calloc(1, sizeof(*entry));
+ 	pentry = git__calloc(1, sizeof(*pentry));
+@@ -1282,8 +1313,11 @@ static int save_resolved(const git_pack_resolved *object, void *payload)
+ 	pentry->type = (unsigned char)object->type;
+ 	entry->crc = object->crc;
+ 
+-	if (save_entry(idx, entry, pentry, object->at) < 0)
++	if (save_entry(idx, entry, pentry, object->at) < 0) {
++		git__free(entry);
++		git__free(pentry);
+ 		return -1;
++	}
+ 
+ 	if (idx->outside && git_pack_outside__note(idx->outside, &idx->pack->idx_cache,
+ 			&pentry->id, object->type, object->seen) < 0)
+@@ -1422,6 +1456,9 @@ static int resolve_once(struct resolving *resolving)
+ 
+ 	error = git_pack_resolve_run(resolving->resolve, resolving->roots, count, end_of_objects(idx));
+ 	resolving->objects = idx->objects.length;
++	/* Simple Git Desktop: README.md, patch 45 */
++	if (error < 0 && resolving->has_twice)
++		return refuse_twice(&resolving->twice);
+ 	if (error <= 0)
+ 		return error;
+ 
+@@ -1471,6 +1508,13 @@ static int resolve_deltas_one_by_one(
+ 	int progressed = 0, non_null = 0, progress_cb_result;
+ 
+ 	while (idx->deltas.length > 0) {
++		/*
++		 * Simple Git Desktop: README.md, patch 45. Each round asks whether
++		 * to go on. What cannot be stored is an error.
++		 */
++		if ((progress_cb_result = do_progress_callback(idx, stats)) < 0)
++			return progress_cb_result;
++
+ 		/* Simple Git Desktop: README.md, patch 26 */
+ 		if ((error = resolve_once(resolving)) < 0)
+ 			return error;
+@@ -1500,14 +1544,14 @@ static int resolve_deltas_one_by_one(
+ 				return -1;
+ 			}
+ 
+-			if (idx->do_verify && check_object_connectivity(idx, &obj) < 0)
+-				/* TODO: error? continue? */
+-				continue;
+-
+-			if (hash_and_save(idx, &obj, delta->delta_off) < 0)
+-				continue;
+-
++			/* (the data stays ours, whatever happens) */
++			error = idx->do_verify ? check_object_connectivity(idx, &obj) : 0;
++			if (!error)
++				error = hash_and_save(idx, &obj, delta->delta_off);
+ 			git__free(obj.data);
++			if (error < 0)
++				return -1;
++
+ 			stats->indexed_objects++;
+ 			stats->indexed_deltas++;
+ 			progressed = 1;
+```
+
+### 46. indexer.c and pack.c (the head of an object is checked while a pack is taken in)
+
+The head of each object of a pack is checked as Git checks it: its length against what is unpacked, its type, and the shortest length of a delta. What doesn't
+fit is refused, and the error begins with "the pack is damaged". `git_packfile_resolve_header` checks the type as `git_packfile_unpack` does, for a pack
+that is in the repository already. The diff of `pack.c` comes after that of patch 145. Tests: `native_pack_checks.rs`.
+
+```diff
+diff --git a/libgit2/src/libgit2/indexer.c b/libgit2/src/libgit2/indexer.c
+index 0cef98d9..cae52fbf 100644
+--- a/libgit2/src/libgit2/indexer.c
++++ b/libgit2/src/libgit2/indexer.c
+@@ -59,6 +59,8 @@ struct git_indexer {
+ 	off64_t off;
+ 	off64_t entry_start;
+ 	git_object_t entry_type;
++	size_t entry_size; /* what its head says; README.md, patch 46 */
++	size_t entry_read; /* what has come out of it so far */
+ 	git_str entry_data;
+ 	git_packfile_stream stream;
+ 	size_t nr_objects;
+@@ -291,6 +293,22 @@ static int hash_header(git_hash_ctx *ctx, off64_t len, git_object_t type)
+ 	return git_hash_update(ctx, buffer, hdrlen);
+ }
+ 
++/* Simple Git Desktop: README.md, patch 46. An object is as long as its head says. */
++static int count_entry_data(git_indexer *idx, size_t read, bool done)
++{
++	idx->entry_read += read;
++
++	if (idx->entry_read > idx->entry_size ||
++	    (done && idx->entry_read != idx->entry_size)) {
++		git_error_set(GIT_ERROR_INDEXER,
++			"the pack is damaged: the object at offset %" PRId64
++			" is not as long as it says", (int64_t)idx->entry_start);
++		return -1;
++	}
++
++	return 0;
++}
++
+ static int hash_object_stream(git_indexer*idx, git_packfile_stream *stream)
+ {
+ 	ssize_t read;
+@@ -302,6 +320,9 @@ static int hash_object_stream(git_indexer*idx, git_packfile_stream *stream)
+ 		if ((read = git_packfile_stream_read(stream, idx->objbuf, sizeof(idx->objbuf))) < 0)
+ 			break;
+ 
++		if (count_entry_data(idx, read, read == 0) < 0)
++			return -1;
++
+ 		if ((idx->do_verify || (idx->outside && idx->entry_type != GIT_OBJECT_BLOB)) &&
+ 		    git_str_put(&idx->entry_data, idx->objbuf, read) < 0)
+ 			return -1;
+@@ -344,6 +365,9 @@ static int read_object_stream(git_indexer *idx, git_packfile_stream *stream)
+ 
+ 	do {
+ 		read = git_packfile_stream_read(stream, idx->objbuf, sizeof(idx->objbuf));
++
++		if (read >= 0 && count_entry_data(idx, read, read == 0) < 0)
++			return -1;
+ 	} while (read > 0);
+ 
+ 	if (read < 0)
+@@ -870,7 +894,25 @@ static int read_stream_object(git_indexer *idx, git_indexer_progress *stats)
+ 			return -1;
+ 		}
+ 
++		/* Simple Git Desktop: README.md, patch 46 */
++		if (type == GIT_PACKFILE_REF_DELTA || type == GIT_PACKFILE_OFS_DELTA) {
++			/* (the shortest one) */
++			if (entry_size < 4) {
++				git_error_set(GIT_ERROR_INDEXER,
++					"the pack is damaged: the delta at offset %" PRId64
++					" is too short", (int64_t)entry_start);
++				return -1;
++			}
++		} else if (!git_object_type_is_valid(type)) {
++			git_error_set(GIT_ERROR_INDEXER,
++				"the pack is damaged: the object at offset %" PRId64
++				" has the type %d, which does not exist", (int64_t)entry_start, (int)type);
++			return -1;
++		}
++
+ 		idx->entry_start = entry_start;
++		idx->entry_size = entry_size;
++		idx->entry_read = 0;
+ 		git_hash_init(&idx->hash_ctx);
+ 		git_str_clear(&idx->entry_data);
+ 
+diff --git a/libgit2/src/libgit2/pack.c b/libgit2/src/libgit2/pack.c
+index 0e29d9d8..d2b4d0c4 100644
+--- a/libgit2/src/libgit2/pack.c
++++ b/libgit2/src/libgit2/pack.c
+@@ -725,6 +725,11 @@ static int resolve_header(
+ 		if (error < 0)
+ 			return error;
+ 	}
++
++	/* Simple Git Desktop: README.md, patch 46. As git_packfile_unpack() */
++	if (!git_object_type_is_valid(type))
++		return packfile_error("invalid packfile type in header");
++
+ 	*type_p = type;
+ 
+ 	return error;
+```
+
+### 47. pack.c (the bases of a change lead to a whole object)
+
+A change names its base, which can be a change, too. `pack_dependency_chain` and `git_packfile_resolve_header` follow the bases to a whole object, and give an
+error when they don't come to one. The diff comes after that of patch 145. Tests: `native_pack_storing.rs`.
+
+```diff
+diff --git a/libgit2/src/libgit2/pack.c b/libgit2/src/libgit2/pack.c
+index d2b4d0c4..6870bb88 100644
+--- a/libgit2/src/libgit2/pack.c
++++ b/libgit2/src/libgit2/pack.c
+@@ -643,6 +643,29 @@ opened:
+ 	return 0;
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 47. The way from a delta over its bases
++ * has to lead to a whole object. The place of the 1st, 2nd, 4th, 8th... REF_DELTA
++ * on it is noted. (The base of an OFS_DELTA lies before it.)
++ */
++struct delta_walk {
++	off64_t noted;
++	size_t steps, next;
++};
++
++static int delta_walk_step(struct delta_walk *walk, off64_t offset)
++{
++	if (walk->steps && walk->noted == offset)
++		return packfile_error("a delta leads to no whole object");
++
++	if (walk->steps++ == walk->next) {
++		walk->noted = offset;
++		walk->next = walk->steps * 2 - 1;
++	}
++
++	return 0;
++}
++
+ int git_packfile_unpack_header(
+ 		size_t *size_p,
+ 		git_object_t *type_p,
+@@ -668,6 +691,7 @@ static int resolve_header(
+ 	size_t size;
+ 	git_object_t type;
+ 	off64_t base_offset;
++	struct delta_walk walk = {0};
+ 	int error;
+ 
+ 	error = git_mutex_lock(&p->lock);
+@@ -721,6 +745,10 @@ static int resolve_header(
+ 		if (type != GIT_PACKFILE_OFS_DELTA && type != GIT_PACKFILE_REF_DELTA)
+ 			break;
+ 
++		if (type == GIT_PACKFILE_REF_DELTA &&
++		    (error = delta_walk_step(&walk, base_offset)) < 0)
++			return error;
++
+ 		error = get_delta_base(&base_offset, p, window, &curpos, type, base_offset);
+ 		if (error < 0)
+ 			return error;
+@@ -769,6 +797,7 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
+ 	int error = 0, use_heap = 0;
+ 	size_t size, elem_pos;
+ 	git_object_t type;
++	struct delta_walk walk = {0};
+ 
+ 	elem_pos = 0;
+ 	while (true) {
+@@ -819,6 +848,10 @@ static int pack_dependency_chain(git_dependency_chain *chain_out,
+ 		if (type != GIT_PACKFILE_OFS_DELTA && type != GIT_PACKFILE_REF_DELTA)
+ 			break;
+ 
++		if (type == GIT_PACKFILE_REF_DELTA &&
++		    (error = delta_walk_step(&walk, obj_offset)) < 0)
++			goto on_error;
++
+ 		error = get_delta_base(&base_offset, p, &w_curs, &curpos, type, obj_offset);
+ 		if (error < 0)
+ 			goto on_error;
+```
+
+### 75. repository.c (an entry of safe.directory with `/*` is for what is below its folder)
+
+An entry of `safe.directory` that ends in `/*` allows the repositories below its folder, as with Git 2.56.1: something has to stand behind the folder. The
+folder itself needs an entry of its own.
+
+Tests: `cargo test -p sgd_core --test native_safe_directory`, with Git beside it.
+
+```diff
+diff --git a/libgit2/src/libgit2/repository.c b/libgit2/src/libgit2/repository.c
+index dcfc5441..6a456430 100644
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -653,8 +653,13 @@ static int validate_ownership_cb(const git_config_entry *entry, void *payload)
+ 		if (strncmp(test_path, "%(prefix)//", strlen("%(prefix)//")) == 0)
+ 			test_path += strlen("%(prefix)/");
+ 
++		/*
++		 * Simple Git Desktop: README.md, patch 75. An entry with
++		 * slash* is for what is below its folder.
++		 */
+ 		match = is_prefix ?
+-			(git__prefixcmp(data->repo_path, test_path) == 0) :
++			(git__prefixcmp(data->repo_path, test_path) == 0 &&
++			 data->repo_path[strlen(test_path)] != '\0') :
+ 			(strcmp(test_path, data->repo_path) == 0);
+ 
+ 		if (match)
+```
+
+### 76. repository.c (an entry of safe.directory counts by the real name of its folder)
+
+An entry of `safe.directory` can name a folder in another way than the repository's path does: through a link, with a slash at the end, two slashes, `/./` or
+`/../`, or below `~/`. As with Git 2.56.1, an entry that is a full path or begins with `~/` is brought to its real name first, one with `/*` without that
+ending. The repository's folder is compared as before, and so is the entry's own text.
+
+- What cannot be resolved stands for nothing but its text, and a link counts for the folder it leads to.
+- **Not taken, though Git does:** `.` (Git: the folder it was started in), `:(optional)` before a path, and a path that goes through a file
+  (`file/../work`). On Windows an entry with a backslash is compared as text only, as before, and a junction stays what it is there
+  (libgit2 resolves short names, not links).
+- `~/` is libgit2's home folder (`HOME` of the process).
+
+Tests: `cargo test -p sgd_core --test native_safe_directory`, with Git beside it: the three above are the only ones with another answer.
+
+```diff
+diff --git a/libgit2/src/libgit2/repository.c b/libgit2/src/libgit2/repository.c
+index 6a456430..0d77676c 100644
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -588,9 +588,55 @@ static int read_gitfile(git_str *path_out, const char *file_path)
+ typedef struct {
+ 	const char *repo_path;
+ 	git_str tmp;
++	git_str real;
+ 	bool *is_safe;
+ } validate_ownership_data;
+ 
++/*
++ * Simple Git Desktop: README.md, patches 75 and 76. Whether the repository is
++ * `folder` (which ends in a slash), or with `below` one inside it.
++ */
++static bool entry_covers(const char *repo_path, const char *folder, bool below)
++{
++	if (!below)
++		return strcmp(folder, repo_path) == 0;
++
++	return git__prefixcmp(repo_path, folder) == 0 &&
++		repo_path[strlen(folder)] != '\0';
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 76. The real name of the folder that an
++ * entry gives as a full path or below `~/`, with a slash at its end. False for
++ * any other entry, and when the folder cannot be resolved: the entry then
++ * stands for nothing but its own text.
++ */
++static bool entry_real_name(git_str *out, const char *folder)
++{
++	git_str home = GIT_STR_INIT;
++	bool found = false;
++
++#ifdef GIT_WIN32
++	/* not known what Git for Windows makes of these */
++	if (strchr(folder, '\\') != NULL)
++		return false;
++#endif
++
++	if (folder[0] == '~' && folder[1] == '/') {
++		if (git_sysdir_expand_homedir_file(&home, folder + 2) == 0)
++			folder = home.ptr;
++	}
++
++	if (git_fs_path_root(folder) >= 0)
++		found = git_fs_path_prettify_dir(out, folder, NULL) == 0;
++
++	if (!found)
++		git_error_clear();
++
++	git_str_dispose(&home);
++	return found;
++}
++
+ static int validate_ownership_cb(const git_config_entry *entry, void *payload)
+ {
+ 	validate_ownership_data *data = payload;
+@@ -615,15 +661,9 @@ static int validate_ownership_cb(const git_config_entry *entry, void *payload)
+ 			git_str_shorten(&data->tmp, 1);
+ 		}
+ 
+-		if (!git_fs_path_is_root(data->tmp.ptr)) {
+-			/* Input must not have trailing backslash. */
+-			if (!data->tmp.size ||
+-			    (!is_prefix && data->tmp.ptr[data->tmp.size - 1] == '/'))
+-				return 0;
+-
+-			if (!is_prefix && git_fs_path_to_dir(&data->tmp) < 0)
+-				return -1;
+-		}
++		/* (one that ends in a slash already is kept: patch 76) */
++		if (!is_prefix && git_fs_path_to_dir(&data->tmp) < 0)
++			return -1;
+ 
+ 		test_path = data->tmp.ptr;
+ 
+@@ -653,14 +693,9 @@ static int validate_ownership_cb(const git_config_entry *entry, void *payload)
+ 		if (strncmp(test_path, "%(prefix)//", strlen("%(prefix)//")) == 0)
+ 			test_path += strlen("%(prefix)/");
+ 
+-		/*
+-		 * Simple Git Desktop: README.md, patch 75. An entry with
+-		 * slash* is for what is below its folder.
+-		 */
+-		match = is_prefix ?
+-			(git__prefixcmp(data->repo_path, test_path) == 0 &&
+-			 data->repo_path[strlen(test_path)] != '\0') :
+-			(strcmp(test_path, data->repo_path) == 0);
++		match = entry_covers(data->repo_path, test_path, is_prefix) ||
++			(entry_real_name(&data->real, test_path) &&
++			 entry_covers(data->repo_path, data->real.ptr, is_prefix));
+ 
+ 		if (match)
+ 			*data->is_safe = true;
+@@ -675,7 +710,7 @@ static int validate_ownership_config(
+ 	bool use_env)
+ {
+ 	validate_ownership_data ownership_data = {
+-		path, GIT_STR_INIT, is_safe
++		path, GIT_STR_INIT, GIT_STR_INIT, is_safe
+ 	};
+ 	git_config *config;
+ 	int error;
+@@ -693,6 +728,7 @@ static int validate_ownership_config(
+ 
+ 	git_config_free(config);
+ 	git_str_dispose(&ownership_data.tmp);
++	git_str_dispose(&ownership_data.real);
+ 
+ 	return error;
+ }
+```
+
+### 103. index.c, index_map.c and index_map.h (of names that differ in capitals only, the others are still found when one is removed)
+
+An index can have names that differ in capitals only. When one of them is removed, exactly its entry leaves the map of the names, and the others are still
+found.
+
+- `git_index_entrymap_remove_entry` takes out the entry at an address.
+- When the map has no other for that name, an entry beside the removed one in the sorted list that counts as equal takes the place in the map.
+- All removals go through `index_remove_entry`: by name, of a folder, of conflicts, by replacing with force, and clearing (which
+  empties the map first). The two readings that build a new index (`git_index_read_tree`, `git_index_read_index`) build a new map
+  and swap it in. An entry that is replaced by an add of the same name keeps its address.
+- The removal by an equal name is gone from the map's functions, as nothing calls it.
+
+On 20,000 random indexes without such names the answers are the same as before, for the map at the reading, after an eighth, and never.
+
+Test: `cargo test -p sgd_core --test native_index_names`:
+`names_that_count_as_equal_stay_found_when_one_of_them_goes` removes four spellings of one name in 256 orders, with the map made at
+the reading, after two lookups and never.
+
+```diff
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index f9b6c9ae..c9e82480 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -503,10 +503,28 @@ static int name_put(git_index *index, git_index_entry *entry)
+ 		git_index_entrymap_put(&index->entries_map, entry) : 0;
+ }
+ 
+-static void name_remove(git_index *index, git_index_entry *entry)
++/*
++ * Before the entry at `pos` goes: exactly this entry leaves the map of the names. The
++ * list is sorted, so one that counts as equal and stays is beside it. See patch 103.
++ */
++static void name_remove(git_index *index, size_t pos)
+ {
+-	if (git_index__names_are_mapped(index))
+-		git_index_entrymap_remove(&index->entries_map, entry);
++	git_index_entry *entry = git_vector_get(&index->entries, pos);
++	git_index_entry *beside[2], *instead = NULL;
++	size_t i;
++
++	if (!git_index__names_are_mapped(index))
++		return;
++
++	beside[0] = pos ? git_vector_get(&index->entries, pos - 1) : NULL;
++	beside[1] = git_vector_get(&index->entries, pos + 1);
++
++	for (i = 0; i < 2 && !instead; i++) {
++		if (beside[i] && index->entries._cmp(beside[i], entry) == 0)
++			instead = beside[i];
++	}
++
++	git_index_entrymap_remove_entry(&index->entries_map, entry, instead);
+ }
+ 
+ void git_index__set_ignore_case(git_index *index, bool ignore_case)
+@@ -685,7 +703,7 @@ static int index_remove_entry(git_index *index, size_t pos)
+ 
+ 	if (entry != NULL) {
+ 		git_tree_cache_invalidate_path(index->tree, entry->path);
+-		name_remove(index, entry);
++		name_remove(index, pos);
+ 	}
+ 
+ 	error = git_vector_remove(&index->entries, pos);
+@@ -2179,12 +2197,6 @@ int git_index_remove(git_index *index, const char *path, int stage)
+ {
+ 	int error;
+ 	size_t position;
+-	git_index_entry remove_key = {{ 0 }};
+-
+-	remove_key.path = path;
+-	GIT_INDEX_ENTRY_STAGE_SET(&remove_key, stage);
+-
+-	name_remove(index, &remove_key);
+ 
+ 	if (index_find(&position, index, path, 0, stage) < 0) {
+ 		git_error_set(
+diff --git a/libgit2/src/libgit2/index_map.c b/libgit2/src/libgit2/index_map.c
+index 4c50ca7a..c750583a 100644
+--- a/libgit2/src/libgit2/index_map.c
++++ b/libgit2/src/libgit2/index_map.c
+@@ -46,12 +46,46 @@ int git_index_entrymap_get(git_index_entry **out, git_index_entrymap *map, git_i
+ 		return git_index_entrymap_default_get(out, (git_index_entrymap_default *)map, e);
+ }
+ 
+-int git_index_entrymap_remove(git_index_entrymap *map, git_index_entry *e)
++/*
++ * Simple Git Desktop: takes exactly `e` out, the entry at this address. `instead` (or
++ * NULL) is an entry that stays and counts as equal: it gets the place when the map has
++ * no other for that name. See third_party/libgit2-sys/README.md, patch 103.
++ */
++int git_index_entrymap_remove_entry(git_index_entrymap *map, git_index_entry *e, git_index_entry *instead)
+ {
+-	if (map->ignore_case)
+-		return git_index_entrymap_icase_remove((git_index_entrymap_icase *)map, e);
+-	else
+-		return git_index_entrymap_default_remove((git_index_entrymap_default *)map, e);
++	uint32_t hash, mask, start, i, step = 0;
++	git_index_entry *other;
++
++	if (!map->n_buckets)
++		return GIT_ENOTFOUND;
++
++	hash = git_index_entrymap_hash(e);
++	mask = map->n_buckets - 1;
++	start = i = hash & mask;
++
++	while (!GIT_HASHMAP_IS_EMPTY(map->flags, i) &&
++	       (GIT_HASHMAP_IS_DELETE(map->flags, i) || map->keys[i] != e)) {
++		i = (i + (++step)) & mask;
++
++		if (i == start)
++			return GIT_ENOTFOUND;
++	}
++
++	if (GIT_HASHMAP_IS_EMPTY(map->flags, i))
++		return GIT_ENOTFOUND;
++
++	GIT_HASHMAP_SET_DELETE_TRUE(map->flags, i);
++	--map->size;
++
++	if (instead && git_index_entrymap_hash(instead) == hash &&
++	    git_index_entrymap_get(&other, map, instead) != 0) {
++		map->keys[i] = instead;
++		map->vals[i] = instead;
++		GIT_HASHMAP_SET_DELETE_FALSE(map->flags, i);
++		++map->size;
++	}
++
++	return 0;
+ }
+ 
+ int git_index_entrymap_resize(git_index_entrymap *map, size_t count)
+diff --git a/libgit2/src/libgit2/index_map.h b/libgit2/src/libgit2/index_map.h
+index 177a3f19..12b4a493 100644
+--- a/libgit2/src/libgit2/index_map.h
++++ b/libgit2/src/libgit2/index_map.h
+@@ -19,7 +19,7 @@ typedef struct {
+ 
+ extern int git_index_entrymap_get(git_index_entry **out, git_index_entrymap *map, git_index_entry *e);
+ extern int git_index_entrymap_put(git_index_entrymap *map, git_index_entry *e);
+-extern int git_index_entrymap_remove(git_index_entrymap *map, git_index_entry *e);
++extern int git_index_entrymap_remove_entry(git_index_entrymap *map, git_index_entry *e, git_index_entry *instead);
+ extern int git_index_entrymap_resize(git_index_entrymap *map, size_t count);
+ extern void git_index_entrymap_swap(git_index_entrymap *a, git_index_entrymap *b);
+ extern void git_index_entrymap_clear(git_index_entrymap *map);
+```
+
+### 110. libgit2/config.c and config_file.c (a settings file that could not be read is read again)
+
+When a configuration file changed and could not be read or parsed, the question ends with that error, and the next one reads the file again: the note of its
+time and its size is taken back, as in patch 107, and so is the checksum when the reading ended half-way, because the list of the included files is empty by
+then. `get_entry` gives an entry only when there is no error.
+
+Test: `cargo test -p sgd_core --test native_settings_again`.
+
+```diff
+diff --git a/libgit2/src/libgit2/config.c b/libgit2/src/libgit2/config.c
+index 62364654..651cc5a3 100644
+--- a/libgit2/src/libgit2/config.c
++++ b/libgit2/src/libgit2/config.c
+@@ -819,7 +819,9 @@ static int get_entry(
+ 		res = backend->get(backend, key, &be);
+ 
+ 		if (res != GIT_ENOTFOUND) {
+-			*out = &be->entry;
++			/* Simple Git Desktop: README.md, patch 110 */
++			if (!res)
++				*out = &be->entry;
+ 			break;
+ 		}
+ 	}
+diff --git a/libgit2/src/libgit2/config_file.c b/libgit2/src/libgit2/config_file.c
+index 4a7281aa..088bd7ce 100644
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -323,6 +323,13 @@ check_includes:
+ 	}
+ 
+ out:
++	/*
++	 * Simple Git Desktop: README.md, patch 110. The next question reads the
++	 * file again.
++	 */
++	if (error < 0)
++		git_futils_filestamp_set(&file->stamp, NULL);
++
+ 	git_str_dispose(&buf);
+ 
+ 	return error;
+@@ -1375,6 +1382,12 @@ static int config_file_read(
+ 		goto out;
+ 
+ out:
++	/* Simple Git Desktop: README.md, patch 110 */
++	if (error < 0) {
++		git_futils_filestamp_set(&file->stamp, NULL);
++		memset(file->checksum, 0, sizeof(file->checksum));
++	}
++
+ 	git_str_dispose(&contents);
+ 	return error;
+ }
+```
+
+### 124. transports/httpclient.c and httpparser.c (an answer ends where its head says)
+
+An answer ends where its head says, and a connection is used again only when it is at that end:
+
+- The end of a body ends the parsing.
+- `answer_ended` looks at the connection after an answer, with or without a body. When it can't be used again, the transfer goes on over a new one: each
+  request can cost a connection, and none goes twice for this.
+- Before a request goes on a used connection, a look shows whether it is quiet. Otherwise the request gets a new one, as a push did already (patch 51).
+  SecureTransport has no such look.
+- A new connection begins with an empty buffer.
+- After a proxy's answer to CONNECT the connection is the server's, and TLS begins. When the proxy's answer isn't at its end by then, the transfer ends with
+  an error.
+- Fields after the last chunk of a body are passed over.
+
+WinHTTP is another client, and `winhttp.c` is as it was.
+
+Tests: `native_push_connection/at_its_end.rs`, and for the LFS code, which asks proxies itself, `lfs/net_tests.rs`,
+`through_a_proxy_only_the_server_answers`.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/httpclient.c b/libgit2/src/libgit2/transports/httpclient.c
+index da677e9a..c6e14a93 100644
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -155,6 +155,9 @@ struct git_http_client {
+ 	 */
+ 	unsigned has_stayed_open : 1;
+ 
++	/* Simple Git Desktop: the connection is not at the end of the answer (patch 124) */
++	unsigned has_more : 1;
++
+ 	/* Temporary buffers to avoid extra mallocs */
+ 	git_str request_msg;
+ 	git_str read_buf;
+@@ -283,6 +286,10 @@ static int on_header_field(git_http_parser *parser, const char *str, size_t len)
+ {
+ 	http_parser_context *ctx = (http_parser_context *) parser->data;
+ 
++	/* Simple Git Desktop: fields after a body are passed over (patch 124) */
++	if (!ctx->response)
++		return 0;
++
+ 	switch (ctx->parse_header_state) {
+ 	/*
+ 	 * We last saw a header value, process the name/value pair and
+@@ -318,6 +325,9 @@ static int on_header_value(git_http_parser *parser, const char *str, size_t len)
+ {
+ 	http_parser_context *ctx = (http_parser_context *) parser->data;
+ 
++	if (!ctx->response)
++		return 0;
++
+ 	switch (ctx->parse_header_state) {
+ 	case PARSE_HEADER_NAME:
+ 	case PARSE_HEADER_VALUE:
+@@ -495,7 +505,9 @@ static int on_message_complete(git_http_parser *parser)
+ 	http_parser_context *ctx = (http_parser_context *) parser->data;
+ 
+ 	ctx->client->state = DONE;
+-	return 0;
++
++	/* Simple Git Desktop: the answer ends here (patch 124) */
++	return git_http_parser_pause(parser);
+ }
+ 
+ GIT_INLINE(int) stream_write(
+@@ -1210,6 +1222,17 @@ static int proxy_connect(
+ 		goto done;
+ 	}
+ 
++	/*
++	 * Simple Git Desktop: the proxy's answer ends here, and from here on the
++	 * connection is the server's (README.md, patch 124).
++	 */
++	if (client->has_more) {
++		git_error_set(GIT_ERROR_HTTP, "the proxy sent more than its answer");
++		client->proxy_connected = 0;
++		error = -1;
++		goto done;
++	}
++
+ 	reset_parser(client);
+ 	client->state = NONE;
+ 
+@@ -1310,8 +1333,10 @@ static bool may_reuse_connection(
+ 	git_stream *stream = client->server.stream;
+ 	uint64_t idle = git_time_monotonic() - client->last_read;
+ 
++	/* It has to be quiet before a request (patch 124). */
+ 	if (!request->new_connection)
+-		return !request->is_question || idle <= GIT_HTTP_QUESTION_IDLE_MAX;
++		return (!request->is_question || idle <= GIT_HTTP_QUESTION_IDLE_MAX) &&
++		       !(stream && stream->has_answer && stream->has_answer(stream));
+ 
+ 	return (request->after_the_list ||
+ 	        (request->after_a_question && client->has_stayed_open)) &&
+@@ -1346,6 +1371,9 @@ static int http_client_connect(
+ 	client->connected = 0;
+ 	client->request_count = 0;
+ 
++	/* Simple Git Desktop: a new connection begins with an empty buffer (patch 124) */
++	git_str_clear(&client->read_buf);
++
+ 	close_stream(&client->server);
+ 	reset_auth_connection(&client->server);
+ 
+@@ -1530,6 +1558,21 @@ GIT_INLINE(int) client_read_and_parse(git_http_client *client)
+ 	return (int)parsed_len;
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 124. The answer is read to its end. A
++ * connection that is not at that end is not used again. (After "not yet" the
++ * answer itself is still to come.)
++ */
++static void answer_ended(git_http_client *client)
++{
++	client->has_more = client->state == DONE && client->read_buf.size;
++
++	if (client->has_more) {
++		client->keepalive = 0;
++		git_str_clear(&client->read_buf);
++	}
++}
++
+ /*
+  * Try to consume any remaining response body. The client may have
+  * decided that it did not need to consume the entire response body.
+@@ -1564,6 +1607,8 @@ static void complete_response_body(git_http_client *client)
+ 		client->connected = 0;
+ 	}
+ 
++	answer_ended(client);
++
+ done:
+ 	client->parser.data = NULL;
+ 	git_str_clear(&client->read_buf);
+@@ -1845,6 +1890,7 @@ int git_http_client_read_response(
+ 		memset(&client->early_response, 0, sizeof(git_http_response));
+ 		client->state = client->kept_state;
+ 		client->has_kept = 0;
++		answer_ended(client);
+ 		return 0;
+ 	}
+ 
+@@ -1861,6 +1907,9 @@ int git_http_client_read_response(
+ 			break;
+ 	}
+ 
++	if (!error)
++		answer_ended(client);
++
+ 	return error;
+ }
+ 
+@@ -1962,6 +2011,7 @@ done:
+ 	if (error < 0)
+ 		client->connected = 0;
+ 
++	answer_ended(client);
+ 	client->parser.data = NULL;
+ 
+ 	return error;
+@@ -1998,6 +2048,7 @@ int git_http_client_skip_body(git_http_client *client)
+ 	if (error < 0)
+ 		client->connected = 0;
+ 
++	answer_ended(client);
+ 	client->parser.data = NULL;
+ 
+ 	return error;
+diff --git a/libgit2/src/libgit2/transports/httpparser.c b/libgit2/src/libgit2/transports/httpparser.c
+index 84ad2734..386d48b5 100644
+--- a/libgit2/src/libgit2/transports/httpparser.c
++++ b/libgit2/src/libgit2/transports/httpparser.c
+@@ -104,10 +104,13 @@ size_t git_http_parser_execute(
+ 	 * code.
+ 	 */
+ 
+-	if (data == NULL || len == 0)
+-		error = llhttp_finish(parser);
+-	else
+-		error = llhttp_execute(parser, data, len);
++	/* Simple Git Desktop: without a text there is no place in it (patch 124) */
++	if (data == NULL || len == 0) {
++		llhttp_finish(parser);
++		return 0;
++	}
++
++	error = llhttp_execute(parser, data, len);
+ 
+ 	parsed_len = len;
+ 
+```
+
+### 130. repository.c, repository.h, transports/local.c and lib.rs (whose a repository is, asked as Git asks it)
+
+Before a repository is read `git_repository_open_ext` asks whose it is, by the folder in which it was found, as Git 2.56.1 does.
+
+- **The question comes first.** Asked are the folder in which the repository was found, its `.git` file and its Git folder. Before
+  that only the `.git` file and `commondir` are read, as Git does. A Git folder that is opened by itself is asked for itself; if it
+  is ours, the settings then say which checkout it works on, and that has to be ours, too, as before.
+- **The name** is the folder in which the repository was found. For a Git folder that is opened by itself it is that folder, or for
+  `x/.git` also `x`, or for a linked worktree also the folder that its file `gitdir` names, but only if the `.git` file there leads
+  back. No other folder counts. (Windows: each part of the way is looked at by itself, and a link is read as text; what leads to
+  another computer is no such worktree.)
+- **What was allowed stays open.** The engine opens a repository again by its Git folder. The one of a submodule, a separate one and
+  the common one of a linked worktree don't say to which checkout they belong. So the last 64 checkouts that an entry allowed are
+  remembered with both folders, under a lock. That allows nothing: at each use `safe.directory` is asked again, and the way from
+  the checkout to the Git folder and to the common one is followed again. When it leads elsewhere the checkout is forgotten.
+- **A submodule** whose Git folder is opened by itself also opens with the entry of its superproject, as Git updates one whose
+  checkout is missing. It has to be below the superproject's `modules` without a link on the way. By its own folder it needs its own
+  entry.
+- **Another computer (Windows).** A folder by `//host/share`, on a connected drive or behind a link that leads there isn't trusted by
+  its owner, only by an entry, as in Git for Windows since 2.55.0(3). (`//?/C:/x` goes by its letter, and a disk by the name of its
+  volume, `//?/Volume{..}`, is on this computer.) An entry counts by its text and by its real name, and so does
+  the folder: `S:/x` and `//host/share/x` are one when `S:` is that share, and a link and its goal are one. (An entry with two
+  slashes isn't resolved.) Some are left out, and their owner is asked as before:
+  - what a fetch or clone takes from, as Git needs no entry there (`git_repository__open_source`, declared in `lib.rs` for git2's
+    `Repository::open_source`; never for a folder that something is written to);
+  - what a push goes to by the letter of a connected drive (`git_repository__open_target`, `Repository::open_target`). By
+    `//host/share` it needs an entry. Git makes the same difference;
+  - the checkout there of a Git folder here that is opened by itself. By its own folder such a worktree needs an entry.
+- **What an operation works in at this moment is not asked for, not even its owner.** Git makes a repository without an entry on
+  another computer, and on a disk that gives new files another owner (a server with users of its own, a stick); it also writes, moves
+  and removes the checkout of a linked worktree there. Only the next command that is started in it is refused. The engine opens such
+  a folder by its name again and again, so a list has the Git folders that are being worked in, by their real names, until the
+  operation is over (git2's `AtWork`). `git_repository__init_at_work` puts in what it has just made and takes nothing that was there;
+  it can be told where that was moved to. `git_repository__worktree_at_work` takes the name of a worktree of an open repository. The
+  source of a fetch is asked for its owner even then.
+- **Stricter than Git:** a Git folder that is ours is refused when its checkout is somebody else's, and so is a local folder of
+  another user as the source of a fetch. `git init` again in a repository that is there and has no entry is refused.
+
+Tests: `native_opened_again.rs`, with Git beside it, and `native_safe_directory.rs`.
+
+```diff
+diff --git a/lib.rs b/lib.rs
+index 7475a3fe..82f5ac2d 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -2613,6 +2613,23 @@ extern "C" {
+     ) -> c_int;
+     pub fn git_repository_free(repo: *mut git_repository);
+     pub fn git_repository_open(repo: *mut *mut git_repository, path: *const c_char) -> c_int;
++    // Simple Git Desktop: README.md, patch 130 (internal to libgit2: a repository that a fetch reads, one that a push goes to)
++    pub fn git_repository__open_source(repo: *mut *mut git_repository, path: *const c_char) -> c_int;
++    pub fn git_repository__open_target(repo: *mut *mut git_repository, path: *const c_char) -> c_int;
++    // (and what an operation works in at this moment)
++    pub fn git_repository__init_at_work(
++        repo: *mut *mut git_repository,
++        id: *mut size_t,
++        path: *const c_char,
++        opts: *mut git_repository_init_options,
++    ) -> c_int;
++    pub fn git_repository__worktree_at_work(
++        id: *mut size_t,
++        repo: *const git_repository,
++        name: *const c_char,
++    ) -> c_int;
++    pub fn git_repository__at_work_moved(id: size_t, gitdir: *const c_char) -> c_int;
++    pub fn git_repository__at_work_end(id: size_t);
+     pub fn git_repository_open_bare(repo: *mut *mut git_repository, path: *const c_char) -> c_int;
+     pub fn git_repository_open_ext(
+         repo: *mut *mut git_repository,
+diff --git a/libgit2/src/libgit2/repository.c b/libgit2/src/libgit2/repository.c
+index 0d3337ca..0e109d0f 100644
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -35,6 +35,7 @@
+ #include "submodule.h"
+ #include "worktree.h"
+ #include "path.h"
++#include "runtime.h"
+ 
+ #ifdef GIT_WIN32
+ # include "win32/w32_util.h"
+@@ -43,6 +44,11 @@
+ bool git_repository__validate_ownership = true;
+ bool git_repository__fsync_gitdir = false;
+ 
++/* Simple Git Desktop: README.md, patch 130. A flag of ours for
++ * git_repository_open_ext, away from the public ones */
++#define OPEN_AS_SOURCE (1u << 30)
++#define OPEN_AS_TARGET (1u << 29)
++
+ static const struct {
+     git_repository_item_t parent;
+ 	git_repository_item_t fallback;
+@@ -456,6 +462,13 @@ static int load_workdir(
+ 
+ 		git_str_attach(&worktree, gitlink, 0);
+ 
++		/* Simple Git Desktop: README.md, patch 130 */
++		if (!repo->gitlink &&
++		    (repo->gitlink = git__strdup(worktree.ptr)) == NULL) {
++			error = -1;
++			goto cleanup;
++		}
++
+ 		if ((git_fs_path_dirname_r(&worktree, worktree.ptr)) < 0 ||
+ 		    git_fs_path_to_dir(&worktree) < 0) {
+ 			error = -1;
+@@ -548,20 +561,14 @@ static size_t find_ceiling_dir_offset(
+ 	return (max_len <= min_len ? min_len : max_len);
+ }
+ 
+-/*
+- * Read the contents of `file_path` and set `path_out` to the repo dir that
+- * it points to.  Before calling, set `path_out` to the base directory that
+- * should be used if the contents of `file_path` are a relative path.
+- */
+-static int read_gitfile(git_str *path_out, const char *file_path)
++/* Simple Git Desktop: README.md, patch 130. The first half of read_gitfile, for one
++ * who has to know the text before anybody looks where it leads. */
++static int read_gitfile_text(git_str *text_out, const char *file_path)
+ {
+ 	int     error = 0;
+ 	git_str file = GIT_STR_INIT;
+ 	size_t  prefix_len = strlen(GIT_FILE_CONTENT_PREFIX);
+ 
+-	GIT_ASSERT_ARG(path_out);
+-	GIT_ASSERT_ARG(file_path);
+-
+ 	if (git_futils_readbuffer(&file, file_path) < 0)
+ 		return -1;
+ 
+@@ -576,256 +583,1163 @@ static int read_gitfile(git_str *path_out, const char *file_path)
+ 			"the `.git` file at '%s' is malformed", file_path);
+ 		error = -1;
+ 	}
+-	else if ((error = git_fs_path_dirname_r(path_out, file_path)) >= 0) {
++	else {
+ 		const char *gitlink = git_str_cstr(&file) + prefix_len;
+ 		while (*gitlink && git__isspace(*gitlink)) gitlink++;
+ 
++		error = git_str_sets(text_out, gitlink);
++	}
++
++	git_str_dispose(&file);
++	return error;
++}
++
++/*
++ * Read the contents of `file_path` and set `path_out` to the repo dir that
++ * it points to.  Before calling, set `path_out` to the base directory that
++ * should be used if the contents of `file_path` are a relative path.
++ */
++static int read_gitfile(git_str *path_out, const char *file_path)
++{
++	int error;
++	git_str text = GIT_STR_INIT;
++
++	GIT_ASSERT_ARG(path_out);
++	GIT_ASSERT_ARG(file_path);
++
++	if ((error = read_gitfile_text(&text, file_path)) == 0 &&
++	    (error = git_fs_path_dirname_r(path_out, file_path)) >= 0)
+ 		error = git_fs_path_prettify_dir(
+-			path_out, gitlink, git_str_cstr(path_out));
++			path_out, text.ptr, git_str_cstr(path_out));
++
++	git_str_dispose(&text);
++	return error;
++}
++
++struct repo_paths {
++	git_str gitdir;
++	git_str workdir;
++	git_str gitlink;
++	git_str commondir;
++
++	/* Simple Git Desktop: README.md, patch 130. The Git folder itself was
++	 * opened, not the folder that holds it or its `.git` file. */
++	bool by_itself;
++};
++
++#define REPO_PATHS_INIT { GIT_STR_INIT }
++
++GIT_INLINE(void) repo_paths_dispose(struct repo_paths *paths)
++{
++	git_str_dispose(&paths->gitdir);
++	git_str_dispose(&paths->workdir);
++	git_str_dispose(&paths->gitlink);
++	git_str_dispose(&paths->commondir);
++}
++
++typedef struct {
++	const char *repo_path;
++	const char *repo_real;
++	git_str tmp;
++	git_str real;
++	bool *is_safe;
++} validate_ownership_data;
++
++/*
++ * Simple Git Desktop: README.md, patch 130. The name of a folder that is there,
++ * without a link in it, and on Windows with `//host/share` in the place of the
++ * letter of a connected drive. It ends in a slash.
++ */
++static int real_name(git_str *out, const char *path)
++{
++#ifdef GIT_WIN32
++	git_win32_path name;
++	git_win32_utf8_path utf8;
++	HANDLE folder;
++	DWORD len;
++
++	if (git_win32_path_from_utf8(name, path) < 0)
++		return -1;
++
++	folder = CreateFileW(name, 0,
++		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
++
++	if (folder == INVALID_HANDLE_VALUE)
++		return -1;
++
++	len = GetFinalPathNameByHandleW(folder, name, GIT_WIN_PATH_UTF16,
++		FILE_NAME_NORMALIZED);
++	CloseHandle(folder);
++
++	if (!len || len >= GIT_WIN_PATH_UTF16)
++		return -1;
++
++	git_win32_path_remove_namespace(name, len);
++
++	if (git_win32_path_to_utf8(utf8, name) < 0)
++		return -1;
++
++	git_fs_path_mkposix(utf8);
++
++	if (git_str_sets(out, utf8) < 0)
++		return -1;
++
++	return git_fs_path_to_dir(out);
++#else
++	return git_fs_path_prettify_dir(out, path, NULL);
++#endif
++}
++
++/* The same, or the name as it is given where the system doesn't tell: on Windows
++ * the driver of a disk may not know the question */
++static int real_or_given_name(git_str *out, const char *path)
++{
++	if (real_name(out, path) == 0)
++		return 0;
++
++	git_error_clear();
++
++	if (git_str_sets(out, path) < 0)
++		return -1;
++
++	git_fs_path_mkposix(out->ptr);
++	return git_fs_path_to_dir(out);
++}
++
++/*
++ * The name that a Git folder is compared by. On Windows the engine opens the same
++ * folder by the letter of a connected drive and by its real name. (Elsewhere the
++ * paths of a repository are real names already.)
++ */
++static int name_to_compare(git_str *out, const char *path)
++{
++#ifdef GIT_WIN32
++	return real_or_given_name(out, path);
++#else
++	return git_str_sets(out, path);
++#endif
++}
++
++/*
++ * Simple Git Desktop: README.md, patches 75 and 76. Whether the repository is
++ * `folder` (which ends in a slash), or with `below` one inside it.
++ */
++static bool entry_covers(const char *repo_path, const char *folder, bool below)
++{
++	if (!below)
++		return strcmp(folder, repo_path) == 0;
++
++	return git__prefixcmp(repo_path, folder) == 0 &&
++		repo_path[strlen(folder)] != '\0';
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 76. The real name of the folder that an
++ * entry gives as a full path or below `~/`, with a slash at its end. False for
++ * any other entry, and when the folder cannot be resolved: the entry then
++ * stands for nothing but its own text.
++ */
++static bool entry_real_name(git_str *out, const char *folder)
++{
++	git_str home = GIT_STR_INIT;
++	bool found = false;
++
++#ifdef GIT_WIN32
++	/* not known what Git for Windows makes of these */
++	if (strchr(folder, '\\') != NULL)
++		return false;
++#endif
++
++	if (folder[0] == '~' && folder[1] == '/') {
++		if (git_sysdir_expand_homedir_file(&home, folder + 2) == 0)
++			folder = home.ptr;
++	}
++
++	if (git_fs_path_root(folder) >= 0)
++		found = git_fs_path_prettify_dir(out, folder, NULL) == 0;
++
++#ifdef GIT_WIN32
++	/* patch 130: a link there, or a connected drive. (One that names another
++	 * computer stands for its text.) */
++	if (found && !git_fs_path_is_dirsep(out->ptr[0])) {
++		git_str real = GIT_STR_INIT;
++
++		if (real_name(&real, out->ptr) == 0)
++			git_str_swap(out, &real);
++
++		git_str_dispose(&real);
++	}
++#endif
++
++	if (!found)
++		git_error_clear();
++
++	git_str_dispose(&home);
++	return found;
++}
++
++static int validate_ownership_cb(const git_config_entry *entry, void *payload)
++{
++	validate_ownership_data *data = payload;
++	const char *test_path;
++
++	if (!entry->value || strcmp(entry->value, "") == 0) {
++		*data->is_safe = false;
++	} else if (strcmp(entry->value, "*") == 0) {
++		*data->is_safe = true;
++	} else {
++		bool is_prefix = false, match;
++
++		if (git_str_sets(&data->tmp, entry->value) < 0)
++			return -1;
++
++		/*
++		 * A value ending with slash* is treated as a prefix match.
++		 * Strip only the '*', leaving the trailing slash in place.
++		 */
++		if (git__suffixcmp(data->tmp.ptr, "/*") == 0) {
++			is_prefix = true;
++			git_str_shorten(&data->tmp, 1);
++		}
++
++		/* (one that ends in a slash already is kept: patch 76) */
++		if (!is_prefix && git_fs_path_to_dir(&data->tmp) < 0)
++			return -1;
++
++		test_path = data->tmp.ptr;
++
++		/*
++		 * Git - and especially, Git for Windows - does some
++		 * truly bizarre things with paths that start with a
++		 * forward slash; and expects you to escape that with
++		 * `%(prefix)`. This syntax generally means to add the
++		 * prefix that Git was installed to (eg `/usr/local`)
++		 * unless it's an absolute path, in which case the
++		 * leading `%(prefix)/` is just removed. And Git for
++		 * Windows expects you to use this syntax for absolute
++		 * Unix-style paths (in "Git Bash" or Windows Subsystem
++		 * for Linux).
++		 *
++		 * Worse, the behavior used to be that a leading `/` was
++		 * not absolute. It would indicate that Git for Windows
++		 * should add the prefix. So `//` is required for absolute
++		 * Unix-style paths. Yes, this is truly horrifying.
++		 *
++		 * Emulate that behavior, I guess, but only for absolute
++		 * paths. We won't deal with the Git install prefix. Also,
++		 * give WSL users an escape hatch where they don't have to
++		 * think about this and can use the literal path that the
++		 * filesystem APIs provide (`//wsl.localhost/...`).
++		 */
++		if (strncmp(test_path, "%(prefix)//", strlen("%(prefix)//")) == 0)
++			test_path += strlen("%(prefix)/");
++
++		match = entry_covers(data->repo_path, test_path, is_prefix) ||
++			(data->repo_real &&
++			 entry_covers(data->repo_real, test_path, is_prefix)) ||
++			(entry_real_name(&data->real, test_path) &&
++			 (entry_covers(data->repo_path, data->real.ptr, is_prefix) ||
++			  (data->repo_real &&
++			   entry_covers(data->repo_real, data->real.ptr, is_prefix))));
++
++		if (match)
++			*data->is_safe = true;
++	}
++
++	return 0;
++}
++
++static int validate_ownership_config(
++	bool *is_safe,
++	git_config *config,
++	const char *path)
++{
++	validate_ownership_data ownership_data = {
++		path, NULL, GIT_STR_INIT, GIT_STR_INIT, is_safe
++	};
++	git_str repo_real = GIT_STR_INIT;
++	int error;
++
++	*is_safe = false;
++
++#ifdef GIT_WIN32
++	/* (elsewhere the paths of a repository are real names already) */
++	if (real_name(&repo_real, path) == 0)
++		ownership_data.repo_real = repo_real.ptr;
++	else
++		git_error_clear();
++#endif
++
++	error = git_config_get_multivar_foreach(config,
++		"safe.directory", NULL,
++		validate_ownership_cb,
++		&ownership_data);
++
++	if (error == GIT_ENOTFOUND)
++		error = 0;
++
++	git_str_dispose(&ownership_data.tmp);
++	git_str_dispose(&ownership_data.real);
++	git_str_dispose(&repo_real);
++
++	return error;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 130. What the text of a path says on
++ * Windows: 1 for a folder on another computer, 0 for one that isn't, and else the
++ * letter of its drive, because only the system knows where that is. (Every system
++ * has the function, for its test.)
++ */
++int git_repository__place_of(const char *path)
++{
++#define IS_SEP(c) ((c) == '/' || (c) == '\\')
++	bool is_long = IS_SEP(path[0]) && IS_SEP(path[1]);
++
++	if (is_long) {
++		if (path[2] != '?' || !IS_SEP(path[3]))
++			return 1;
++
++		path += 4;
+ 	}
++#undef IS_SEP
++
++	if (git__isalpha(path[0]) && path[1] == ':')
++		return path[0];
++
++	/* `//?/UNC/host`, and devices, some of which lead to another computer, too;
++	 * but not a disk of this one by the name of its volume */
++	return is_long && git__prefixcmp_icase(path, "Volume{") != 0;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 130. Windows: which folders on another
++ * computer are not trusted by their owner, who is the other computer's word.
++ */
++typedef enum {
++	/* each: a repository that is opened */
++	SHARES_ALL = 0,
++	/* one that is named with two slashes, but none by the letter of a
++	 * connected drive: what a push goes to, as with Git */
++	SHARES_BY_NAME,
++	/* none: what a fetch takes from, and the checkout of a Git folder here */
++	SHARES_NONE
++} which_shares;
++
++static bool is_on_a_share(const char *path, which_shares which)
++{
++#ifdef GIT_WIN32
++	wchar_t root[] = L"?:\\";
++	int place;
++
++	if (which == SHARES_NONE)
++		return false;
++
++	place = git_repository__place_of(path);
++
++	if (place <= 1 || which == SHARES_BY_NAME)
++		return place == 1;
++
++	root[0] = (wchar_t)place;
++	return GetDriveTypeW(root) == DRIVE_REMOTE;
++#else
++	GIT_UNUSED(path);
++	GIT_UNUSED(which);
++	return false;
++#endif
++}
++
++/* Whether a folder on this computer is there only by a link to another one */
++static bool leads_to_a_share(const char *path)
++{
++#ifdef GIT_WIN32
++	git_str real = GIT_STR_INIT;
++	bool found = false;
++
++	if (real_name(&real, path) == 0)
++		found = is_on_a_share(real.ptr, SHARES_ALL);
++	else
++		git_error_clear();
++
++	git_str_dispose(&real);
++	return found;
++#else
++	GIT_UNUSED(path);
++	return false;
++#endif
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 130. Windows: whether `path` names another
++ * computer, or a link on its way or at its end leads to one. Each part is looked at
++ * by itself, and a link is read as text. What isn't there or can't be told counts as
++ * such a path, too. (Every system has the function, for its test.)
++ */
++int git_repository__share_on_the_way(const char *path)
++{
++	git_str whole = GIT_STR_INIT, part = GIT_STR_INIT, next = GIT_STR_INIT;
++	char goal[GIT_PATH_MAX];
++	struct stat st;
++	size_t end;
++	int root, len, links, found = 1;
++
++	if (git_str_sets(&whole, path) < 0)
++		goto done;
++
++	/* (Windows follows 63 links) */
++	for (links = 0; links < 64; links++) {
++		git_fs_path_mkposix(whole.ptr);
++
++		if (git_repository__place_of(whole.ptr) == 1 ||
++		    is_on_a_share(whole.ptr, SHARES_ALL))
++			goto done;
++
++		if (!git__prefixcmp(whole.ptr, "//?/"))
++			git_str_consume_bytes(&whole, 4);
++
++		if ((root = git_fs_path_root(whole.ptr)) < 0 ||
++		    git_fs_path_resolve_relative(&whole, root + 1) < 0)
++			goto done;
++
++		/* up to the first link */
++		for (end = root + 1; ; end++) {
++			end += strcspn(whole.ptr + end, "/");
++
++			/* (can't be told) */
++			if (strchr(". ", whole.ptr[end - 1]) ||
++			    memchr(whole.ptr + root, ':', end - root) ||
++			    git_str_set(&part, whole.ptr, end) < 0 ||
++			    p_lstat(part.ptr, &st) < 0)
++				goto done;
++
++			if (S_ISLNK(st.st_mode))
++				break;
++
++			if (!whole.ptr[end] || !whole.ptr[end + 1]) {
++				found = 0;
++				goto done;
++			}
++		}
++
++		if ((len = p_readlink(part.ptr, goal, sizeof(goal) - 1)) <= 0)
++			goto done;
++
++		goal[len] = '\0';
++		git_fs_path_mkposix(goal);
++		git_str_clear(&next);
++
++		/* `/x` is on the drive of the link, and `x` beside it */
++		if (goal[0] == '/' && goal[1] != '/')
++			git_str_set(&next, whole.ptr, root);
++		else if (goal[0] != '/' && git_fs_path_root(goal) < 0)
++			git_str_set(&next, whole.ptr, git_str_rfind(&part, '/') + 1);
++
++		git_str_puts(&next, goal);
++		git_str_puts(&next, whole.ptr + end);
++
++		if (git_str_oom(&next))
++			goto done;
++
++		git_str_swap(&whole, &next);
++	}
++
++done:
++	git_error_clear();
++	git_str_dispose(&whole);
++	git_str_dispose(&part);
++	git_str_dispose(&next);
++	return found;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 130. The Git folders that an operation of
++ * this process works in at this moment, by their real names: one that it has
++ * just made, or the one of a linked worktree of a repository that it has open.
++ * Git makes a repository without an entry on another computer and on a disk that
++ * gives new files another owner, and writes and removes the checkout of such a
++ * worktree there. So these are opened without a question. No name puts a folder
++ * in here that was there before: a new one is put in by the function that makes
++ * it, a worktree by the repository it belongs to.
++ */
++typedef struct at_work {
++	struct at_work *next;
++	size_t id;
++	char *gitdir;
++} at_work;
++
++static at_work *at_work_first;
++static size_t at_work_last_id;
++
++#if defined(GIT_THREADS) && defined(GIT_WIN32)
++static git_rwlock at_work_lock; /* (all zeroes is a free SRWLOCK) */
++#else
++static git_rwlock at_work_lock = GIT_RWLOCK_STATIC_INIT;
++#endif
++
++static int at_work_add(size_t *id, const char *gitdir)
++{
++	git_str real = GIT_STR_INIT;
++	at_work *one;
++
++	*id = 0;
++
++	if (real_or_given_name(&real, gitdir) < 0)
++		return -1;
++
++	one = git__calloc(1, sizeof(at_work));
++
++	if (!one || git_rwlock_wrlock(&at_work_lock) < 0) {
++		git__free(one);
++		git_str_dispose(&real);
++		return -1;
++	}
++
++	one->gitdir = git_str_detach(&real);
++	one->id = *id = ++at_work_last_id;
++	one->next = at_work_first;
++	at_work_first = one;
++
++	git_rwlock_wrunlock(&at_work_lock);
++	return 0;
++}
++
++static bool is_at_work(const char *gitdir)
++{
++	git_str real = GIT_STR_INIT;
++	const at_work *one;
++	bool any, found = false;
++
++	if (git_rwlock_rdlock(&at_work_lock) < 0)
++		return false;
++
++	any = at_work_first != NULL;
++	git_rwlock_rdunlock(&at_work_lock);
++
++	if (!any)
++		return false;
++
++	if (real_or_given_name(&real, gitdir) < 0)
++		git_error_clear();
++	else if (git_rwlock_rdlock(&at_work_lock) == 0) {
++		for (one = at_work_first; one && !found; one = one->next)
++			found = !strcmp(one->gitdir, real.ptr);
++
++		git_rwlock_rdunlock(&at_work_lock);
++	}
++
++	git_str_dispose(&real);
++	return found;
++}
++
++void git_repository__at_work_end(size_t id)
++{
++	at_work **at, *one = NULL;
++
++	if (!id || git_rwlock_wrlock(&at_work_lock) < 0)
++		return;
++
++	for (at = &at_work_first; *at && !one; ) {
++		if ((*at)->id == id) {
++			one = *at;
++			*at = one->next;
++		} else {
++			at = &(*at)->next;
++		}
++	}
++
++	git_rwlock_wrunlock(&at_work_lock);
++
++	if (one) {
++		git__free(one->gitdir);
++		git__free(one);
++	}
++}
++
++int git_repository__at_work_moved(size_t id, const char *gitdir)
++{
++	git_str real = GIT_STR_INIT;
++	at_work *one;
++	struct stat st;
++	int error = -1;
++
++	/* (the folder itself, not what a link leads to) */
++	if (p_lstat(gitdir, &st) < 0 || !S_ISDIR(st.st_mode) ||
++	    real_or_given_name(&real, gitdir) < 0 ||
++	    git_rwlock_wrlock(&at_work_lock) < 0)
++		goto done;
++
++	for (one = at_work_first; one && one->id != id; one = one->next)
++		/* the next one */;
++
++	/* what was moved is not where it was */
++	if (one && p_lstat(one->gitdir, &st) < 0) {
++		char *before = one->gitdir;
++
++		one->gitdir = git_str_detach(&real);
++		git__free(before);
++		error = 0;
++	}
++
++	git_rwlock_wrunlock(&at_work_lock);
++
++done:
++	if (error < 0)
++		git_error_set(GIT_ERROR_REPOSITORY,
++			"'%s' is not the new repository that was moved", gitdir);
++
++	git_str_dispose(&real);
++	return error;
++}
++
++int git_repository__worktree_at_work(
++	size_t *id,
++	const git_repository *repo,
++	const char *name)
++{
++	git_str path = GIT_STR_INIT;
++	struct stat st;
++	int error;
++
++	*id = 0;
++
++	if (!*name || !strcmp(name, ".") || !strcmp(name, "..") ||
++	    strchr(name, '/') || strchr(name, '\\')) {
++		git_error_set(GIT_ERROR_WORKTREE, "'%s' names no worktree", name);
++		return -1;
++	}
++
++	if ((error = git_str_join3(&path, '/', repo->commondir, "worktrees", name)) < 0)
++		return error;
++
++	if (p_lstat(path.ptr, &st) < 0 || !S_ISDIR(st.st_mode)) {
++		git_error_set(GIT_ERROR_WORKTREE, "there is no worktree '%s'", name);
++		error = GIT_ENOTFOUND;
++	} else {
++		error = at_work_add(id, path.ptr);
++	}
++
++	git_str_dispose(&path);
++	return error;
++}
++
++static int validate_ownership_path(
++	bool *is_safe,
++	const char *path,
++	which_shares which)
++{
++	git_fs_path_owner_t owner_level =
++		GIT_FS_PATH_OWNER_CURRENT_USER |
++		GIT_FS_PATH_USER_IS_ADMINISTRATOR |
++		GIT_FS_PATH_OWNER_RUNNING_SUDO;
++	int error;
++
++	if (is_on_a_share(path, which)) {
++		*is_safe = false;
++		return 0;
++	}
++
++	error = git_fs_path_owner_is(is_safe, path, owner_level);
++
++	if (error == GIT_ENOTFOUND) {
++		*is_safe = true;
++		error = 0;
++	} else if (error == GIT_EINVALID) {
++		*is_safe = false;
++		error = 0;
++	}
++
++	return error;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 130. The checkouts that were opened
++ * because `safe.directory` has them. A Git folder that is opened by itself later
++ * may not say which checkout it belongs to (a submodule's, a separate one, the
++ * common one of a linked worktree); this list does. It allows nothing: at each
++ * use the setting is asked again for the checkout, and its links are followed
++ * again. The oldest goes when the list is full.
++ */
++#define KNOWN_CHECKOUTS_MAX 64
++
++typedef struct {
++	char *worktree;
++	char *gitdir;
++	char *commondir;
++} known_checkout;
++
++static known_checkout known_checkouts[KNOWN_CHECKOUTS_MAX];
++static size_t known_checkouts_len;
++static bool known_checkouts_shutdown;
++
++#if defined(GIT_THREADS) && defined(GIT_WIN32)
++static git_rwlock known_checkouts_lock; /* (all zeroes is a free SRWLOCK) */
++#else
++static git_rwlock known_checkouts_lock = GIT_RWLOCK_STATIC_INIT;
++#endif
++
++static void known_checkout_dispose(known_checkout *known)
++{
++	git__free(known->worktree);
++	git__free(known->gitdir);
++	git__free(known->commondir);
++	memset(known, 0, sizeof(*known));
++}
++
++static int known_checkout_dup(known_checkout *out, const known_checkout *from)
++{
++	out->worktree = git__strdup(from->worktree);
++	out->gitdir = git__strdup(from->gitdir);
++	out->commondir = git__strdup(from->commondir);
++
++	if (out->worktree && out->gitdir && out->commondir)
++		return 0;
++
++	known_checkout_dispose(out);
++	return -1;
++}
++
++static bool known_checkout_same(const known_checkout *a, const known_checkout *b)
++{
++	return !strcmp(a->worktree, b->worktree) &&
++		!strcmp(a->gitdir, b->gitdir) &&
++		!strcmp(a->commondir, b->commondir);
++}
++
++/* (the lock is held) */
++static void known_checkouts_remove(size_t i)
++{
++	known_checkout_dispose(&known_checkouts[i]);
++	known_checkouts_len--;
++	memmove(&known_checkouts[i], &known_checkouts[i + 1],
++		(known_checkouts_len - i) * sizeof(known_checkout));
++	memset(&known_checkouts[known_checkouts_len], 0, sizeof(known_checkout));
++}
++
++static void known_checkouts_global_shutdown(void)
++{
++	if (git_rwlock_wrlock(&known_checkouts_lock) < 0)
++		return;
++
++	while (known_checkouts_len)
++		known_checkouts_remove(known_checkouts_len - 1);
++
++	known_checkouts_shutdown = false;
++	git_rwlock_wrunlock(&known_checkouts_lock);
++}
++
++static int known_checkouts_add(
++	const char *worktree,
++	const char *gitdir,
++	const char *commondir)
++{
++	known_checkout known, copy;
++	git_str gitdir_name = GIT_STR_INIT, commondir_name = GIT_STR_INIT;
++	size_t i;
++	int error;
++
++	if ((error = name_to_compare(&gitdir_name, gitdir)) == 0 &&
++	    (error = name_to_compare(&commondir_name, commondir)) == 0) {
++		known.worktree = (char *)worktree;
++		known.gitdir = gitdir_name.ptr;
++		known.commondir = commondir_name.ptr;
++		error = known_checkout_dup(&copy, &known);
++	}
++
++	git_str_dispose(&gitdir_name);
++	git_str_dispose(&commondir_name);
++
++	if (error < 0)
++		return error;
++
++	if (git_rwlock_wrlock(&known_checkouts_lock) < 0) {
++		git_error_set(GIT_ERROR_OS, "failed to lock the known checkouts");
++		known_checkout_dispose(&copy);
++		return -1;
++	}
++
++	if (!known_checkouts_shutdown) {
++		if ((error = git_runtime_shutdown_register(known_checkouts_global_shutdown)) < 0)
++			goto done;
++
++		known_checkouts_shutdown = true;
++	}
++
++	/* a checkout is there once, and the one opened last at the end */
++	for (i = 0; i < known_checkouts_len; i++) {
++		if (!strcmp(known_checkouts[i].worktree, copy.worktree)) {
++			known_checkouts_remove(i);
++			break;
++		}
++	}
++
++	if (known_checkouts_len == KNOWN_CHECKOUTS_MAX)
++		known_checkouts_remove(0);
++
++	known_checkouts[known_checkouts_len++] = copy;
++	memset(&copy, 0, sizeof(copy));
++
++done:
++	git_rwlock_wrunlock(&known_checkouts_lock);
++	known_checkout_dispose(&copy);
++	return error;
++}
++
++static void known_checkouts_forget(const known_checkout *known)
++{
++	size_t i;
++
++	if (git_rwlock_wrlock(&known_checkouts_lock) < 0)
++		return;
++
++	for (i = 0; i < known_checkouts_len; i++) {
++		if (known_checkout_same(&known_checkouts[i], known)) {
++			known_checkouts_remove(i);
++			break;
++		}
++	}
++
++	git_rwlock_wrunlock(&known_checkouts_lock);
++}
++
++/*
++ * Whether `gitdir` is the Git folder of a submodule in `commondir`: below its
++ * folder `modules` by its real name, without a link on the way.
++ */
++static bool is_submodule_gitdir(const char *commondir, const char *gitdir)
++{
++	size_t at = strlen(commondir), modules = CONST_STRLEN("modules/");
++	git_str path = GIT_STR_INIT;
++	struct stat st;
++	bool found = false;
++	char *slash;
++
++	if (git__prefixcmp(gitdir, commondir) != 0 ||
++	    git__prefixcmp(gitdir + at, "modules/") != 0 ||
++	    gitdir[at + modules] == '\0')
++		return false;
++
++	if (git_str_sets(&path, gitdir) < 0)
++		goto done;
++
++	while ((slash = strchr(path.ptr + at, '/')) != NULL) {
++		*slash = '\0';
++
++		if (p_lstat(path.ptr, &st) < 0 || !S_ISDIR(st.st_mode))
++			goto done;
++
++		*slash = '/';
++		at = (slash - path.ptr) + 1;
++	}
++
++	found = true;
++
++done:
++	git_str_dispose(&path);
++	return found;
++}
++
++/* Copies of the known checkouts that `gitdir` may belong to, the last one first */
++static int known_checkouts_of(
++	known_checkout out[KNOWN_CHECKOUTS_MAX],
++	size_t *out_len,
++	const char *gitdir)
++{
++	size_t i;
++	int error = 0;
++
++	*out_len = 0;
++
++	if (git_rwlock_rdlock(&known_checkouts_lock) < 0)
++		return 0;
++
++	for (i = known_checkouts_len; i > 0 && !error; i--) {
++		const known_checkout *known = &known_checkouts[i - 1];
++
++		if (strcmp(known->gitdir, gitdir) != 0 &&
++		    git__prefixcmp(gitdir, known->commondir) != 0)
++			continue;
++
++		if ((error = known_checkout_dup(&out[*out_len], known)) == 0)
++			(*out_len)++;
++	}
++
++	git_rwlock_rdunlock(&known_checkouts_lock);
++	return error;
++}
++
++static bool same_git_folder(const char *one, const char *other)
++{
++	git_str a = GIT_STR_INIT, b = GIT_STR_INIT;
++	bool same = !strcmp(one, other);
++
++#ifdef GIT_WIN32
++	if (!same)
++		same = name_to_compare(&a, one) == 0 &&
++			name_to_compare(&b, other) == 0 && !strcmp(a.ptr, b.ptr);
++#endif
++
++	git_str_dispose(&a);
++	git_str_dispose(&b);
++	return same;
++}
++
++/*
++ * Whether `worktree` holds the Git folder `gitdir`, or a `.git` file that leads
++ * to it. (Both end in a slash.)
++ */
++static bool worktree_leads_to(const char *worktree, const char *gitdir)
++{
++	git_str path = GIT_STR_INIT, link = GIT_STR_INIT;
++	struct stat st;
++	const char *to = NULL;
++	bool found = false;
++
++	if (git_str_joinpath(&path, worktree, DOT_GIT) == 0 &&
++	    p_stat(path.ptr, &st) == 0) {
++		if (S_ISDIR(st.st_mode) && git_fs_path_to_dir(&path) == 0)
++			to = path.ptr;
++		else if (S_ISREG(st.st_mode) && read_gitfile(&link, path.ptr) == 0)
++			to = link.ptr;
++	}
++
++	if (to)
++		found = same_git_folder(to, gitdir);
++	else
++		git_error_clear();
+ 
+-	git_str_dispose(&file);
+-	return error;
++	git_str_dispose(&path);
++	git_str_dispose(&link);
++	return found;
+ }
+ 
+-typedef struct {
+-	const char *repo_path;
+-	git_str tmp;
+-	git_str real;
+-	bool *is_safe;
+-} validate_ownership_data;
+-
++#ifdef GIT_WIN32
+ /*
+- * Simple Git Desktop: README.md, patches 75 and 76. Whether the repository is
+- * `folder` (which ends in a slash), or with `below` one inside it.
++ * Whether the file `gitdir` of a linked worktree here, `dot_git`, or the `.git` file
++ * it names leads to another computer.
+  */
+-static bool entry_covers(const char *repo_path, const char *folder, bool below)
++static bool worktree_asks_a_share(const char *dot_git)
+ {
+-	if (!below)
+-		return strcmp(folder, repo_path) == 0;
++	git_str text = GIT_STR_INIT, path = GIT_STR_INIT;
++	struct stat st;
++	bool asks = true;
+ 
+-	return git__prefixcmp(repo_path, folder) == 0 &&
+-		repo_path[strlen(folder)] != '\0';
++	if (git_repository__share_on_the_way(dot_git) || p_stat(dot_git, &st) < 0)
++		goto done;
++
++	if (S_ISREG(st.st_mode)) {
++		if (read_gitfile_text(&text, dot_git) < 0)
++			goto done;
++
++		/* (as read_gitfile takes it) */
++		if (git_fs_path_root(text.ptr) < 0 &&
++		    (git_fs_path_dirname_r(&path, dot_git) < 0 ||
++		     git_str_putc(&path, '/') < 0))
++			goto done;
++
++		if (git_str_puts(&path, text.ptr) < 0 ||
++		    git_repository__share_on_the_way(path.ptr))
++			goto done;
++	}
++
++	asks = false;
++
++done:
++	git_str_dispose(&text);
++	git_str_dispose(&path);
++	return asks;
+ }
++#endif
+ 
+ /*
+- * Simple Git Desktop: README.md, patch 76. The real name of the folder that an
+- * entry gives as a full path or below `~/`, with a slash at its end. False for
+- * any other entry, and when the folder cannot be resolved: the entry then
+- * stands for nothing but its own text.
++ * The folder of the linked worktree with the Git folder `gitdir`. Its file
++ * `gitdir` only says where to look: the folder counts when it leads back here.
+  */
+-static bool entry_real_name(git_str *out, const char *folder)
++static bool linked_worktree_of(git_str *out, const char *gitdir)
+ {
+-	git_str home = GIT_STR_INIT;
++	git_str path = GIT_STR_INIT;
++	struct stat st;
++	char *link = NULL;
+ 	bool found = false;
+ 
++	/* (it is a file) */
++	if (git_str_joinpath(&path, gitdir, GIT_GITDIR_FILE) < 0 ||
++	    p_lstat(path.ptr, &st) < 0 || !S_ISREG(st.st_mode))
++		goto done;
++
++	if ((link = git_worktree__read_link(gitdir, GIT_GITDIR_FILE)) == NULL ||
++	    git__suffixcmp(link, "/" DOT_GIT) != 0)
++		goto done;
++
+ #ifdef GIT_WIN32
+-	/* not known what Git for Windows makes of these */
+-	if (strchr(folder, '\\') != NULL)
+-		return false;
++	/* (a folder on another computer is no such worktree) */
++	if (worktree_asks_a_share(link))
++		goto done;
+ #endif
+ 
+-	if (folder[0] == '~' && folder[1] == '/') {
+-		if (git_sysdir_expand_homedir_file(&home, folder + 2) == 0)
+-			folder = home.ptr;
+-	}
+-
+-	if (git_fs_path_root(folder) >= 0)
+-		found = git_fs_path_prettify_dir(out, folder, NULL) == 0;
++	found = git_fs_path_dirname_r(&path, link) >= 0 &&
++		git_fs_path_prettify_dir(out, path.ptr, NULL) == 0 &&
++		worktree_leads_to(out->ptr, gitdir);
+ 
++done:
+ 	if (!found)
+ 		git_error_clear();
+ 
+-	git_str_dispose(&home);
++	git__free(link);
++	git_str_dispose(&path);
+ 	return found;
+ }
+ 
+-static int validate_ownership_cb(const git_config_entry *entry, void *payload)
++static int known_checkout_allows(
++	bool *allowed,
++	git_config *config,
++	const known_checkout *known,
++	const char *gitdir)
+ {
+-	validate_ownership_data *data = payload;
+-	const char *test_path;
+-
+-	if (!entry->value || strcmp(entry->value, "") == 0) {
+-		*data->is_safe = false;
+-	} else if (strcmp(entry->value, "*") == 0) {
+-		*data->is_safe = true;
+-	} else {
+-		bool is_prefix = false, match;
+-
+-		if (git_str_sets(&data->tmp, entry->value) < 0)
+-			return -1;
+-
+-		/*
+-		 * A value ending with slash* is treated as a prefix match.
+-		 * Strip only the '*', leaving the trailing slash in place.
+-		 */
+-		if (git__suffixcmp(data->tmp.ptr, "/*") == 0) {
+-			is_prefix = true;
+-			git_str_shorten(&data->tmp, 1);
+-		}
++	git_str path = GIT_STR_INIT, commondir = GIT_STR_INIT;
++	bool separate;
++	int error;
+ 
+-		/* (one that ends in a slash already is kept: patch 76) */
+-		if (!is_prefix && git_fs_path_to_dir(&data->tmp) < 0)
+-			return -1;
++	if (strcmp(known->gitdir, gitdir) != 0 &&
++	    strcmp(known->commondir, gitdir) != 0 &&
++	    !is_submodule_gitdir(known->commondir, gitdir))
++		return 0;
+ 
+-		test_path = data->tmp.ptr;
++	if ((error = validate_ownership_config(allowed, config, known->worktree)) < 0 ||
++	    !*allowed)
++		return error;
+ 
+-		/*
+-		 * Git - and especially, Git for Windows - does some
+-		 * truly bizarre things with paths that start with a
+-		 * forward slash; and expects you to escape that with
+-		 * `%(prefix)`. This syntax generally means to add the
+-		 * prefix that Git was installed to (eg `/usr/local`)
+-		 * unless it's an absolute path, in which case the
+-		 * leading `%(prefix)/` is just removed. And Git for
+-		 * Windows expects you to use this syntax for absolute
+-		 * Unix-style paths (in "Git Bash" or Windows Subsystem
+-		 * for Linux).
+-		 *
+-		 * Worse, the behavior used to be that a leading `/` was
+-		 * not absolute. It would indicate that Git for Windows
+-		 * should add the prefix. So `//` is required for absolute
+-		 * Unix-style paths. Yes, this is truly horrifying.
+-		 *
+-		 * Emulate that behavior, I guess, but only for absolute
+-		 * paths. We won't deal with the Git install prefix. Also,
+-		 * give WSL users an escape hatch where they don't have to
+-		 * think about this and can use the literal path that the
+-		 * filesystem APIs provide (`//wsl.localhost/...`).
+-		 */
+-		if (strncmp(test_path, "%(prefix)//", strlen("%(prefix)//")) == 0)
+-			test_path += strlen("%(prefix)/");
++	if ((error = git_str_sets(&path, known->gitdir)) < 0)
++		return error;
+ 
+-		match = entry_covers(data->repo_path, test_path, is_prefix) ||
+-			(entry_real_name(&data->real, test_path) &&
+-			 entry_covers(data->repo_path, data->real.ptr, is_prefix));
++	*allowed = worktree_leads_to(known->worktree, known->gitdir) &&
++		lookup_commondir(&separate, &commondir, &path, 0) == 0 &&
++		same_git_folder(commondir.ptr, known->commondir);
+ 
+-		if (match)
+-			*data->is_safe = true;
++	if (!*allowed) {
++		git_error_clear();
++		known_checkouts_forget(known);
+ 	}
+ 
++	git_str_dispose(&path);
++	git_str_dispose(&commondir);
+ 	return 0;
+ }
+ 
+-static int validate_ownership_config(
+-	bool *is_safe,
+-	const char *path,
+-	bool use_env)
++/*
++ * Whether `safe.directory` has the repository. Found by its folder or by a
++ * `.git` file there, the name is that folder. Of a Git folder that was opened by
++ * itself it is its own name; the folder that holds it when it is called `.git`;
++ * and the checkout that leads to it.
++ */
++static int is_allowed(
++	bool *allowed,
++	const git_repository *repo,
++	const char *worktree)
+ {
+-	validate_ownership_data ownership_data = {
+-		path, GIT_STR_INIT, GIT_STR_INIT, is_safe
+-	};
++	known_checkout known[KNOWN_CHECKOUTS_MAX];
++	size_t known_len = 0, i;
++	git_str name = GIT_STR_INIT;
+ 	git_config *config;
+ 	int error;
+ 
+-	if (load_global_config(&config, use_env) != 0)
++	*allowed = false;
++
++	if (load_global_config(&config, repo->use_env) != 0)
+ 		return 0;
+ 
+-	error = git_config_get_multivar_foreach(config,
+-		"safe.directory", NULL,
+-		validate_ownership_cb,
+-		&ownership_data);
++	if (worktree) {
++		error = validate_ownership_config(allowed, config, worktree);
++		goto done;
++	}
+ 
+-	if (error == GIT_ENOTFOUND)
+-		error = 0;
++	if ((error = validate_ownership_config(allowed, config, repo->gitdir)) < 0 ||
++	    *allowed)
++		goto done;
+ 
+-	git_config_free(config);
+-	git_str_dispose(&ownership_data.tmp);
+-	git_str_dispose(&ownership_data.real);
++	if (git__suffixcmp(repo->gitdir, "/" DOT_GIT "/") == 0) {
++		if ((error = git_fs_path_dirname_r(&name, repo->gitdir)) < 0 ||
++		    (error = git_fs_path_to_dir(&name)) < 0 ||
++		    (error = validate_ownership_config(allowed, config, name.ptr)) < 0 ||
++		    *allowed)
++			goto done;
++	}
+ 
+-	return error;
+-}
++	if (repo->is_worktree && linked_worktree_of(&name, repo->gitdir)) {
++		if ((error = validate_ownership_config(allowed, config, name.ptr)) < 0 ||
++		    *allowed)
++			goto done;
++	}
+ 
+-static int validate_ownership_path(bool *is_safe, const char *path)
+-{
+-	git_fs_path_owner_t owner_level =
+-		GIT_FS_PATH_OWNER_CURRENT_USER |
+-		GIT_FS_PATH_USER_IS_ADMINISTRATOR |
+-		GIT_FS_PATH_OWNER_RUNNING_SUDO;
+-	int error = 0;
++	if ((error = name_to_compare(&name, repo->gitdir)) < 0 ||
++	    (error = known_checkouts_of(known, &known_len, name.ptr)) < 0)
++		goto done;
+ 
+-	if (path)
+-		error = git_fs_path_owner_is(is_safe, path, owner_level);
++	for (i = 0; i < known_len && !error && !*allowed; i++)
++		error = known_checkout_allows(allowed, config, &known[i], name.ptr);
+ 
+-	if (error == GIT_ENOTFOUND) {
+-		*is_safe = true;
+-		error = 0;
+-	} else if (error == GIT_EINVALID) {
+-		*is_safe = false;
+-		error = 0;
+-	}
++done:
++	for (i = 0; i < known_len; i++)
++		known_checkout_dispose(&known[i]);
+ 
++	git_str_dispose(&name);
++	git_config_free(config);
+ 	return error;
+ }
+ 
+-static int validate_ownership(git_repository *repo)
+-{
+-	const char *validation_paths[3] = { NULL }, *path = NULL;
+-	size_t validation_len = 0, i;
+-	bool is_safe = false;
+-	int error = 0;
+-
+-	/*
+-	 * If there's a worktree, validate the permissions to it *and*
+-	 * the git directory, and use the worktree as the configuration
+-	 * key for allowlisting the directory. In a bare setup, only
+-	 * look at the gitdir and use that as the allowlist. So we
+-	 * examine all `validation_paths` but use only the first as
+-	 * the configuration lookup.
+-	 */
+-
+-	if (repo->workdir)
+-		validation_paths[validation_len++] = repo->workdir;
+-
+-	if (repo->gitlink)
+-		validation_paths[validation_len++] = repo->gitlink;
+-
+-	validation_paths[validation_len++] = repo->gitdir;
++/*
++ * Simple Git Desktop: README.md, patch 130. Asks for the owner of `paths`, up to
++ * the first that belongs to somebody else, and then whether the repository is
++ * allowed all the same. `worktree` is the folder it was found in, NULL when the
++ * Git folder was opened by itself. `which` are the folders on another computer
++ * whose owner counts for nothing.
++ */
++static int validate_ownership(
++	bool *by_entry,
++	const git_repository *repo,
++	const char *worktree,
++	const char **paths,
++	size_t paths_len,
++	which_shares which)
++{
++	const char *path = NULL;
++	bool is_safe = true;
++	size_t i, path_len;
++	int error;
+ 
+-	for (i = 0; i < validation_len; i++) {
+-		path = validation_paths[i];
++	*by_entry = false;
+ 
+-		if ((error = validate_ownership_path(&is_safe, path)) < 0)
+-			goto done;
++	for (i = 0; i < paths_len && is_safe; i++) {
++		path = paths[i];
+ 
+-		if (!is_safe)
+-			break;
++		if ((error = validate_ownership_path(&is_safe, path, which)) < 0)
++			return error;
+ 	}
+ 
+-	if (is_safe ||
+-	    (error = validate_ownership_config(
+-			&is_safe, validation_paths[0], repo->use_env)) < 0)
+-		goto done;
+-
+-	if (!is_safe) {
+-		size_t path_len = git_fs_path_is_root(path) ?
+-			strlen(path) : git_fs_path_dirlen(path);
++	/* (what a folder here leads to; the Git folder is mostly in the other) */
++	if (is_safe && which == SHARES_ALL) {
++		path = repo->gitdir;
++		is_safe = !leads_to_a_share(path);
+ 
+-		git_error_set(GIT_ERROR_CONFIG,
+-			"repository path '%.*s' is not owned by current user",
+-			(int)min(path_len, INT_MAX), path);
+-		error = GIT_EOWNER;
++		if (is_safe && worktree && repo->gitlink) {
++			path = worktree;
++			is_safe = !leads_to_a_share(path);
++		}
+ 	}
+ 
+-done:
+-	return error;
+-}
++	if (is_safe)
++		return 0;
+ 
+-struct repo_paths {
+-	git_str gitdir;
+-	git_str workdir;
+-	git_str gitlink;
+-	git_str commondir;
+-};
++	if ((error = is_allowed(by_entry, repo, worktree)) < 0 || *by_entry)
++		return error;
+ 
+-#define REPO_PATHS_INIT { GIT_STR_INIT }
++	path_len = git_fs_path_is_root(path) ?
++		strlen(path) : git_fs_path_dirlen(path);
+ 
+-GIT_INLINE(void) repo_paths_dispose(struct repo_paths *paths)
+-{
+-	git_str_dispose(&paths->gitdir);
+-	git_str_dispose(&paths->workdir);
+-	git_str_dispose(&paths->gitlink);
+-	git_str_dispose(&paths->commondir);
++	git_error_set(GIT_ERROR_CONFIG,
++		"repository path '%.*s' is not owned by current user",
++		(int)min(path_len, INT_MAX), path);
++	return GIT_EOWNER;
+ }
+ 
+ static int find_repo_traverse(
+@@ -895,8 +1809,10 @@ static int find_repo_traverse(
+ 					    (error = git_str_set(&out->gitdir, path.ptr, path.size)) < 0)
+ 						goto out;
+ 
+-					if ((error = git_str_attach(&out->gitlink, git_worktree__read_link(path.ptr, GIT_GITDIR_FILE), 0)) < 0)
+-						goto out;
++					/* (what the file `gitdir` of a linked
++					 * worktree says is read by load_workdir) */
++					out->by_itself = !in_dot_git ||
++						(flags & GIT_REPOSITORY_OPEN_NO_DOTGIT);
+ 
+ 					git_str_swap(&common_link, &out->commondir);
+ 
+@@ -1235,12 +2151,20 @@ int git_repository_open_ext(
+ 	struct repo_paths paths = { GIT_STR_INIT };
+ 	git_repository *repo = NULL;
+ 	git_config *config = NULL;
++	git_str worktree = GIT_STR_INIT;
++	const char *asked[3];
++	size_t asked_len = 0;
++	bool validate = git_repository__validate_ownership, by_entry = false;
++	which_shares which = (flags & OPEN_AS_SOURCE) ? SHARES_NONE :
++		(flags & OPEN_AS_TARGET) ? SHARES_BY_NAME : SHARES_ALL;
+ 	unsigned is_worktree;
+ 	int error;
+ 
+ 	if (repo_ptr)
+ 		*repo_ptr = NULL;
+ 
++	flags &= ~(OPEN_AS_SOURCE | OPEN_AS_TARGET);
++
+ 	error = find_repo(&paths, start_path, ceiling_dirs, flags);
+ 
+ 	if (error < 0 || !repo_ptr)
+@@ -1268,6 +2192,35 @@ int git_repository_open_ext(
+ 
+ 	repo->is_worktree = is_worktree;
+ 
++	/* (an operation works in it: made by it, or registered in a repository
++	 * that was asked for. For what a fetch takes from that says nothing.) */
++	if (validate && which != SHARES_NONE && is_at_work(repo->gitdir))
++		validate = false;
++
++	/*
++	 * Simple Git Desktop: README.md, patch 130. Whose the folder is in which
++	 * the repository was found, its `.git` file and its Git folder. Nothing
++	 * else of the repository has been read, and nothing is before this is
++	 * answered.
++	 */
++	if (validate) {
++		if (!paths.by_itself && paths.workdir.size) {
++			if ((error = git_str_set(&worktree, paths.workdir.ptr, paths.workdir.size)) < 0)
++				goto cleanup;
++
++			asked[asked_len++] = worktree.ptr;
++
++			if (repo->gitlink)
++				asked[asked_len++] = repo->gitlink;
++		}
++
++		asked[asked_len++] = repo->gitdir;
++
++		if ((error = validate_ownership(&by_entry, repo, worktree.size ? worktree.ptr : NULL,
++				asked, asked_len, which)) < 0)
++			goto cleanup;
++	}
++
+ 	error = read_repository_format(repo);
+ 	if (error < 0)
+ 		goto cleanup;
+@@ -1298,15 +2251,30 @@ int git_repository_open_ext(
+ 		goto cleanup;
+ 
+ 	/*
+-	 * Ensure that the git directory and worktree are
+-	 * owned by the current user.
++	 * Simple Git Desktop: README.md, patch 130. A Git folder that was opened
++	 * by itself, and is ours, has now said which checkout it works on: that
++	 * has to be ours, too. (Git does not ask. On another computer its owner
++	 * is enough: a worktree that was made there belongs to a repository here,
++	 * and needs an entry only when it is opened by its folder.)
+ 	 */
+-	if (git_repository__validate_ownership &&
+-	    (error = validate_ownership(repo)) < 0)
+-		goto cleanup;
++	if (validate && !by_entry && !worktree.size && repo->workdir) {
++		asked_len = 0;
++		asked[asked_len++] = repo->workdir;
++
++		if (repo->gitlink)
++			asked[asked_len++] = repo->gitlink;
++
++		if ((error = validate_ownership(&by_entry, repo, NULL,
++				asked, asked_len, SHARES_NONE)) < 0)
++			goto cleanup;
++	}
++
++	if (by_entry && worktree.size)
++		error = known_checkouts_add(worktree.ptr, repo->gitdir, repo->commondir);
+ 
+ cleanup:
+ 	repo_paths_dispose(&paths);
++	git_str_dispose(&worktree);
+ 	git_config_free(config);
+ 	forget_format_config(repo);
+ 
+@@ -1324,6 +2292,20 @@ int git_repository_open(git_repository **repo_out, const char *path)
+ 		repo_out, path, GIT_REPOSITORY_OPEN_NO_SEARCH, NULL);
+ }
+ 
++/* Simple Git Desktop: README.md, patch 130 */
++int git_repository__open_source(git_repository **repo_out, const char *path)
++{
++	return git_repository_open_ext(
++		repo_out, path, GIT_REPOSITORY_OPEN_NO_SEARCH | OPEN_AS_SOURCE, NULL);
++}
++
++/* Simple Git Desktop: README.md, patch 130 */
++int git_repository__open_target(git_repository **repo_out, const char *path)
++{
++	return git_repository_open_ext(
++		repo_out, path, GIT_REPOSITORY_OPEN_NO_SEARCH | OPEN_AS_TARGET, NULL);
++}
++
+ int git_repository_open_from_worktree(git_repository **repo_out, git_worktree *wt)
+ {
+ 	git_str path = GIT_STR_INIT;
+@@ -3054,8 +4036,9 @@ int git_repository_init(
+ 	return git_repository_init_ext(repo_out, path, &opts);
+ }
+ 
+-int git_repository_init_ext(
++static int init_ext(
+ 	git_repository **out,
++	size_t *at_work_id,
+ 	const char *given_repo,
+ 	git_repository_init_options *opts)
+ {
+@@ -3165,6 +4148,11 @@ int git_repository_init_ext(
+ 			goto out;
+ 	}
+ 
++	/* Simple Git Desktop: README.md, patch 130. (One that was there has gone
++	 * out with an error above, by GIT_REPOSITORY_INIT_NO_REINIT.) */
++	if (at_work_id && (error = at_work_add(at_work_id, repo_path.ptr)) < 0)
++		goto out;
++
+ 	if ((error = git_repository_open(out, repo_path.ptr)) < 0)
+ 		goto out;
+ 
+@@ -3186,6 +4174,40 @@ out:
+ 	return error;
+ }
+ 
++int git_repository_init_ext(
++	git_repository **out,
++	const char *given_repo,
++	git_repository_init_options *opts)
++{
++	return init_ext(out, NULL, given_repo, opts);
++}
++
++/* Simple Git Desktop: README.md, patch 130 */
++int git_repository__init_at_work(
++	git_repository **out,
++	size_t *id,
++	const char *given_repo,
++	git_repository_init_options *opts)
++{
++	int error;
++
++	GIT_ASSERT_ARG(out);
++	GIT_ASSERT_ARG(opts);
++
++	*out = NULL;
++	*id = 0;
++	opts->flags |= GIT_REPOSITORY_INIT_NO_REINIT;
++
++	if ((error = init_ext(out, id, given_repo, opts)) < 0) {
++		git_repository__at_work_end(*id);
++		git_repository_free(*out);
++		*out = NULL;
++		*id = 0;
++	}
++
++	return error;
++}
++
+ int git_repository_head_detached(git_repository *repo)
+ {
+ 	git_reference *ref;
+diff --git a/libgit2/src/libgit2/repository.h b/libgit2/src/libgit2/repository.h
+index 066219a6..5befd2bb 100644
+--- a/libgit2/src/libgit2/repository.h
++++ b/libgit2/src/libgit2/repository.h
+@@ -309,4 +309,28 @@ int git_repository__config_files(
+ 	git_str paths[GIT_REPOSITORY_CONFIG_FILES],
+ 	const git_repository *repo);
+ 
++/* Simple Git Desktop: README.md, patch 130. Opens what a fetch takes its objects
++ * from. As git_repository_open, but a folder on another computer is asked for its
++ * owner like any other instead of being refused without an entry. */
++int git_repository__open_source(git_repository **out, const char *path);
++
++/* The same for what a push goes to: only a folder that is named with two slashes
++ * needs an entry, none by the letter of a connected drive. */
++int git_repository__open_target(git_repository **out, const char *path);
++
++/* While an operation works in a Git folder that it has just made, or in the one of
++ * a linked worktree of `repo`, that folder and its checkout are opened without
++ * the question whose they are, as Git does. `id` is for the end of it.
++ * git_repository__init_at_work makes a new repository and opens no other; when the
++ * operation has moved it, git_repository__at_work_moved says where to. */
++int git_repository__init_at_work(git_repository **out, size_t *id, const char *path, git_repository_init_options *opts);
++int git_repository__worktree_at_work(size_t *id, const git_repository *repo, const char *name);
++int git_repository__at_work_moved(size_t id, const char *gitdir);
++void git_repository__at_work_end(size_t id);
++
++/* What a name says about another computer, and whether a link leads there. For the
++ * tests, which every system runs. */
++int git_repository__place_of(const char *path);
++int git_repository__share_on_the_way(const char *path);
++
+ #endif
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index aa990040..1387fd9d 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -352,7 +352,7 @@ static int open_folder(git_repository **out, const char *url)
+ 
+ 	/* 'url' may be a url or path; convert to a path */
+ 	if ((error = git_fs_path_from_url_or_path(&path, url)) == 0)
+-		error = git_repository_open(out, git_str_cstr(&path));
++		error = git_repository__open_target(out, git_str_cstr(&path));
+ 
+ 	git_str_dispose(&path);
+ 	return error;
+@@ -436,7 +436,13 @@ static int local_connect(
+ 	}
+ 	path = git_str_cstr(&buf);
+ 
+-	error = git_repository_open(&repo, path);
++	/* Simple Git Desktop: README.md, patch 130. A folder on another computer
++	 * needs no entry in safe.directory to be fetched from, and none by the letter
++	 * of a connected drive to be pushed to, as with Git. */
++	if (direction == GIT_DIRECTION_FETCH)
++		error = git_repository__open_source(&repo, path);
++	else
++		error = git_repository__open_target(&repo, path);
+ 
+ 	git_str_dispose(&buf);
+ 
+@@ -895,7 +901,7 @@ static int local_push(
+ 	}
+ 	path = git_str_cstr(&buf);
+ 
+-	error = git_repository_open(&remote_repo, path);
++	error = git_repository__open_target(&remote_repo, path);
+ 
+ 	git_str_dispose(&buf);
+ 
+```
+
+### 137. transports/httpclient.c (the order in which the connections of a tunnel are closed)
+
+Behind a proxy an https address has two connections: the TLS session with the server, and the connection to the proxy that carries it.
+`http_client_connect` closes the one to the server first and then the one to the proxy, as `http_client_close` does. That one stays for `GIT_RETRY`, as
+before.
+
+`the_certificate_of_a_server_behind_a_proxy_is_asked_about` in `crates/sgd_core/tests/native_http_proxy.rs` has a fetch and a push, a
+redirect to such a server and a certificate that has changed; the proxy that speaks TLS is asked in `https_proxy_child`. `closes.rs` has
+each of its rows through a tunnel, too.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/httpclient.c b/libgit2/src/libgit2/transports/httpclient.c
+index c6e14a93..144edc50 100644
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -1411,10 +1411,15 @@ static int http_client_connect(
+ 	return error;
+ 
+ on_error:
++	/*
++	 * Simple Git Desktop: README.md, patch 137. The server first, and then
++	 * the proxy.
++	 */
++	close_stream(&client->server);
++
+ 	if (error != GIT_RETRY)
+ 		close_stream(&client->proxy);
+ 
+-	close_stream(&client->server);
+ 	return error;
+ }
+ 
+```
+
+### 140. streams/openssl.c and util/net.c (which names of a certificate count)
+
+The names of a certificate count as with Git (RFC 9110 4.3.4, RFC 6125 6.4; Git's answers were found by asking it, see `certificate_names.py`):
+
+- With a DNS name or an address among the other names, the common name doesn't count. Without, the last one does. (Names of other kinds, a
+  URI or an e-mail address, don't change that: so does Git.)
+- What `getaddrinfo` reads as an address without asking anybody is an address, also with a dot at the end. It counts against addresses, and
+  in its usual spelling against the common name.
+- A `*` is the whole leftmost label and stands for one label; behind it there have to be two. A dot at the end is left out on both sides.
+- A name counts as a whole or not at all.
+- Names that don't match always end in "hostname does not match certificate", so the person is asked about the certificate.
+
+On Windows WinHTTP looks at the names itself. On macOS the names are looked at by the same code, and the trust is Apple's. Host keys of ssh have no names.
+Large files go through rustls, which never looks at the common name.
+
+`native_certificate_names` runs `native_transport/certificate_names.py`: 121 certificates and addresses with Git's answer to each, for the
+engine's requests and for its large files. The script asks any client that is given to it.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/openssl.c b/libgit2/src/libgit2/streams/openssl.c
+index 1ce4323b..794bfd32 100644
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -27,6 +27,8 @@
+ # include <sys/types.h>
+ # include <sys/socket.h>
+ # include <netinet/in.h>
++# include <arpa/inet.h>
++# include <netdb.h>
+ #endif
+ 
+ #ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+@@ -411,10 +413,105 @@ static int ssl_teardown(SSL *ssl)
+ 	return ret;
+ }
+ 
+-static bool check_host_name(const char *host, const char *name)
++typedef struct {
++	unsigned char bytes[sizeof(struct in6_addr)];
++	size_t len;
++	char text[INET6_ADDRSTRLEN];
++} host_address;
++
++/*
++ * Simple Git Desktop: README.md, patch 140. What the system takes for an address
++ * is one here, too, in every spelling. Answers GEN_IPADD, GEN_DNS or -1.
++ */
++static int host_type(host_address *out, const char *host)
+ {
+-	return !strcasecmp(host, name) ||
+-	       git_net_hostname_matches_cert(host, name);
++	struct addrinfo hints = {0}, *info = NULL;
++	const void *bytes = NULL;
++	size_t len = strlen(host);
++	char *name;
++
++	name = git__strndup(host, (len && host[len - 1] == '.') ? len - 1 : len);
++	GIT_ERROR_CHECK_ALLOC(name);
++
++	hints.ai_flags = AI_NUMERICHOST;
++	hints.ai_socktype = SOCK_STREAM;
++	out->len = 0;
++
++	if (*name && p_getaddrinfo(name, NULL, &hints, &info) == 0 && info) {
++		if (info->ai_family == AF_INET) {
++			bytes = &((struct sockaddr_in *)info->ai_addr)->sin_addr;
++			out->len = sizeof(struct in_addr);
++		} else if (info->ai_family == AF_INET6) {
++			bytes = &((struct sockaddr_in6 *)info->ai_addr)->sin6_addr;
++			out->len = sizeof(struct in6_addr);
++		}
++
++		if (bytes) {
++			memcpy(out->bytes, bytes, out->len);
++
++			if (!inet_ntop(info->ai_family, bytes, out->text, sizeof(out->text)))
++				out->text[0] = '\0';
++		}
++
++		p_freeaddrinfo(info);
++	}
++
++	git__free(name);
++	return out->len > 0 ? GEN_IPADD : GEN_DNS;
++}
++
++/*
++ * One name of a certificate, as it stands there: it counts as a whole or not at
++ * all. An address has to be the same.
++ */
++static bool name_matches(
++	const char *host, int type, const unsigned char *name, int len)
++{
++	char *str;
++	bool matches;
++
++	if (!name || len <= 0 || memchr(name, '\0', len) ||
++	    (str = git__strndup((const char *)name, len)) == NULL)
++		return false;
++
++	matches = (type == GEN_IPADD) ?
++		!git__strcasecmp(host, str) :
++		git_net_hostname_matches_cert(host, str);
++
++	git__free(str);
++	return matches;
++}
++
++/* The last one, when there are several */
++static bool common_name_matches(X509 *cert, const char *host, int type)
++{
++	X509_NAME *subject = X509_get_subject_name(cert);
++	ASN1_STRING *str;
++	unsigned char *utf8 = NULL;
++	bool matches;
++	int i = -1, j, len;
++
++	if (!subject)
++		return false;
++
++	while ((j = X509_NAME_get_index_by_NID(subject, NID_commonName, i)) >= 0)
++		i = j;
++
++	if (i < 0 ||
++	    (str = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, i))) == NULL)
++		return false;
++
++	/* Work around a bug in OpenSSL whereby ASN1_STRING_to_UTF8 fails if it's already in utf-8 */
++	if (ASN1_STRING_type(str) == V_ASN1_UTF8STRING)
++		return name_matches(host, type,
++			ASN1_STRING_get0_data(str), ASN1_STRING_length(str));
++
++	if ((len = ASN1_STRING_to_UTF8(&utf8, str)) < 0)
++		return false;
++
++	matches = name_matches(host, type, utf8, len);
++	OPENSSL_free(utf8);
++	return matches;
+ }
+ 
+ #ifdef GIT_HTTPS_APPLE_SECTRUST
+@@ -524,135 +621,73 @@ static bool chain_trusted(SSL *ssl, const char *host)
+ 
+ static int verify_server_cert(SSL *ssl, const char *host)
+ {
+-	X509 *cert = NULL;
+-	X509_NAME *peer_name;
+-	ASN1_STRING *str;
+-	unsigned char *peer_cn = NULL;
+-	int matched = -1, type = GEN_DNS;
++	X509 *cert;
+ 	GENERAL_NAMES *alts;
+-	struct in6_addr addr6;
+-	struct in_addr addr4;
+-	void *addr = NULL;
+-	size_t addrlen = 0;
+-	int i = -1, j, error = 0;
++	host_address addr;
++	int type, found = -1, i;
++	bool matched = false, has_names;
+ 
+ 	if (!chain_trusted(ssl, host)) {
+ 		git_error_set(GIT_ERROR_SSL, "the SSL certificate is invalid");
+ 		return GIT_ECERTIFICATE;
+ 	}
+ 
+-	/* Try to parse the host as an IP address to see if it is */
+-	if (p_inet_pton(AF_INET, host, &addr4)) {
+-		type = GEN_IPADD;
+-		addr = &addr4;
+-		addrlen = sizeof(addr4);
+-	} else {
+-		if (p_inet_pton(AF_INET6, host, &addr6)) {
+-			type = GEN_IPADD;
+-			addr = &addr6;
+-			addrlen = sizeof(addr6);
+-		}
+-	}
++	if ((type = host_type(&addr, host)) < 0)
++		return -1;
+ 
++	if (type == GEN_IPADD)
++		host = addr.text;
+ 
+ 	cert = SSL_get_peer_certificate(ssl);
+ 	if (!cert) {
+-		error = -1;
+ 		git_error_set(GIT_ERROR_SSL, "the server did not provide a certificate");
+-		goto cleanup;
+-	}
+-
+-	/* Check the alternative names */
+-	alts = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+-	if (alts) {
+-		int num;
+-
+-		num = sk_GENERAL_NAME_num(alts);
+-		for (i = 0; i < num && matched != 1; i++) {
+-			const GENERAL_NAME *gn = sk_GENERAL_NAME_value(alts, i);
+-			const char *name = (char *) ASN1_STRING_get0_data(gn->d.ia5);
+-			size_t namelen = (size_t) ASN1_STRING_length(gn->d.ia5);
+-
+-			/* Skip any names of a type we're not looking for */
+-			if (gn->type != type)
+-				continue;
+-
+-			if (type == GEN_DNS) {
+-				/* If it contains embedded NULs, don't even try */
+-				if (memchr(name, '\0', namelen))
+-					continue;
+-
+-				matched = !!check_host_name(host, name);
+-			} else if (type == GEN_IPADD) {
+-				/* Here name isn't so much a name but a binary representation of the IP */
+-				matched = (addr && namelen == addrlen && memcmp(name, addr, namelen) == 0);
+-			}
+-		}
++		return -1;
+ 	}
+-	GENERAL_NAMES_free(alts);
+ 
+-	if (matched == 0)
+-		goto cert_fail_name;
++	/*
++	 * The alternative names. A host name counts only against host names, an
++	 * address only against addresses. With one of either kind the common name
++	 * says nothing any more, nor with names that can't be read.
++	 */
++	alts = X509_get_ext_d2i(cert, NID_subject_alt_name, &found, NULL);
++	has_names = (!alts && found != -1);
+ 
+-	if (matched == 1) {
+-		goto cleanup;
+-	}
++	for (i = 0; alts && i < sk_GENERAL_NAME_num(alts) && !matched; i++) {
++		const GENERAL_NAME *gn = sk_GENERAL_NAME_value(alts, i);
++		const unsigned char *name;
++		int len;
+ 
+-	/* If no alternative names are available, check the common name */
+-	peer_name = X509_get_subject_name(cert);
+-	if (peer_name == NULL)
+-		goto on_error;
++		if (gn->type != GEN_DNS && gn->type != GEN_IPADD)
++			continue;
+ 
+-	if (peer_name) {
+-		/* Get the index of the last CN entry */
+-		while ((j = X509_NAME_get_index_by_NID(peer_name, NID_commonName, i)) >= 0)
+-			i = j;
+-	}
++		has_names = true;
+ 
+-	if (i < 0)
+-		goto on_error;
++		if (gn->type != type)
++			continue;
+ 
+-	str = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(peer_name, i));
+-	if (str == NULL)
+-		goto on_error;
++		name = ASN1_STRING_get0_data(gn->d.ia5);
++		len = ASN1_STRING_length(gn->d.ia5);
+ 
+-	/* Work around a bug in OpenSSL whereby ASN1_STRING_to_UTF8 fails if it's already in utf-8 */
+-	if (ASN1_STRING_type(str) == V_ASN1_UTF8STRING) {
+-		int size = ASN1_STRING_length(str);
+-
+-		if (size > 0) {
+-			peer_cn = OPENSSL_malloc(size + 1);
+-			GIT_ERROR_CHECK_ALLOC(peer_cn);
+-			memcpy(peer_cn, ASN1_STRING_get0_data(str), size);
+-			peer_cn[size] = '\0';
+-		} else {
+-			goto cert_fail_name;
+-		}
+-	} else {
+-		int size = ASN1_STRING_to_UTF8(&peer_cn, str);
+-		GIT_ERROR_CHECK_ALLOC(peer_cn);
+-		if (memchr(peer_cn, '\0', size))
+-			goto cert_fail_name;
++		if (type == GEN_DNS)
++			matched = name_matches(host, type, name, len);
++		else
++			matched = (len >= 0 && (size_t)len == addr.len &&
++			           memcmp(name, addr.bytes, addr.len) == 0);
+ 	}
+ 
+-	if (!check_host_name(host, (char *)peer_cn))
+-		goto cert_fail_name;
++	GENERAL_NAMES_free(alts);
+ 
+-	goto cleanup;
++	if (!has_names)
++		matched = common_name_matches(cert, host, type);
+ 
+-cert_fail_name:
+-	error = GIT_ECERTIFICATE;
+-	git_error_set(GIT_ERROR_SSL, "hostname does not match certificate");
+-	goto cleanup;
++	X509_free(cert);
+ 
+-on_error:
+-	error = ssl_set_error(ssl, 0);
+-	goto cleanup;
++	if (!matched) {
++		git_error_set(GIT_ERROR_SSL, "hostname does not match certificate");
++		return GIT_ECERTIFICATE;
++	}
+ 
+-cleanup:
+-	X509_free(cert);
+-	OPENSSL_free(peer_cn);
+-	return error;
++	return 0;
+ }
+ 
+ /*
+diff --git a/libgit2/src/util/net.c b/libgit2/src/util/net.c
+index d8ea3067..7eec9596 100644
+--- a/libgit2/src/util/net.c
++++ b/libgit2/src/util/net.c
+@@ -42,48 +42,43 @@ typedef struct {
+ 	size_t fragment_len;
+ } git_net_url_parser;
+ 
++/* (a dot at the end only says that a name is complete) */
++static size_t hostname_length(const char *name)
++{
++	size_t len = strlen(name);
++
++	return (len > 0 && name[len - 1] == '.') ? len - 1 : len;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 140. A "*" is the whole leftmost label or
++ * it is nothing special. It stands for one label, and never for one directly
++ * below a top-level name.
++ */
+ bool git_net_hostname_matches_cert(
+ 	const char *hostname,
+ 	const char *pattern)
+ {
+-	for (;;) {
+-		char c = git__tolower(*pattern++);
+-
+-		if (c == '\0')
+-			return *hostname ? false : true;
+-
+-		if (c == '*') {
+-			c = *pattern;
+-
+-			/* '*' at the end matches everything left */
+-			if (c == '\0')
+-				return true;
++	size_t hostname_len = hostname_length(hostname);
++	size_t pattern_len = hostname_length(pattern);
+ 
+-			/*
+-			 * We've found a pattern, so move towards the
+-			 * next matching char. The '.' is handled
+-			 * specially because wildcards aren't allowed
+-			 * to cross subdomains.
+-			 */
+-			while(*hostname) {
+-				char h = git__tolower(*hostname);
+-
+-				if (h == c)
+-					return git_net_hostname_matches_cert(hostname++, pattern);
+-				else if (h == '.')
+-					return git_net_hostname_matches_cert(hostname, pattern);
+-
+-				hostname++;
+-			}
++	if (pattern_len > 2 && pattern[0] == '*' && pattern[1] == '.') {
++		const char *rest = memchr(hostname, '.', hostname_len);
+ 
++		if (!rest || rest == hostname ||
++		    !memchr(pattern + 2, '.', pattern_len - 2))
+ 			return false;
+-		}
+ 
+-		if (c != git__tolower(*hostname++))
+-			return false;
++		hostname_len -= rest - hostname;
++		hostname = rest;
++
++		pattern_len--;
++		pattern++;
+ 	}
+ 
+-	return false;
++	return pattern_len > 0 &&
++	       hostname_len == pattern_len &&
++	       !git__strncasecmp(hostname, pattern, pattern_len);
+ }
+ 
+ #define is_valid_scheme_char(c) \
 ```
 
 ## Upgrading libgit2-sys

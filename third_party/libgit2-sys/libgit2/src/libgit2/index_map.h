@@ -19,7 +19,7 @@ typedef struct {
 
 extern int git_index_entrymap_get(git_index_entry **out, git_index_entrymap *map, git_index_entry *e);
 extern int git_index_entrymap_put(git_index_entrymap *map, git_index_entry *e);
-extern int git_index_entrymap_remove(git_index_entrymap *map, git_index_entry *e);
+extern int git_index_entrymap_remove_entry(git_index_entrymap *map, git_index_entry *e, git_index_entry *instead);
 extern int git_index_entrymap_resize(git_index_entrymap *map, size_t count);
 extern void git_index_entrymap_swap(git_index_entrymap *a, git_index_entrymap *b);
 extern void git_index_entrymap_clear(git_index_entrymap *map);

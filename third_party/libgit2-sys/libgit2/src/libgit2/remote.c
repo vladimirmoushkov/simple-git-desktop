@@ -431,6 +431,13 @@ struct refspec_cb_data {
 static int refspec_cb(const git_config_entry *entry, void *payload)
 {
 	struct refspec_cb_data *data = (struct refspec_cb_data *)payload;
+
+	/* Simple Git Desktop: Git stops at a setting without a value (README.md, patch 24). */
+	if (!entry->value) {
+		git_error_set(GIT_ERROR_CONFIG, "missing value for '%s'", entry->name);
+		return -1;
+	}
+
 	return add_refspec(data->remote, entry->value, data->fetch);
 }
 
@@ -2414,7 +2421,8 @@ static int update_config_entries_cb(
 {
 	struct update_data *data = (struct update_data *)payload;
 
-	if (strcmp(entry->value, data->old_remote_name))
+	/* Simple Git Desktop: a setting without a value names no remote (README.md, patch 24). */
+	if (!entry->value || strcmp(entry->value, data->old_remote_name))
 		return 0;
 
 	return git_config_set_string(
@@ -2808,7 +2816,8 @@ static int remove_branch_config_related_entries(
 		const char *branch;
 		size_t branch_len;
 
-		if (strcmp(remote_name, entry->value))
+		/* Simple Git Desktop: a setting without a value names no remote (README.md, patch 24). */
+		if (!entry->value || strcmp(remote_name, entry->value))
 			continue;
 
 		if ((branch = name_offset(&branch_len, entry->name)) == NULL) {
@@ -3144,6 +3153,14 @@ static int apply_insteadof(char **out, git_config *config, const char *url, int 
 	match_length = 0;
 	while (git_config_next(&entry, iter) == 0) {
 		size_t n, replacement_length;
+
+		/* Simple Git Desktop: Git stops at a setting without a value (README.md, patch 24). */
+		if (!entry->value) {
+			git_error_set(GIT_ERROR_CONFIG, "missing value for '%s'", entry->name);
+			git__free(replacement);
+			git_config_iterator_free(iter);
+			return -1;
+		}
 
 		/* Check if entry value is a prefix of URL */
 		if (git__prefixcmp(url, entry->value))

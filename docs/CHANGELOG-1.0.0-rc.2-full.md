@@ -466,6 +466,15 @@ Between 1.0.0-rc.1 and this version the app's own Git engine took the place of t
 - On Windows a hook, `ssh` and the programs that sign get their arguments unchanged. An apostrophe in one, as in a folder `O'Brien`, was lost on the way, and `*`, `{a,b}`, `~` or `@name` could be replaced by the names of files. An argument with two backslashes in a row that cannot be handed over safely is refused before the program starts. A command line in `core.sshCommand` or `hook.<name>.command` may hold them (`C:\\Windows\\System32\\OpenSSH\\ssh.exe -v`).
 - A hook of the configuration that names only a program (`hook.<name>.command = openssl`) finds on Windows the one of Git for Windows first, as when Git is started from a terminal or another program. The first one in `PATH` was taken.
 - When a repository belongs to another user, the message names its folder by the real name, as Git does, also when it was opened through a link: that is the name for `safe.directory`.
+- Entries of `safe.directory` count as with Git: with `/*` at the end, through a link, with a slash at the end, with `..` and below `~/`.
+- A repository of another user is opened only when `safe.directory` names the folder it lies in, as with Git. On Windows a folder on another computer needs an entry, too, by `//host/share`, by the letter of a connected drive and behind a link. The message has the line to type, unless the name has signs that a shell acts on. Fetching and cloning from there work without an entry, a push by the letter of a connected drive as well. Making a repository, a clone or a worktree there needs none either, nor on a disk that gives new files another owner: the entry is then needed to open it.
+- When a repository was cloned or created and can't be opened, the message says first that it is there and where.
+- A setting without a value: the message names the setting. Submodules more than 24 deep inside each other are refused by name.
+- After a settings file could not be read, the app reads it again.
+- Of files whose names differ in capitals only, the others are still found after one of them was removed.
+- A damaged pack is refused when it is received, and a damaged object is named with the reason, as with Git. A discard that stops at one says how the other files go back.
+- Transfers over HTTP on Linux and macOS: an answer ends where its head says.
+- On Linux and macOS the app asks at once whether to trust the certificate of a server behind a proxy, and the names in a certificate are compared with the address as Git compares them.
 - Cloning into an empty folder that is there works also when a link is part of its path, or a short name of Windows. The app said "The destination is no longer empty".
 - "New repository" uses the template folder of `init.templateDir` when it is written with `~/`, and the one of `GIT_TEMPLATE_DIR`; a clone uses them too.
 - A named pipe, a socket or a device in the place of a tracked file is listed as modified, a new one is not listed, and Stage refuses it by its name, as Git does. Stage could wait for ever on a pipe.

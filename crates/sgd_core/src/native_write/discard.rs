@@ -32,6 +32,7 @@ use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::native_write::identity::{self, Role};
 use crate::native_write::index_txn::{IndexTxn, Settings};
+use crate::native_write::merge_compute::LOOK_FOR_DAMAGE;
 use crate::native_write::refs::HeadState;
 use crate::native_write::staging::{StashRules, Storing};
 use crate::native_write::tree_paths::TreePaths;
@@ -54,6 +55,9 @@ const UNDO: &str = "undo a discard";
 /// What leads to the end after a discard that stopped halfway. To apply the copy first would not: while the index still has
 /// what was staged, that ends in a conflict or is refused. (The list also shows files that were not chosen.)
 const NEXT_STEP: &str = "Fix that, then discard again those of the chosen files that the list still shows.";
+/// The same where the repository has lost what one of the files goes back to: the others need not wait for it.
+const WITHOUT_IT: &str =
+    "Leave out the file that cannot be read, and discard again those of the chosen files that the list still shows.";
 const GITLINK: u32 = 0o160000;
 const SYMLINK: u32 = 0o120000;
 const FOLDER: u32 = 0o040000;
@@ -1237,7 +1241,13 @@ fn discard(
             if stopped.changed {
                 // (the other reasons do not tell what to do: after a cancel nothing is to be fixed, and where the working
                 // folder was replaced by another one, the list shows files that nobody chose)
-                let next = if stopped.disk_full { format!(" {NEXT_STEP}") } else { String::new() };
+                let next = if stopped.disk_full {
+                    format!(" {NEXT_STEP}")
+                } else if stopped.unreadable {
+                    format!(" {WITHOUT_IT} {LOOK_FOR_DAMAGE}.")
+                } else {
+                    String::new()
+                };
                 return Err(partial_error(OP, format!("{}. {}{next}", stopped.cause, kept())));
             }
             return Err(taken_back(stopped.unchanged(nothing_changed(&stopped.cause))));

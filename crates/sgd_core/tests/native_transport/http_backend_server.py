@@ -48,10 +48,13 @@ How an answer begins and ends (native_push_connection/answers.rs): --interim "10
 answer, --interim-times often, with --interim-every SECONDS after each. --end HOW ends the lists and the answers with objects or a report: `close` gives no length, and the
 end of the connection is theirs; `cut-length`, `cut-chunk` and `cut-close` leave out the last --cut bytes of one with a length, in
 chunks, and without either. --end-of list|rest: only these.
+For native_push_connection/at_its_end.rs: --behind FILE, --behind-to list|post|401|301. --trailers sends answers in chunks, with two
+fields after the last one. --list-status STATUS answers the list without a body, and --question-text BYTES gives a 401 one.
 """
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -299,6 +302,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\n"
                              b"Content-Type: application/x-git-receive-pack-result\r\n"
                              b"Transfer-Encoding: chunked\r\n\r\n")
+        if ARGS.list_status and self.command == "GET":
+            self.send_response(ARGS.list_status)
+            return self.end_headers()
         if ARGS.redirect_from and parts.path.startswith(ARGS.redirect_from):
             target = ARGS.redirect_to + parts.path[len(ARGS.redirect_from):] + ("?" + parts.query if parts.query else "")
             if ARGS.redirect_host:
@@ -374,8 +380,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b"sign in")
                 time.sleep(3600)
-            self.send_header("Content-Length", "0")
+            self.send_header("Content-Length", str(ARGS.question_text))
             self.end_headers()
+            self.wfile.write(b"?" * ARGS.question_text)
             return
         if ARGS.lfs and ("/info/lfs/" in parts.path or parts.path.startswith("/lfs-object/")):
             return self._large_file(parts.path, body)
@@ -528,7 +535,30 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(answer)
 
-    do_GET = do_POST = do_HEAD = do_PUT = _handle
+    def _in_one_piece(self):
+        if not ARGS.behind and not ARGS.trailers:
+            return self._handle()
+        real, self.wfile = self.wfile, io.BytesIO()
+        try:
+            self._handle()
+        finally:
+            answer, self.wfile = self.wfile.getvalue(), real
+        if answer and ARGS.trailers:
+            head, _, body = answer.partition(b"\r\n\r\n")
+            head = re.sub(rb"(?i)content-length: \d+", b"Transfer-Encoding: chunked", head)
+            fields = b"Content-Type: text/html\r\nX-Other: 1\r\n"
+            answer = head + b"\r\n\r\n%x\r\n%s\r\n0\r\n%s\r\n" % (len(body), body, fields)
+        last = answer
+        while last.startswith(b"HTTP/1.1 1"):
+            last = last.partition(b"\r\n\r\n")[2]
+        status = last[9:12].decode()
+        kind = ("list" if self.command == "GET" else "post") if status == "200" else status
+        if answer and ARGS.behind and ARGS.behind_to in ("all", kind):
+            with open(ARGS.behind, "rb") as f:
+                answer += f.read()
+        self.wfile.write(answer)
+
+    do_GET = do_POST = do_HEAD = do_PUT = _in_one_piece
 
 
 def watch_parent():
@@ -609,6 +639,11 @@ def main():
     p.add_argument("--end", choices=["close", "cut-length", "cut-chunk", "cut-close"])
     p.add_argument("--end-of", choices=["list", "rest"])
     p.add_argument("--cut", type=int, default=4)
+    p.add_argument("--behind")
+    p.add_argument("--behind-to", default="all")
+    p.add_argument("--list-status", type=int)
+    p.add_argument("--trailers", action="store_true")
+    p.add_argument("--question-text", type=int, default=0)
     p.add_argument("--redirect-from")
     p.add_argument("--redirect-to")
     p.add_argument("--redirect-host", help="absolute origin for the Location header, e.g. http://127.0.0.1:1234")

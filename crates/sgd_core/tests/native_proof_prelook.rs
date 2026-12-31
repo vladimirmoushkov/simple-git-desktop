@@ -157,6 +157,91 @@ impl Drop for Unreadable {
     }
 }
 
+/// A file whose reading is denied, with the size and the times that the index has: Git replaces it unread in a switch, and so do we.
+/// The denial is there before the file is: a later one is a change of the file, which moves its change time.
+#[test]
+fn a_file_that_cannot_be_read_is_replaced_where_git_replaces_it() {
+    let sb = Sandbox::new("prelook_unread_file");
+    let mut said = Vec::new();
+    for side in ["git", "ours"] {
+        let dir = sb.path(side);
+        std::fs::create_dir_all(&dir).unwrap();
+        git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+        git_ok(&dir, &["config", "user.name", COMMITTER.0]);
+        git_ok(&dir, &["config", "user.email", COMMITTER.1]);
+        git_ok(&dir, &["config", "core.autocrlf", "false"]);
+        write(&dir, ".gitattributes", "late filter=late\n");
+        write(&dir, "late", "late\n");
+        for (branch, text) in [("main", "main\n"), ("other", "othr\n")] {
+            if branch == "other" {
+                git_ok(&dir, &["switch", "-q", "-c", "other"]);
+            }
+            write(&dir, "d/f.txt", text);
+            git_ok(&dir, &["add", "."]);
+            git_dated_ok(&dir, T0, &["commit", "-q", "-m", branch]);
+        }
+        git_ok(&dir, &["switch", "-q", "main"]);
+        for name in ["d/f.txt", "late"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        // (the index is written after the second file, which takes its time: so it is younger than the first one)
+        let slowly = ["-c", "filter.late.smudge=sleep 2; cat", "checkout-index", "-u", "--", "d/f.txt", "late"];
+        let file = dir.join("d/f.txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // (nothing that Git makes there can be read, the index too)
+            let slowly = format!("alias.slowly=!umask 0444; git -c '{}' {}", slowly[1], slowly[2..].join(" "));
+            git_ok(&dir, &["-c", &slowly, "slowly"]);
+            std::fs::set_permissions(dir.join(".git/index"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        let user = {
+            let user = std::env::var("USERNAME").unwrap();
+            let denied = std::process::Command::new("icacls")
+                .arg(dir.join("d"))
+                .args(["/deny", &format!("{user}:(OI)(IO)(RD)")])
+                .output()
+                .unwrap();
+            assert!(denied.status.success(), "{denied:?}");
+            git_ok(&dir, &slowly);
+            user
+        };
+        if std::fs::read(&file).is_ok() {
+            eprintln!("NOT RUN: a file that cannot be read: this account reads it whatever its permissions say");
+            return;
+        }
+        assert!(git_try(&dir, &["diff-files", "--quiet"]).ok(), "fixture: Git takes it for unchanged");
+        let outcome = match side {
+            "git" => git_try(&dir, &["switch", "-q", "other"]).ok(),
+            _ => match switch_branch_with_notices(&native(), &location(&dir), "other", &Cancel::new()) {
+                Ok(notices) => {
+                    assert!(notices.is_empty(), "{notices:?}");
+                    true
+                }
+                Err(error) => {
+                    println!("EVIDENCE|a file that cannot be read|ours: {error:#}");
+                    false
+                }
+            },
+        };
+        #[cfg(windows)]
+        {
+            let given =
+                std::process::Command::new("icacls").arg(dir.join("d")).args(["/remove:d", &user]).output().unwrap();
+            assert!(given.status.success(), "{given:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        said.push((outcome, read(&dir, "d/f.txt"), git_ok(&dir, &["symbolic-ref", "--short", "HEAD"])));
+    }
+    println!("EVIDENCE|a file that cannot be read|Git: {:?}", said[0]);
+    assert_eq!(said[0], said[1], "Git, ours");
+}
+
 /// Two folders that cannot be read, one early and one late in the change order and far apart (300 folders between
 /// them, so in different chunks of the look-ahead), each with several changed files: the refusal names each once, in the
 /// order of the serial loop, with the look-ahead on and off.

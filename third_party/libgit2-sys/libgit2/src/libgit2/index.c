@@ -3301,9 +3301,7 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
  */
 static git_hash_algorithm_t checksum_algorithm(const git_index *index)
 {
-	return index->oid_type == GIT_OID_SHA1 ?
-		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
-		git_oid_algorithm(index->oid_type);
+	return git_oid__checksum_algorithm(index->oid_type);
 }
 
 /*

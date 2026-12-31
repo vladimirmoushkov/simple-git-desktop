@@ -385,7 +385,7 @@ fn relative_deletes() -> bool {
 /// once per removal, from a handle of the folder). The pin's claim (a folder held open without delete sharing cannot be
 /// renamed or removed, nor any folder above it) is NTFS behaviour; it is not proven on ReFS, FAT, shares served by other
 /// systems or file system drivers in user mode, which get the per-entry checks instead.
-fn pinned_walk_holds(workdir: &Path) -> bool {
+pub(super) fn pinned_walk_holds(workdir: &Path) -> bool {
     #[cfg(test)]
     if let Some(name) = FILE_SYSTEM.with(|name| name.borrow().clone()) {
         return cfg!(windows) && name == "NTFS";
@@ -642,7 +642,7 @@ fn empty_pinned(
     if loose >= PARALLEL_ENTRIES && !super::failpoint_armed() {
         let at: Vec<usize> = (0..listed.len()).filter(|&i| listed[i].1 != Kind::Folder).collect();
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let answers = super::worktree_writer::parallel_chunked(
+        let answers = super::worktree_writer::parallel_removal(
             &at,
             &stop,
             || (),
@@ -757,10 +757,60 @@ fn remove_entry(
 /// done, for whatever reason: the caller then deletes by the full path.
 #[cfg(windows)]
 fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfoEx, SetFileInformationByHandle};
+    const EX_DELETE_POSIX_IGNORE_READONLY: u32 = 0x1 | 0x2 | 0x10;
+    let Ok(file) = open_below(folder, name, 0, kind == Kind::File) else { return false };
+    let flags = EX_DELETE_POSIX_IGNORE_READONLY;
+    // SAFETY: a handle that was just opened with delete access; the flags are a FILE_DISPOSITION_INFO_EX, alive for the call.
+    unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfoEx, (&raw const flags).cast(), 4) != 0
+    }
+}
+
+/// Opens `path` to hold it (see [`pin_folder`]) when it is a folder, and no link to one.
+#[cfg(windows)]
+pub(super) fn hold_folder(path: &Path) -> Option<std::fs::File> {
+    match pin_folder(path, "", &mut Notes::new()) {
+        Pin::Held(folder) => Some(folder),
+        _ => None,
+    }
+}
+
+/// Where the open `folder` really is: its path without any link, as the file system has it.
+#[cfg(windows)]
+pub(super) fn real_path(folder: &std::fs::File) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut path = vec![0u16; 1024];
+    loop {
+        // SAFETY: the folder's open handle, and a buffer of the length that is given.
+        let needed =
+            unsafe { GetFinalPathNameByHandleW(folder.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0) }
+                as usize;
+        match needed {
+            0 => return None,
+            _ if needed < path.len() => return Some(std::ffi::OsString::from_wide(&path[..needed])),
+            // (it says how much it needs; no path of Windows is longer than this)
+            _ if needed > 40_000 => return None,
+            _ => path.resize(needed + 1, 0),
+        }
+    }
+}
+
+/// Opens what has the plain name `name` in the open `folder`, with delete access and `access`: a link as the link, and
+/// with `only_a_file` no folder. Others may do with it what they like meanwhile.
+#[cfg(windows)]
+pub(super) fn open_below(
+    folder: &std::fs::File,
+    name: &OsStr,
+    access: u32,
+    only_a_file: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     // the same declarations as the writer's (`open_for_delete_only`): one extern function, one signature
     #[repr(C)]
     struct UnicodeString {
@@ -792,7 +842,7 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
             share: u32,
             options: u32,
         ) -> i32;
-        fn NtClose(handle: *mut c_void) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
     }
     const DELETE: u32 = 0x0001_0000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -800,9 +850,8 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
     const SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const NON_DIRECTORY_FILE: u32 = 0x40;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const EX_DELETE_POSIX_IGNORE_READONLY: u32 = 0x1 | 0x2 | 0x10;
     let mut wide: Vec<u16> = name.encode_wide().collect();
-    let Ok(bytes) = u16::try_from(wide.len() * 2) else { return false };
+    let bytes = u16::try_from(wide.len() * 2).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let mut unicode = UnicodeString { length: bytes, maximum: bytes, buffer: wide.as_mut_ptr() };
     let mut attributes = ObjectAttributes {
         length: std::mem::size_of::<ObjectAttributes>() as u32,
@@ -812,22 +861,19 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
         descriptor: std::ptr::null_mut(),
         quality: std::ptr::null_mut(),
     };
-    let options =
-        OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT | if kind == Kind::File { NON_DIRECTORY_FILE } else { 0 };
+    let options = OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT | if only_a_file { NON_DIRECTORY_FILE } else { 0 };
+    let access = DELETE | SYNCHRONIZE | access;
     let mut status = IoStatus { status: 0, information: 0 };
     let mut handle: *mut c_void = std::ptr::null_mut();
-    // SAFETY: every pointer is to a live local or to the held folder's open handle; a returned handle is closed below.
-    let opened = unsafe { NtOpenFile(&mut handle, DELETE | SYNCHRONIZE, &mut attributes, &mut status, 7, options) };
-    if opened < 0 {
-        return false;
+    // SAFETY: every pointer is to a live local or to the folder's open handle.
+    let answer = unsafe { NtOpenFile(&mut handle, access, &mut attributes, &mut status, 7, options) };
+    if answer < 0 {
+        // SAFETY: a number that the call above gave.
+        let error = unsafe { RtlNtStatusToDosError(answer) };
+        return Err(std::io::Error::from_raw_os_error(error as i32));
     }
-    let flags = EX_DELETE_POSIX_IGNORE_READONLY;
-    // SAFETY: `handle` was just opened with delete access; the flags are a FILE_DISPOSITION_INFO_EX, alive for the call.
-    let deleted =
-        unsafe { SetFileInformationByHandle(handle, FileDispositionInfoEx, (&raw const flags).cast(), 4) } != 0;
-    // SAFETY: `handle` was returned by `NtOpenFile` above and is closed once.
-    unsafe { NtClose(handle) };
-    deleted
+    // SAFETY: `NtOpenFile` returned the handle, and nobody else has it.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
 /// A file or a link inside a pinned folder, by the kind its listing gave.

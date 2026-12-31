@@ -43,6 +43,7 @@
 unsigned long git_win32__createfile_sharemode =
  FILE_SHARE_READ | FILE_SHARE_WRITE;
 int git_win32__retries = 10;
+volatile long git_win32__movable = GIT_WIN32_MOVABLE_MADE | GIT_WIN32_MOVABLE_RENAMED;
 
 /*
  * Simple Git Desktop: README.md, patch 126. How long this thread still waits
@@ -615,6 +616,36 @@ int p_open(const char *path, int flags, ...)
 		0);
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 155. A new file with the right to give it
+ * another name while it is open (p_rename_open). It is tried once: whoever is
+ * refused makes the file with p_open, and that says the reason.
+ */
+int p_creat_movable(const char *path, mode_t mode)
+{
+	git_win32_path wpath;
+	struct open_opts opts = {0};
+	int fd;
+
+	if (git_win32_path_from_utf8(wpath, path) < 0)
+		return -1;
+
+	open_opts_from_posix(&opts, O_RDWR | O_CREAT | O_EXCL, mode);
+	opts.access |= DELETE;
+
+	if (!(git_win32__movable & GIT_WIN32_MOVABLE_MADE)) {
+		errno = EACCES;
+		return -1;
+	}
+
+	if ((fd = open_once(wpath, &opts)) == GIT_RETRY) {
+		set_errno();
+		return -1;
+	}
+
+	return fd;
+}
+
 int p_creat(const char *path, mode_t mode)
 {
 	return p_open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
@@ -963,6 +994,42 @@ int p_rename(const char *from, const char *to)
 		return -1;
 
 	do_with_retries(rename_once(wfrom, wto), ensure_writable(wto));
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 155. Gives the open file, which
+ * p_creat_movable made, another name on the same drive. It never takes the place
+ * of a file. One try, and no error is told: whoever is refused closes the file and
+ * calls p_rename.
+ */
+int p_rename_open(int fd, const char *to)
+{
+	union {
+		FILE_RENAME_INFO info;
+		char room[sizeof(FILE_RENAME_INFO) + sizeof(git_win32_path)];
+	} place;
+	git_win32_path wto;
+	size_t len;
+
+	if (!(git_win32__movable & GIT_WIN32_MOVABLE_RENAMED) ||
+	    git_win32_path_from_utf8(wto, to) < 0)
+		return -1;
+
+	len = wcslen(wto) * sizeof(wchar_t);
+
+	memset(&place.info, 0, sizeof(place.info));
+	place.info.ReplaceIfExists = FALSE;
+	place.info.FileNameLength = (DWORD)len;
+	memcpy(place.info.FileName, wto, len + sizeof(wchar_t));
+
+	if (!SetFileInformationByHandle((HANDLE)_get_osfhandle(fd), FileRenameInfo,
+			&place, (DWORD)(sizeof(place.info) + len)))
+		return -1;
+
+	if (!(git_win32__movable & GIT_WIN32_MOVABLE_DONE))
+		InterlockedOr(&git_win32__movable, GIT_WIN32_MOVABLE_DONE);
+
+	return 0;
 }
 
 int p_recv(GIT_SOCKET socket, void *buffer, size_t length, int flags)

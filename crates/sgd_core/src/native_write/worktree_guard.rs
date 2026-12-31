@@ -2263,6 +2263,21 @@ fn forbidden_names(repo: &Repository, changes: &[Change]) -> Vec<(String, &'stat
     changes.iter().filter_map(|change| Some((change.path.clone(), problem(change)?))).collect()
 }
 
+/// Whether the writer's own lock refuses a name of `changes` while Git's rules, as the configuration has them, let every
+/// name through (`core.protectNTFS` is off).
+pub(crate) fn only_the_writer_refuses(repo: &Repository, changes: &[Change]) -> bool {
+    let locked = |change: &Change| {
+        path_rules::alias_problem(&change.path).is_some() || !path_rules::only_plain_components(&change.path)
+    };
+    changes.iter().any(locked) && forbidden_names(repo, changes).is_empty()
+}
+
+/// Whether a name of `changes` is Git's own folder on Windows, by any of its spellings there (`GIT~1` is the short name
+/// of `.git`). No route of a clone's files writes such a tree, whatever `core.protectNTFS` says: Git cannot either.
+pub(crate) fn names_gits_folder_on_windows(changes: &[Change]) -> bool {
+    cfg!(windows) && changes.iter().any(|change| change.path.split(['/', '\\']).any(path_rules::is_dot_git_anywhere))
+}
+
 /// The paths of the move that Windows cannot create in `workdir` (`core.longpaths` is not on).
 fn too_long(workdir: &Path, config: &git2::Config, changes: &[Change]) -> Vec<String> {
     let longpaths = config.get_bool("core.longpaths").unwrap_or(false);

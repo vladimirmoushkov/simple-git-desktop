@@ -87,6 +87,7 @@ Between 1.0.0-rc.1 and this version the app's own Git engine took the place of t
 - A push, and a fetch or clone from a folder, reads each folder of the history once: the list of what has to go is ready sooner and needs a quarter of the memory in a large repository.
 - A push of objects that are not in a pack yet is quicker: several threads read them at the same time.
 - Cloning a repository with many tags is quicker.
+- A clone's files are written by the engine's own writer, once each, instead of by libgit2 with a second pass for what the attributes ask: about two thirds of the time of `git clone` for 6,000 and 20,000 files on Windows. libgit2 still writes a tree with a name the writer does not take and Git does.
 - A clone or fetch from a folder reads each commit and folder of the history once before it starts, so one with many branches is quicker. A damaged object there is named in the message, and a good second copy of it is used.
 - Staging a file, a small commit, a small switch and a small merge are a little quicker in a large repository: each about 0.02 s with 100,000 files.
 - Staging or unstaging one file, staging single lines and a small commit are a little faster once more in a very large repository.

@@ -604,6 +604,9 @@ impl<'a> Link<'a> {
         } else if let Some(parsed) = Url::parse(url) {
             link.host = parsed.host.clone();
             link.port = parsed.port.or(parsed.default_port()).unwrap_or(0);
+            if cfg!(windows) {
+                link.waits.knows(git.network().known_certificates(link.port));
+            }
         }
         // (until a repository says more: [`Link::signs_in_for`])
         link.state.scope.replace(Scope::of_nothing(config)?);
@@ -1125,7 +1128,10 @@ impl<'a> Link<'a> {
             let judged = judge(self.network(), &mut self.state.accepted_certificate.borrow_mut(), host, port, der);
             match judged {
                 Err(changed) => return Err(self.fail(changed, "another certificate was shown")),
-                Ok(Judged::Trusted) => return Ok(CertificateCheckStatus::CertificateOk),
+                Ok(Judged::Trusted) => {
+                    self.waits.holds(host, der);
+                    return Ok(CertificateCheckStatus::CertificateOk);
+                }
                 Ok(Judged::AskTheSystem) => {}
             }
             // The system's own verdict decides everything else (`valid` is not given here). If the connection then

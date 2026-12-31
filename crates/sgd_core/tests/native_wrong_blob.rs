@@ -1,5 +1,6 @@
 //! A blob whose content is not what its name says (a damaged disk, a store that was tampered with). Git shows it, checks
-//! it out and merges it without a word; the built-in engine refuses to use it (docs/ARCHITECTURE.md).
+//! it out and merges it without a word; the built-in engine shows it too, and refuses to use it for anything that is written
+//! (docs/ARCHITECTURE.md).
 
 mod common;
 
@@ -65,7 +66,9 @@ fn a_blob_with_the_content_of_another_is_not_used() {
         assert_eq!(std::fs::read_to_string(repository.join("a.txt")).unwrap(), lines("two", "SEVEN"), "{what}");
     };
     let said = |error: anyhow::Error| format!("{error:#}");
-    refused("a patch", built_in.patch(&location, &request).err().map(said));
+    // What is only looked at is what `git diff` shows.
+    let shown = built_in.patch(&location, &request).unwrap();
+    assert!(shown.iter().any(|line| line.text == "+WRONG"), "{shown:?}");
     refused("a merge", built_in.merge_branch(&location, &main, &ours, "theirs", None, &Cancel::new()).err().map(said));
 
     // A switch leaves the one file as it is and names it, like any file it cannot write.

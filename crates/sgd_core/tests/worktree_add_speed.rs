@@ -129,7 +129,8 @@ impl Case for Trees {
 
 fn run(name: &str, moving: bool) {
     let mut ratios = Vec::new();
-    for (files, _) in sizes(&[(1_000, 0), (10_000, 0)]) {
+    // (each file of the new worktree is written)
+    for (files, _) in sizes(&[(1_000, 1_000), (10_000, 10_000)]) {
         let twins = Twins::repository("cell_worktree", files, 50);
         let mut case = Trees { twins, moving, engine: None };
         ratios.push(measure(name, &format!("files={files}"), &mut case));

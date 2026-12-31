@@ -23,7 +23,12 @@ pub fn parse_patch(text: &str) -> Vec<PatchLine> {
             old_rem = oc;
             new_line = n;
             new_rem = nc;
-            out.push(PatchLine { text: line.to_string(), kind: PatchLineKind::Hunk, old_line: None, new_line: None });
+            out.push(PatchLine {
+                text: line.to_string().into(),
+                kind: PatchLineKind::Hunk,
+                old_line: None,
+                new_line: None,
+            });
         } else if !line.is_empty() && (old_rem > 0 || new_rem > 0) {
             match line.as_bytes()[0] {
                 b'+' => {

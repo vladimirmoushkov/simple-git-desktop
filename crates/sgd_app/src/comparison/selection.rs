@@ -150,7 +150,7 @@ mod tests {
     use super::*;
 
     fn line(text: String, kind: PatchLineKind, old: Option<u32>, new: Option<u32>) -> PatchLine {
-        PatchLine { text, kind, old_line: old, new_line: new }
+        PatchLine { text: text.into(), kind, old_line: old, new_line: new }
     }
 
     fn context(text: &str, old: u32, new: u32) -> PatchLine {

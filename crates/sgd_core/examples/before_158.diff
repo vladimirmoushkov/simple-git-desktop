@@ -1,0 +1,446 @@
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/transports/winhttp.c b/third_party/libgit2-sys/libgit2/src/libgit2/transports/winhttp.c
+index 869678808..afefb9ee7 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/transports/winhttp.c
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/transports/winhttp.c
+@@ -123,6 +123,9 @@ typedef enum {
+ 
+ #define CERTIFICATE_HASH_SIZE 32
+ 
++/* How often one request is begun, at most, until it has a connection of its session (README.md, patch 158). */
++#define CONNECTION_TRIES 64
++
+ #ifndef CERT_SHA256_HASH_PROP_ID
+ # define CERT_SHA256_HASH_PROP_ID 107
+ #endif
+@@ -156,6 +159,18 @@ typedef struct {
+ 	volatile LONG answer_began;
+ 	volatile LONG sending_request_reached;
+ 	volatile LONG another_certificate;
++
++	/*
++	 * README.md, patch 158: whose request this is, or 0 when Windows sees to it
++	 * that its connection is the session's own. A connection that WinHTTP makes
++	 * for it is `new_connection` until the request has gone there; one that is
++	 * not the session's gets nothing (`not_ours`). WinHTTP sends some requests
++	 * more than once by itself: `was_answered` is of the last time.
++	 */
++	LONG number;
++	volatile LONG new_connection;
++	volatile LONG not_ours;
++	volatile LONG was_answered;
+ 	/*
+ 	 * The certificate accepted for this request so far (its SHA-256), kept until the request has been answered: WinHTTP
+ 	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, after WinHttpReceiveResponse, and
+@@ -221,6 +236,8 @@ typedef struct {
+ 	unsigned char accepted[CERTIFICATE_HASH_SIZE];
+ 	bool holds;
+ 	bool asked; /* whether there is one was asked */
++
++	LONG number; /* see winhttp_exchange */
+ } winhttp_subtransport;
+ 
+ static int apply_userpass_credentials(HINTERNET request, DWORD target, int mechanisms, git_credential *cred)
+@@ -558,6 +575,7 @@ static int winhttp_exchange_new(winhttp_stream *s)
+ 	}
+ 
+ 	x->request = s->request;
++	x->number = OWNING_SUBTRANSPORT(s)->number;
+ 	s->exchange = x;
+ 	return asynchronous ? winhttp_leave_silence_to_us(s->request) : 0;
+ }
+@@ -607,6 +625,9 @@ static void winhttp_stream_close(winhttp_stream *s)
+  * cancel (patch 148). One of the person, or of ours, does not come here with
+  * it: winhttp_wait has its own errors for those, and a connection with another
+  * certificate says so.
++ *
++ * And a request that WinHTTP was to send once more, on a connection that is not
++ * the session's, may be asked again whoever has made the first one (patch 158).
+  */
+ static int winhttp_ended(winhttp_stream *s, DWORD code)
+ {
+@@ -614,7 +635,10 @@ static int winhttp_ended(winhttp_stream *s, DWORD code)
+ 	bool closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
+ 		!s->exchange->answer_began;
+ 
+-	s->was_closed = !s->exchange->connecting && (given_up || closed);
++	if (s->exchange->not_ours)
++		s->was_closed = (code != 0);
++	else
++		s->was_closed = !s->exchange->connecting && (given_up || closed);
+ 
+ 	SetLastError(code);
+ 	return code ? -1 : 0;
+@@ -699,6 +723,7 @@ static int winhttp_begin(winhttp_stream *s)
+ 	}
+ 
+ 	ResetEvent(x->completed);
++	x->new_connection = 0;
+ 	x->error = 0;
+ 	x->bytes = 0;
+ 	x->secure_failure = 0;
+@@ -1165,16 +1190,39 @@ static int parse_unauthorized_response(
+ 	return 0;
+ }
+ 
++/* Simple Git Desktop: README.md, patch 158 (the engine knows these words) */
++static int taken_by_others(void)
++{
++	git_error_set(GIT_ERROR_HTTP, "the connections were taken by other operations");
++	return -1;
++}
++
+ /*
+  * Simple Git Desktop: a WinHTTP operation that failed. A timeout (ERROR_WINHTTP_TIMEOUT) is GIT_TIMEOUT, so the caller
+  * tells it by the code and not by the words of a system message; anything else is the usual OS error.
+  */
+-static int winhttp_failure(int error, const char *what, DWORD code)
++static int winhttp_failure(winhttp_stream *s, int error, const char *what, DWORD code)
+ {
+ 	/* (its message is set) */
+ 	if (error == GIT_EUSER)
+ 		return error;
+ 
++	/*
++	 * README.md, patch 158: WinHTTP was to send the request once more by itself,
++	 * on a connection that is not the session's. After an answer it does so for
++	 * a sign-in only, and whoever asks for one has taken nothing. Without one,
++	 * the session's own connection had ended, and what the server has got of
++	 * the request is as open as ever.
++	 */
++	if (s->exchange->not_ours && s->exchange->was_answered) {
++		if (s->is_push && !s->is_ask)
++			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
++
++		return taken_by_others();
++	} else if (s->exchange->not_ours) {
++		code = ERROR_WINHTTP_CONNECTION_ERROR;
++	}
++
+ 	if (code == ERROR_WINHTTP_TIMEOUT) {
+ 		git_error_set(GIT_ERROR_HTTP, "the request timed out (%s)", what);
+ 		return GIT_TIMEOUT;
+@@ -1218,7 +1266,7 @@ static int winhttp_write_failure(winhttp_stream *s, int error, const char *what,
+ 	if (was_closed && !s->exchange->answer_began)
+ 		s->was_closed = 1;
+ 
+-	return winhttp_failure(error, what, code);
++	return winhttp_failure(s, error, what, code);
+ }
+ 
+ /*
+@@ -1267,12 +1315,12 @@ static int push_buffer(winhttp_stream *s, size_t len, const char *what)
+ 	code = GetLastError();
+ 
+ 	if (error == GIT_EUSER || code == ERROR_WINHTTP_TIMEOUT)
+-		return winhttp_failure(error, what, code);
++		return winhttp_failure(s, error, what, code);
+ 
+ 	if ((error = push_receive(s)) == 0 || error == GIT_EUSER)
+ 		return error;
+ 
+-	return winhttp_failure(-1, what, code);
++	return winhttp_failure(s, -1, what, code);
+ }
+ 
+ /* Sends what is in the exchange's buffer. */
+@@ -1345,6 +1393,79 @@ static int write_chunk(winhttp_stream *s, const char *buffer, size_t len)
+ 	return filled ? send_buffer(s, filled, what) : 0;
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 158. A Windows without option 195 has one
++ * store of kept connections for the whole program. Which session has made a
++ * connection is written down here, by the connection's port on this computer,
++ * until that session ends. (A session makes a few. Without room a new one is
++ * nobody's, and gets nothing.)
++ */
++static struct {
++	SRWLOCK lock;
++	size_t count;
++	struct {
++		LONG number;
++		USHORT port;
++	} all[1024];
++} made_connections = { SRWLOCK_INIT };
++
++static bool made_by(LONG number, USHORT port, bool is_new)
++{
++	size_t i = 0;
++	bool ours = false;
++
++	AcquireSRWLockExclusive(&made_connections.lock);
++
++	while (i < made_connections.count && made_connections.all[i].port != port)
++		i++;
++
++	if (i < made_connections.count) {
++		ours = (made_connections.all[i].number == number);
++	} else if (is_new && i < ARRAY_SIZE(made_connections.all)) {
++		made_connections.all[i].number = number;
++		made_connections.all[i].port = port;
++		made_connections.count++;
++		ours = true;
++	}
++
++	ReleaseSRWLockExclusive(&made_connections.lock);
++	return ours;
++}
++
++static void forget_connections(LONG number)
++{
++	size_t i = 0;
++
++	AcquireSRWLockExclusive(&made_connections.lock);
++
++	while (i < made_connections.count) {
++		if (made_connections.all[i].number == number)
++			made_connections.all[i] = made_connections.all[--made_connections.count];
++		else
++			i++;
++	}
++
++	ReleaseSRWLockExclusive(&made_connections.lock);
++}
++
++/* Asked right before a request is sent. What Windows doesn't tell the port of is not ours. */
++static bool connection_is_ours(winhttp_exchange *x, HINTERNET request)
++{
++	bool is_new = InterlockedExchange(&x->new_connection, 0) != 0;
++	WINHTTP_CONNECTION_INFO info;
++	DWORD size = sizeof(info);
++
++	memset(&info, 0, sizeof(info));
++	info.cbSize = sizeof(info);
++
++	/* (a request that was closed meanwhile makes no connection any more) */
++	if (!x->request || !WinHttpQueryOption(request, WINHTTP_OPTION_CONNECTION_INFO, &info, &size))
++		return false;
++
++	/* (it stands at the same place for IPv4 and IPv6) */
++	return made_by(x->number, ((struct sockaddr_in *)&info.LocalAddress)->sin_port, is_new);
++}
++
+ static int winhttp_close_connection(winhttp_subtransport *t)
+ {
+ 	int ret = 0;
+@@ -1367,6 +1488,11 @@ static int winhttp_close_connection(winhttp_subtransport *t)
+ 		t->session = NULL;
+ 	}
+ 
++	if (t->number) {
++		forget_connections(t->number);
++		t->number = 0;
++	}
++
+ 	t->holds = false;
+ 	t->asked = false;
+ 	return ret;
+@@ -1395,7 +1521,7 @@ static void set_secure_failure(DWORD status)
+ 		git_error_set(GIT_ERROR_HTTP, "unknown security error %lu", status);
+ }
+ 
+-/* Simple Git Desktop: runs on WinHTTP's threads, so it touches the exchange only (see there). */
++/* Simple Git Desktop: runs on WinHTTP's threads, so it touches the exchange only (see there), and made_connections. */
+ static void CALLBACK winhttp_status(
+ 	HINTERNET handle,
+ 	DWORD_PTR ctx,
+@@ -1409,18 +1535,27 @@ static void CALLBACK winhttp_status(
+ 	if (!x)
+ 		return;
+ 
+-	/* (not these two, which are asked for since patch 132: the limits stay as they were) */
+-	if (code != WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE && code != WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED)
++	/* (not these three, which are asked for since patches 132 and 158: the limits stay as they were) */
++	if (code != WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE && code != WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED &&
++	    code != WINHTTP_CALLBACK_STATUS_INTERMEDIATE_RESPONSE)
+ 		InterlockedIncrement(&x->reports);
+ 
+ 	switch (code) {
+ 		case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
+ 			InterlockedExchange(&x->connecting, 1);
++			InterlockedExchange(&x->new_connection, 1);
+ 			break;
+ 
+ 		case WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED:
+-			if (info && *((DWORD *)info) > 0)
++			if (info && *((DWORD *)info) > 0) {
+ 				InterlockedExchange(&x->answer_began, 1);
++				InterlockedExchange(&x->was_answered, 1);
++			}
++			break;
++
++		case WINHTTP_CALLBACK_STATUS_INTERMEDIATE_RESPONSE:
++			/* ("not yet" is no answer) */
++			InterlockedExchange(&x->was_answered, 0);
+ 			break;
+ 
+ 		case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+@@ -1434,6 +1569,14 @@ static void CALLBACK winhttp_status(
+ 
+ 			InterlockedExchange(&x->sending_request_reached, 1);
+ 
++			if (x->number && !connection_is_ours(x, handle)) {
++				InterlockedExchange(&x->not_ours, 1);
++				winhttp_exchange_close(x);
++				break;
++			}
++
++			InterlockedExchange(&x->was_answered, 0);
++
+ 			/*
+ 			 * Simple Git Desktop: when the request is sent again after a certificate was accepted (its checks are off then,
+ 			 * on a new connection), the certificate of that connection is read before anything is sent. If it is not
+@@ -1535,6 +1678,7 @@ static int winhttp_connect(
+ 	bool has_ua = true;
+ 	BOOL fast_fallback = TRUE, own_connections = TRUE;
+ 	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
++	static volatile LONG last_number;
+ 	/* Simple Git Desktop: README.md, patch 128. 1.2 is the oldest for all */
+ 	bool only_newest = git_server_wait__ask(GIT_SERVER_WAIT_LEAST_TLS, 12) > 12;
+ 	DWORD protocols =
+@@ -1543,6 +1687,7 @@ static int winhttp_connect(
+ 
+ 	t->session = NULL;
+ 	t->connection = NULL;
++	t->number = 0;
+ 
+ 	/* Simple Git Desktop: never read a missing host or port (the address parser refuses such an address too) */
+ 	if (!t->server.url.host || !t->server.url.host[0] || !t->server.url.port) {
+@@ -1616,10 +1761,11 @@ static int winhttp_connect(
+ 
+ 	/*
+ 	 * Simple Git Desktop: the connections of a session are its own, and are
+-	 * closed with it (README.md, patch 148). What does not know the option is
+-	 * as before.
++	 * closed with it (README.md, patch 148). What does not know the option
++	 * is asked for each connection instead (patch 158).
+ 	 */
+-	WinHttpSetOption(t->session, 195 /* WINHTTP_OPTION_DISABLE_GLOBAL_POOLING */, &own_connections, sizeof(own_connections));
++	if (!WinHttpSetOption(t->session, 195 /* WINHTTP_OPTION_DISABLE_GLOBAL_POOLING */, &own_connections, sizeof(own_connections)))
++		t->number = InterlockedIncrement(&last_number);
+ 
+ 	/*
+ 	 * Enable TLS 1.3 and 1.2. A Windows without TLS 1.3 refuses both.
+@@ -1665,7 +1811,7 @@ static int winhttp_connect(
+ 			winhttp_status,
+ 			WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_SEND_REQUEST |
+ 				WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER |
+-				WINHTTP_CALLBACK_FLAG_RECEIVE_RESPONSE |
++				WINHTTP_CALLBACK_FLAG_RECEIVE_RESPONSE | WINHTTP_CALLBACK_FLAG_INTERMEDIATE_RESPONSE |
+ 				WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+ 			0
+ 		) == WINHTTP_INVALID_STATUS_CALLBACK) {
+@@ -1801,10 +1947,13 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked)
+ 					client_cert_requested = 1;
+ 					break;
+ 				default:
++					if (x->not_ours)
++						return GIT_RETRY;
++
+ 					if (x->another_certificate)
+ 						return another_certificate();
+ 
+-					return winhttp_failure(error, "failed to send request", send_request_error);
++					return winhttp_failure(s, error, "failed to send request", send_request_error);
+ 			}
+ 		}
+ 
+@@ -1863,15 +2012,58 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked)
+ 		return -1;
+ 	}
+ 
+-	return winhttp_failure(error, "failed to send request", send_request_error);
++	return winhttp_failure(s, error, "failed to send request", send_request_error);
++}
++
++/* Send Transfer-Encoding: chunked header */
++static int say_chunked(winhttp_stream *s)
++{
++	if (WinHttpAddRequestHeaders(s->request, transfer_encoding, (ULONG) -1L, WINHTTP_ADDREQ_FLAG_ADD))
++		return 0;
++
++	git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
++	return -1;
++}
++
++/* Simple Git Desktop: the same request once more, where nothing of the first one was sent. */
++static int begin_request_again(winhttp_stream *s, bool chunked)
++{
++	winhttp_exchange_close(s->exchange);
++	winhttp_exchange_release(s->exchange);
++	s->exchange = NULL;
++	s->request = NULL;
++	git__free(s->request_uri);
++	s->request_uri = NULL;
++
++	if (winhttp_stream_connect(s) < 0)
++		return -1;
++
++	return chunked ? say_chunked(s) : 0;
+ }
+ 
+ static int send_request(winhttp_stream *s, size_t len, bool chunked)
+ {
+-	/* (its exchange is new; what it accepts stays until it has been answered) */
+-	int error = hold_accepted(s);
++	int error, tries = 0;
++
++	/*
++	 * Simple Git Desktop: README.md, patch 158. WinHTTP has offered a kept
++	 * connection that this session has not made. It was closed, and nothing was
++	 * sent. The next try is offered another one, and a new one after the last.
++	 */
++	do {
++		if (tries > 0 && (error = begin_request_again(s, chunked)) < 0)
++			return error;
+ 
+-	return error < 0 ? error : send_request_loop(s, len, chunked);
++		/* (its exchange is new; what it accepts stays until it has been answered) */
++		if ((error = hold_accepted(s)) < 0)
++			return error;
++
++		if ((error = send_request_loop(s, len, chunked)) != GIT_RETRY)
++			return error;
++	} while (++tries < CONNECTION_TRIES);
++
++	s->was_closed = 0;
++	return taken_by_others();
+ }
+ 
+ /*
+@@ -2183,7 +2375,7 @@ replay:
+ 
+ 		if (!s->answered &&
+ 		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0) {
+-			error = winhttp_failure(error, "failed to receive response", GetLastError());
++			error = winhttp_failure(s, error, "failed to receive response", GetLastError());
+ 
+ 			if ((error = ask_again(s, error)) < 0)
+ 				return error;
+@@ -2483,7 +2675,7 @@ received:
+ 	}
+ 
+ 	if ((error = winhttp_receive_some(s, buf_size)) < 0)
+-		return winhttp_failure(error, "failed to read data", GetLastError());
++		return winhttp_failure(s, error, "failed to read data", GetLastError());
+ 
+ 	memcpy(buffer, s->exchange->buffer, s->exchange->bytes);
+ 	*bytes_read = s->exchange->bytes;
+@@ -2628,15 +2820,8 @@ static int winhttp_stream_write_chunked(
+ 		return -1;
+ 
+ 	if (!s->sent_request) {
+-		/* Send Transfer-Encoding: chunked header */
+-		if (!WinHttpAddRequestHeaders(s->request,
+-			transfer_encoding, (ULONG) -1L,
+-			WINHTTP_ADDREQ_FLAG_ADD)) {
+-			git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
+-			return -1;
+-		}
+-
+-		if ((error = send_request(s, 0, true)) < 0)
++		if ((error = say_chunked(s)) < 0 ||
++			(error = send_request(s, 0, true)) < 0)
+ 			return error;
+ 
+ 		s->sent_request = 1;

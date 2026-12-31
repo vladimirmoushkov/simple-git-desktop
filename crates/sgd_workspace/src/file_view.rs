@@ -4,7 +4,7 @@
 use crate::syntax::{self, Tokens};
 use crate::threading::caught;
 use gpui::{AppContext as _, Context, EventEmitter, SharedString, Task};
-use sgd_core::{Cancel, CancelOnDrop, FileText, Git, PatchLine, PatchLineKind, RepositoryLocation};
+use sgd_core::{Cancel, CancelOnDrop, FileText, Git, PatchLine, PatchLineKind, PatchText, RepositoryLocation};
 use sgd_model::{Document, MAX_SOURCE_ROWS, Status, TAB_SIZE};
 use std::ops::Range;
 use std::sync::Arc;
@@ -68,12 +68,23 @@ pub fn whole_file_document(text: &str) -> Document {
         document.status = Some(Status::TooLarge);
         return document;
     }
-    let lines: Vec<PatchLine> = text
+    // (one text for all the lines, each behind a space: the builder takes the first character for the patch's mark)
+    let mut all = String::with_capacity(text.len() + text.len() / 16);
+    let parts: Vec<Range<usize>> = text
         .split_inclusive('\n')
+        .map(|line| {
+            let start = all.len();
+            all.push(' ');
+            all.push_str(line.strip_suffix('\n').unwrap_or(line));
+            start..all.len()
+        })
+        .collect();
+    let all = Arc::new(all);
+    let lines: Vec<PatchLine> = parts
+        .into_iter()
         .zip(1u32..)
-        .map(|(line, number)| PatchLine {
-            // (the builder takes the first character for the patch's mark)
-            text: format!(" {}", line.strip_suffix('\n').unwrap_or(line)),
+        .map(|(part, number)| PatchLine {
+            text: PatchText::part(&all, part),
             kind: PatchLineKind::Context,
             old_line: Some(number),
             new_line: Some(number),

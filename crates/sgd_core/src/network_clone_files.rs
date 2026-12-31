@@ -1,4 +1,5 @@
-//! The first checkout of a clone, by one of two routes ([`Facts`] says which).
+//! The first checkout of a clone, by one of two routes: the engine's own writer, unless [`Facts`] or a name of the tree
+//! says otherwise.
 //!
 //! **The engine's own writer** ([`first_checkout`]): the names of the whole tree are checked before the first file is
 //! written (`worktree_guard::prove_first_checkout`), every file is written once, with the bytes Git gives it
@@ -6,13 +7,14 @@
 //! and there is no index then, as after a `git clone` whose checkout failed.
 //!
 //! **libgit2's checkout and a second pass over its files** ([`after_checkout`]), described in the rest of this text. It
-//! also stays the route of a tree with names the writer cannot take (see [`tree_changes`]). A tree that has a link is not
-//! written by it on Windows, where a link is made for a file or for a folder: which of the two, the engine's writer finds out
-//! inside the checkout (`inside.rs`).
+//! is the route of a tree with names the writer cannot take and Git writes (see [`tree_changes`] and
+//! `worktree_guard::only_the_writer_refuses`), and the one `SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT=libgit2` asks for. A tree
+//! that has a link is not written by it on Windows, where a link is made for a file or for a folder: which of the two,
+//! the engine's writer finds out inside the checkout (`inside.rs`).
 //!
-//! libgit2 writes the files of a clone. It reads `.gitattributes` itself and misreads quoted patterns and `!` lines, and
-//! it knows no `filter` (Git LFS, a person's own) and no `working-tree-encoding`. After the checkout this reads the
-//! attributes with the engine's own reader (`ReadOrder::IndexThenFile`, as Git does while it checks out) and
+//! On that route libgit2 writes the files of a clone. It reads `.gitattributes` itself and misreads quoted patterns and
+//! `!` lines, and it knows no `filter` (Git LFS, a person's own) and no `working-tree-encoding`. After the checkout this
+//! reads the attributes with the engine's own reader (`ReadOrder::IndexThenFile`, as Git does while it checks out) and
 //!
 //! - rewrites a file that has a `text`, `eol`, `crlf` or `ident` attribute and whose bytes are not what Git writes (the
 //!   shared converter, `native_convert`), so those files hold Git's bytes;
@@ -72,14 +74,14 @@ pub fn set_clone_own_writer_for_tests(on: Option<bool>) {
     ROUTE.with(|route| route.set(on));
 }
 
-/// Whether the engine's own writer is asked for. `SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT=writer` turns it on (read once); without
-/// it, or with anything else, libgit2 writes the files, but for the exceptions of [`Facts`].
+/// Whether the engine's own writer writes a clone's files. It does; `SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT=libgit2` (read
+/// once) gives them to libgit2's checkout, but for the exceptions of [`Facts`].
 pub(crate) fn own_writer() -> bool {
     if let Some(on) = ROUTE.with(std::cell::Cell::get) {
         return on;
     }
     static FROM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FROM_ENV.get_or_init(|| std::env::var_os("SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT").is_some_and(|v| v == "writer"))
+    *FROM_ENV.get_or_init(|| std::env::var_os("SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT").is_none_or(|v| v != "libgit2"))
 }
 
 /// What decides who writes the files of a clone.
@@ -141,6 +143,9 @@ fn tree_changes(repo: &Repository) -> Result<std::result::Result<Vec<Change>, St
             };
             let path = format!("{folder}{name}");
             if entry.filemode() == i32::from(git2::FileMode::Tree) {
+                // (no deeper than Git reads, with its words; the walk would go on without an end that matters)
+                crate::native::check_tree_depth(path.matches('/').count() + 1)
+                    .map_err(|why| git_error(format!("error: {why}"), 128))?;
                 folders.push((format!("{path}/"), repo.find_tree(entry.id()).map_err(failed)?));
                 continue;
             }
@@ -174,15 +179,27 @@ pub(crate) fn first_checkout(
         windows: cfg!(windows),
         makes_links: link.is_some(),
     };
-    if !facts.are_ours() {
+    // (a name that is Git's own folder there is the writer's to refuse, also where libgit2's checkout is asked for)
+    // (the tree is walked once: there, before the routes are told apart)
+    let walked = if cfg!(windows) && head.is_ok() { Some(tree_changes(repo)?) } else { None };
+    let gits_folder = matches!(&walked, Some(Ok(changes)) if worktree_guard::names_gits_folder_on_windows(changes));
+    if !facts.are_ours() && !gits_folder {
         return Ok(None);
     }
-    let changes = match (tree_changes(repo)?, same, link) {
+    let walked = match walked {
+        Some(walked) => walked,
+        None => tree_changes(repo)?,
+    };
+    let changes = match (walked, same, link) {
         (Ok(changes), ..) => changes,
         (Err(name), Some(same), _) => return Err(crate::same_names::refused(OP, &same, &name)),
         (Err(name), None, Some(link)) if facts.only_ours() => return Err(refused_beside_a_link(&link, &name)),
         (Err(_), ..) => return Ok(None),
     };
+    // (a name Git writes here and the writer never does: libgit2 writes that tree, where it may)
+    if !facts.only_ours() && !gits_folder && worktree_guard::only_the_writer_refuses(repo, &changes) {
+        return Ok(None);
+    }
     // a panic of a worker is an error of this clone; what was held (the lock, its owner file) goes on the way up
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_files(git, repo, &changes, progress)));
     result
@@ -224,7 +241,7 @@ fn write_files(
     let workdir = repo.workdir().ok_or_else(|| git_error("fatal: the repository has no working folder", 128))?;
     // The index is locked for the whole checkout, as Git locks it. The owner file says whose lock it is, so that the lock
     // of a clone that was killed is recognised and removed by the next write.
-    let mut owner = SwitchOwner::claim(repo.path(), OP)?;
+    let mut owner = SwitchOwner::claim_for_index(repo.path(), OP)?;
     let mut txn = IndexTxn::begin(workdir, OP)?;
     owner.locked_index(txn.lock_path())?;
     let proof =

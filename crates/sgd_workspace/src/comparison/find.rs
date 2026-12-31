@@ -114,7 +114,12 @@ mod tests {
     fn document(text: &str) -> Document {
         let patch = [
             PatchLine { text: "@@ -1,2 +1,2 @@".into(), kind: PatchLineKind::Hunk, old_line: None, new_line: None },
-            PatchLine { text: format!(" {text}"), kind: PatchLineKind::Context, old_line: Some(1), new_line: Some(1) },
+            PatchLine {
+                text: format!(" {text}").into(),
+                kind: PatchLineKind::Context,
+                old_line: Some(1),
+                new_line: Some(1),
+            },
             PatchLine { text: "-old apple".into(), kind: PatchLineKind::Removed, old_line: Some(2), new_line: None },
             PatchLine { text: "+new apple".into(), kind: PatchLineKind::Added, old_line: None, new_line: Some(2) },
         ];

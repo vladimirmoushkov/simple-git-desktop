@@ -37,20 +37,21 @@ fn typescript(lines: usize) -> String {
 }
 
 fn comparison(text: &str) -> Document {
-    let mut patch = vec![PatchLine { text: String::new(), kind: PatchLineKind::Hunk, old_line: None, new_line: None }];
+    let mut patch =
+        vec![PatchLine { text: String::new().into(), kind: PatchLineKind::Hunk, old_line: None, new_line: None }];
     let (mut old, mut new) = (0u32, 0u32);
     for (index, line) in text.lines().enumerate() {
         if index % 500 == 250 {
             old += 1;
             patch.push(PatchLine {
-                text: format!("-{line}"),
+                text: format!("-{line}").into(),
                 kind: PatchLineKind::Removed,
                 old_line: Some(old),
                 new_line: None,
             });
             new += 1;
             patch.push(PatchLine {
-                text: format!("+{line} // changed"),
+                text: format!("+{line} // changed").into(),
                 kind: PatchLineKind::Added,
                 old_line: None,
                 new_line: Some(new),
@@ -59,7 +60,7 @@ fn comparison(text: &str) -> Document {
             old += 1;
             new += 1;
             patch.push(PatchLine {
-                text: format!(" {line}"),
+                text: format!(" {line}").into(),
                 kind: PatchLineKind::Context,
                 old_line: Some(old),
                 new_line: Some(new),

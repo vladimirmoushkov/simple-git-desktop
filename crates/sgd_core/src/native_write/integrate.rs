@@ -22,6 +22,7 @@ use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::{IndexTxn, SeenIndex};
 use super::interrupted_merge::{Pending, Plan};
+use super::kept_trees;
 use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute_unless};
 use super::merge_state::{self, Labels, MergeStop, Style};
 use super::refs::{HeadState, subject};
@@ -413,30 +414,34 @@ pub(super) fn land(
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<Landed> {
-    let from = repo.find_tree(head_tree).map_err(|e| super::fatal(&e))?;
-    let to = repo.find_tree(worked).map_err(|e| super::fatal(&e))?;
+    let _keeping = kept_trees::keep(repo);
+    for tree in [head_tree, worked] {
+        kept_trees::check(repo, tree).map_err(|e| super::fatal(&e))?;
+    }
     // The merge takes a folder only one side changed without reading it, so this may be the first look into it: one that
     // cannot be read is a refusal by name, which leaves no trace of the operation
-    let changes: Vec<Change> = checkout_guards::changes_for(repo, Some(&from), &to, operation).map_err(|error| {
-        if error.downcast_ref::<crate::Unsupported>().is_some() {
-            return error;
-        }
-        crate::errors::unreadable_error(
-            operation,
-            format!(
-                "a folder of the result cannot be read ({}). Nothing was changed. {}",
-                error.to_string().trim_start_matches("fatal: "),
-                super::merge_compute::LOOK_FOR_DAMAGE
-            ),
-        )
-    })?;
+    let changes: Vec<Change> =
+        checkout_guards::changes_of(repo, Some(head_tree), worked, operation).map_err(|error| {
+            if error.downcast_ref::<crate::Unsupported>().is_some() {
+                return error;
+            }
+            crate::errors::unreadable_error(
+                operation,
+                format!(
+                    "a folder of the result cannot be read ({}). Nothing was changed. {}",
+                    error.to_string().trim_start_matches("fatal: "),
+                    super::merge_compute::LOOK_FOR_DAMAGE
+                ),
+            )
+        })?;
+    super::marks::mark("trees compared");
     // the result of a merge (a fast-forward moves to a commit as it is, like a switch)
     if auto_merge.is_some()
-        && let Some(refusal) = super::merge_compute::case_clash(repo, &to, &changes)?
+        && let Some(refusal) = super::merge_compute::case_clash(repo, worked, &changes)?
     {
         return Err(refusal.into_error(operation));
     }
-    drop((from, to));
+    super::marks::mark("capitals compared");
     land_changes(
         git,
         location,
@@ -503,6 +508,7 @@ impl NothingStaged {
         operation: &str,
         kept: Option<SeenIndex>,
     ) -> Result<std::result::Result<NothingStaged, Vec<String>>> {
+        super::marks::mark("merge asked for");
         let mut seen = match kept.filter(|kept| kept.is_still_there(repo)) {
             Some(kept) => kept,
             None => SeenIndex::read(repo, operation)?,
@@ -512,6 +518,7 @@ impl NothingStaged {
             true => Vec::new(),
             false => staged_in(repo, seen.index(), head_tree)?,
         };
+        super::marks::mark("nothing is staged");
         Ok(if staged.is_empty() { Ok(NothingStaged { seen, head_tree }) } else { Err(staged) })
     }
 }
@@ -585,6 +592,7 @@ pub(super) fn land_changes(
             };
             let proof = || worktree_guard::prove_move(&request, repo, seen.index());
             let first = proved(bring::asked(&request.reading, asks, proof), &mut question)?;
+            super::marks::mark("move proved");
             (Some(first), Some(seen))
         }
     };
@@ -1050,12 +1058,14 @@ fn merge_branch_run(
         }
         Err(refusal) => return Err(refusal.into_error(OP)),
     };
+    super::marks::mark("merge computed");
     let rerere = if computed.is_clean() { None } else { Some(merge_state::conflict_settings(&repo, OP)?) };
     let style = merge_state::conflict_style(&repo);
     let several = computed.bases.len() > 1;
     let base_short = computed.bases.first().copied();
     let labels = Labels::for_merge(&their_name, base_short, several, 7);
     let worked = worked_tree(&repo, &computed, &labels, style, OP)?;
+    super::marks::mark("merged tree written");
     batch.finish()?;
     let stages: Vec<&MergedEntry> = worked.stages.iter().collect();
     cancel.check()?;

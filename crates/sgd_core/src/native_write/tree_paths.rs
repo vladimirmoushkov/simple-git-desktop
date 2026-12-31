@@ -1,24 +1,28 @@
 //! Many paths of one tree. `git2::Tree::get_path` reads the tree of each folder above a path again for every path, and
 //! libgit2 does not keep a great one: 1,000 files of a folder with 100,000 names are 1,000 readings of all these names.
 
-use git2::{Error, ObjectType, Oid, Repository, Tree};
+use super::kept_trees::{FOLDER, Folder, Trees};
+use git2::{Error, Oid, Repository};
 
 /// A tree whose folders above the path that was asked for last stay open, also while a folder above them is asked for.
 /// Paths near each other, as in a sorted list, cost one reading of each folder.
 pub(crate) struct TreePaths<'r> {
     repo: &'r Repository,
-    top: Tree<'r>,
+    trees: Trees<'r>,
+    top: Folder<'r>,
     /// The folders from the top down, each with its own name.
-    open: Vec<(Vec<u8>, Tree<'r>)>,
+    open: Vec<(Vec<u8>, Folder<'r>)>,
     #[cfg(test)]
     read: usize,
 }
 
 impl<'r> TreePaths<'r> {
     pub fn of(repo: &'r Repository, tree: Oid) -> Result<TreePaths<'r>, Error> {
+        let trees = Trees::of(repo)?;
         Ok(TreePaths {
             repo,
-            top: repo.find_tree(tree)?,
+            top: Folder::open(repo, &trees, tree)?,
+            trees,
             open: Vec::new(),
             #[cfg(test)]
             read: 0,
@@ -36,19 +40,18 @@ impl<'r> TreePaths<'r> {
             self.open.truncate(known);
         }
         for (above, folder) in folders().enumerate().skip(known) {
-            let entry = self.at(above).get_name_bytes(folder).filter(|entry| entry.kind() == Some(ObjectType::Tree));
-            let Some(id) = entry.map(|entry| entry.id()) else { return Ok(None) };
-            self.open.push((folder.to_vec(), self.repo.find_tree(id)?));
+            let Some((id, FOLDER)) = self.at(above).get(folder) else { return Ok(None) };
+            self.open.push((folder.to_vec(), Folder::open(self.repo, &self.trees, id)?));
             #[cfg(test)]
             {
                 self.read += 1;
             }
         }
-        Ok(self.at(depth).get_name_bytes(name).map(|entry| (entry.id(), entry.filemode().cast_unsigned())))
+        Ok(self.at(depth).get(name))
     }
 
     /// The folder that has so many above it.
-    fn at(&self, depth: usize) -> &Tree<'r> {
+    fn at(&self, depth: usize) -> &Folder<'r> {
         depth.checked_sub(1).map_or(&self.top, |last| &self.open[last].1)
     }
 }
@@ -56,7 +59,7 @@ impl<'r> TreePaths<'r> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use git2::ErrorCode;
+    use git2::{ErrorCode, ObjectType};
     use std::path::Path;
 
     const FILE: i32 = 0o100_644;

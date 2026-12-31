@@ -543,8 +543,8 @@ pub(super) struct Prepared {
     pub first_checkout: bool,
     /// Heard while the content of a Git LFS file is written, which may take minutes. Other files are written to the end.
     pub cancel: crate::Cancel,
-    /// The index goes with the working folder (see [`Token::without_the_index`]).
-    pub index_goes: bool,
+    /// The index in memory stays as it is (see [`Token::without_the_index`]).
+    pub leaves_the_index: bool,
     /// What the proof has to tell the person about files that the move leaves alone.
     pub notices: Vec<String>,
     /// The operation's name, for the record.
@@ -670,10 +670,10 @@ impl Token {
         self.0.jobs.iter().filter(|job| matches!(job.seen.kind, Kind::File | Kind::Link)).count()
     }
 
-    /// The move leaves the entries of the files it removes in the index: a worktree is being removed, and its index goes
-    /// with its registration (taking 20,000 entries out one by one is work for nothing).
+    /// The move leaves the index in memory as it is. Its entries are of no use when a worktree is removed, whose index goes with
+    /// its registration (taking 20,000 of them out one by one is work for nothing), nor for files that stay untracked.
     pub(crate) fn without_the_index(mut self) -> Token {
-        self.0.index_goes = true;
+        self.0.leaves_the_index = true;
         self
     }
 }
@@ -3279,8 +3279,9 @@ fn apply_counting(
         .map(|job| (job.path.as_str(), ()))
         .collect();
     // the old entries stay until the removals below; a path that is both removed and written keeps nothing, so that a file and a folder of one name never meet in it
-    if prepared.index_goes {
+    if prepared.leaves_the_index {
         dropped.clear();
+        entries.clear();
     }
     for path in &dropped {
         let _ = index.remove(Path::new(path), 0);

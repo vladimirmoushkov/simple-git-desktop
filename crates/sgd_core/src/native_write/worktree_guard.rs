@@ -302,7 +302,10 @@ pub fn untracked_overwritten(paths: &[String], wording: &Wording) -> anyhow::Err
 }
 
 struct Listing {
+    /// Those that [`Asked`] has, when there are many.
     names: HashSet<OsString>,
+    /// It was not read to its end, because a look at a name itself has the same answer here (see [`Disk::list`]).
+    tells_apart: bool,
     folded: OnceLock<HashMap<String, String>>,
 }
 
@@ -321,6 +324,56 @@ impl Listing {
             folded
         })
     }
+}
+
+/// The names that the paths of a move have in them. A folder can have very many others, which are not kept: nobody asks for
+/// them.
+struct Asked<'a> {
+    changes: &'a [Change],
+    /// In small letters (ASCII). Made when a folder with many names comes.
+    names: OnceLock<HashSet<Vec<u8>>>,
+}
+
+impl<'a> Asked<'a> {
+    fn of(changes: &'a [Change]) -> Asked<'a> {
+        Asked { changes, names: OnceLock::new() }
+    }
+
+    /// Whether a look can ask for `name`, or for one that differs from it only in capitals. `small` is room to work in.
+    fn has(&self, name: &OsStr, small: &mut Vec<u8>) -> bool {
+        let names = self.names.get_or_init(|| {
+            let parts = self.changes.iter().flat_map(|change| change.path.split('/'));
+            parts.map(|part| part.to_ascii_lowercase().into_bytes()).collect()
+        });
+        // (one that is not text is no part of a path here)
+        let Some(name) = name.to_str() else { return false };
+        small.clear();
+        small.extend(name.bytes().map(|byte| byte.to_ascii_lowercase()));
+        names.contains(small.as_slice())
+    }
+
+    /// So many names are kept without a question.
+    fn few(&self) -> usize {
+        4 * self.changes.len() + 1000
+    }
+
+    /// Whether none of the names can open a file that is listed under another one, but for capitals: accents have several
+    /// spellings, and `LONGNA~1` can be the short name of a longer one.
+    fn are_plain(&self) -> bool {
+        self.changes.iter().all(|change| change.path.bytes().all(|byte| byte.is_ascii() && byte != b'~'))
+    }
+}
+
+/// Whether `folder` holds `name` and does not find it in other capitals. (Asked of the folder itself: on Linux it can be the
+/// setting of one folder.)
+fn tells_capitals_apart(folder: &Path, name: &str) -> bool {
+    let swap =
+        |byte: char| if byte.is_ascii_lowercase() { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() };
+    let other: String = name.chars().map(swap).collect();
+    // (the name itself last: a file that went meanwhile says nothing)
+    name != other
+        && std::fs::symlink_metadata(folder.join(other)).is_err_and(|error| crate::not_there::is_absent(&error))
+        && std::fs::symlink_metadata(folder.join(name)).is_ok()
 }
 
 enum Listed {
@@ -365,6 +418,7 @@ struct Disk<'a> {
     recorded: Option<String>,
     /// Exact paths of temporary files of an earlier stopped move (hidden from the comparison).
     stale: &'a HashSet<String>,
+    asked: &'a Asked<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -395,6 +449,10 @@ enum Look {
 
 impl<'a> Disk<'a> {
     /// The names in `folder`, as the disk has them now.
+    ///
+    /// They are read to find a file that has the name in another spelling. A folder with very many is left after the first on
+    /// Linux, where it tells the spellings apart and nobody asks for other capitals: each name is looked at anyway. (To
+    /// read 100,000 names took 60 ms of a switch that changes 1,000 of them.)
     fn list(&self, folder: &Path) -> Listed {
         #[cfg(test)]
         LISTED.lock().unwrap().push(folder.to_path_buf());
@@ -402,7 +460,8 @@ impl<'a> Disk<'a> {
             Ok(entries) => {
                 let mut names = HashSet::new();
                 let here = self.relative(folder);
-                let mut failed = false;
+                let (mut failed, mut tells_apart) = (false, false);
+                let (mut are_many, mut small) = (false, Vec::new());
                 for entry in entries {
                     match entry {
                         Ok(entry) => {
@@ -422,13 +481,36 @@ impl<'a> Disk<'a> {
                                     .to_str()
                                     .filter(|name| !name.is_ascii())
                                     .map(|name| crate::same_names::listed(folder, name, self.composes).into_owned());
-                                names.insert(counts.map_or(name, OsString::from));
+                                let name = counts.map_or(name, OsString::from);
+                                if !are_many || self.asked.has(&name, &mut small) {
+                                    names.insert(name);
+                                }
+                                if !are_many && names.len() > self.asked.few() {
+                                    are_many = true;
+                                    tells_apart = cfg!(target_os = "linux")
+                                        && !self.ignorecase
+                                        && self.stale.is_empty()
+                                        && self.asked.are_plain()
+                                        && names
+                                            .iter()
+                                            .filter_map(|name| name.to_str())
+                                            .filter(|name| name.bytes().any(|byte| byte.is_ascii_alphabetic()))
+                                            .take(3)
+                                            .any(|name| tells_capitals_apart(folder, name));
+                                    if tells_apart {
+                                        break;
+                                    }
+                                    names.retain(|name| self.asked.has(name, &mut small));
+                                }
                             }
                         }
                         Err(_) => failed = true,
                     }
                 }
-                if failed { Listed::Unreadable } else { Listed::Folder(Listing { names, folded: OnceLock::new() }) }
+                match failed {
+                    true => Listed::Unreadable,
+                    false => Listed::Folder(Listing { names, tells_apart, folded: OnceLock::new() }),
+                }
             }
             Err(error) if crate::not_there::is_absent(&error) => Listed::Missing,
             Err(_) => Listed::Unreadable,
@@ -483,7 +565,7 @@ impl<'a> Disk<'a> {
                 Err(name) => return Look::Unreadable(name),
                 Ok(None) => return Look::Missing,
                 Ok(Some(listing)) => {
-                    if listing.names.contains(OsStr::new(part)) {
+                    if listing.tells_apart || listing.names.contains(OsStr::new(part)) {
                         true
                     } else {
                         if ignorecase && let Some(actual) = listing.folded().get(&part.to_ascii_lowercase()) {
@@ -515,7 +597,7 @@ impl<'a> Disk<'a> {
                 let looked = look_once(&next, replacing);
                 return match looked.seen.kind {
                     Kind::Missing => Look::Missing,
-                    // a name in the listing that cannot be looked at is not "not there"
+                    // a name that cannot be looked at is not "not there"
                     Kind::Unreadable => Look::Unreadable(self.relative(&next)),
                     _ => Look::Exact(looked),
                 };
@@ -683,7 +765,7 @@ fn prelook<'a, S>(
     }
     let order: Vec<usize> = groups.into_iter().flat_map(|(_, positions)| positions).collect();
     let stop = AtomicBool::new(false);
-    let shared = SharedListings::default();
+    let (shared, asked) = (SharedListings::default(), Asked::of(changes));
     let answers = writer::parallel_chunked(
         &order,
         &stop,
@@ -697,6 +779,7 @@ fn prelook<'a, S>(
             unreadable: Vec::new(),
             recorded: None,
             stale,
+            asked: &asked,
         },
         |disk, &position| {
             let change = &changes[position];
@@ -1350,6 +1433,7 @@ pub(crate) fn prove_move_with(
     };
     let stale: HashSet<String> = writer::record_temps(&git_dir).into_iter().collect();
     let composes = crate::same_names::composes(&config);
+    let asked = Asked::of(changes);
     let mut disk = Disk {
         workdir,
         ignorecase: settings.ignorecase,
@@ -1360,6 +1444,7 @@ pub(crate) fn prove_move_with(
         unreadable: Vec::new(),
         recorded: None,
         stale: &stale,
+        asked: &asked,
     };
     // staged changes the move would overwrite: they are found here but refused together with the files changed in the
     // working folder, as Git does (the loop below leaves these paths alone)
@@ -1466,6 +1551,7 @@ pub(crate) fn prove_move_with(
     };
     // the disk looked at ahead of the loop, by several threads, for a long list of paths
     let mut spellings: Option<Spellings> = None;
+    super::marks::mark("proof: rules read");
     let mut ahead = prelook(&gate, changes, workdir, (settings.ignorecase, composes), &stale);
 
     for (position, change) in changes.iter().enumerate() {
@@ -1794,6 +1880,7 @@ pub(crate) fn prove_move_with(
             found.modified.push(path.to_string());
         }
     }
+    super::marks::mark("proof: names looked at");
     found.unreadable.extend(std::mem::take(&mut disk.unreadable));
     if found.has_limits() {
         return Err(refusal(operation, &request.wording, workdir, found));
@@ -1855,6 +1942,7 @@ pub(crate) fn prove_move_with(
         guards::refuse_named(operation, &unconverted)?;
     }
 
+    super::marks::mark("proof: conversions known");
     // rule 2: the files that are replaced or removed show unchanged (stat first, content when the stat is not enough)
     let index_time = std::fs::metadata(git_dir.join("index"))
         .and_then(|m| m.modified())
@@ -2116,6 +2204,7 @@ pub(crate) fn prove_move_with(
         return Err(refusal(operation, &request.wording, workdir, found));
     }
 
+    super::marks::mark("proof: files compared");
     // rule 7: everything the move needs is there, and every file it replaces or removes can be
     let mut absent: Vec<(String, Oid)> = Vec::new();
     let wanted: Vec<(usize, Oid)> = jobs
@@ -2203,6 +2292,7 @@ pub(crate) fn prove_move_with(
         ));
     }
 
+    super::marks::mark("proof: objects found");
     // Git LFS last: its contents are read, and those that only a file that goes has are put into the store
     if !written_lfs.is_empty() || !going.is_empty() {
         worktree_lfs::settle(
@@ -2236,7 +2326,7 @@ pub(crate) fn prove_move_with(
         root_identity: super::lock_owner::file_identity(workdir),
         first_checkout: false,
         cancel: request.reading.cancel().clone(),
-        index_goes: false,
+        leaves_the_index: false,
         notices,
         operation: operation.to_string(),
         told: writer::Told::Other,
@@ -2261,6 +2351,21 @@ fn forbidden_names(repo: &Repository, changes: &[Change]) -> Vec<(String, &'stat
             .find_map(|side| path_rules::refuse_path_with(&change.path, side.1, System::here(), protect))
     };
     changes.iter().filter_map(|change| Some((change.path.clone(), problem(change)?))).collect()
+}
+
+/// Whether the writer's own lock refuses a name of `changes` while Git's rules, as the configuration has them, let every
+/// name through (`core.protectNTFS` is off).
+pub(crate) fn only_the_writer_refuses(repo: &Repository, changes: &[Change]) -> bool {
+    let locked = |change: &Change| {
+        path_rules::alias_problem(&change.path).is_some() || !path_rules::only_plain_components(&change.path)
+    };
+    changes.iter().any(locked) && forbidden_names(repo, changes).is_empty()
+}
+
+/// Whether a name of `changes` is Git's own folder on Windows, by any of its spellings there (`GIT~1` is the short name
+/// of `.git`). No route of a clone's files writes such a tree, whatever `core.protectNTFS` says: Git cannot either.
+pub(crate) fn names_gits_folder_on_windows(changes: &[Change]) -> bool {
+    cfg!(windows) && changes.iter().any(|change| change.path.split(['/', '\\']).any(path_rules::is_dot_git_anywhere))
 }
 
 /// The paths of the move that Windows cannot create in `workdir` (`core.longpaths` is not on).
@@ -2491,7 +2596,7 @@ pub(crate) fn prove_first_checkout(
         root_identity,
         first_checkout: true,
         cancel: lfs.map(|reading| reading.cancel().clone()).unwrap_or_default(),
-        index_goes: false,
+        leaves_the_index: false,
         notices: Vec::new(),
         operation: operation.to_string(),
         told: writer::Told::Other,
@@ -2886,6 +2991,89 @@ mod look_ahead_tests {
         top.with_files("d", ["a.txt", "A.txt", "b.txt"].map(String::from).into_iter());
         let (answers, _) = top.look(&vec!["d/a.TXT".to_string(); 2000], true);
         assert!(answers.iter().all(|(look, _)| matches!(look, Look::CaseOnly(there) if there == "d/A.txt")));
+    }
+
+    /// The others were kept too: in a folder of 100,000 files that took a fifth of a switch between branches that differ in
+    /// 1,000 of them. The answers are those of a folder with few names, which are all kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn of_many_names_those_that_are_asked_for_are_kept() {
+        let (few, many) = (Folder::new(), Folder::new());
+        let wanted = ["a.txt", "B.txt", "b.TXT", "c.txt", "\u{e9}.txt"].map(String::from);
+        few.with_files("d", wanted.clone().into_iter());
+        many.with_files("d", (0..3000).map(|n| format!("other{n}.txt")).chain(wanted));
+        for top in [&few, &many] {
+            std::os::unix::fs::symlink("nowhere", top.0.join("d/link")).unwrap();
+        }
+        let paths = ["d/a.txt", "d/A.TXT", "d/b.txt", "d/c.txt", "d/gone", "d/a.txt/x", "d/link/x", "D/c.txt", "d"];
+        let accents = ["d/\u{e9}.txt", "d/\u{c9}.txt"];
+        let said = |look| match look {
+            Look::Missing => "missing".to_string(),
+            Look::Exact(looked) => format!("{:?}", looked.seen.kind),
+            Look::CaseOnly(there) => format!("listed as {there}"),
+            Look::FileAbove(there) => format!("below the file {there}"),
+            Look::Linked(there) => format!("below the link {there}"),
+            _ => "another answer".to_string(),
+        };
+        for (ignorecase, with_accents) in [(false, false), (false, true), (true, false), (true, true)] {
+            let asked_for: Vec<&str> = paths.into_iter().chain(accents.into_iter().filter(|_| with_accents)).collect();
+            let change = |path: &&str| Change { path: path.to_string(), old: None, new: None };
+            let changes: Vec<Change> = asked_for.iter().map(change).collect();
+            let (asked, stale) = (Asked::of(&changes), HashSet::new());
+            let answers = [&few, &many].map(|top| {
+                let mut disk = Disk {
+                    workdir: &top.0,
+                    ignorecase,
+                    composes: false,
+                    listings: HashMap::new(),
+                    shared: None,
+                    parts: HashMap::new(),
+                    unreadable: Vec::new(),
+                    recorded: None,
+                    stale: &stale,
+                    asked: &asked,
+                };
+                let answers: Vec<String> = asked_for.iter().map(|path| said(disk.look(path, false))).collect();
+                let Some(Listed::Folder(listing)) = disk.listings.get(&top.0.join("d")).map(Arc::as_ref) else {
+                    panic!("not listed")
+                };
+                (answers, listing.names.len(), listing.tells_apart)
+            });
+            let what = format!("ignorecase {ignorecase}, accents {with_accents}");
+            assert_eq!(answers[0].0, answers[1].0, "{what}");
+            // (a name with an accent can have two spellings, and other capitals are found only in the whole list)
+            assert_eq!([answers[0].2, answers[1].2], [false, !ignorecase && !with_accents], "{what}");
+            let kept = if with_accents { 6 } else { 5 };
+            assert!(answers[1].2 || answers[1].1 == kept, "{what}: {} names", answers[1].1);
+            let other = |name: &str| if ignorecase { format!("listed as {name}") } else { "missing".to_string() };
+            let expected = [
+                "File".to_string(),
+                other("d/a.txt"),
+                other("d/B.txt"),
+                "File".to_string(),
+                "missing".to_string(),
+                "below the file d/a.txt".to_string(),
+                "below the link d/link".to_string(),
+                other("d"),
+                "Dir".to_string(),
+            ];
+            assert_eq!(answers[1].0[..9], expected, "{what}");
+            assert!(!with_accents || answers[1].0[9..] == ["File", "missing"], "{what}: {:?}", answers[1].0);
+        }
+    }
+
+    /// A folder that finds a file in other capitals has to be read to its end.
+    #[test]
+    fn a_folder_is_asked_whether_it_tells_capitals_apart() {
+        let top = Folder::new();
+        top.with_files("d", ["a.txt", "12.3"].map(String::from).into_iter());
+        let folder = top.0.join("d");
+        assert_eq!(tells_capitals_apart(&folder, "a.txt"), !folder.join("A.TXT").exists());
+        // (without a letter, a file that is gone, and one that is there in both)
+        assert!(!tells_capitals_apart(&folder, "12.3"));
+        assert!(!tells_capitals_apart(&folder, "gone.txt"));
+        std::fs::write(folder.join("A.TXT"), "x").unwrap();
+        assert!(!tells_capitals_apart(&folder, "a.txt"));
     }
 
     #[test]

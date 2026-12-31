@@ -710,9 +710,13 @@ mod tests {
                 asked.set(asked.get() + 1);
                 asked.get() > after
             };
-            let error =
-                compared_with(&repo, Some(old), new, Some(&helpers), &stop).map(|found| found.len()).unwrap_err();
-            assert_eq!((error.as_str(), held.load(Relaxed)), (STOPPED, 0), "after {after}");
+            let ended = compared_with(&repo, Some(old), new, Some(&helpers), &stop).map(|found| found.len());
+            assert_eq!(held.load(Relaxed), 0, "after {after}");
+            match ended {
+                Err(error) => assert_eq!(error, STOPPED, "after {after}"),
+                // (the caller asks for the folders it compares itself: where the helpers took most of them, it was done before)
+                Ok(count) => assert!(after >= 100 && asked.get() <= after && count == files, "after {after}: {count}"),
+            }
             // (and once more by the way that would name a fault)
             assert!(asked.get() <= after + 4, "asked {} times, stopped after {after}", asked.get());
         }

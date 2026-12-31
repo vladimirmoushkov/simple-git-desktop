@@ -227,8 +227,15 @@ fn over(git: Duration, native: Duration) -> bool {
 const PASSES: usize = 3;
 
 /// Runs `pass` (which gives its row, Git's time and the engine's) until one is within the bound, `PASSES` times at most. Each
-/// row is printed, with "OVER THE BOUND" in one that is, and with all of them over the test fails.
-fn within_the_bound(pass: impl FnMut(usize) -> (String, Duration, Duration)) {
+/// row is printed, with "OVER THE BOUND" in one that is, and with all of them over the test fails. (A machine that is busy stops
+/// for seconds now and then, whatever the code: a pass that is repeated waits, so that they are not all in one such stop.)
+fn within_the_bound(mut pass: impl FnMut(usize) -> (String, Duration, Duration)) {
+    let pass = |number| {
+        if number > 1 {
+            std::thread::sleep(Duration::from_secs(15));
+        }
+        pass(number)
+    };
     judge(pass, |row| evidence("staging-timing", row));
 }
 

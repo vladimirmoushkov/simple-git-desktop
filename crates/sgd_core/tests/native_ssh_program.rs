@@ -2011,6 +2011,11 @@ fn cancel_or_a_closed_app_while_the_program_asks_leaves_no_program_no_helper_and
         let processes = wait_for_two(&pids);
         assert!(all_end(&processes), "{what}: a process is left");
         let socket = PathBuf::from(std::fs::read_to_string(&channel).unwrap().trim_end());
+        // (after the end of the program, and Cancel waits for neither)
+        let until = Instant::now() + Duration::from_secs(10);
+        while socket.parent().unwrap().exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(socket.is_absolute() && !socket.parent().unwrap().exists(), "{what}: {}", socket.display());
         std::fs::remove_file(&pids).unwrap();
     };

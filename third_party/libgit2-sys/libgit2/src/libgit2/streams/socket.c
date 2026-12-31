@@ -112,10 +112,10 @@ static int close_socket(GIT_SOCKET s)
 
 }
 
-static int set_nonblocking(GIT_SOCKET s)
+static int set_nonblocking(GIT_SOCKET s, bool on)
 {
 #ifdef GIT_WIN32
-	unsigned long nonblocking = 1;
+	unsigned long nonblocking = on;
 
 	if (ioctlsocket(s, FIONBIO, &nonblocking) != 0) {
 		net_set_error("could not set socket non-blocking");
@@ -129,7 +129,7 @@ static int set_nonblocking(GIT_SOCKET s)
 		return -1;
 	}
 
-	flags |= O_NONBLOCK;
+	flags = on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
 
 	if (fcntl(s, F_SETFL, flags) != 0) {
 		net_set_error("could not set socket non-blocking");
@@ -170,53 +170,107 @@ GIT_INLINE(bool) connect_would_block(int error)
 	return false;
 }
 
-static int connect_with_timeout(
-	GIT_SOCKET socket,
-	const struct sockaddr *address,
-	socklen_t address_len,
-	int timeout)
+/*
+ * Simple Git Desktop: how long an address of the server is tried alone
+ * (milliseconds), before the next one is tried as well. curl, which Git uses,
+ * waits as long.
+ */
+#define ADDRESS_ALONE 200
+
+/* The connections that are being made, since `start`, and how the last one that failed did. */
+typedef struct {
+	struct pollfd *fds;
+	unsigned int count;
+	uint64_t start;
+	int failed;
+} connect_tries;
+
+/* How the connection ended whose socket has something to say. */
+static int connect_result(const struct pollfd *fd)
 {
-	uint64_t start = git_time_monotonic();
-	struct pollfd fd;
-	int error, stop = 0;
+	if ((fd->revents & (POLLPRI | POLLHUP | POLLERR)))
+		return handle_sockerr(fd->fd);
 
-	if (timeout && (error = set_nonblocking(socket)) < 0)
-		return error;
-
-	error = connect(socket, address, address_len);
-
-	if (error == 0 || !connect_would_block(error))
-		return error;
-
-	fd.fd = socket;
-	fd.events = POLLOUT;
-	fd.revents = 0;
-
-	/* Simple Git Desktop: in slices, as in `wait_for_socket` */
-	do {
-		int slice = git_server_wait__asks() ? GIT_SERVER_WAIT_SLICE : timeout;
-
-		if (timeout > 0 && slice > timeout)
-			slice = timeout;
-
-		error = p_poll(&fd, 1, slice);
-	} while (error == 0 && (stop = git_server_wait__check(
-			git_time_monotonic() - start, timeout)) == 0);
-
-	if (error == 0) {
-		return stop;
-	} else if (error != 1) {
-		return -1;
-	} else if ((fd.revents & (POLLPRI | POLLHUP | POLLERR))) {
-		return handle_sockerr(socket);
-	} else if ((fd.revents & POLLOUT) != POLLOUT) {
+	if ((fd->revents & POLLOUT) != POLLOUT) {
 		git_error_set(GIT_ERROR_NET,
 			"unknown error while polling for connect: %d",
-			fd.revents);
+			fd->revents);
 		return -1;
 	}
 
 	return 0;
+}
+
+/*
+ * Simple Git Desktop: tries `address` with the socket `s`, beside those that
+ * are being tried; without an address it waits for those (README.md, patch
+ * 146). 0: `s` is the first socket that is connected. GIT_RETRY: it is time
+ * for the next address. GIT_EUSER or GIT_TIMEOUT: the wait for all of them is
+ * over. Otherwise they have all failed.
+ */
+static int connect_next(
+	GIT_SOCKET *s,
+	connect_tries *tries,
+	const struct addrinfo *address,
+	int timeout)
+{
+	uint64_t begun = git_time_monotonic(), now;
+	struct pollfd *fd;
+	int error;
+
+	if (address) {
+		if ((error = set_nonblocking(*s, true)) == 0 &&
+		    (error = connect(*s, address->ai_addr, (socklen_t)address->ai_addrlen)) == 0)
+			return 0;
+
+		if (!connect_would_block(error)) {
+			close_socket(*s);
+			*s = INVALID_SOCKET;
+			tries->failed = -1;
+			return GIT_RETRY;
+		}
+
+		fd = &tries->fds[tries->count++];
+		fd->fd = *s;
+		fd->events = POLLOUT;
+		*s = INVALID_SOCKET;
+	}
+
+	while (tries->count > 0) {
+		/* in slices, as in `wait_for_socket` */
+		if ((error = p_poll(tries->fds, tries->count, GIT_SERVER_WAIT_SLICE)) < 0)
+			return -1;
+
+		if (error > 0) {
+			for (fd = tries->fds; !fd->revents; fd++)
+				/* the first one that is ready */;
+
+			tries->failed = connect_result(fd);
+			*s = fd->fd;
+			*fd = tries->fds[--tries->count];
+
+			if (!tries->failed)
+				return 0;
+
+			close_socket(*s);
+			*s = INVALID_SOCKET;
+
+			if (address)
+				return GIT_RETRY;
+
+			continue;
+		}
+
+		now = git_time_monotonic();
+
+		if ((error = git_server_wait__check(now - tries->start, timeout)) < 0)
+			return error;
+
+		if (address && now - begun >= ADDRESS_ALONE)
+			return GIT_RETRY;
+	}
+
+	return tries->failed;
 }
 
 /*
@@ -333,6 +387,7 @@ static int socket_connect(git_stream *stream)
 	GIT_SOCKET s = INVALID_SOCKET;
 	struct addrinfo *info = NULL, *p;
 	struct addrinfo hints;
+	connect_tries tries = { NULL, 0, 0, -1 };
 	int error, stop;
 
 	memset(&hints, 0x0, sizeof(struct addrinfo));
@@ -351,7 +406,15 @@ static int socket_connect(git_stream *stream)
 		return -1;
 	}
 
-	for (p = info; p != NULL; p = p->ai_next) {
+	for (p = info; p != NULL; p = p->ai_next)
+		tries.count++;
+
+	tries.fds = git__calloc(tries.count, sizeof(struct pollfd));
+	tries.count = 0;
+	tries.start = git_time_monotonic();
+	error = tries.fds ? GIT_RETRY : -1;
+
+	for (p = info; p != NULL && error == GIT_RETRY; p = p->ai_next) {
 		s = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
 
 		/* Enable TCP keepalive to detect dead connections */
@@ -413,20 +476,11 @@ static int socket_connect(git_stream *stream)
 			                 (const char *)&nodelay, sizeof(nodelay));
 		}
 
-		error = connect_with_timeout(s, p->ai_addr,
-				(socklen_t)p->ai_addrlen,
-				st->parent.connect_timeout);
-
-		if (error == 0)
-			break;
-
-		/* If we can't connect, try the next one */
-		close_socket(s);
-		s = INVALID_SOCKET;
-
-		if (error == GIT_TIMEOUT || error == GIT_EUSER)
-			break;
+		error = connect_next(&s, &tries, p, st->parent.connect_timeout);
 	}
+
+	if (error == GIT_RETRY)
+		error = connect_next(&s, &tries, NULL, st->parent.connect_timeout);
 
 	/* Oops, we couldn't connect to any address */
 	if (s == INVALID_SOCKET) {
@@ -441,14 +495,21 @@ static int socket_connect(git_stream *stream)
 		goto done;
 	}
 
-	if (st->parent.timeout && !st->parent.connect_timeout &&
-	    (error = set_nonblocking(s)) < 0)
-		return error;
+	/* (without limits it is a socket that waits, as before) */
+	if (!st->parent.timeout && !st->parent.connect_timeout &&
+	    (error = set_nonblocking(s, false)) < 0) {
+		close_socket(s);
+		goto done;
+	}
 
 	st->s = s;
 	error = 0;
 
 done:
+	while (tries.count > 0)
+		close_socket(tries.fds[--tries.count].fd);
+
+	git__free(tries.fds);
 	p_freeaddrinfo(info);
 	return error;
 }

@@ -8151,7 +8151,7 @@ until the server spoke or a time limit ended the wait, and the limit could not b
   limits are off. Its limits for the name, the connection and for sending stay. While a request is sent, the usual limit
   counts always.
 - What is sent is copied into the block in pieces of up to 64 KB; a chunk goes with its size and its end in one call.
-- TCP's keepalive as in patch 32 (Windows 10 2004 or later; older systems refuse the option, and keep their two hours).
+- TCP's keepalive as in patch 32 (Windows 10 2004 or later). It was set on the request, which refuses it: patch 147.
 - Beside this: a logon policy that Windows refuses ends the request. The error was set, and the open request used without it.
 - `static const int asynchronous` at the top is the one switch back to the synchronous session.
 
@@ -33093,8 +33093,11 @@ ending. The repository's folder is compared as before, and so is the entry's own
   (`file/../work`). On Windows an entry with a backslash is compared as text only, as before, and a junction stays what it is there
   (libgit2 resolves short names, not links).
 - `~/` is libgit2's home folder (`HOME` of the process).
+- On macOS an entry in other capitals counts where the disk doesn't tell them apart: the system's `realpath` gives the folder's own
+  letters, and Git keeps the entry's. It is the same folder.
 
-Tests: `cargo test -p sgd_core --test native_safe_directory`, with Git beside it: the three above are the only ones with another answer.
+Tests: `cargo test -p sgd_core --test native_safe_directory`, with Git beside it: these and the three above are the only ones with
+another answer.
 
 ```diff
 diff --git a/libgit2/src/libgit2/repository.c b/libgit2/src/libgit2/repository.c
@@ -35788,25 +35791,6 @@ index d8ea3067..7eec9596 100644
  #define is_valid_scheme_char(c) \
 ```
 
-## Upgrading libgit2-sys
-
-1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out
-   resolves it; `git2` decides which versions are allowed). Unpack its `.crate` (from `~/.cargo/registry/cache`, or
-   `cargo vendor` in a scratch folder) over this folder, delete files that no longer exist upstream, and keep this README.
-2. Re-apply the patches (the diffs above): `git apply --directory=third_party/libgit2-sys --whitespace=nowarn` the diff above, or edit
-   `libgit2/src/libgit2/sysdir.c` by hand: put the early `return 0;` (with its comment) after the declarations of
-   `git_win32__find_system_dirs`. If libgit2 moved the function, the goal is the same: on Windows no lookup of
-   `git.exe`, `git.cmd` or the registry key.
-3. Update the versions and the SHA-256 above, `cargo metadata` to refresh `Cargo.lock`, and run
-   `python tools/gpui/licences.py generate` (the bundle must match) and `python tools/gpui/licences.py check`.
-4. `cargo test -p sgd_core --test libgit2_system_dirs` must pass (it fails when the lookup is back), and so must
-   `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 cargo test -p sgd_core --test native_transport --test native_g2` (redirects, the Windows
-   account, certificates, timeouts). Check again that
-   libgit2 has no other look-up or start the app can reach: `git_process_start` is called only from
-   `transports/ssh_exec.c`, which is compiled only with `GIT_SSH_EXEC` (this build defines `GIT_SSH` and
-   `GIT_SSH_LIBSSH2`, never `GIT_SSH_EXEC`); `RegOpenKeyExW` is used only in `sysdir.c`; `git_fs_path_find_executable` only by the process code.
-   `build.rs` of `libgit2-sys` runs `git submodule update` only when the vendored sources are missing.
-
 ### 145. pack.c and mwindow.c (a window stays open while one object is read)
 
 A pack is read through windows into its file. For an object that is stored as a difference (a delta), the entries on the way to
@@ -36045,3 +36029,334 @@ in the last of these. Both checkers, for threads and for memory, are silent now.
 -
  		consumed = window_len - (unsigned int)zstream.in_len;
 ```
+
+### 146. streams/socket.c and transports/winhttp.c (a server whose first address does not answer)
+
+A name can have several addresses, usually one of IPv6 and one of IPv4. When the first one did not answer within the time limit
+of a connection, the connection failed and the second one was never tried: `socket_connect` left its loop at a time limit, and
+WinHTTP ends its request (error 12002). Git got through, because curl tries the next address beside the first one after 200 ms.
+That is so on a network whose IPv6 leads nowhere, for example. An address that refuses costs 2 seconds on Windows, where the
+system tries it again before it says so. `localhost` with a server on 127.0.0.1 only is such a name.
+
+`socket.c` (http and https on Linux and macOS, SSH through libssh2 and `git://` everywhere):
+
+- An address is tried alone for 200 ms (`ADDRESS_ALONE`). Then the next one is tried as well, and the first stays in the race.
+  When one is refused, the next one begins at once.
+- The first that is connected wins, and the other sockets are closed, after an error and a cancel, too. There is no thread.
+- There is one time limit for all addresses, from the first try on. Before, it began again with an address after one that was
+  refused. Cancel is asked every 50 ms, now also where no limit is set.
+- The addresses go in the system's order. With several of IPv6 that are silent, the first one of IPv4 has to wait 200 ms for
+  each, where curl goes on with the other kind after the first 200 ms.
+
+`winhttp.c`: `WINHTTP_OPTION_IPV6_FAST_FALLBACK` for the session. By Microsoft's documentation it is there from Windows 10
+version 1903 on. The first IPv6 address gets 300 ms, then the first IPv4 address the usual limit, then that IPv6 address once
+more, then the others. An older Windows refuses the option, and all is as before. It does not help between two addresses of one
+kind, and the limit counts for each address.
+
+Measured on Windows Server 2025 (GitHub Actions, run 52886269134), a fetch that brings nothing from `https://localhost` with the
+server on 127.0.0.1 only, medians of five: 2054 ms before, 47 ms with the option, Git 123 and 132. With a first address that says
+nothing, a request of WinHTTP ended after 16 seconds with error 12002, and with the option it was answered after 0.3 seconds.
+
+Tests, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: `cargo test -p sgd_core --test native_next_address`. A fetch over http, ssh and
+`git://` from a name whose first address refuses or is silent, beside Git; the time limit and Cancel where no address answers; and
+no socket stays. On Linux without this patch, each fetch with a silent first address fails at the limit.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/socket.c b/libgit2/src/libgit2/streams/socket.c
+index 3b4c5bcb..3c1e720f 100644
+--- a/libgit2/src/libgit2/streams/socket.c
++++ b/libgit2/src/libgit2/streams/socket.c
+@@ -114,6 +114,6 @@ static int close_socket(GIT_SOCKET s)
+ 
+-static int set_nonblocking(GIT_SOCKET s)
++static int set_nonblocking(GIT_SOCKET s, bool on)
+ {
+ #ifdef GIT_WIN32
+-	unsigned long nonblocking = 1;
++	unsigned long nonblocking = on;
+ 
+@@ -131,3 +131,3 @@ static int set_nonblocking(GIT_SOCKET s)
+ 
+-	flags |= O_NONBLOCK;
++	flags = on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+ 
+@@ -172,49 +172,103 @@ GIT_INLINE(bool) connect_would_block(int error)
+ 
+-static int connect_with_timeout(
+-	GIT_SOCKET socket,
+-	const struct sockaddr *address,
+-	socklen_t address_len,
++/*
++ * Simple Git Desktop: how long an address of the server is tried alone
++ * (milliseconds), before the next one is tried as well. curl, which Git uses,
++ * waits as long.
++ */
++#define ADDRESS_ALONE 200
++
++/* The connections that are being made, since `start`, and how the last one that failed did. */
++typedef struct {
++	struct pollfd *fds;
++	unsigned int count;
++	uint64_t start;
++	int failed;
++} connect_tries;
++
++/* How the connection ended whose socket has something to say. */
++static int connect_result(const struct pollfd *fd)
++{
++	if ((fd->revents & (POLLPRI | POLLHUP | POLLERR)))
++		return handle_sockerr(fd->fd);
++
++	if ((fd->revents & POLLOUT) != POLLOUT) {
++		git_error_set(GIT_ERROR_NET,
++			"unknown error while polling for connect: %d",
++			fd->revents);
++		return -1;
++	}
++
++	return 0;
++}
++
++/*
++ * Simple Git Desktop: tries `address` with the socket `s`, beside those that
++ * are being tried; without an address it waits for those (README.md, patch
++ * 146). 0: `s` is the first socket that is connected. GIT_RETRY: it is time
++ * for the next address. GIT_EUSER or GIT_TIMEOUT: the wait for all of them is
++ * over. Otherwise they have all failed.
++ */
++static int connect_next(
++	GIT_SOCKET *s,
++	connect_tries *tries,
++	const struct addrinfo *address,
+ 	int timeout)
+ {
+-	uint64_t start = git_time_monotonic();
+-	struct pollfd fd;
+-	int error, stop = 0;
++	uint64_t begun = git_time_monotonic(), now;
++	struct pollfd *fd;
++	int error;
+ 
+-	if (timeout && (error = set_nonblocking(socket)) < 0)
+-		return error;
++	if (address) {
++		if ((error = set_nonblocking(*s, true)) == 0 &&
++		    (error = connect(*s, address->ai_addr, (socklen_t)address->ai_addrlen)) == 0)
++			return 0;
+ 
+-	error = connect(socket, address, address_len);
++		if (!connect_would_block(error)) {
++			close_socket(*s);
++			*s = INVALID_SOCKET;
++			tries->failed = -1;
++			return GIT_RETRY;
++		}
+ 
+-	if (error == 0 || !connect_would_block(error))
+-		return error;
++		fd = &tries->fds[tries->count++];
++		fd->fd = *s;
++		fd->events = POLLOUT;
++		*s = INVALID_SOCKET;
++	}
+ 
+-	fd.fd = socket;
+-	fd.events = POLLOUT;
+-	fd.revents = 0;
++	while (tries->count > 0) {
++		/* in slices, as in `wait_for_socket` */
++		if ((error = p_poll(tries->fds, tries->count, GIT_SERVER_WAIT_SLICE)) < 0)
++			return -1;
+ 
+-	/* Simple Git Desktop: in slices, as in `wait_for_socket` */
+-	do {
+-		int slice = git_server_wait__asks() ? GIT_SERVER_WAIT_SLICE : timeout;
++		if (error > 0) {
++			for (fd = tries->fds; !fd->revents; fd++)
++				/* the first one that is ready */;
+ 
+-		if (timeout > 0 && slice > timeout)
+-			slice = timeout;
++			tries->failed = connect_result(fd);
++			*s = fd->fd;
++			*fd = tries->fds[--tries->count];
+ 
+-		error = p_poll(&fd, 1, slice);
+-	} while (error == 0 && (stop = git_server_wait__check(
+-			git_time_monotonic() - start, timeout)) == 0);
++			if (!tries->failed)
++				return 0;
+ 
+-	if (error == 0) {
+-		return stop;
+-	} else if (error != 1) {
+-		return -1;
+-	} else if ((fd.revents & (POLLPRI | POLLHUP | POLLERR))) {
+-		return handle_sockerr(socket);
+-	} else if ((fd.revents & POLLOUT) != POLLOUT) {
+-		git_error_set(GIT_ERROR_NET,
+-			"unknown error while polling for connect: %d",
+-			fd.revents);
+-		return -1;
++			close_socket(*s);
++			*s = INVALID_SOCKET;
++
++			if (address)
++				return GIT_RETRY;
++
++			continue;
++		}
++
++		now = git_time_monotonic();
++
++		if ((error = git_server_wait__check(now - tries->start, timeout)) < 0)
++			return error;
++
++		if (address && now - begun >= ADDRESS_ALONE)
++			return GIT_RETRY;
+ 	}
+ 
+-	return 0;
++	return tries->failed;
+ }
+@@ -335,2 +389,3 @@ static int socket_connect(git_stream *stream)
+ 	struct addrinfo hints;
++	connect_tries tries = { NULL, 0, 0, -1 };
+ 	int error, stop;
+@@ -353,3 +408,11 @@ static int socket_connect(git_stream *stream)
+ 
+-	for (p = info; p != NULL; p = p->ai_next) {
++	for (p = info; p != NULL; p = p->ai_next)
++		tries.count++;
++
++	tries.fds = git__calloc(tries.count, sizeof(struct pollfd));
++	tries.count = 0;
++	tries.start = git_time_monotonic();
++	error = tries.fds ? GIT_RETRY : -1;
++
++	for (p = info; p != NULL && error == GIT_RETRY; p = p->ai_next) {
+ 		s = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
+@@ -415,17 +478,8 @@ static int socket_connect(git_stream *stream)
+ 
+-		error = connect_with_timeout(s, p->ai_addr,
+-				(socklen_t)p->ai_addrlen,
+-				st->parent.connect_timeout);
+-
+-		if (error == 0)
+-			break;
+-
+-		/* If we can't connect, try the next one */
+-		close_socket(s);
+-		s = INVALID_SOCKET;
+-
+-		if (error == GIT_TIMEOUT || error == GIT_EUSER)
+-			break;
++		error = connect_next(&s, &tries, p, st->parent.connect_timeout);
+ 	}
+ 
++	if (error == GIT_RETRY)
++		error = connect_next(&s, &tries, NULL, st->parent.connect_timeout);
++
+ 	/* Oops, we couldn't connect to any address */
+@@ -443,5 +497,8 @@ static int socket_connect(git_stream *stream)
+ 
+-	if (st->parent.timeout && !st->parent.connect_timeout &&
+-	    (error = set_nonblocking(s)) < 0)
+-		return error;
++	/* (without limits it is a socket that waits, as before) */
++	if (!st->parent.timeout && !st->parent.connect_timeout &&
++	    (error = set_nonblocking(s, false)) < 0) {
++		close_socket(s);
++		goto done;
++	}
+ 
+@@ -451,2 +508,6 @@ static int socket_connect(git_stream *stream)
+ done:
++	while (tries.count > 0)
++		close_socket(tries.fds[--tries.count].fd);
++
++	git__free(tries.fds);
+ 	p_freeaddrinfo(info);
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index e4b5c198..6c5a7323 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -1478,2 +1478,3 @@ static int winhttp_connect(
+ 	bool has_ua = true;
++	BOOL fast_fallback = TRUE;
+ 	/* Simple Git Desktop: README.md, patch 128. 1.2 is the oldest for all */
+@@ -1542,2 +1543,10 @@ static int winhttp_connect(
+ 
++	/*
++	 * Simple Git Desktop: when the first address of the server is IPv6 and
++	 * does not answer, go on with the first IPv4 one after 300 ms. Windows
++	 * has it from 10 1903 on; what is older says that it does not know it,
++	 * and is as before (README.md, patch 146).
++	 */
++	WinHttpSetOption(t->session, 140 /* WINHTTP_OPTION_IPV6_FAST_FALLBACK */, &fast_fallback, sizeof(fast_fallback));
++
+ 	/*
+```
+
+### 147. transports/winhttp.c (a machine that is gone is noticed on Windows, too)
+
+Where a server may be at work, only a cancel ends the wait (patches 32 and 44), and TCP's keepalive tells when the other machine is
+gone: after 60 seconds of silence it is asked every 3 seconds. Patch 44 set that on the request and did not look at the result.
+Windows refuses it there: Microsoft's documentation says of `WINHTTP_OPTION_TCP_KEEPALIVE` that it "can be set on a WinHttp session
+handle", and on Windows Server 2025 (GitHub Actions, run 52886269134) a request answers with error 12018, the wrong type of handle. So
+it was never in force for http and https on Windows, and where a machine was switched off while its server counted,
+nothing but a cancel ended the wait.
+
+It is set on the session now, right after that is opened: a session that has a connection refuses it (error 12019). Every connection
+of the session then has it. Windows has the option from 10 version 2004 on; an older one refuses it, and all is as before. The other
+options go to the handles that they are for: where Windows refuses one, the request ends with an error.
+(`WINHTTP_OPTION_PEERDIST_EXTENSION_STATE` alone, which is upstream's, is not looked at.)
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index 6c5a7323..fa8e1134 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -477,4 +477,2 @@ static int winhttp_leave_silence_to_us(HINTERNET request)
+ 	DWORD none = INFINITE;
+-	/* (as in socket.c; older systems do not have it: the machine that is gone is noticed later there) */
+-	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
+ 
+@@ -486,3 +484,2 @@ static int winhttp_leave_silence_to_us(HINTERNET request)
+ 
+-	WinHttpSetOption(request, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
+ 	return 0;
+@@ -1479,2 +1476,3 @@ static int winhttp_connect(
+ 	BOOL fast_fallback = TRUE;
++	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
+ 	/* Simple Git Desktop: README.md, patch 128. 1.2 is the oldest for all */
+@@ -1551,2 +1549,9 @@ static int winhttp_connect(
+ 
++	/*
++	 * Simple Git Desktop: as in socket.c, so that a machine that is gone is
++	 * noticed. Only a session takes it, and only before its first connection
++	 * (README.md, patch 147). Systems before Windows 10 2004 do not have it.
++	 */
++	WinHttpSetOption(t->session, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
++
+ 	/*
+```
+
+## Upgrading libgit2-sys
+
+1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out
+   resolves it; `git2` decides which versions are allowed). Unpack its `.crate` (from `~/.cargo/registry/cache`, or
+   `cargo vendor` in a scratch folder) over this folder, delete files that no longer exist upstream, and keep this README.
+2. Re-apply the patches (the diffs above): `git apply --directory=third_party/libgit2-sys --whitespace=nowarn` the diff above, or edit
+   `libgit2/src/libgit2/sysdir.c` by hand: put the early `return 0;` (with its comment) after the declarations of
+   `git_win32__find_system_dirs`. If libgit2 moved the function, the goal is the same: on Windows no lookup of
+   `git.exe`, `git.cmd` or the registry key.
+3. Update the versions and the SHA-256 above, `cargo metadata` to refresh `Cargo.lock`, and run
+   `python tools/gpui/licences.py generate` (the bundle must match) and `python tools/gpui/licences.py check`.
+4. `cargo test -p sgd_core --test libgit2_system_dirs` must pass (it fails when the lookup is back), and so must
+   `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 cargo test -p sgd_core --test native_transport --test native_g2` (redirects, the Windows
+   account, certificates, timeouts). Check again that
+   libgit2 has no other look-up or start the app can reach: `git_process_start` is called only from
+   `transports/ssh_exec.c`, which is compiled only with `GIT_SSH_EXEC` (this build defines `GIT_SSH` and
+   `GIT_SSH_LIBSSH2`, never `GIT_SSH_EXEC`); `RegOpenKeyExW` is used only in `sysdir.c`; `git_fs_path_find_executable` only by the process code.
+   `build.rs` of `libgit2-sys` runs `git submodule update` only when the vendored sources are missing.

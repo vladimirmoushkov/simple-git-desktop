@@ -50,6 +50,9 @@ end of the connection is theirs; `cut-length`, `cut-chunk` and `cut-close` leave
 chunks, and without either. --end-of list|rest: only these.
 For native_push_connection/at_its_end.rs: --behind FILE, --behind-to list|post|401|301. --trailers sends answers in chunks, with two
 fields after the last one. --list-status STATUS answers the list without a body, and --question-text BYTES gives a 401 one.
+--distance MS: the server is so far away, there and back.
+--two-steps: a sign-in with NTLM, which needs the same connection for its two steps, and counts for that connection. (Any
+password is taken: the client's part is what is tested.)
 """
 import argparse
 import base64
@@ -94,6 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             # the end of the connection is a reset, and not the end TLS has
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         log(f"from port {self.client_address[1]}", ".connections")
+        time.sleep(2 * ARGS.distance / 1000)  # (the way there and back for the connection, and for TLS)
 
     def _take(self, size):
         """So many bytes of the body, less at its end. (Without a buffer a read can give less than that.)"""
@@ -163,7 +167,19 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._hang_up()
 
+    # (of this connection: --two-steps)
+    signed_in = False
+
+    def _two_steps(self):
+        """Which message of NTLM the request has (1 or 3), or 0; and the first one."""
+        scheme, _, message = self.headers.get("Authorization", "").partition(" ")
+        message = base64.b64decode(message) if scheme == "NTLM" else b""
+        return (message[8], message) if message.startswith(b"NTLMSSP\0") else (0, message)
+
     def _authorized(self):
+        if ARGS.two_steps:
+            self.signed_in = self.signed_in or self._two_steps()[0] == 3
+            return self.signed_in
         if not ARGS.user:
             return True
         header = self.headers.get("Authorization", "")
@@ -180,6 +196,20 @@ class Handler(BaseHTTPRequestHandler):
             return False
         self.account = user
         return True
+
+    def _question(self):
+        if not ARGS.two_steps:
+            return 'Basic realm="sgd test"'
+        step, message = self._two_steps()
+        if step != 1:
+            return "NTLM"
+        # [MS-NLMP] 2.2.1.2: the flags are the client's, with a target and what is said of it, and without OEM names
+        name = "SGD".encode("utf-16-le")
+        info = b"".join(struct.pack("<HH", kind, len(name)) + name for kind in (2, 1)) + bytes(4)
+        flags = (struct.unpack_from("<I", message, 12)[0] | 0x00820001) & ~0x00000002
+        answer = b"NTLMSSP\0" + struct.pack("<IHHII", 2, len(name), len(name), 56, flags) + b"01234567" + bytes(8)
+        answer += struct.pack("<HHIBBHBBBB", len(info), len(info), 56 + len(name), 6, 1, 7600, 0, 0, 0, 15) + name + info
+        return "NTLM " + base64.b64encode(answer).decode()
 
     # (how many pushes came: for what happens to the first ones only)
     pushes = 0
@@ -262,6 +292,7 @@ class Handler(BaseHTTPRequestHandler):
         self.begun, self.chunks = time.monotonic(), 0
         self.connection.settimeout(None)
         log(f"{self.client_address[1]} {self.command}", ".served")
+        time.sleep(ARGS.distance / 1000)
         if ARGS.close_silently or ARGS.reset:
             self.close_connection = True
         if ARGS.reset == "request":
@@ -374,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
             if push:
                 self._push(401, body)
             self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="sgd test"')
+            self.send_header("WWW-Authenticate", self._question())
             if ARGS.endless_question and self.command == "POST":
                 self.send_header("Content-Length", "100")
                 self.end_headers()
@@ -644,6 +675,8 @@ def main():
     p.add_argument("--list-status", type=int)
     p.add_argument("--trailers", action="store_true")
     p.add_argument("--question-text", type=int, default=0)
+    p.add_argument("--two-steps", action="store_true")
+    p.add_argument("--distance", type=float, default=0)
     p.add_argument("--redirect-from")
     p.add_argument("--redirect-to")
     p.add_argument("--redirect-host", help="absolute origin for the Location header, e.g. http://127.0.0.1:1234")

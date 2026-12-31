@@ -36,9 +36,13 @@ fn openssl(dir: &Path, args: &[&str]) {
     assert!(output.status.success(), "openssl {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// Who signs in where the server asks for it.
+pub const SIGN_IN: (&str, &str) = ("person", "a-word");
+
 impl Server {
-    pub fn start() -> Server {
-        let folder = environment().root.join("https");
+    /// `asks`: the server wants a sign-in for every request. `distance`: so many milliseconds there and back.
+    pub fn start(asks: bool, distance: u32) -> Server {
+        let folder = environment().root.join(format!("https-{asks}-{distance}"));
         let root = folder.join("repositories");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -111,6 +115,10 @@ impl Server {
         let mut command = Command::new(python);
         command.arg("-I").arg(script).arg("--git").arg(common::git_executable()).arg("--root").arg(&root);
         command.arg("--tls-cert").arg(folder.join("cert.pem")).arg("--tls-key").arg(folder.join("key.pem"));
+        command.args(["--distance", &distance.to_string()]);
+        if asks {
+            command.args(["--user", SIGN_IN.0, "--password", SIGN_IN.1]);
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = command.spawn().expect("start the HTTPS server");
         let mut line = String::new();

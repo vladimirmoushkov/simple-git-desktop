@@ -236,6 +236,9 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn(
     let workdir = txn.repo.workdir().map(Path::to_path_buf).unwrap_or_default();
     let unmerged = unmerged_paths(&txn.index, how.operation)?;
     let reading = Reading::that_ends_a_conflict(how.cancel);
+    // What the files in conflict hold is stored, and flushed once, before the first of them is replaced: nothing names it, and
+    // it is all that is left of a resolution that was begun.
+    let batch = super::flush::batch(&txn.repo);
     settle(&mut txn, &workdir, &unmerged, how.target, &reading)?;
     failpoint("abort:between").map_err(|e| fatal_io("nothing was changed", &e))?;
     // Only now, with the files taken over: one that is saved before this is looked at as it is, and one that is saved later
@@ -252,6 +255,7 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn(
         changes.retain(|change| !left.contains(&change.path));
         adopt_working_files(&mut txn, &workdir, &left, &reading)?;
     }
+    batch.finish()?;
 
     failpoint("abort:settled").map_err(|e| fatal_io("nothing was changed", &e))?;
 

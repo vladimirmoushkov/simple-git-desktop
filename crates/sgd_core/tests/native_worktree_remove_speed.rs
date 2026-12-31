@@ -6,13 +6,16 @@
 //! number of files (1,000), `SGD_SPEED_IGNORED` the ignored files in each worktree (a tenth of the files),
 //! `SGD_SPEED_REPS` the turns (3), `SGD_WRITERS` the numbers of workers to measure, in turn (`1,2,4`; `default` or
 //! nothing: the machine's own rule), `SGD_SPEED_MAX` the largest ratio of ours to Git's that passes (1.5). Each result
-//! is an `EVIDENCE|speed worktree-remove ...` line with the medians of the turns.
+//! is an `EVIDENCE|speed worktree-remove ...` line with the medians of the turns. With `SGD_SPEED_SETTLED=1` the files are
+//! older than the index, so that nobody has to read them; `SGD_SPEED_MARKS` is how many more removals print their steps
+//! (`MARKS|...`, each with the milliseconds from the start to its end).
 
 #[path = "common/mod.rs"]
 mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use sgd_core::native_write::marks;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use support::*;
@@ -78,10 +81,17 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
         sgd_core::native_write::worktree_writer::set_workers(workers);
         let mut git_times: Vec<Duration> = Vec::new();
         let mut our_times: Vec<Duration> = Vec::new();
-        for turn in 0..reps {
+        for turn in 0..reps + env_usize("SGD_SPEED_MARKS", 0) {
+            let with_marks = turn >= reps;
             let name = format!("wt{label}{turn}");
             let git_path = add_worktree(&git_repo, &git_root, &name, files, extra);
             let our_path = add_worktree(&our_repo, &our_root, &name, files, extra);
+            if env_usize("SGD_SPEED_SETTLED", 0) > 0 {
+                std::thread::sleep(Duration::from_millis(1100));
+                for path in [&git_path, &our_path] {
+                    git_ok(path, &["update-index", "-q", "--refresh", "--force-write-index"]);
+                }
+            }
             let started = Instant::now();
             let mut args = vec!["worktree", "remove"];
             if force > 0 {
@@ -91,7 +101,9 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
             args.push("--");
             args.push(&shown);
             git_timed_ok(&git_repo, &[], &args);
-            git_times.push(started.elapsed());
+            if !with_marks {
+                git_times.push(started.elapsed());
+            }
             let git = native();
             let location = location(&our_repo);
             let tree = git
@@ -100,9 +112,17 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
                 .into_iter()
                 .find(|w| w.path.file_name() == our_path.file_name())
                 .expect("the worktree");
+            if with_marks {
+                marks::start();
+            }
             let started = Instant::now();
             git.remove_worktree_with(&location, &tree, force).expect("the removal");
-            our_times.push(started.elapsed());
+            let took = started.elapsed();
+            if with_marks {
+                println!("MARKS|worktree-remove {label}|{:.1} ms|{}", took.as_secs_f64() * 1000.0, marks::take());
+            } else {
+                our_times.push(took);
+            }
             assert!(!our_path.exists() && !git_path.exists());
         }
         git_times.sort();
@@ -111,8 +131,9 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
         let ratio = o.as_secs_f64() / g.as_secs_f64();
         worst = worst.max(ratio);
         println!(
-            "EVIDENCE|speed worktree-remove {label} files={files} ignored={} workers={} pairs={reps} git_ms={} \
+            "EVIDENCE|speed worktree-remove {label}{} files={files} ignored={} workers={} pairs={reps} git_ms={} \
              ours_ms={} ratio={ratio:.2}{}",
+            if env_usize("SGD_SPEED_SETTLED", 0) > 0 { " settled" } else { "" },
             env_usize("SGD_SPEED_IGNORED", files / 10),
             workers.map_or("default".to_string(), |n| n.to_string()),
             g.as_millis(),

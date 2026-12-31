@@ -321,11 +321,13 @@ pub(crate) struct Storing<'a> {
     pub takes_extended: bool,
     /// Contents were stored.
     pub is_used: std::cell::Cell<bool>,
+    /// So many threads read many files and store their objects, at most.
+    pub at_once: usize,
 }
 
 impl<'a> Storing<'a> {
     pub(crate) fn new(reading: &'a Reading, progress: Option<&'a dyn Fn(Progress)>) -> Storing<'a> {
-        Storing { reading, progress, takes_extended: true, is_used: false.into() }
+        Storing { reading, progress, takes_extended: true, is_used: false.into(), at_once: WORKERS }
     }
 
     /// The store, when one of `ways` leads there. What is not followed in its settings is refused here.
@@ -412,6 +414,24 @@ impl ConversionNames {
                 ),
             )
         })
+    }
+
+    /// Stores the file of `workdir` at `path`, for which `index` has no entry, as `git add` does: the object, and what the file
+    /// was just before it was read. None: it is no file, or something is wrong, which this does not tell.
+    pub(crate) fn stored(
+        &self,
+        repo: &Repository,
+        index: &Index,
+        workdir: &Path,
+        path: &str,
+        cancel: &Cancel,
+    ) -> Option<(git2::Oid, Box<std::fs::Metadata>)> {
+        let plan = self.plan(STAGE, path, &IndexView::new(repo, index)).ok()?;
+        let (odb, converter) = (repo.odb().ok()?, self.converter(STAGE).ok()?);
+        match store_file(&odb, workdir, path, plan, None, false, &converter, cancel).ok()? {
+            Added::Stored(id, meta) => Some((id, meta)),
+            Added::LeftToLibgit2 => None,
+        }
     }
 }
 
@@ -1643,7 +1663,7 @@ fn add_files(
     let workers = if paths.len() < PARALLEL_FROM {
         1
     } else {
-        std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS)
+        std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS).min(storing.at_once)
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = |odb: &git2::Odb<'_>| {

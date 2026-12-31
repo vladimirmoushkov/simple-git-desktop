@@ -13,6 +13,10 @@ pub(crate) const SHORTENED_LINE_MARKER: &str = "  [line shortened]";
 
 /// Cuts `text` to `limit` characters and marks it (C#: `SplitOutputAsync`'s `FinishSegment`).
 pub(crate) fn limit_field(text: &str, limit: usize) -> String {
+    // (no more characters than bytes: nothing to count in a line that short, as nearly every line of a patch is)
+    if text.len() <= limit {
+        return text.to_string();
+    }
     match text.char_indices().nth(limit) {
         Some((end, _)) => format!("{}{}", &text[..end], SHORTENED_LINE_MARKER),
         None => text.to_string(),
@@ -119,23 +123,23 @@ pub(crate) fn refuse_other_operation(git_directory: &Path, seen: &RepositoryStat
 }
 
 /// C#: `ParsePatchAsync` over the lines of a patch.
-pub(crate) fn parse_patch(lines: &[String]) -> Vec<PatchLine> {
+pub(crate) fn parse_patch(lines: Vec<String>) -> Vec<PatchLine> {
     let (mut old_line, mut new_line) = (0u32, 0u32);
     let (mut old_remaining, mut new_remaining) = (0u32, 0u32);
     let mut result = Vec::with_capacity(lines.len());
     for line in lines {
-        if let Some((old_start, old_count, new_start, new_count)) = hunk_header(line) {
+        if let Some((old_start, old_count, new_start, new_count)) = hunk_header(&line) {
             old_line = old_start;
             old_remaining = old_count.unwrap_or(1);
             new_line = new_start;
             new_remaining = new_count.unwrap_or(1);
-            result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Hunk, old_line: None, new_line: None });
+            result.push(PatchLine { text: line, kind: PatchLineKind::Hunk, old_line: None, new_line: None });
         } else if !line.is_empty() && (old_remaining > 0 || new_remaining > 0) {
             match line.as_bytes()[0] {
                 b'+' => {
                     new_remaining = new_remaining.saturating_sub(1);
                     result.push(PatchLine {
-                        text: line.clone(),
+                        text: line,
                         kind: PatchLineKind::Added,
                         old_line: None,
                         new_line: Some(new_line),
@@ -145,7 +149,7 @@ pub(crate) fn parse_patch(lines: &[String]) -> Vec<PatchLine> {
                 b'-' => {
                     old_remaining = old_remaining.saturating_sub(1);
                     result.push(PatchLine {
-                        text: line.clone(),
+                        text: line,
                         kind: PatchLineKind::Removed,
                         old_line: Some(old_line),
                         new_line: None,
@@ -156,7 +160,7 @@ pub(crate) fn parse_patch(lines: &[String]) -> Vec<PatchLine> {
                     old_remaining = old_remaining.saturating_sub(1);
                     new_remaining = new_remaining.saturating_sub(1);
                     result.push(PatchLine {
-                        text: line.clone(),
+                        text: line,
                         kind: PatchLineKind::Context,
                         old_line: Some(old_line),
                         new_line: Some(new_line),
@@ -164,16 +168,11 @@ pub(crate) fn parse_patch(lines: &[String]) -> Vec<PatchLine> {
                     old_line += 1;
                     new_line += 1;
                 }
-                _ => result.push(PatchLine {
-                    text: line.clone(),
-                    kind: PatchLineKind::Plain,
-                    old_line: None,
-                    new_line: None,
-                }),
+                _ => result.push(PatchLine { text: line, kind: PatchLineKind::Plain, old_line: None, new_line: None }),
             }
         } else {
             let kind = if line.starts_with('\\') { PatchLineKind::Plain } else { PatchLineKind::Header };
-            result.push(PatchLine { text: line.clone(), kind, old_line: None, new_line: None });
+            result.push(PatchLine { text: line, kind, old_line: None, new_line: None });
         }
     }
     result
@@ -232,4 +231,16 @@ pub(crate) fn is_object_id(value: &str) -> bool {
 
 pub(crate) fn ensure_object_id(value: &str) -> Result<()> {
     if is_object_id(value) { Ok(()) } else { Err(anyhow::anyhow!("A full Git object ID is required.")) }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    #[test]
+    fn a_line_is_shortened_by_its_characters_not_its_bytes() {
+        use super::{SHORTENED_LINE_MARKER, limit_field};
+        assert_eq!(limit_field("abc", 3), "abc");
+        // (more bytes than the limit, not more characters)
+        assert_eq!(limit_field("ééé", 3), "ééé");
+        assert_eq!(limit_field("éééé", 3), format!("ééé{SHORTENED_LINE_MARKER}"));
+    }
 }

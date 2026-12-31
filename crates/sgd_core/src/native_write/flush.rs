@@ -456,6 +456,16 @@ fn now(file: &std::fs::File) -> std::io::Result<()> {
     if NOTHING.get() { Ok(()) } else { by_handle(file, as_asked(RULES.get())) }
 }
 
+/// (Probe.)
+pub(super) fn write_out(file: &std::fs::File) -> std::io::Result<()> {
+    by_handle(file, FILE | WRITEOUT)
+}
+
+/// (Probe.)
+pub(super) fn flush_whole(file: &std::fs::File) -> std::io::Result<()> {
+    by_handle(file, FILE)
+}
+
 fn by_handle(file: &std::fs::File, how: c_int) -> std::io::Result<()> {
     #[cfg(unix)]
     let raw = std::os::fd::AsRawFd::as_raw_fd(file) as isize;

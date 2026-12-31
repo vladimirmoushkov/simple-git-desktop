@@ -10,7 +10,7 @@ mod support;
 
 use sgd_core::Cancel;
 use sgd_core::native_write::index_txn::IndexTxn;
-use sgd_core::native_write::refresh::{Refreshed, refresh_index};
+use sgd_core::native_write::refresh::{Refreshed, refresh_index, set_by_folders};
 use sgd_core::native_write::worktree_writer::set_workers;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -654,16 +654,25 @@ fn many_files(sb: &Sandbox, count: usize) -> std::path::PathBuf {
 }
 
 /// What it costs: a clean checkout is one look a file and no reads, the paths of the move are left out, and only the
-/// files whose stat data differ are read.
+/// files whose stat data differ are read. Where the folders are listed, only those are looked at by their names.
 #[test]
 fn a_clean_file_is_looked_at_once_and_not_read() {
+    for by_folders in [false, true] {
+        set_by_folders(Some(by_folders));
+        count_the_looks(by_folders);
+    }
+    set_by_folders(None);
+}
+
+fn count_the_looks(by_folders: bool) {
     let sb = Sandbox::new("refresh_count");
     let workdir = many_files(&sb, 300);
     let git = native();
     let mut txn = IndexTxn::begin(&workdir, "test").unwrap();
     let moved = ["d0/0.txt", "d1/1.txt"];
     let done = refresh_index(&mut txn, &git, "test", moved).unwrap();
-    assert_eq!(done, Refreshed { looked_at: 298, read: 0, renewed: 0 });
+    let by_name = if by_folders { 0 } else { 298 };
+    assert_eq!(done, Refreshed { looked_at: 298, by_name, read: 0, renewed: 0 });
     drop(txn);
     let now = SystemTime::now() - Duration::from_secs(50);
     for path in ["d2/2.txt", "d3/3.txt", "d1/1.txt"] {
@@ -673,7 +682,9 @@ fn a_clean_file_is_looked_at_once_and_not_read() {
     std::fs::write(workdir.join("d5/5.txt"), "longer than before\n").unwrap();
     let mut txn = IndexTxn::begin(&workdir, "test").unwrap();
     let done = refresh_index(&mut txn, &git, "test", moved).unwrap();
-    assert_eq!(done, Refreshed { looked_at: 298, read: 3, renewed: 2 }, "two touched, one edited, one resized");
+    let by_name = if by_folders { 4 } else { 298 };
+    let two_touched_one_edited_one_resized = Refreshed { looked_at: 298, by_name, read: 3, renewed: 2 };
+    assert_eq!(done, two_touched_one_edited_one_resized);
     assert!(txn.commit_if_changed().unwrap());
 }
 
@@ -735,4 +746,154 @@ fn a_file_edited_after_the_refresh_is_not_hidden() {
     let index = git2::Repository::open(&workdir).unwrap().index().unwrap();
     assert_eq!(index.get_path(Path::new("d1/1.txt"), 0).unwrap().file_size, 0, "a later status reads the file");
     assert_ne!(index.get_path(Path::new("d2/2.txt"), 0).unwrap().file_size, 0);
+}
+
+/// The refresh by the listings of the folders and the one by the names of the files write the same index, byte for byte: for
+/// files that were touched, copied, edited, resized, marked, removed or replaced by something else, a file whose name has other
+/// capitals than the index says, a folder with one tracked file, and one with many others beside its tracked files.
+#[test]
+fn the_listing_of_a_folder_says_what_the_looks_by_name_say() {
+    for (setting, racy, commands) in SETTINGS {
+        let sb = Sandbox::new("refresh_listed");
+        let d = sb.path("repo");
+        std::fs::create_dir_all(&d).unwrap();
+        git_ok(&d, &["init", "-q", "--initial-branch=main"]);
+        git_ok(&d, &["config", "user.name", COMMITTER.0]);
+        git_ok(&d, &["config", "user.email", COMMITTER.1]);
+        for name in ["crowded/a.txt", "crowded/z.txt", "one/alone.txt", "capitals/Name.txt", "capitals/b.txt"] {
+            write(&d, name, &format!("{name}\n"));
+        }
+        for name in ["was/a-file.txt", "was/a-link.txt", "was/a-folder/x.txt", "was/a-folder/y.txt", "was/there.txt"] {
+            write(&d, name, &format!("{name}\n"));
+        }
+        fill(&d);
+        for command in commands {
+            git_ok(&d, command);
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        disturb(&d, true);
+        for number in 0..300 {
+            write(&d, &format!("crowded/other-{number}.txt"), "not tracked\n");
+        }
+        // (a disk that tells capitals apart has no `Name.txt` then)
+        std::fs::rename(d.join("capitals/Name.txt"), d.join("capitals/between")).unwrap();
+        std::fs::rename(d.join("capitals/between"), d.join("capitals/NAME.txt")).unwrap();
+        std::fs::remove_file(d.join("was/a-file.txt")).unwrap();
+        std::fs::create_dir(d.join("was/a-file.txt")).unwrap();
+        std::fs::remove_dir_all(d.join("was/a-folder")).unwrap();
+        write(&d, "was/a-folder", "a file\n");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(d.join("was/a-link.txt")).unwrap();
+            std::os::unix::fs::symlink("there.txt", d.join("was/a-link.txt")).unwrap();
+        }
+        index_time(&d, racy);
+
+        let index = git_dir(&d).join("index");
+        let (before, time) = (std::fs::read(&index).unwrap(), time_of(&index));
+        let git = native();
+        let [by_name, listed] = [false, true].map(|by_folders| {
+            std::fs::write(&index, &before).unwrap();
+            set_time(&index, time);
+            set_by_folders(Some(by_folders));
+            let mut txn = IndexTxn::begin(&d, "test").unwrap();
+            let done = refresh_index(&mut txn, &git, "test", []).unwrap();
+            set_by_folders(None);
+            txn.commit_if_changed().unwrap();
+            (done, std::fs::read(&index).unwrap())
+        });
+        assert_eq!(Refreshed { by_name: 0, ..by_name.0 }, Refreshed { by_name: 0, ..listed.0 }, "{setting}");
+        assert!(by_name.1 == listed.1, "{setting}: another index");
+        // (without stat data in the index no file is clean before it was read, and racy ones are read too)
+        let is_asked_less = listed.0.by_name < by_name.0.by_name;
+        assert_eq!(is_asked_less, !racy && setting != "no stat data in the index", "{setting}: {by_name:?} {listed:?}");
+        assert!(by_name.0.read > 0 && by_name.0.looked_at > 20, "{setting}: {:?}", by_name.0);
+    }
+}
+
+/// A file that got new content through another name of it (a hard link), and one that a program has written and still has open:
+/// Windows is late with their sizes and times in the listing of the folder. A move that leaves them alone leaves them changed, as
+/// Git's does, and one that would write them is refused, as Git's is.
+#[test]
+fn a_change_that_a_listing_is_late_with_stays_visible() {
+    use std::io::Write;
+    // (`waits`: the first status is asked when the file is closed. One that was asked before would have looked at it by its name,
+    // which can bring the listing up to date.)
+    for case in 0..8 {
+        let [longer, is_moved, waits] = [1, 2, 4].map(|bit| case & bit != 0);
+        let what = format!("longer {longer}, the move writes them {is_moved}, first asked when closed {waits}");
+        let sb = Sandbox::new("refresh_late_listing");
+        let pair = Pair::empty(&sb);
+        let names = ["edited.txt", "grown.txt"];
+        let other_name = |d: &Path| git_dir(d).join("other-name");
+        pair.both(|d| {
+            two_branches(d);
+            if is_moved {
+                git_ok(d, &["switch", "-q", "other"]);
+                names.iter().for_each(|name| write(d, name, "of the other branch\n"));
+                git_ok(d, &["add", "--", names[0], names[1]]);
+                git_dated_ok(d, T0 + 120, &["commit", "-q", "-m", "both"]);
+                git_ok(d, &["switch", "-q", "main"]);
+            }
+            std::fs::hard_link(d.join(names[0]), other_name(d)).unwrap();
+            rewrite_index(d);
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        let new = |d: &Path, name: &str| {
+            let mut bytes = std::fs::read(d.join(name)).unwrap();
+            bytes[0] ^= 1;
+            bytes.extend_from_slice(if longer { b"more" } else { b"" });
+            bytes
+        };
+        let expected = names.map(|name| new(&pair.native, name));
+        let open = [&pair.git, &pair.native].map(|d| {
+            let through_the_other = new(d, names[0]);
+            std::fs::write(other_name(d), through_the_other).unwrap();
+            let bytes = new(d, names[1]);
+            let mut file = std::fs::File::options().write(true).open(d.join(names[1])).unwrap();
+            file.write_all(&bytes).unwrap();
+            file
+        });
+        assert_eq!(switch(&what, &pair, "other"), !is_moved, "{what}: Git switches");
+        // Our own status asks the listings too, as Git's does with `core.fscache`. What each says is for the log. (Git's without
+        // it is asked last: it looks at each file by its name.)
+        let who = ["ours", "Git's with core.fscache", "Git's without"];
+        let status = |moment: &str| {
+            let (git, at, d) = (native(), location(&pair.native), &pair.native);
+            let ours: Vec<String> = git.status(&at).unwrap().changes.into_iter().map(|change| change.path).collect();
+            let by_git = |fscache: &str| -> Vec<String> {
+                let args = ["--no-optional-locks", "-c", fscache, "status", "--porcelain"];
+                git_ok(d, &args).lines().map(|line| line[3..].to_string()).collect()
+            };
+            let all = [ours, by_git("core.fscache=true"), by_git("core.fscache=false")];
+            let seen = all.map(|status| names.map(|name| status.iter().any(|path| path == name)));
+            for (who, [linked, open]) in who.iter().zip(seen) {
+                println!("EVIDENCE|late listing|{what}, {moment}|{who}: the hard link {linked}, the open file {open}");
+            }
+            assert!(cfg!(windows) || seen == [[true; 2]; 3], "{what}, {moment}: {seen:?}");
+        };
+        if !waits {
+            status("still open");
+        }
+        drop(open);
+        status("closed");
+        for name in names {
+            drop(std::fs::File::open(pair.native.join(name)).unwrap());
+        }
+        status("opened by its own name");
+        for d in [&pair.git, &pair.native] {
+            for (name, expected) in names.iter().zip(&expected) {
+                assert!(std::fs::read(d.join(name)).unwrap() == *expected, "{what}: the content of {name}");
+            }
+            let status = git_ok(d, &["-c", "core.fscache=false", "status", "--porcelain"]);
+            assert_eq!(status, " M edited.txt\n M grown.txt\n", "{what}: {}", d.display());
+        }
+        compare(&what, &pair.git, &pair.native);
+    }
+}
+
+/// The index knows the files as they are now, and is newer than they are.
+fn rewrite_index(d: &Path) {
+    git_ok(d, &["update-index", "-q", "--refresh"]);
+    index_time(d, false);
 }

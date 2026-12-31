@@ -80,6 +80,7 @@ pub(crate) mod state_files;
 pub mod stopped_switch;
 pub(crate) mod submodules_left;
 pub(crate) mod template;
+mod together;
 pub(crate) mod tree_paths;
 pub mod worktree_guard;
 pub(crate) mod worktree_lfs;

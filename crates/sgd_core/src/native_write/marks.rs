@@ -9,6 +9,12 @@ thread_local! {
     static MARKS: RefCell<Option<(Instant, String)>> = const { RefCell::new(None) };
 }
 
+/// (Probe.) Whether `SGD_TRY` names this other way.
+pub fn tries(what: &str) -> bool {
+    static ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| std::env::var("SGD_TRY").unwrap_or_default()).split(',').any(|one| one == what)
+}
+
 /// From now on this thread notes the steps of its writes.
 #[doc(hidden)]
 pub fn start() {

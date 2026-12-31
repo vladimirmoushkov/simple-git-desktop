@@ -1269,6 +1269,11 @@ const READ_LIMIT: u64 = 256 * 1024 * 1024;
 /// Fewer files than this are read on the calling thread.
 const PARALLEL_FROM: usize = 64;
 
+thread_local! {
+    /// (Probe.)
+    static TOGETHER: std::cell::Cell<Option<*const super::together::Together>> = const { std::cell::Cell::new(None) };
+}
+
 /// What a worker made of one file: its object is stored, or the file is left to libgit2's `add_path` (a link, a
 /// file that vanished, an assume-unchanged file: `stage` does nothing with that one).
 enum Added {
@@ -1474,6 +1479,10 @@ fn store_content(
     converter: &Converter,
 ) -> Result<git2::Oid> {
     let content = converter.to_git(plan, path, bytes, &mut index_copy(odb, existing)).map_err(stopped_error)?;
+    if let Some(together) = TOGETHER.get() {
+        // SAFETY: (probe) set by the thread that has it borrowed, for the time of this call.
+        return Ok(unsafe { &*together }.put(odb, &content)?);
+    }
     odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))
 }
 
@@ -1645,6 +1654,12 @@ fn add_files(
     } else {
         std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS)
     };
+    let tried = [("one-thread", 1), ("two-threads", 2), ("eight-threads", 8), ("sixteen-threads", 16)];
+    let tried = tried.into_iter().find(|(way, _)| super::marks::tries(way));
+    let workers = tried.filter(|_| workers > 1).map_or(workers, |(_, threads)| threads);
+    let out = [("written-together-4", 4), ("written-together-16", 16)];
+    let out = out.into_iter().find(|(way, _)| super::marks::tries(way)).map(|(_, threads)| threads);
+    let together = out.map(|_| super::together::Together::of(&txn.repo)).transpose().map_err(|e| super::fatal(&e))?;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = |odb: &git2::Odb<'_>| {
         loop {
@@ -1657,7 +1672,11 @@ fn add_files(
             }
             let (Way::AsGit(plan) | Way::Large(plan)) = plans[at];
             let outcome = cancel.check().map_err(anyhow::Error::from).and_then(|()| {
-                store_file(odb, workdir, &paths[at], plan, jobs[at].0.as_ref(), jobs[at].1, &converter, cancel)
+                TOGETHER.set(together.as_ref().map(std::ptr::from_ref));
+                let done =
+                    store_file(odb, workdir, &paths[at], plan, jobs[at].0.as_ref(), jobs[at].1, &converter, cancel);
+                TOGETHER.set(None);
+                done
             });
             let failed = outcome.is_err();
             *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
@@ -1685,6 +1704,9 @@ fn add_files(
                 });
             }
         });
+    }
+    if let (Some(together), Some(threads)) = (together, out) {
+        together.finish(threads)?;
     }
     if trace {
         eprintln!("stage: objects stored by {workers} workers at {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);

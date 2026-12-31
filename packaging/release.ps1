@@ -139,14 +139,16 @@ function Get-GitRoot { Split-Path (Split-Path (Split-Path ((& git --exec-path) -
 
 # ------------------------------------------------------------------------------------------------ records
 
-# The files of the repository that compile a document of docs/ or CHANGELOG.md into the app.
+$cellList = 'packaging/release-cells.txt'
+
+# The files of the repository that compile a document of docs/, CHANGELOG.md or the list of cells into the app.
 function Get-CompiledDocuments {
     $balanced = '(?<![A-Za-z_])(include_str|include_bytes|include)!\s*\((?>[^()]+|\((?<d>)|\)(?<-d>))*(?(d)(?!))\)'
     foreach ($source in Invoke-Git ls-files '--' '*.rs') {
         $path = Join-Path $Repository $source
         if (-not (Test-Path -LiteralPath $path)) { continue }
         $text = [IO.File]::ReadAllText($path)
-        if ((Split-Path $source -Leaf) -eq 'build.rs' -and $text -match '"[^"\r\n]*(docs[/\\]|CHANGELOG)[^"\r\n]*"|"docs"') { "$source (a build script that names docs or the changelog)" }
+        if ((Split-Path $source -Leaf) -eq 'build.rs' -and $text -match '"[^"\r\n]*(docs[/\\]|CHANGELOG|release-cells)[^"\r\n]*"|"docs"') { "$source (a build script that names docs, the changelog or the list of cells)" }
         foreach ($match in [regex]::Matches($text, $balanced)) {
             $literals = @([regex]::Matches($match.Value, '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notmatch '^(CARGO_MANIFEST_DIR|OUT_DIR)$' })
             if (-not $literals -or $match.Value -match 'OUT_DIR') { continue }
@@ -156,13 +158,35 @@ function Get-CompiledDocuments {
             }
             $target = [IO.Path]::GetFullPath((Join-Path $base (($literals -join '').TrimStart('/', '\'))))
             $relative = [IO.Path]::GetRelativePath($Repository, $target) -replace '\\', '/'
-            if ($relative -like 'docs/*' -or $relative -eq 'CHANGELOG.md') { "$source (includes $relative)" }
+            if ($relative -like 'docs/*' -or $relative -in 'CHANGELOG.md', $cellList) { "$source (includes $relative)" }
         }
     }
 }
 
-# The record for HEAD: of HEAD itself, or of an earlier commit when everything after it changes only CHANGELOG.md and
-# files under docs/ and none of those is compiled into the app. Returns the record and the exception to print.
+# The lines of release-cells.txt by what they are: Asked (the cells a record must have), Accepted and Final. Comments and
+# empty lines are none of them.
+function Split-CellList([string[]] $Lines) {
+    $said = @($Lines | Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+    $final = @($said | Where-Object { $_ -like 'final:*' })
+    $accepted = @($said | Where-Object { $_ -match '^accepted(\s|$)' })
+    [pscustomobject]@{ Asked = @($said | Where-Object { $_ -notin $final -and $_ -notin $accepted }); Accepted = $accepted; Final = $final }
+}
+
+# Why the list of cells asks for something else in $Head than in $Commit; nothing when the cells are the same, line by line.
+function Get-AskedChange([string] $Commit, [string] $Head) {
+    $asked = foreach ($at in $Commit, $Head) {
+        $lines = @(if (Test-GitSuccess cat-file -e "${at}:$cellList") { Invoke-Git show "${at}:$cellList" })
+        , @((Split-CellList $lines).Asked)
+    }
+    for ($i = 0; $i -lt [Math]::Max($asked[0].Count, $asked[1].Count); $i++) {
+        $then, $now = foreach ($cells in $asked) { if ($i -lt $cells.Count) { $cells[$i] } else { '(nothing)' } }
+        if ($then -cne $now) { return "$cellList asks for other cells: '$now', and in the record's commit '$then'" }
+    }
+}
+
+# The record for HEAD: of HEAD itself, or of an earlier commit when everything after it changes only CHANGELOG.md, files
+# under docs/ and lines of the list of cells that ask for none, and none of those files is compiled into the app. Returns
+# the record and the exception to print.
 function Find-Record([string] $Prefix, [string] $Head) {
     $exact = Join-Path $Records "$Prefix$Head.txt"
     if (Test-Path -LiteralPath $exact) { return [pscustomobject]@{ Path = $exact; Commit = $Head; Exception = $null; Refusal = $null } }
@@ -175,10 +199,11 @@ function Find-Record([string] $Prefix, [string] $Head) {
         if (-not (Test-GitSuccess merge-base --is-ancestor $commit $Head)) { continue }
         $distance = [int]@(Invoke-Git rev-list --count "$commit..$Head")[0]
         $changed = @(Invoke-Git diff --name-only --no-renames $commit $Head)
-        $other = @($changed | Where-Object { $_ -ne 'CHANGELOG.md' -and $_ -notlike 'docs/*' })
+        $other = @($changed | Where-Object { $_ -cnotin 'CHANGELOG.md', $cellList -and $_ -notlike 'docs/*' })
         $why = $null
         if ($other) { $why = "later commits change $($other[0]) (and $($other.Count - 1) more)" }
-        else {
+        elseif ($changed -ccontains $cellList) { $why = Get-AskedChange $commit $Head }
+        if (-not $why) {
             $compiled = @(Get-CompiledDocuments)
             if ($compiled) { $why = "documents are compiled into the app, $($compiled[0])" }
         }
@@ -210,6 +235,33 @@ function Read-BenchmarkRecord([string] $Path) {
     }
     $cells
 }
+
+# The cells that may be slower than Git in this release, from the "accepted" lines of release-cells.txt: Accepted (Cell,
+# Limit, Reason) and Problems. A line that says less than it has to accepts nothing.
+function Read-AcceptedCells([string[]] $Lines) {
+    $accepted = [System.Collections.Generic.List[object]]::new()
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $named = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($line in $Lines) {
+        if ($line -notmatch '^accepted\s+(?<limit>[0-9]+(?:\.[0-9]+)?)\s+(?<cell>[^|]*[^|\s])\s*(?:\|(?<reason>.*))?$') {
+            $problems.Add("release-cells.txt: not `"accepted <highest ratio> <cell> | <reason>`": $line")
+            continue
+        }
+        $cell = $Matches['cell']
+        $reason = "$($Matches['reason'])".Trim()
+        $limit = [double]::Parse($Matches['limit'], [cultureinfo]::InvariantCulture)
+        $faults = @(
+            if (-not $named.Add($cell)) { 'the cell is accepted twice' }
+            if (-not $reason) { 'no reason' }
+            if ($limit -le 1.0) { 'the highest ratio is not above 1.00' }
+        )
+        if ($faults) { $problems.Add("release-cells.txt: $($faults -join ', '): $line") }
+        else { $accepted.Add([pscustomobject]@{ Cell = $cell; Limit = $limit; Reason = $reason }) }
+    }
+    [pscustomobject]@{ Accepted = $accepted; Problems = $problems }
+}
+
+function Format-Ratio([double] $Ratio) { $Ratio.ToString('0.00##', [cultureinfo]::InvariantCulture) }
 
 function Save-BenchmarkRecord([string] $Folder) {
     $commitFile = Join-Path $Folder 'commit.txt'
@@ -548,20 +600,32 @@ function Invoke-Preflight {
     }
 
     $bench = Find-Record 'bench-' $head
-    $list = Join-Path $Repository 'packaging/release-cells.txt'
-    $wanted = @(Get-Content -LiteralPath $list | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
-    if ($wanted -notcontains 'final: yes') { $problems.Add('packaging/release-cells.txt is not marked final') }
-    $wanted = @($wanted | Where-Object { $_ -notlike 'final:*' })
-    if (-not $wanted) { $problems.Add('packaging/release-cells.txt lists no cell') }
+    $list = Split-CellList (Get-Content -LiteralPath (Join-Path $Repository $cellList))
+    if ($list.Final -notcontains 'final: yes') { $problems.Add("$cellList is not marked final") }
+    $exceptions = Read-AcceptedCells $list.Accepted
+    foreach ($problem in $exceptions.Problems) { $problems.Add($problem) }
+    if (-not $list.Asked) { $problems.Add("$cellList lists no cell") }
     if (-not $bench.Path) { $problems.Add("no benchmark record for $($head.Substring(0, 8))$(if ($bench.Refusal) { ": $($bench.Refusal)" })") }
     else {
         if ($bench.Exception) { $notes.Add("benchmarks: $($bench.Exception)") }
         if ((Read-Values $bench.Path)['commit'] -ne $bench.Commit) { $problems.Add("the benchmark record $($bench.Path) names another commit") }
         $cells = Read-BenchmarkRecord $bench.Path
-        foreach ($entry in $wanted) {
+        foreach ($entry in $list.Asked) {
             if (-not @($cells.Keys | Where-Object { $_ -ceq $entry -or $_.StartsWith("$entry ", [StringComparison]::Ordinal) })) { $problems.Add("benchmark cell missing: $entry") }
         }
-        foreach ($cell in @($cells.Keys | Sort-Object)) { if ($cells[$cell] -gt 1.0) { $problems.Add("slower than Git: $cell, ratio $($cells[$cell])") } }
+        foreach ($cell in @($cells.Keys | Sort-Object)) {
+            if ($cells[$cell] -le 1.0) { continue }
+            $exception = $exceptions.Accepted | Where-Object { $_.Cell -ceq $cell }
+            if (-not $exception) { $problems.Add("slower than Git: $cell, ratio $($cells[$cell])") }
+            elseif ($cells[$cell] -gt $exception.Limit) { $problems.Add("slower than Git: $cell, ratio $($cells[$cell]), accepted up to $(Format-Ratio $exception.Limit)") }
+            else { $notes.Add("slower than Git, accepted: $cell, ratio $(Format-Ratio $cells[$cell]), at most $(Format-Ratio $exception.Limit): $($exception.Reason)") }
+        }
+        # an exception does not outlive its cause
+        foreach ($exception in $exceptions.Accepted) {
+            $cell = @($cells.Keys | Where-Object { $_ -ceq $exception.Cell })
+            if (-not $cell) { $problems.Add("release-cells.txt accepts a cell that the record does not have: $($exception.Cell)") }
+            elseif ($cells[$cell[0]] -le 1.0) { $problems.Add("release-cells.txt accepts a cell that is not slower than Git, ratio $(Format-Ratio $cells[$cell[0]]): $($exception.Cell)") }
+        }
     }
 
     if (-not (Test-Path -LiteralPath $GhPath)) { $problems.Add("gh is not at $GhPath") }

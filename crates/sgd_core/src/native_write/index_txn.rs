@@ -730,7 +730,7 @@ impl IndexTxn {
     /// attribute and ignore lookups cost about 4 ms each on Windows, ten times the time of reading and hashing it.
     /// A conflicted path is resolved by it.
     pub fn stage_stored(&mut self, relative: &str, id: git2::Oid, stat: &std::fs::Metadata) -> Result<(), Error> {
-        let (existing, name) = self.meant(relative)?;
+        let (existing, name) = super::marks::MEANT.run(|| self.meant(relative))?;
         if let Some(entry) = &existing
             && entry.flags & ASSUME_VALID != 0
         {
@@ -749,9 +749,20 @@ impl IndexTxn {
         entry.mode = file_mode::staged(self.settings, existing.as_ref().map(|e| e.mode), from_stat);
         entry.path = name.into_bytes();
         self.fresh.insert(entry.path.clone());
-        self.index.add(&entry)?;
+        super::marks::ENTERED.run(|| self.index.add(&entry))?;
         self.capitals.get_mut().entered(before, &self.index, &entry.path);
         Ok(())
+    }
+
+    /// (Probe.) The index has no owner until this is called with false.
+    pub(super) fn probe_alone(&mut self, begins: bool) -> Result<(), Error> {
+        if begins {
+            self.capitals.get_mut().forget();
+            let mut detached = self.ids.new_index()?;
+            self.repo.set_index(&mut detached)
+        } else {
+            self.repo.set_index(&mut self.index)
+        }
     }
 
     /// Enters `entries` (ids that are known to be in the object store, such as the entries of HEAD's tree) in the index

@@ -44,6 +44,7 @@ use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::hooks::HookSet;
 use crate::native_write::identity::{self, Ident, Role};
 use crate::native_write::index_txn::{IndexTxn, PushedOut};
+use crate::native_write::marks::mark;
 use crate::native_write::refs::HeadState;
 use crate::native_write::sparse_move::{self, Border, Conflicts};
 use crate::native_write::staging::{StashRules, Storing};
@@ -281,7 +282,9 @@ pub(crate) fn push(
     let repo_config_flag =
         crate::config_value::as_they_are(&repo).ok().and_then(|c| c.get_string("core.logallrefupdates").ok());
     // what there is to save, as the status says it (a status that is not exact is refused, never guessed)
+    mark("opened");
     let status = git.status(location)?;
+    mark("status");
     if let Some(reason) = &status.refused {
         return Err(unsupported_error(OP, format!("the status could not be read ({reason}); nothing was changed")));
     }
@@ -394,6 +397,7 @@ pub(crate) fn push(
     }
     cancel.check()?;
 
+    mark("names of the commits");
     // the index lock, and in it the working files as the stash will hold them
     drop(head_commit);
     let mut txn = IndexTxn::begin_in(&repo, OP, None)?;
@@ -444,6 +448,7 @@ pub(crate) fn push(
     // Everything the stash holds is flushed once, before its reference names it. (The app asks nobody anything meanwhile.)
     let batch = native_write::flush::batch(&txn.repo);
     let index_tree = txn.write_tree().map_err(|e| native_write::fatal(&e))?;
+    mark("trees of the index");
     let outside = changed_among(&txn, &outside)?;
     if is_nothing_listed && outside.is_empty() && index_tree == head_tree {
         return Ok(StashPushResult { created: false, id: None, left, with_a_git });
@@ -484,6 +489,7 @@ pub(crate) fn push(
         txn.check_paths(git, OP, new, StashRules::None, cancel)
             .map_err(|e| with_note(e, "Cannot save the untracked files"))?;
     }
+    mark("what to save");
     refuse_file_and_folder(&txn, &changed)?;
     // Git refreshes the index first, while the files and the attributes are still the ones that go into the stash: see
     // `native_write::refresh`. The changed files are staged or removed below.
@@ -492,6 +498,7 @@ pub(crate) fn push(
         .map_err(|e| nothing_changed(format!("the index could not be compared with the files ({})", e.message())))?;
     txn.stage_paths_with(git, OP, &changed, StashRules::IndexWithout(&gone), &storing, cancel)
         .map_err(|e| with_note(e, "Cannot save the current worktree state"))?;
+    mark("changed files saved");
     let mut kept_missing: Vec<String> = Vec::new();
     for change in tracked.iter().filter(|c| c.worktree_code == 'D') {
         if of_head.contains(change.path.as_str()) {
@@ -508,6 +515,7 @@ pub(crate) fn push(
         txn.stage_delete(path).map_err(|e| native_write::fatal(&e))?;
     }
     let work_tree = txn.write_tree().map_err(|e| native_write::fatal(&e))?;
+    mark("trees of the files");
     // the untracked files: staged into the same copy, so that the proof sees them as tracked, and then taken out of
     // the tree of the stash itself (they are in `U`)
     let mut taken: Vec<Change> = Vec::new();
@@ -538,6 +546,7 @@ pub(crate) fn push(
     }
 
     let has_large = storing.is_used.get();
+    mark("new files saved");
 
     // the move that follows the stash, and the proof of it before anything is written
     let work_tree_object = txn.repo.find_tree(work_tree).map_err(|e| native_write::fatal(&e))?;
@@ -570,7 +579,9 @@ pub(crate) fn push(
             ),
         ));
     }
+    mark("what to move");
     let token = prove_move_across(&request, &txn.repo, &txn.index, border.as_ref())?;
+    mark("proved");
     // Git cleans before it resets, by the rules as they are now: what a stashed `.gitignore` ignores stays
     let mut folders = Vec::new();
     if include_untracked {
@@ -583,6 +594,7 @@ pub(crate) fn push(
             .and_then(|rules| folders_not_ignored(&rules, &workdir, &submodules, composes))
             .map_err(|decline| unsupported_error(OP, format!("{decline}; nothing was changed")))?;
     }
+    mark("folders not ignored");
     refuse_a_second_stash(git, &txn.repo, location, (index_tree, work_tree, untracked_tree), head_id)?;
     step("stash:proved")?;
     cancel.check()?;
@@ -610,7 +622,9 @@ pub(crate) fn push(
         parents.push(commit(tree, &[], &format!("untracked files on {place}\n"))?);
     }
     let work_commit = commit(work_tree, &parents, &stash_message)?;
+    mark("commits");
     batch.finish()?;
+    mark("batch flushed");
     step("stash:ref")?;
     let expected = match repo.refname_to_id("refs/stash") {
         Ok(id) => Some(id),
@@ -636,6 +650,7 @@ pub(crate) fn push(
         }
     };
 
+    mark("entry in the list");
     // the files: HEAD's, and the untracked ones gone
     if let Err(error) = step("stash:files") {
         return Err(taken_back(error));
@@ -649,6 +664,7 @@ pub(crate) fn push(
             return Err(taken_back(stopped.unchanged(nothing_changed(&stopped.cause))));
         }
     };
+    mark("files moved");
     // (the refresh knew nothing of the files the reset writes)
     txn.mark_fresh(applied.written.iter().cloned());
     // `reset --hard` leaves the index with its cache tree primed (HEAD's tree), which Git's own next read uses
@@ -703,6 +719,7 @@ pub(crate) fn push(
     // takes them away; test `what_a_stop_left_goes_with_the_stash_and_stays_without_one`)
     let _ = failpoint("stash:left-files");
     native_write::branches::clear_branch_state(&location.git_directory);
+    mark("end");
     Ok(StashPushResult { created: true, id: Some(work_commit.to_string()), left, with_a_git })
 }
 

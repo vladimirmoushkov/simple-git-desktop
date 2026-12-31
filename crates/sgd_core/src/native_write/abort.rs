@@ -241,7 +241,9 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn(
     // Only now, with the files taken over: one that is saved before this is looked at as it is, and one that is saved later
     // is not what was taken over, which the proof below refuses.
     allowed()?;
+    super::marks::mark("abort: asked what more is lost");
     let settled = super::index_tree::write(&txn.repo, &mut txn.index, false).map_err(|e| super::fatal(&e))?;
+    super::marks::mark("abort: trees of the settled index");
     let from = txn.repo.find_tree(settled).map_err(|e| super::fatal(&e))?;
     let target = txn.repo.find_commit(how.target).and_then(|commit| commit.tree()).map_err(|e| super::fatal(&e))?;
     let mut changes = checkout_guards::changes_for(&txn.repo, Some(&from), &target, how.operation)?;
@@ -282,6 +284,7 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn(
             }
         }
     }
+    super::marks::mark("abort: staged files compared");
     let request = MoveRequest {
         git: how.git,
         location: how.location,
@@ -304,6 +307,7 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn(
         Err(lacks) if bring::ends_with_a_list(&lacks) => return Err(lacks),
         proof => proof,
     };
+    super::marks::mark("abort: proved");
     how.cancel.check()?;
     let mut blocking = proof.as_ref().err().map(blockers).unwrap_or_default();
     let judged = proof.is_ok() || !blocking.is_empty();
@@ -368,7 +372,9 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn(
         })?;
     }
     let git_dir = txn.repo.path().to_path_buf();
+    super::marks::mark("abort: files moved");
     let compared = super::staging::smudge_racy_entries(&mut txn, how.git, how.operation);
+    super::marks::mark("abort: young files compared");
     let rewritten = compared.and_then(|()| txn.commit_if_changed()).map_err(|error| {
         let error = super::partial_error(
             how.operation,
@@ -528,9 +534,12 @@ fn lost_with_merge(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<St
         names: ConversionNames::new(git, repo, MERGE).ok(),
     };
     let unmerged = unmerged_paths(index, MERGE)?;
+    super::marks::mark("lost: begun");
     let mut lost = files.edited_in_conflict(&unmerged, left.as_mut(), &head)?;
+    super::marks::mark("lost: files in conflict");
     let mut version_left = |path: &str| left.as_mut().and_then(|tree| version_in(tree, path));
     let staged = repo.diff_tree_to_index(Some(&head), Some(index), None).map_err(|e| super::fatal(&e))?;
+    super::marks::mark("lost: index compared with HEAD");
     for delta in staged.deltas() {
         let file = delta.new_file();
         let (Some(bytes), mode) = (file.path_bytes(), u32::from(file.mode())) else { continue };
@@ -859,7 +868,9 @@ impl Git {
         let repo = super::open_for_write(self, location, MERGE)?;
         must_be_merging(repo.path())?;
         let index = repo.read_index().map_err(|e| super::fatal(&e))?;
-        lost_with_merge(self, &repo, &index)
+        let lost = lost_with_merge(self, &repo, &index);
+        super::marks::mark("counted what is lost");
+        lost
     }
 
     /// `git merge --abort`: the files and the index go back to HEAD, and the changes that `--autostash` put aside come back.

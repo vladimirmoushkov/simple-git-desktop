@@ -231,6 +231,10 @@ pub(super) fn look_once(path: &Path, replacing: bool) -> Looked {
 /// made on one file, which cannot be exchanged in between. Without such a handle (refused, or another system) the
 /// look is [`see_with_metadata`]'s and the delete goes by name, as before.
 fn second_look(path: &Path) -> (Seen, Option<std::fs::Metadata>, Option<std::fs::File>) {
+    super::marks::SECOND.run(|| second_look_now(path))
+}
+
+fn second_look_now(path: &Path) -> (Seen, Option<std::fs::Metadata>, Option<std::fs::File>) {
     #[cfg(windows)]
     {
         match open_for_delete(path, READ_ATTRIBUTES | WRITE_ATTRIBUTES) {
@@ -251,6 +255,10 @@ fn second_look(path: &Path) -> (Seen, Option<std::fs::Metadata>, Option<std::fs:
 
 /// Removes the file or link that [`second_look`] found (`held`, when it has a handle) and whose metadata is `meta`.
 fn delete_seen(held: Option<std::fs::File>, path: &Path, meta: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    super::marks::DELETED.run(|| delete_seen_now(held, path, meta))
+}
+
+fn delete_seen_now(held: Option<std::fs::File>, path: &Path, meta: Option<&std::fs::Metadata>) -> std::io::Result<()> {
     let readonly = meta.is_some_and(|meta| meta.permissions().readonly());
     #[cfg(windows)]
     if let (Some(held), Some(meta)) = (held, meta) {
@@ -2060,7 +2068,8 @@ impl<'a> Worker<'a> {
     /// was written of the new one goes again ([`Worker::take_back`]), so that the next try finds nothing in its way.
     fn write_in_place(&self, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
         // (the blob's bytes are read in place, copied only where the conversion changes them)
-        let read = self.odb().and_then(|odb| super::find_blob(odb, id).map_err(|error| error.message().to_string()));
+        let read = super::marks::BLOB
+            .run(|| self.odb().and_then(|odb| super::find_blob(odb, id).map_err(|error| error.message().to_string())));
         let blob = match read {
             Ok(blob) => blob,
             Err(text) => return Outcome::Failed(format!("{} was not written ({text})", job.path)),
@@ -2107,7 +2116,7 @@ impl<'a> Worker<'a> {
         if let Err(error) = super::failpoint(&format!("worktree:create:{}", job.path)) {
             return Outcome::Failed(format!("{} was not written ({}){gone_note}{shows}", job.path, reason(&error)));
         }
-        let created = create_after_delete(path, &options, self.prepared.first_checkout);
+        let created = super::marks::CREATED.run(|| create_after_delete(path, &options, self.prepared.first_checkout));
         let mut file = match created {
             Ok(file) => {
                 Made::file(self.made, path);
@@ -2121,12 +2130,12 @@ impl<'a> Worker<'a> {
                 return Outcome::Failed(format!("{} was not written ({}){gone_note}{shows}", job.path, reason(&error)));
             }
         };
-        let mut result = fill(&mut file, job, &content);
+        let mut result = super::marks::FILLED.run(|| fill(&mut file, job, &content));
         // (the open handle's: by its name it could be somebody else's file)
         let written = file.metadata();
         // a file that could not be finished goes again, while it is open: its number cannot be given to another file
         let mut taken_back = result.is_err().then(|| self.take_back(job, path, &content, written.as_ref().ok(), false));
-        let closed = crate::written::close(file, path);
+        let closed = super::marks::CLOSED.run(|| crate::written::close(file, path));
         if let (Ok(()), Err(error)) = (&result, closed) {
             taken_back = Some(self.take_back(job, path, &content, written.as_ref().ok(), true));
             result = Err(error);

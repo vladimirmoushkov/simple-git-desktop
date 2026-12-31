@@ -136,7 +136,10 @@ fn main() {
         let line = line.expect("a line");
         let (operation, folder) = line.split_once(' ').expect("an operation and a folder");
         let start = std::time::Instant::now();
+        native_write::marks::clocks();
+        native_write::marks::start();
         let done = run(&git, operation, folder);
+        native_write::marks::mark("end");
         let taken = start.elapsed().as_micros();
         let said = match done {
             Ok(text) => format!("DONE {text}"),
@@ -144,6 +147,7 @@ fn main() {
             Err(error) => format!("STOP {error:#}"),
         };
         let said = said.replace('\n', "\\n");
+        eprintln!("{}|{}", native_write::marks::take(), native_write::marks::clocks());
         // `SGD_TIMES`: the microseconds in front, opening the repository included
         if std::env::var_os("SGD_TIMES").is_some() { println!("{taken} {said}") } else { println!("{said}") }
     }

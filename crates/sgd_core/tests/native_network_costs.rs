@@ -10,7 +10,7 @@
 #[path = "native_transport/harness.rs"]
 mod harness;
 
-use harness::{Scratch, engine_variables, init, oracle_command, run_git, serial};
+use harness::{Scratch, engine_variables, init, oracle_command, run_git, serial, timed_command};
 use sgd_core::{Cancel, Git, GitAuthentication, GitAuthenticationKind, untrusted_certificate};
 use std::io::Write;
 use std::path::Path;
@@ -66,7 +66,7 @@ fn turns(what: &str, rounds: usize, prepare: &mut dyn FnMut(), variants: &mut [V
 }
 
 fn git(folder: &Path, arguments: &[&str]) {
-    let output = oracle_command(folder).args(arguments).output().unwrap();
+    let output = timed_command(folder).args(arguments).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
@@ -379,7 +379,7 @@ fn a_clone_a_fetch_and_a_push_over_https_and_ssh() {
         let bare = server.bare("costs");
         fill(&bare, references);
         let theirs_does = |folder: &Path, arguments: &[&str]| {
-            let output = oracle_command(folder)
+            let output = timed_command(folder)
                 .args(arguments)
                 .env("GIT_SSH_COMMAND", &command)
                 .env("GIT_SSL_CAINFO", &authority)

@@ -560,6 +560,9 @@ pub(crate) fn failpoint_armed() -> bool {
 
 /// The step `name` is about to run: an injected failure, or a death.
 pub(crate) fn failpoint(name: &str) -> std::io::Result<()> {
+    if !name.starts_with("worktree:create") {
+        marks::mark(name);
+    }
     let answer = FAILPOINT.with(|slot| slot.borrow_mut().as_mut().and_then(|hook| hook(name)));
     match answer {
         None => Ok(()),

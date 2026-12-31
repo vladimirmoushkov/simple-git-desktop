@@ -1,4 +1,4 @@
-# Rust edition: checks on a real Mac and a real Linux desktop
+# Checks on a real Mac and a real Linux desktop
 
 CI checks real window geometry on a hosted Mac, simulates frame changes and exercises Linux on
 virtual X11 and Wayland displays. These checks complement the following hands-on desktop checks. Use the

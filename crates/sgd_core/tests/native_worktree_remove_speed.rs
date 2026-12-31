@@ -82,6 +82,12 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
             let name = format!("wt{label}{turn}");
             let git_path = add_worktree(&git_repo, &git_root, &name, files, extra);
             let our_path = add_worktree(&our_repo, &our_root, &name, files, extra);
+            if sgd_core::native_write::marks::tries("settled") {
+                std::thread::sleep(Duration::from_millis(1100));
+                for path in [&git_path, &our_path] {
+                    git_ok(path, &["update-index", "-q", "--refresh", "--force-write-index"]);
+                }
+            }
             let started = Instant::now();
             let mut args = vec!["worktree", "remove"];
             if force > 0 {
@@ -90,7 +96,7 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
             let shown = git_path.display().to_string();
             args.push("--");
             args.push(&shown);
-            git_ok(&git_repo, &args);
+            git_timed_ok(&git_repo, &[], &args);
             git_times.push(started.elapsed());
             let git = native();
             let location = location(&our_repo);
@@ -101,8 +107,12 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
                 .find(|w| w.path.file_name() == our_path.file_name())
                 .expect("the worktree");
             let started = Instant::now();
+            sgd_core::native_write::marks::clocks();
+            sgd_core::native_write::marks::start();
             git.remove_worktree_with(&location, &tree, force).expect("the removal");
             our_times.push(started.elapsed());
+            sgd_core::native_write::marks::mark("end");
+            sgd_core::native_write::marks::say(&format!("worktree-remove {label}"));
             assert!(!our_path.exists() && !git_path.exists());
         }
         git_times.sort();
@@ -196,6 +206,7 @@ fn where_a_clean_removal_spends_its_time() {
         .arg(&repo)
         .args(["worktree", "remove", "--", &shown])
         .env("GIT_TRACE2_PERF", &trace)
+        .envs(common::as_installed::variables().iter().cloned())
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

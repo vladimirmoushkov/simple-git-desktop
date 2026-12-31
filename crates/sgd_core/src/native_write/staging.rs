@@ -1430,7 +1430,9 @@ fn store_file(
         return Ok(Added::LeftToLibgit2);
     }
     let full = workdir.join(path);
-    let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(Added::LeftToLibgit2) };
+    let Ok(meta) = super::marks::LOOKED.run(|| std::fs::symlink_metadata(&full)) else {
+        return Ok(Added::LeftToLibgit2);
+    };
     if crate::native_ignore::is_special(&meta.file_type()) {
         return Err(cannot_add(path)); // (libgit2 would open it)
     }
@@ -1452,7 +1454,7 @@ fn store_file(
         let id = stream_blob(odb, &full, meta.len(), cancel)?;
         return Ok(Added::Stored(id, Box::new(meta)));
     }
-    let bytes = match crate::plain_file::read(&full) {
+    let bytes = match super::marks::READ.run(|| crate::plain_file::read(&full)) {
         Ok(bytes) => bytes,
         Err(error) if crate::plain_file::is_other_kind(&error) => return Err(cannot_add(path)),
         Err(_) => return Ok(Added::LeftToLibgit2),
@@ -1473,7 +1475,7 @@ fn store_content(
     converter: &Converter,
 ) -> Result<git2::Oid> {
     let content = converter.to_git(plan, path, bytes, &mut index_copy(odb, existing)).map_err(stopped_error)?;
-    odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))
+    super::marks::STORED.run(|| odb.write(ObjectType::Blob, &content)).map_err(|e| super::fatal(&e))
 }
 
 /// What Git LFS makes of `file`, as far as the line ends of it go: the answer to `core.safecrlf` before anything is stored.
@@ -1688,6 +1690,11 @@ fn add_files(
     if trace {
         eprintln!("stage: objects stored by {workers} workers at {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
     }
+    super::marks::mark("objects stored");
+    let alone = super::marks::tries("index-alone") && paths.len() >= 64;
+    if alone {
+        txn.probe_alone(true).map_err(|e| super::fatal(&e))?;
+    }
     for (position, (path, slot)) in paths.iter().zip(&results).enumerate() {
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
@@ -1702,6 +1709,10 @@ fn add_files(
             }
         }
     }
+    if alone {
+        txn.probe_alone(false).map_err(|e| super::fatal(&e))?;
+    }
+    super::marks::mark("entries put into the index");
     Ok(())
 }
 
@@ -1831,6 +1842,7 @@ fn stage_or_check_files(
         let plans = plans_in_order(&names, operation, txn, workdir, &view, &order, owned.len(), cancel)?;
         (converter, plans)
     };
+    super::marks::mark("attributes read");
     refuse_irreversible(txn, workdir, &owned, &plans, &converter, cancel)?;
     let large = storing.open(operation, &txn.repo, &plans)?;
     if only_check {

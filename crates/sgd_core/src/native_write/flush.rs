@@ -149,6 +149,9 @@ const TABLE: c_int = 6;
 /// (Called by libgit2 on any thread. It reads the thread's own rules, takes no lock while no test records, and cannot fail;
 /// a thread that is ending has the defaults.)
 extern "C" fn wanted(kind: c_int) -> c_int {
+    if kind == OBJECT && super::marks::tries("no-writing-out") {
+        return 0;
+    }
     let rules = RULES.try_with(Cell::get).unwrap_or(DEFAULT);
     let told = |what: &'static std::thread::LocalKey<Cell<bool>>| what.try_with(Cell::get).unwrap_or(false);
     let how = match kind {
@@ -319,8 +322,13 @@ impl Drop for Batch {
     }
 }
 
-#[cfg(unix)]
 extern "C" fn flush(file: isize, how: c_int) -> c_int {
+    let clock = if how & WRITEOUT != 0 { &super::marks::WRITTEN_OUT } else { &super::marks::FLUSHED };
+    clock.run(|| flush_now(file, how))
+}
+
+#[cfg(unix)]
+fn flush_now(file: isize, how: c_int) -> c_int {
     unsafe extern "C" {
         fn fsync(fd: c_int) -> c_int;
         #[cfg(target_vendor = "apple")]
@@ -361,7 +369,7 @@ extern "C" fn flush(file: isize, how: c_int) -> c_int {
 }
 
 #[cfg(windows)]
-extern "C" fn flush(file: isize, how: c_int) -> c_int {
+fn flush_now(file: isize, how: c_int) -> c_int {
     use std::ffi::{c_char, c_void};
     type FlushEx = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut [usize; 2]) -> i32;
     #[link(name = "kernel32")]

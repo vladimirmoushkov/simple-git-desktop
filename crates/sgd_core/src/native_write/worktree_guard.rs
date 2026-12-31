@@ -391,7 +391,7 @@ impl<'a> Disk<'a> {
     fn list(&self, folder: &Path) -> Listed {
         #[cfg(test)]
         LISTED.lock().unwrap().push(folder.to_path_buf());
-        match std::fs::read_dir(folder) {
+        match super::marks::LISTED.run(|| std::fs::read_dir(folder).map(|entries| entries.collect::<Vec<_>>())) {
             Ok(entries) => {
                 let mut names = HashSet::new();
                 let here = self.relative(folder);
@@ -944,6 +944,18 @@ pub(super) fn content_id(
     plan: Plan,
     symlinks: bool,
 ) -> Result<Oid, String> {
+    super::marks::PROVED.run(|| content_id_now(odb, converter, workdir, path, entry, plan, symlinks))
+}
+
+fn content_id_now(
+    odb: &git2::Odb<'_>,
+    converter: &Converter,
+    workdir: &Path,
+    path: &str,
+    entry: &Entry,
+    plan: Plan,
+    symlinks: bool,
+) -> Result<Oid, String> {
     let ids = Format::of_id(entry.id);
     let full = workdir.join(path);
     // (to open a pipe waits for whoever writes to it: `tests/native_special_files.rs`)
@@ -1459,7 +1471,9 @@ pub(crate) fn prove_move_with(
     };
     // the disk looked at ahead of the loop, by several threads, for a long list of paths
     let mut spellings: Option<Spellings> = None;
+    super::marks::mark("proof: before the look");
     let mut ahead = prelook(&gate, changes, workdir, (settings.ignorecase, composes), &stale);
+    super::marks::mark("proof: looked");
 
     for (position, change) in changes.iter().enumerate() {
         let path = change.path.as_str();
@@ -1922,6 +1936,7 @@ pub(crate) fn prove_move_with(
     }
     let objects = super::Objects::of(repo);
     let own = || objects.open().ok();
+    super::marks::mark("proof: before the files are read");
     let verdicts = writer::parallel_lent(
         hashed.iter().map(|(_, entry, _)| u64::from(entry.size)).sum(),
         &hashed,
@@ -1938,6 +1953,7 @@ pub(crate) fn prove_move_with(
         &|| {},
         1,
     );
+    super::marks::mark("proof: files read");
     for ((at, _, _), verdict) in hashed.iter().zip(verdicts) {
         match verdict {
             Some(Ok(true)) => {}

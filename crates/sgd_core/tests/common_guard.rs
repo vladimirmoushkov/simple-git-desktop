@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Sandbox, guard_allows, run};
+use common::{Sandbox, as_installed, guard_allows, run};
 use std::path::Path;
 
 #[test]
@@ -79,4 +79,17 @@ fn the_guard_allows_reads_on_exactly_the_fixture_roots_and_refuses_everything_el
     assert!(panicked, "run() on the owner's checkout must refuse");
     // a relative folder is refused
     assert!(!guard_allows(Path::new("."), &["log"], &elsewhere));
+}
+
+/// The Git that is timed reads what the installer of Git for Windows sets, on Windows only; the other Gits of the tests never.
+#[test]
+fn only_a_timed_git_has_the_setting_of_the_installer() {
+    let says = |variables: &[(String, String)]| {
+        let mut command = common::command();
+        command.args(["config", "--show-scope", "--get", "core.fscache"]).envs(variables.iter().cloned());
+        String::from_utf8(command.output().expect("start git").stdout).unwrap()
+    };
+    assert_eq!(says(as_installed::of_the_installer()), "system\ttrue\n");
+    assert_eq!(says(as_installed::variables()), if cfg!(windows) { "system\ttrue\n" } else { "" });
+    assert_eq!(says(&[]), "");
 }

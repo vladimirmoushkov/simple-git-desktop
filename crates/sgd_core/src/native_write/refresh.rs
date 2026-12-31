@@ -311,7 +311,7 @@ fn compare(
     to_compare: ToCompare,
 ) -> Result<(Refreshed, HashSet<Vec<u8>>), Error> {
     let mut done = Refreshed::default();
-    let mut unsure: HashSet<Vec<u8>> = HashSet::new();
+    let unsure: HashSet<Vec<u8>> = HashSet::new();
     let Some(workdir) = txn.repo.workdir().map(Path::to_path_buf) else { return Ok((done, unsure)) };
     let rules = rules_of(txn);
     let started = std::time::SystemTime::now()
@@ -321,6 +321,21 @@ fn compare(
     let ToCompare { entries, paths, copies } = to_compare;
     let (entries, paths) = (Arc::new(entries), Arc::new(paths));
     let (folder_of_all, all_paths) = (workdir.clone(), Arc::clone(&paths));
+    if super::marks::tries("folders-listed") {
+        let looks = looks_by_folder(&entries, &paths, &workdir, rules);
+        done.looked_at = entries.len();
+        mark("files asked by their folders");
+        return compared(
+            txn,
+            git,
+            operation,
+            (&workdir, rules, started),
+            (&entries, &paths, &copies),
+            looks,
+            done,
+            unsure,
+        );
+    }
     let looks = look_at_many(
         MANY_LOOKS,
         &entries,
@@ -340,20 +355,88 @@ fn compare(
                     return Look::Changed;
                 }
             }
-            match std::fs::symlink_metadata(workdir.join(path)) {
+            match super::marks::ASKED.run(|| std::fs::symlink_metadata(workdir.join(path))) {
                 Ok(meta) => rules.look(&place.known, &meta),
                 Err(_) => Look::Changed,
             }
         },
     );
     done.looked_at = entries.len();
+    let looks: Vec<Look> = looks.collect();
     mark("files asked");
+    compared(txn, git, operation, (&workdir, rules, started), (&entries, &paths, &copies), looks, done, unsure)
+}
 
+/// (Probe.) The looks at `entries` by the listing of each folder that has some.
+fn looks_by_folder(entries: &Arc<Vec<Place>>, paths: &Arc<String>, workdir: &Path, rules: Rules) -> Vec<Look> {
+    let mut number: HashMap<&str, usize> = HashMap::new();
+    let mut folders: Vec<(String, Vec<usize>)> = Vec::new();
+    for (at, place) in entries.iter().enumerate() {
+        let folder = paths[place.path.clone()].rsplit_once('/').map_or("", |(folder, _)| folder);
+        let of = *number.entry(folder).or_insert_with(|| {
+            folders.push((folder.to_string(), Vec::new()));
+            folders.len() - 1
+        });
+        folders[of].1.push(at);
+    }
+    let folders = Arc::new(folders);
+    let (own_entries, own_paths, root) = (Arc::clone(entries), Arc::clone(paths), workdir.to_path_buf());
+    let answers = look_at_many(
+        2,
+        &folders,
+        4,
+        || (),
+        move |_, (folder, those): &(String, Vec<usize>)| {
+            let first = &own_paths[own_entries[those[0]].path.clone()];
+            if !folder.is_empty() && leading_link(&root, first).is_some() {
+                return those.iter().map(|_| Look::Changed).collect::<Vec<_>>();
+            }
+            let place = root.join(folder);
+            let listed: HashMap<std::ffi::OsString, std::fs::Metadata> = super::marks::LISTED.run(|| {
+                let entries = std::fs::read_dir(&place).into_iter().flatten().flatten();
+                entries.filter_map(|entry| Some((entry.file_name(), entry.metadata().ok()?))).collect()
+            });
+            let look = |at: &usize| {
+                let path = &own_paths[own_entries[*at].path.clone()];
+                let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+                let known = &own_entries[*at].known;
+                match listed.get(std::ffi::OsStr::new(name)) {
+                    Some(meta) => rules.look(known, meta),
+                    None => super::marks::ASKED
+                        .run(|| std::fs::symlink_metadata(root.join(path)))
+                        .map_or(Look::Changed, |meta| rules.look(known, &meta)),
+                }
+            };
+            those.iter().map(look).collect()
+        },
+    );
+    let mut looks: Vec<Option<Look>> = Vec::new();
+    looks.resize_with(entries.len(), || None);
+    for ((_, those), answers) in folders.iter().zip(answers) {
+        for (at, answer) in those.iter().zip(answers) {
+            looks[*at] = Some(answer);
+        }
+    }
+    looks.into_iter().map(|look| look.expect("every entry has a folder")).collect()
+}
+
+/// (Probe: the second half of [`compare`].)
+#[allow(clippy::too_many_arguments)]
+fn compared(
+    txn: &mut IndexTxn,
+    git: &Git,
+    operation: &str,
+    (workdir, rules, started): (&Path, Rules, i64),
+    (entries, paths, copies): (&Vec<Place>, &str, &[IndexEntry]),
+    looks: Vec<Look>,
+    mut done: Refreshed,
+    mut unsure: HashSet<Vec<u8>>,
+) -> Result<(Refreshed, HashSet<Vec<u8>>), Error> {
     // the content of the ones the stat data say nothing about, through the conversion of `git add`
     let names = std::cell::OnceCell::new();
     let mut to_read: Vec<(IndexEntry, Stat, bool, Plan)> = Vec::new();
     let mut renewed: Vec<IndexEntry> = Vec::new();
-    for (at, look) in looks.enumerate() {
+    for (at, look) in looks.into_iter().enumerate() {
         let path = &paths[entries[at].path.clone()];
         match look {
             Look::Clean => {}
@@ -408,7 +491,7 @@ fn compare(
             |odb, (entry, before, _, plan)| {
                 let path = name_of(entry);
                 let id =
-                    odb.as_ref().map(|odb| content_id(odb, &converter, &workdir, path, &entry.into(), *plan, symlinks));
+                    odb.as_ref().map(|odb| content_id(odb, &converter, workdir, path, &entry.into(), *plan, symlinks));
                 let after = std::fs::symlink_metadata(workdir.join(path)).ok()?;
                 // (a file that was saved meanwhile is not known)
                 (stat_of(&after) == *before).then_some(matches!(id, Some(Ok(id)) if id == entry.id))
@@ -437,6 +520,7 @@ fn compare(
             }
         }
     }
+    mark("files read");
     txn.replace_entries(renewed)?;
     txn.look_at_young(young);
     Ok((done, unsure))

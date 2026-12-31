@@ -1,13 +1,12 @@
-# Builds the GPUI (Rust) edition in crates/ and runs its tests on Windows x64, Linux x64 and macOS on Apple silicon,
-# with the commands docs/RUST.md gives contributors. The toolchain comes from rust-toolchain.toml (rustup installs it
-# on the first cargo call; every runner image has rustup).
+# Probe, not for joining: where the time goes on Windows in the cells that were above Git's (34a). The commit that has this file puts
+# marks into the sources; SGD_TRY names another way of a step for the comparison (native_write/marks.rs).
+#   index-alone: the entries go into an index that no repository owns (their objects are not opened again)
+#   no-writing-out: new objects are not written out one by one (what that costs; not a proposal)
+#   folders-listed: a refresh of the index reads each folder as a whole and doesn't ask for each file
+#   settled: the index of a new worktree is a second younger than its files
 name: Rust
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -15,192 +14,50 @@ permissions:
 
 concurrency:
   group: rust-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  # Line tables only: the runners' disks are small, and CI needs no full debug information.
-  CARGO_PROFILE_DEV_OPT_DEBUG: line-tables-only
+  # The optimisation of what is shipped (profile `release`), without debug information.
+  CARGO_PROFILE_RELEASE_DEBUG: "false"
+  PYTHONUTF8: "1"
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  format:
-    name: Format
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: rustfmt
-        run: cargo fmt --all --check
-
-  licences:
-    name: Licences
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-
-      # Every crate of the lock file, for all targets: the audit reads their licence files.
-      - name: Fetch dependencies
-        run: cargo fetch --locked
-
-      # Fails on a licence that cannot ship with GPL-3.0-or-later, and when licenses/THIRD-PARTY-LICENSES.txt does not
-      # match Cargo.lock (regenerate with `python tools/gpui/licences.py generate`).
-      - name: Licence audit and bundle
-        run: |
-          python3 tools/gpui/licences.py audit
-          python3 tools/gpui/licences.py check
-
-  # The shipped app has no test code: sgd_core's `pattern-probe` feature must not be on in any build that is shipped. See
-  # tools/nogit/check-test-features-off.sh.
-  test-features-off:
-    name: No test feature in the shipped build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - name: Fetch dependencies
-        run: cargo fetch --locked
-
-      - name: The feature is off
-        run: bash tools/nogit/check-test-features-off.sh
-
-  # Every test program of the workspace runs in exactly one part of each system (tools/ci/test-parts.py).
-  test-parts:
-    name: Every test program in one part
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - name: The parts of the matrix
-        run: python3 tools/ci/test-parts.py check .github/workflows/rust.yml
-
-  # The scripts that make a release, and the C# tools: nothing of the app is built.
-  release-scripts:
-    name: Release scripts
+  marks:
+    name: "Windows x64, ${{ matrix.part }}"
     runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: .NET SDK
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
-
-      - name: The stages of a release, with a made-up gh and a local remote
-        shell: pwsh
-        run: pwsh -NoProfile -File packaging/test-release.ps1
-
-      - name: The Store images are what the script draws
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: dotnet run packaging/windows/msix/make-assets.cs -- --check
-
-      - name: The installer's pictures are what the script draws
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          pwsh -NoProfile -File packaging/windows/installer/make-bitmaps.ps1
-          $changed = git status --porcelain
-          $changed
-          exit [int][bool]$changed
-
-      - name: The speed harness builds
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: dotnet build tools/Tools.slnx -c Release --artifacts-path artifacts/build/bench
-
-      - name: Every PowerShell script parses
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          $bad = 0
-          Get-ChildItem packaging, tools -Recurse -Include *.ps1, *.psm1 | ForEach-Object {
-            $errors = $null
-            [void][Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref] $null, [ref] $errors)
-            if ($errors) { $bad++; "$($_.FullName): $($errors[0].Message)" }
-          }
-          "$bad scripts do not parse"
-          exit [int]($bad -gt 0)
-
-  # Windows and macOS are split: one job took about its whole 120 minutes. Each part builds what it runs. The parts of a
-  # system that run tests must hold every program once; a `lint` part runs clippy only.
-  build-test:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: windows-latest, part: lint, cache: -lint, save: true, name: "Windows x64, clippy" }
-          - { os: windows-latest, part: core-1/8, tests_minutes: 95, cache: -core, save: true, name: "Windows x64, core tests 1 of 8" }
-          - { os: windows-latest, part: core-2/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 2 of 8" }
-          - { os: windows-latest, part: core-3/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 3 of 8" }
-          - { os: windows-latest, part: core-4/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 4 of 8" }
-          - { os: windows-latest, part: core-5/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 5 of 8" }
-          - { os: windows-latest, part: core-6/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 6 of 8" }
-          - { os: windows-latest, part: core-7/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 7 of 8" }
-          - { os: windows-latest, part: core-8/8, tests_minutes: 95, cache: -core, save: false, name: "Windows x64, core tests 8 of 8" }
-          - { os: windows-latest, part: rest, tests_minutes: 40, cache: -app, save: true, name: "Windows x64, app tests and self-check" }
-          - { os: ubuntu-24.04, part: all, tests_minutes: 70, cache: "", save: true, name: "Linux x64" }
-          - { os: macos-15, part: core-1/3, tests_minutes: 75, cache: -core, save: true, name: "macOS arm64, core tests 1 of 3" }
-          - { os: macos-15, part: core-2/3, tests_minutes: 75, cache: -core, save: false, name: "macOS arm64, core tests 2 of 3" }
-          - { os: macos-15, part: core-3/3, tests_minutes: 75, cache: -core, save: false, name: "macOS arm64, core tests 3 of 3" }
-          - { os: macos-15, part: rest, tests_minutes: 40, cache: -app, save: true, name: "macOS arm64, app tests and self-check" }
+        part: [daily, large folder]
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # GPUI's own list (.github/actions/linux-deps in zed-industries/gpui).
-      - name: Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev \
-            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev pkg-config
-
-      # Windows and macOS build OpenSSL 3 from source (openssl-src). On Windows that needs a full Perl: the runner image's
-      # Strawberry Perl, not the stripped one in Git for Windows' usr/bin. Not run by the lane that wrote it: unverified.
       - name: Perl for OpenSSL
-        if: runner.os == 'Windows'
         run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
+
+      # Only read, nothing is changed.
+      - name: The machine
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Format-Table Name, NumberOfLogicalProcessors -AutoSize
+          Get-CimInstance Win32_OperatingSystem | Format-Table TotalVisibleMemorySize, FreePhysicalMemory -AutoSize
+          Get-Volume | Format-Table DriveLetter, FileSystem, Size, SizeRemaining -AutoSize
+          Get-MpComputerStatus | Format-List AntivirusEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled
+          "Settings of this Git's system file:"
+          git config --system --list
+          exit 0
 
       - name: Toolchain
         run: |
@@ -208,242 +65,241 @@ jobs:
           rustc --version
           git --version
 
-      # macOS: /var is a symbolic link to /private/var and Git reports resolved paths, so repositories under the
-      # default TMPDIR (/var/folders/...) would not compare equal to the paths the tests made them at.
-      - name: Temporary folder
-        if: runner.os == 'macOS'
-        run: echo "TMPDIR=$RUNNER_TEMP/" >> "$GITHUB_ENV"
-
-      - name: Cargo cache
-        if: matrix.save
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}${{ matrix.cache }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}${{ matrix.cache }}-
-            cargo-${{ runner.os }}-${{ runner.arch }}-
-
-      # the parts that share a cache with the part that saves it
-      - name: Cargo cache (restore only)
-        if: ${{ !matrix.save }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}${{ matrix.cache }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}${{ matrix.cache }}-
-            cargo-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Clippy
-        if: matrix.part == 'lint' || matrix.part == 'all' || (runner.os == 'macOS' && matrix.part == 'rest')
-        run: cargo clippy --workspace --all-targets --locked --profile dev-opt -- -D warnings
-
-      # The fixture servers of the network tests (HTTP with Basic, NTLM and Negotiate challenges, redirects, HTTPS with a
-      # private certificate authority, SSH servers and a test SSH agent, proxies) run on this machine only. They need
-      # `python` (paramiko, from the pinned list below), `openssl` (Git for Windows' copy) and `ssh-keygen` (the runner's
-      # OpenSSH). On macOS `openssl` is the system's LibreSSL or Homebrew's OpenSSL, whichever is first on PATH: the harness
-      # writes its certificates with options both take. Saved sign-ins come from the tests' own stores only, so the
-      # Keychain is not opened.
-      - name: Python packages for the fixture servers
-        if: ${{ !cancelled() && (startsWith(matrix.part, 'core') || matrix.part == 'all') }}
+      - name: The scripts
         run: |
-          python=python
-          if [ "$RUNNER_OS" != "Windows" ]; then
-            python3 -m venv "$RUNNER_TEMP/fixtures"
-            python="$RUNNER_TEMP/fixtures/bin/python"
-            echo "SGD_CI_TRANSPORT_PYTHON=$python" >> "$GITHUB_ENV"
-          fi
-          "$python" -m pip install --only-binary :all: --require-hashes -r tools/ci/transport-tests-requirements.txt
+          cat > "$RUNNER_TEMP/daily.py" <<'PYTHON'
+          """The measuring programs, each once for each way (SGD_TRY) of a step: daily.py build | daily.py run
 
-      # Limits of their own, below the job's: a test that hangs costs minutes, and the report below and the later
-      # steps still give their results.
-      - name: Tests
-        if: ${{ !cancelled() && matrix.part != 'lint' }}
-        timeout-minutes: ${{ matrix.tests_minutes }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = "Windows" ]; then python=python; fi
-          "$python" tools/ci/test-parts.py run "${{ matrix.part }}" "$RUNNER_TEMP/tests.log" tests
+          Another cargo and another profile (for a try): CELLS_CARGO, CELLS_PROFILE.
+          """
+          import os
+          import shlex
+          import shutil
+          import subprocess
+          import sys
 
-      # The engine's own writer as the route of every clone (without the variable libgit2 writes a clone's files, except where
-      # names of the tree are one name on the disk). The programs' own results stay those of the step above.
-      - name: Clones by the engine's own writer
-        if: ${{ !cancelled() && (matrix.part == 'core-1/8' || matrix.part == 'core-1/3') }}
-        timeout-minutes: 20
-        env:
-          SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT: writer
-        run: |
-          cargo test -p sgd_core --locked --profile dev-opt --no-fail-fast \
-            --test native_clone_writer --test native_clone_attributes --test native_clone_random --test native_clone_shape \
-            --test native_clone_system_config --test native_clone_worker_panic --test native_same_names \
-            --test native_junction --test native_other_formats --test native_mirror_rules --test network_native
+          STASH, SWITCH, REMOVE = "native_stash_push_speed", "native_switch_speed", "native_worktree_remove_speed"
+          # (program, its test, the other way)
+          RUNS = [
+              (STASH, "pushing_a_stash_is_not_much_slower_than_git", ""),
+              (STASH, "pushing_a_stash_is_not_much_slower_than_git", "index-alone"),
+              (STASH, "pushing_a_stash_is_not_much_slower_than_git", "no-writing-out"),
+              (STASH, "pushing_a_stash_is_not_much_slower_than_git", "index-alone,no-writing-out"),
+              (SWITCH, "switching_is_not_much_slower_than_git", ""),
+              (SWITCH, "switching_is_not_much_slower_than_git", "folders-listed"),
+              (REMOVE, "removing_a_worktree_is_not_much_slower_than_git", ""),
+              (REMOVE, "removing_a_worktree_is_not_much_slower_than_git", "settled"),
+          ]
+          CARGO = shlex.split(os.environ.get("CELLS_CARGO", "cargo"))
+          PROFILE = shlex.split(os.environ.get("CELLS_PROFILE", "--release"))
+          more = {}
+          if os.name == "nt":
+              # (the runner's own disk; the system's stands still for a second now and then)
+              folder = os.path.join(os.environ["RUNNER_TEMP"], "t")
+              os.makedirs(folder, exist_ok=True)
+              more = {"TEMP": folder, "TMP": folder, "PATH": os.environ["PATH"] + os.pathsep + r"C:\Program Files\Git\usr\bin"}
+          environment = {"SGD_SPEED_REPS": "9", **os.environ, "SGD_SPEED_MAX": "1000", **more}
+          if sys.argv[1] == "build":
+              names = [word for name in (STASH, SWITCH, REMOVE) for word in ("--test", name)]
+              subprocess.run([*CARGO, "test", "--no-run", "-p", "sgd_core", "--locked", *PROFILE, *names], check=True, env=environment)
+              sys.exit(0)
+          version = subprocess.run([shutil.which("git"), "--version"], capture_output=True, text=True, check=True).stdout.strip()
+          print(version, flush=True)
+          if not version.startswith("git version 2.56.1"):
+              sys.exit("the cells are measured beside Git 2.56.1")
+          bad = []
+          for name, test, way in RUNS:
+              print(f"RUN {name} {way or 'as it is'}", flush=True)
+              command = [*CARGO, "test", "-p", "sgd_core", "--locked", *PROFILE, "--test", name, "--", "--ignored", "--nocapture"]
+              done = subprocess.run([*command, "--test-threads=1", "--exact", test], env={**environment, "SGD_TRY": way})
+              if done.returncode:
+                  bad.append(f"{name} {way}: exit {done.returncode}")
+          if bad:
+              sys.exit("not all measured: " + ", ".join(bad))
+          PYTHON
+          cat > "$RUNNER_TEMP/large.py" <<'PYTHON'
+          """100,000 files in one folder: a switch and a merge given up, with the steps of our side.
 
-      # One test at a time (the servers use ports and the files of one folder).
-      - name: Network tests with the fixture servers
-        if: ${{ !cancelled() && (startsWith(matrix.part, 'core') || matrix.part == 'all') }}
-        timeout-minutes: 45
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = "Windows" ]; then python=python; fi
-          "$python" tools/ci/test-parts.py run "${{ matrix.part }}" "$RUNNER_TEMP/network.log" network
+            large.py <one_write> <folder>
 
-      - name: Failed tests and slowest programs
-        if: ${{ always() && matrix.part != 'lint' }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = "Windows" ]; then python=python; fi
-          for log in "$RUNNER_TEMP/tests.log" "$RUNNER_TEMP/network.log"; do
-            if [ -f "$log" ]; then "$python" tools/ci/test-parts.py report "$log"; fi
-          done
+          One round is Git once and the engine once in each of its ways (SGD_TRY), from the same state; the first round is not counted.
+          SGD_SPEED_REPS: the rounds (5), LARGE_FILES: the files, LARGE_CHANGED: how many of them differ.
+          """
+          import os
+          import shutil
+          import stat
+          import statistics
+          import subprocess
+          import sys
+          import time
 
-      # The binary's own headless checks on the built executable: the shell area (the window's rules, the status row,
-      # the dialog host and the checks of the executable's assets, version and Git discovery; about 2 minutes on a
-      # quiet machine). The other areas are the same view tests that `cargo test` just ran, so every push does not
-      # repeat them (`--area all` took 34 minutes on a loaded machine, 5 areas of it Git-heavy); the packages'
-      # smoke tests run `--selfcheck --area all` on the packaged executable of each system.
-      - name: Self-check
-        if: ${{ !cancelled() && (matrix.part == 'rest' || matrix.part == 'all') }}
-        timeout-minutes: 15
-        run: cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area shell
+          program, place = os.path.abspath(sys.argv[1]), sys.argv[2]
+          PAIRS = int(os.environ.get("SGD_SPEED_REPS", "5")) | 1
+          FILES = int(os.environ.get("LARGE_FILES", "100000"))
+          CHANGED = [int(text) for text in os.environ.get("LARGE_CHANGED", "10,1000").split(",")]
+          GIT = shutil.which("git")
+          # The Git that is timed has the setting of the installer of Git for Windows, as in the cells of the tests.
+          INSTALLED = os.path.abspath("crates/sgd_core/tests/common/as_installed.gitconfig")
+          assert os.path.isfile(INSTALLED), INSTALLED
+          AS_INSTALLED = {"GIT_CONFIG_NOSYSTEM": "0", "GIT_CONFIG_SYSTEM": INSTALLED} if os.name == "nt" else {}
+          os.makedirs(place + "/person")
+          place = os.path.realpath(place).replace("\\", "/")
+          open(place + "/person/config", "w").close()
+          for name in [name for name in os.environ if name.startswith("GIT_")]:
+              del os.environ[name]
+          os.environ.update(GIT_CONFIG_GLOBAL=place + "/person/config", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C",
+                            HOME=place + "/person", GIT_AUTHOR_NAME="A", GIT_AUTHOR_EMAIL="a@example.com", GIT_COMMITTER_NAME="A",
+                            GIT_COMMITTER_EMAIL="a@example.com")
+          version = subprocess.run([GIT, "--version"], capture_output=True, text=True, check=True).stdout.strip()
+          said = subprocess.run([GIT, "config", "core.fscache"], capture_output=True, text=True, env={**os.environ, **AS_INSTALLED})
+          print(f"{GIT}: {version}, core.fscache when it is timed: {said.stdout.strip() or 'not set'}", flush=True)
+          assert version.startswith("git version 2.56.1")
 
-      - name: .NET for the private desktop test driver
-        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.part == 'rest' }}
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
 
-      - name: Windows caption buttons and simultaneous launches
-        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.part == 'rest' }}
-        timeout-minutes: 5
-        shell: pwsh
-        run: ./tools/gpui/check-windows-caption.ps1
+          def git(folder, *words, feed=None, fails=False):
+              done = subprocess.run([GIT, "-C", folder, *words], input=feed, capture_output=True)
+              assert fails or not done.returncode, (words, done.stderr.decode(errors="replace")[:2000])
+              return done.stdout.decode().strip()
 
-      - name: Native title bar (macOS)
-        if: ${{ !cancelled() && runner.os == 'macOS' && matrix.part == 'rest' }}
-        timeout-minutes: 5
-        run: bash tools/gpui/check-titlebar.sh
 
-      # (a limit of its own: the package server has been slow enough to use up the check's)
-      - name: Desktop for the title bar check (Linux)
-        id: title_bar_desktop
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        timeout-minutes: 20
-        run: |
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-utils xfwm4 dbus-daemon weston mesa-vulkan-drivers
+          def quiet(folder):
+              settings = {"gc.auto": "0", "maintenance.auto": "false", "http.receivepack": "true", "core.autocrlf": "false"}
+              for name, value in settings.items():
+                  git(folder, "config", name, value)
 
-      - name: Native title bar (Linux X11 and Wayland)
-        if: ${{ !cancelled() && steps.title_bar_desktop.outcome == 'success' }}
-        timeout-minutes: 8
-        run: |
-          xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash tools/gpui/check-titlebar.sh
 
-  # The app starts no Git program. A `git` that records every call and fails is first on PATH. The tests that compare with
-  # the installed Git get the real one by its full path in `SIMPLE_GIT_DESKTOP_TEST_GIT`, a variable of the tests only (the
-  # headless self-checks need none). Fails when the tripwire was called once, and prints what called it.
-  tripwire:
-    name: No Git program (tripwire)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 160
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+          def gone(folder):
+              def again(function, path, _):
+                  os.chmod(path, stat.S_IWRITE)
+                  function(path)
+              shutil.rmtree(folder, onerror=again)
 
-      - name: Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev \
-            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev pkg-config
 
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+          def by_git(folder, *words):
+              environment = {**os.environ, **AS_INSTALLED}
+              begun = time.perf_counter()
+              done = subprocess.run([GIT, "-C", folder, *words], capture_output=True, env=environment)
+              took = time.perf_counter() - begun
+              assert not done.returncode, (words, done.stderr.decode(errors="replace")[:2000])
+              return took * 1000
 
-      - name: Cargo cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: cargo-tripwire-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: cargo-tripwire-${{ runner.os }}-${{ runner.arch }}-
 
-      # For the fixture servers of the network tests: a clone, a fetch or a push is where a hidden start of Git would
-      # matter most. The servers' own Git is the oracle, by its full path (SIMPLE_GIT_DESKTOP_TEST_GIT below).
-      - name: Python packages for the fixture servers
-        run: |
-          python3 -m venv "$RUNNER_TEMP/fixtures"
-          "$RUNNER_TEMP/fixtures/bin/python" -m pip install --only-binary :all: --require-hashes \
-            -r tools/ci/transport-tests-requirements.txt
-          echo "SGD_TEST_PYTHON=$RUNNER_TEMP/fixtures/bin/python" >> "$GITHUB_ENV"
+          def by_engine(folder, operation, way, name):
+              done = subprocess.run([program], input=f"{operation} {folder}\n".encode(), capture_output=True,
+                                    env={**os.environ, "SGD_TIMES": "1", "SGD_TRY": way})
+              said = done.stdout.decode(errors="replace").strip()
+              taken, _, said = said.partition(" ")
+              assert not done.returncode and said.startswith("DONE"), (operation, said[:2000], done.stderr.decode(errors="replace")[:2000])
+              print(f"STEPS|{name}|{way or 'as it is'}|{done.stderr.decode(errors='replace').strip()}", flush=True)
+              return int(taken) / 1000
 
-      # Build first, with the real Git on PATH (cargo fetches crates and the build scripts may use it), then put the
-      # tripwire in front.
+
+          def rounds(name, prepare, words, operation, check, ways):
+              times = {way: [] for way in ways}
+              for number in range(PAIRS + 1):
+                  for way in ways[number % len(ways):] + ways[:number % len(ways)]:
+                      prepare()
+                      took = by_git(repository, *words) if way == "git" else by_engine(repository, operation, way, name)
+                      check()
+                      if number:
+                          times[way].append(took)
+              for way in ways[1:]:
+                  said = " ".join(f"{who}_range={min(times[one]):.1f}-{max(times[one]):.1f}" for who, one in (("git", "git"), ("ours", way)))
+                  theirs, ours = statistics.median(times["git"]), statistics.median(times[way])
+                  print(f"EVIDENCE|speed {name} way={way or 'as-it-is'} pairs={PAIRS} git_ms={theirs:.1f} ours_ms={ours:.1f} "
+                        f"ratio={ours / theirs:.2f} {said}", flush=True)
+
+
+          # ---------------------------------------------------------------------------------------- many files in one folder
+
+          repository = place + "/repository"
+
+
+          def large_folder():
+              git(place, "init", "-q", "-b", "main", "repository")
+              quiet(repository)
+
+              def path(number):
+                  return f"module/file_name_{number:06}.txt"
+
+              def commit(branch, numbers, text):
+                  # (`base` is the first one, and the parent of all others)
+                  head = f"commit refs/heads/{branch}\n" + ("mark :1\n" if branch == "base" else "")
+                  head += "committer A <a@example.com> 1700000000 +0000\ndata 1\nm\n" + ("" if branch == "base" else "from :1\n")
+                  parts = [(path(number), text(number)) for number in numbers]
+                  return head + "".join(f"M 100644 inline {name}\ndata {len(body)}\n{body}\n" for name, body in parts)
+
+              stream = commit("base", range(FILES), lambda number: f"{number % 97}\n")
+              stream += commit("main", range(FILES - 10, FILES), lambda _: "main\n")
+              for count in CHANGED:
+                  for who in ("ours", "side"):
+                      stream += commit(f"{who}-{count}", range(count), lambda number, who=who: f"{who} {number}\n")
+              git(repository, "-c", "fastimport.unpackLimit=1", "fast-import", "--quiet", feed=stream.encode())
+              git(repository, "checkout", "-q", "-f", "main")
+              main = git(repository, "rev-parse", "main")
+
+              def settled():
+                  # (older than the index, as files are that were not written this second)
+                  time.sleep(1.1)
+                  git(repository, "update-index", "-q", "--refresh", fails=True)
+
+              def status():
+                  return git(repository, "status", "--porcelain").splitlines()
+
+              for count in CHANGED:
+                  size = f"files={FILES} changed={count}"
+
+                  def on_main():
+                      git(repository, "switch", "-q", "main")
+                      git(repository, "reset", "-q", "--hard", main)
+                      git(repository, "branch", "-q", "-f", "side", f"side-{count}")
+                      settled()
+
+                  def switched():
+                      assert git(repository, "symbolic-ref", "HEAD") == "refs/heads/side" and not status()
+
+                  rounds(f"large-folder-switch {size}", on_main, ["switch", "-q", "side"], "switch", switched,
+                         ["git", "", "folders-listed"])
+
+                  on_main()
+                  git(repository, "switch", "-q", f"ours-{count}")
+
+                  def in_conflict():
+                      git(repository, "merge", "-q", f"side-{count}", fails=True)
+                      assert len(git(repository, "ls-files", "-u").splitlines()) == 3 * count
+                      settled()
+
+                  def given_up():
+                      assert not status() and not os.path.exists(repository + "/.git/MERGE_HEAD")
+
+                  rounds(f"large-folder-merge-abort {size}", in_conflict, ["merge", "--abort"], "merge-abort", given_up, ["git", ""])
+              gone(repository)
+
+
+          large_folder()
+          PYTHON
+
       - name: Build
-        run: cargo test --workspace --locked --profile dev-opt --no-run
-
-      - name: Tripwire
+        timeout-minutes: 90
         run: |
-          real_git=$(command -v git)
-          mkdir -p "$RUNNER_TEMP/tripwire"
-          cat > "$RUNNER_TEMP/tripwire/git" <<'SCRIPT'
-          #!/bin/sh
-          printf 'git %s (in %s, parent %s)\n' "$*" "$PWD" "$PPID" >> "$TRIPWIRE_LOG"
-          echo "a Git program was started: git $*" >&2
-          exit 97
-          SCRIPT
-          chmod +x "$RUNNER_TEMP/tripwire/git"
-          : > "$RUNNER_TEMP/tripwire.log"
-          echo "TRIPWIRE_LOG=$RUNNER_TEMP/tripwire.log" >> "$GITHUB_ENV"
-          echo "SIMPLE_GIT_DESKTOP_TEST_GIT=$real_git" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/tripwire" >> "$GITHUB_PATH"
+          if [ "${{ matrix.part }}" = daily ]; then
+            python "$RUNNER_TEMP/daily.py" build
+          else
+            cargo build -p sgd_core --locked --release --example one_write
+          fi
+          # (what the build wrote is on the disk before the first measurement)
+          sleep 60
 
-      - name: The tripwire is first on PATH
-        run: |
-          test "$(command -v git)" = "$RUNNER_TEMP/tripwire/git"
-          git --version && exit 1 || true
-          test -s "$TRIPWIRE_LOG"
-          : > "$TRIPWIRE_LOG"
-
-      # The tests of a program take turns at the servers (`serial` in the harness), and cargo runs one program at a time.
-      - name: Tests
-        timeout-minutes: 100
+      - name: Stash push, switch, removal of a worktree
+        if: matrix.part == 'daily'
+        timeout-minutes: 60
         env:
-          SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS: "1"
-        # (bash for pipefail; a test that skipped itself although the variable is set covered nothing)
-        shell: bash
-        run: |
-          cargo test --workspace --locked --profile dev-opt --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/tripwire-tests.log"
-          if grep -a "NOT RUN: .* (network tests are off)" "$RUNNER_TEMP/tripwire-tests.log"; then
-            echo "Tests said NOT RUN with the network tests on."
-            exit 1
-          fi
+          SGD_SPEED_REPS: "9"
+        run: python -u "$RUNNER_TEMP/daily.py" run
 
-      # The reading areas of the headless self-checks: the window, the lists and History over the built-in engine.
-      - name: Self-checks
-        timeout-minutes: 15
-        run: |
-          cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area shell
-          cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area history
-
-      - name: No call reached the tripwire
-        if: always()
-        run: |
-          if [ -s "$TRIPWIRE_LOG" ]; then
-            echo "A Git program was started by the app or by a test that must not:"
-            cat "$TRIPWIRE_LOG"
-            exit 1
-          fi
-
+      - name: 100,000 files in one folder
+        if: matrix.part != 'daily'
+        timeout-minutes: 60
+        env:
+          SGD_SPEED_REPS: "5"
+        run: python -u "$RUNNER_TEMP/large.py" target/release/examples/one_write.exe "$RUNNER_TEMP/large"

@@ -780,7 +780,9 @@ fn make_files(items: &[Item], version: usize) {
 
 fn git(repo: &Path, args: &[&str]) -> Duration {
     let started = Instant::now();
-    let out = common::command().arg("-C").arg(repo).args(args).output().unwrap();
+    let mut command = common::command();
+    command.arg("-C").arg(repo).args(args).envs(common::as_installed::variables().iter().cloned());
+    let out = command.output().unwrap();
     let took = started.elapsed();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     took
@@ -915,6 +917,7 @@ fn per_file_costs_of_the_writer_calls() {
             .arg(&repo)
             .args(["switch", "-q", target])
             .env("GIT_TRACE2_PERF", &trace)
+            .envs(common::as_installed::variables().iter().cloned())
             .output()
             .unwrap();
         assert!(out.status.success());

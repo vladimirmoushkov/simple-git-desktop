@@ -6,12 +6,12 @@ the comparison with 0.34.3 and GitHub Desktop. Follow [AGENTS.md](../AGENTS.md),
 
 ## Branches and worktrees
 
-- `main` now contains the Rust edition. The former `gpui/main` integration branch was merged in PR #1.
+- `main` holds the app. The former `gpui/main` integration branch was merged in PR #1.
 - Branch from `main` in a dedicated worktree with its own `target\`. On the maintainer's Windows machine,
   run `pwsh -NoProfile -File tools/gpui/wait-memory.ps1` before each Cargo command, use
   `CARGO_BUILD_JOBS=3` and run one Cargo command at a time.
 - `c_sharp/main` preserves the code of the .NET edition, which shipped through 0.34.3.
-- The Rust edition is licensed under GPL-3.0-or-later. Release candidates are tagged on the verified integration commit.
+- The app is licensed under GPL-3.0-or-later since 1.0. Release candidates are tagged on the verified integration commit.
 
 ## Crates
 
@@ -27,7 +27,7 @@ Rules of thumb: a type that a view only displays lives in `sgd_workspace`; anyth
 everything about a repository lives in `sgd_core`. `sgd_workspace` never has a `Render` impl or anything that draws.
 
 The crates' version (`[workspace.package] version` in `Cargo.toml`) is the product version: the update check, About,
-Copy diagnostics and the packages read it (`CARGO_PKG_VERSION`). The Rust edition is version 1.0 (pre-releases
+Copy diagnostics and the packages read it (`CARGO_PKG_VERSION`). It is version 1.0 (pre-releases
 `1.0.0-rc.N`, written `rc.N` so that rc.10 sorts after rc.2, and ordered before 1.0.0 as Semantic Versioning orders
 them); the .NET edition ended at 0.34.3.
 
@@ -481,7 +481,9 @@ a dependency change commits the lock file with it. Linux is one job. Windows and
 side: shares of `sgd_core`'s test programs, the other packages with the self-check, and on Windows clippy by itself.
 `tools/ci/test-parts.py` takes the programs from `cargo metadata`, so a new one lands in a share by itself, and the
 `Every test program in one part` job fails when a program is in no part or in two. A part's log ends with the failed
-tests and the 20 slowest programs, also when its test step was cut off. The `Release scripts` job (Windows, no Rust
+tests and the 20 slowest programs, also when its test step was cut off. The shares come out about equal as long as `SECONDS`
+in that script is about right: renew it from the logs when one Windows part takes much longer than the others. The
+`Release scripts` job (Windows, no Rust
 build) runs `packaging/test-release.ps1`, checks that the Store images and the installer's pictures are what their scripts
 draw, builds `tools/Tools.slnx` and parses every PowerShell script under `packaging` and `tools`.
 

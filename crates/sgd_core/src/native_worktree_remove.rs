@@ -496,8 +496,10 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
         };
         (plan, done)
     });
+    native_write::marks::mark("proof and look at the folder");
     if !trusted && !proof.as_ref().is_ok_and(|token| tracked_files_are_whole(token, &index, &changes)) {
         refuse_unclean(git, folder, arg)?;
+        native_write::marks::mark("status");
     }
     let token = match proof {
         Ok(token) => token,
@@ -597,6 +599,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
             nothing_changed("the folder of the worktree was replaced by another one while it was being removed")
         });
     }
+    native_write::marks::mark("note written");
     let applied = worktree_writer::apply(token.without_the_index(), &repo, &mut index).map_err(|stopped| {
         if stopped.changed {
             partial_error(

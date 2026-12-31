@@ -93,15 +93,20 @@ fn build(dir: &Path, files: usize, sizes: &[usize]) {
 
 fn time_git(dir: &Path, branch: &str) -> Duration {
     let started = Instant::now();
-    git_ok(dir, &["switch", "-q", branch]);
+    git_timed_ok(dir, &[], &["switch", "-q", branch]);
     started.elapsed()
 }
 
-fn time_ours(dir: &Path, branch: &str) -> Duration {
+fn time_ours(dir: &Path, branch: &str, cell: &str) -> Duration {
     let (git, location) = (native(), location(dir));
+    sgd_core::native_write::marks::clocks();
+    sgd_core::native_write::marks::start();
     let started = Instant::now();
     switch_branch(&git, &location, branch, &Cancel::new()).expect("the switch");
-    started.elapsed()
+    let took = started.elapsed();
+    sgd_core::native_write::marks::mark("end");
+    sgd_core::native_write::marks::say(cell);
+    took
 }
 
 /// The writer counts `SGD_WRITERS` names (`None`: the machine's own rule).
@@ -144,7 +149,7 @@ fn switching_is_not_much_slower_than_git() {
             for _ in 0..reps {
                 for target in [branch.as_str(), "main"] {
                     git_ms.push(ms(time_git(&git_copy, target)));
-                    our_ms.push(ms(time_ours(&our_copy, target)));
+                    our_ms.push(ms(time_ours(&our_copy, target, &format!("switch {size} of {files}"))));
                 }
             }
             // one last look: the same result

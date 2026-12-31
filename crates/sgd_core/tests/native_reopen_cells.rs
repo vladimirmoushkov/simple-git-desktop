@@ -41,6 +41,7 @@ fn baseline_git(dir: &Path, args: &[&str]) -> Duration {
         .args(args)
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(common::as_installed::variables().iter().cloned())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()

@@ -2726,7 +2726,7 @@ impl Git {
             let config = repository.config().map_err(failed)?;
             crate::native_write::sharing::read(&repository, &config, "clone a repository")?;
             if repository.head().is_ok() {
-                // the engine's own writer, where it is asked for or libgit2 would lose files; `None`: libgit2 writes them
+                // the engine's own writer; `None`: libgit2 writes them (a name only it takes, or it was asked for)
                 if let Some(lines) = crate::network_clone_files::first_checkout(self, &repository, progress)? {
                     let mut notes = std::mem::take(&mut clone_notes);
                     notes.extend(lines);

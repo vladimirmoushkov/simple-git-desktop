@@ -2263,6 +2263,15 @@ fn forbidden_names(repo: &Repository, changes: &[Change]) -> Vec<(String, &'stat
     changes.iter().filter_map(|change| Some((change.path.clone(), problem(change)?))).collect()
 }
 
+/// Whether the writer's own lock refuses a name of `changes` while Git's rules, as the configuration has them, let every
+/// name through (`core.protectNTFS` is off).
+pub(crate) fn only_the_writer_refuses(repo: &Repository, changes: &[Change]) -> bool {
+    let locked = |change: &Change| {
+        path_rules::alias_problem(&change.path).is_some() || !path_rules::only_plain_components(&change.path)
+    };
+    changes.iter().any(locked) && forbidden_names(repo, changes).is_empty()
+}
+
 /// The paths of the move that Windows cannot create in `workdir` (`core.longpaths` is not on).
 fn too_long(workdir: &Path, config: &git2::Config, changes: &[Change]) -> Vec<String> {
     let longpaths = config.get_bool("core.longpaths").unwrap_or(false);

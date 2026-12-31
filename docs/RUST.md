@@ -492,7 +492,7 @@ network programs (`NETWORK` in `test-parts.py`) run against the fixture servers
 (`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, one test at a time; the Windows-only tests skip themselves elsewhere; the two
 Cancel programs run so on Linux and macOS only, for now), on all three systems. The harness counts the processes a test
 starts (a job object on Windows, `/proc` on Linux, a `kqueue` watching for forks on macOS), and its engines have no
-saved sign-ins of their own, so no store of the system is read. macOS also clones once more with the engine's own writer.
+saved sign-ins of their own, so no store of the system is read. macOS also clones once more through libgit2's checkout, the other route of a clone's files.
 The
 `tripwire` job (Linux) puts a `git` that records every call and fails first on `PATH`, sets no `SIMPLE_GIT_DESKTOP_*`
 override for the app, runs all tests (the network ones with the fixture servers) and the `shell` and `history` self-checks, and fails when the tripwire was called once. The

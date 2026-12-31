@@ -137,7 +137,7 @@ fn slashes(path: &Path) -> String {
 /// `~/`, and a file in the middle of a path.
 const STRICTER: &[&str] = &[".", ":(optional)T/real/work", "T/file/../real/work"];
 
-/// With these both answer alike everywhere.
+/// With these both answer alike everywhere (but for one in other capitals on macOS).
 const ALIKE: &[&str] = &[
     // other names of the same folder
     "T/link/work",
@@ -236,7 +236,10 @@ fn entries_count_as_with_git() {
         let mut row = Vec::new();
         for place in PLACES {
             let (git, ours) = fixture.opens(place);
-            if ours && !git {
+            // (macOS gives the folder's own letters for an entry in other capitals, where the disk does not tell them apart, and
+            // Git keeps the entry's. It is the same folder.)
+            let other_capitals = cfg!(target_os = "macos") && *entry == "T/real/WORK" && place.ends_with("/work");
+            if ours && !git && !other_capitals {
                 wrong.push(format!("{entry:?} allows {place}, and Git refuses it"));
             }
             if git && !ours {

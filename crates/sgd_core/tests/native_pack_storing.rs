@@ -543,7 +543,9 @@ fn threads_store_a_pack_whole_or_leave_nothing() {
         let id = git2::Oid::hash_object(git2::ObjectType::Blob, &text(named_on_threads(name))).unwrap();
         let said = alone(&format!("on threads: {name}")).unwrap_or_else(|error| error);
         let error = format!("stored: Err(\"the pack has the object {id} twice; such a pack is refused\")");
-        assert!(said.contains(&error) && said.contains("left: []") && said.contains("threads: 4"), "{name}: {said}");
+        // (`pack.threads` is 4 there, and no more are started than there are processors: GitHub's macOS machines have three)
+        let threads = ["threads: 2", "threads: 3", "threads: 4"].iter().any(|threads| said.contains(threads));
+        assert!(said.contains(&error) && said.contains("left: []") && threads, "{name}: {said}");
     }
 }
 

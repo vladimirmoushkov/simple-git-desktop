@@ -184,7 +184,7 @@ typedef struct {
 		resend : 1, /* WinHTTP wants the request again, for its sign-in */
 		signed_in : 1, /* a sign-in was asked for, and there is one */
 		cut_off : 1, /* the push broke off once, and was looked into */
-		was_closed : 1, /* the last call failed, as a kept connection had ended (patch 132) */
+		was_closed : 1, /* the last call failed, as a kept connection had ended (patches 132 and 148) */
 		asked_again : 1; /* ... and the question went once more */
 } winhttp_stream;
 
@@ -557,11 +557,19 @@ static void winhttp_stream_close(winhttp_stream *s)
  * came back. (Nor does it report a line that is no answer, or an answer that
  * ends within its head. So a question that got one on a kept connection goes
  * once more, too: once, and it changes nothing.)
+ *
+ * WinHTTP can also give up a kept connection by itself, and calls that a
+ * cancel (patch 148). One of the person, or of ours, does not come here with
+ * it: winhttp_wait has its own errors for those, and a connection with another
+ * certificate says so.
  */
 static int winhttp_ended(winhttp_stream *s, DWORD code)
 {
-	s->was_closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
-		!s->exchange->connecting && !s->exchange->answer_began;
+	bool given_up = (code == ERROR_WINHTTP_OPERATION_CANCELLED && !s->exchange->another_certificate);
+	bool closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
+		!s->exchange->answer_began;
+
+	s->was_closed = !s->exchange->connecting && (given_up || closed);
 
 	SetLastError(code);
 	return code ? -1 : 0;
@@ -1332,6 +1340,8 @@ static void set_secure_failure(DWORD status)
 		git_error_set(GIT_ERROR_HTTP, "certificate revocation check failed");
 	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED))
 		git_error_set(GIT_ERROR_HTTP, "SSL certificate was revoked");
+	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE))
+		git_error_set(GIT_ERROR_HTTP, "SSL certificate is not meant for a server");
 	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR))
 		git_error_set(GIT_ERROR_HTTP, "security libraries could not be loaded");
 	else
@@ -1473,7 +1483,7 @@ static int winhttp_connect(
 	int default_connect_timeout =
 		git_socket_stream__connect_timeout > 0 ? git_socket_stream__connect_timeout : DEFAULT_CONNECT_TIMEOUT;
 	bool has_ua = true;
-	BOOL fast_fallback = TRUE;
+	BOOL fast_fallback = TRUE, own_connections = TRUE;
 	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
 	/* Simple Git Desktop: README.md, patch 128. 1.2 is the oldest for all */
 	bool only_newest = git_server_wait__ask(GIT_SERVER_WAIT_LEAST_TLS, 12) > 12;
@@ -1553,6 +1563,13 @@ static int winhttp_connect(
 	 * (README.md, patch 147). Systems before Windows 10 2004 do not have it.
 	 */
 	WinHttpSetOption(t->session, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
+
+	/*
+	 * Simple Git Desktop: the connections of a session are its own, and are
+	 * closed with it (README.md, patch 148). What does not know the option is
+	 * as before.
+	 */
+	WinHttpSetOption(t->session, 195 /* WINHTTP_OPTION_DISABLE_GLOBAL_POOLING */, &own_connections, sizeof(own_connections));
 
 	/*
 	 * Enable TLS 1.3 and 1.2. A Windows without TLS 1.3 refuses both.
@@ -1648,8 +1665,8 @@ static int do_send_request(winhttp_stream *s, size_t len, bool chunked)
 
 static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
 {
-	int request_failed = 1, error, attempts = 0;
-	DWORD ignore_flags, send_request_error;
+	int request_failed = 1, error = -1, attempts = 0;
+	DWORD ignore_flags, send_request_error = 0;
 
 	git_error_clear();
 
@@ -1720,7 +1737,17 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
 		}
 	}
 
-	return error;
+	/*
+	 * Simple Git Desktop: README.md, patch 152. It failed each time, and
+	 * nothing was sent. Of a certificate that is accepted here, `error` is what
+	 * the check has said of it: 0, which upstream returned.
+	 */
+	if (!error) {
+		set_secure_failure(s->exchange->secure_failure);
+		return -1;
+	}
+
+	return winhttp_failure(error, "failed to send request", send_request_error);
 }
 
 static int send_request(winhttp_stream *s, size_t len, bool chunked)
@@ -1827,9 +1854,9 @@ static int post_redirected(winhttp_subtransport *t, const char *location)
 }
 
 /*
- * Simple Git Desktop: a new session has no connection of the old one. A server
- * that refuses a push may close its connection without a word, and the push must
- * not be sent into that.
+ * Simple Git Desktop: a new session has no connection of the old one, as each
+ * has its own (README.md, patch 148). A server that refuses a push may close
+ * its connection without a word, and the push must not be sent into that.
  */
 static int push_reconnect(winhttp_subtransport *t)
 {
@@ -1838,11 +1865,12 @@ static int push_reconnect(winhttp_subtransport *t)
 }
 
 /*
- * Simple Git Desktop: README.md, patch 132. The server had ended the kept
- * connection a question went on. As http.c does, it goes once more, on a new
- * one: 0, and winhttp_stream_read sends it, or `error`. A question changes
- * nothing: the list of references, also that before a push, and the one for
- * objects. What is pushed is none.
+ * Simple Git Desktop: README.md, patches 132 and 148. The server had ended the
+ * kept connection a question went on, or what came on it is no answer to the
+ * question. As http.c does, it goes once more, on a new one: 0, and
+ * winhttp_stream_read sends it, or `error`. A question changes nothing: the
+ * list of references, also that before a push, and the one for objects. What
+ * is pushed is none.
  */
 static int ask_again(winhttp_stream *s, int error)
 {
@@ -2309,12 +2337,22 @@ replay:
 			&content_type, &content_type_length,
 			WINHTTP_NO_HEADER_INDEX)) {
 				git_error_set(GIT_ERROR_OS, "failed to retrieve response content-type");
-				return -1;
+				error = -1;
+		} else if (wcscmp(expected_content_type, content_type)) {
+			git_error_set(GIT_ERROR_HTTP, "received unexpected content-type");
+			error = -1;
+		} else {
+			error = 0;
 		}
 
-		if (wcscmp(expected_content_type, content_type)) {
-			git_error_set(GIT_ERROR_HTTP, "received unexpected content-type");
-			return -1;
+		/* Simple Git Desktop: is it the answer to this question? (README.md, patch 148) */
+		if (error < 0) {
+			s->was_closed = !s->exchange->connecting;
+
+			if ((error = ask_again(s, error)) < 0)
+				return error;
+
+			goto replay;
 		}
 
 received:

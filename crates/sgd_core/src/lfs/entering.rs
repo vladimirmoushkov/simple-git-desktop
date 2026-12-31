@@ -9,7 +9,7 @@ use super::store::{Arrived, Reading, Seen, Store, one_more, open_to_flush, seen,
 use super::waiting::{self, Waiting};
 use super::{digest, settings, space};
 use crate::errors::unsupported_error;
-use crate::native_write::{failpoint, worktree_writer};
+use crate::native_write::{failpoint, marks, worktree_writer};
 use crate::plain_file;
 use crate::progress::Progress;
 use anyhow::Result;
@@ -54,7 +54,16 @@ pub(crate) struct Entering<'a> {
     /// What the copies under way still need.
     needed: AtomicU64,
     arrived: Mutex<Arrived>,
+    /// Held while a small content is put into the store, where [`ONE_AT_A_TIME`] says so.
+    turn: Mutex<()>,
+    /// (Probe.) Written out, not flushed, without a name.
+    unnamed: Mutex<Vec<Waiting>>,
 }
+
+/// Threads that put many small contents into the store wait for each other on Windows, as each makes a file in one and the same
+/// folder, flushes it and gives it its name: 1,000 files of 4 KB took four threads four times as long as one. They are still read
+/// on several.
+const ONE_AT_A_TIME: bool = cfg!(windows);
 
 /// What a file is like now: the same before and after it was read, or somebody wrote to it.
 #[derive(PartialEq)]
@@ -143,7 +152,15 @@ impl<'a> Entering<'a> {
         }
         let store = Store::of(repo.commondir());
         waiting::sweep(&store, SystemTime::now());
-        Ok(Entering { operation, store, reading, needed: AtomicU64::new(0), arrived: Mutex::default() })
+        Ok(Entering {
+            operation,
+            store,
+            reading,
+            needed: AtomicU64::new(0),
+            arrived: Mutex::default(),
+            turn: Mutex::default(),
+            unnamed: Mutex::default(),
+        })
     }
 
     /// Takes in the plain files `paths` of `workdir`, in the order of the answer. When it returns, every object is on the
@@ -154,6 +171,7 @@ impl<'a> Entering<'a> {
         paths: &[&str],
         progress: Option<&dyn Fn(Progress)>,
     ) -> Result<Vec<Entered>> {
+        let begun = Instant::now();
         let mut total = 0;
         let mut looked: Vec<(&str, Mutex<First>)> = Vec::with_capacity(paths.len());
         for path in paths {
@@ -188,7 +206,14 @@ impl<'a> Entering<'a> {
             }
             entered
         };
+        let more = marks::threads("lfs");
+        if more.is_some() {
+            worktree_writer::set_workers(more);
+        }
         let answers = worktree_writer::parallel_sized(total, &looked, &stop, || (), work, &tick, 1);
+        if more.is_some() {
+            worktree_writer::set_workers(None);
+        }
         self.reading.check()?;
         let mut all = Vec::with_capacity(paths.len());
         let mut unanswered = false;
@@ -202,6 +227,24 @@ impl<'a> Entering<'a> {
         if unanswered {
             return Err(refuse(self.operation, "not every file was read"));
         }
+        let unnamed = std::mem::take(&mut *self.unnamed.lock().unwrap_or_else(PoisonError::into_inner));
+        if !unnamed.is_empty() {
+            let mut now = Instant::now();
+            let named = || -> std::io::Result<()> {
+                crate::native_write::flush::probe_all(&self.store.root().join("tmp"))?;
+                marks::spent("lfs: flushed for all", &mut now);
+                for waiting in unnamed {
+                    let path = waiting.get_name(&self.store)?;
+                    if let Some(seen) = self.reading.is_placed(&path) {
+                        self.arrived().objects.insert(path, seen);
+                    }
+                }
+                marks::spent("lfs: all named and noted", &mut now);
+                Ok(())
+            };
+            named().map_err(|error| refuse(self.operation, &format!("the contents could not be stored ({error})")))?;
+        }
+        eprintln!("LFS|{:.1} ms|all threads together: {}", begun.elapsed().as_secs_f64() * 1000.0, marks::take_spent());
         self.reading.settle_folders(&self.store).map_err(|error| {
             refuse(self.operation, &format!("the content could not be stored with the Git LFS objects ({error})"))
         })?;
@@ -245,10 +288,12 @@ impl<'a> Entering<'a> {
         is_still: &dyn Fn() -> bool,
         told: &dyn Fn(u64),
     ) -> std::io::Result<Option<Vec<u8>>> {
+        let mut now = Instant::now();
         let mut file = plain_file::open(full)?;
         let stop = || self.reading.is_cancelled();
+        let (mut content, mut _turn) = (Vec::new(), None);
         let waiting = if size <= HELD {
-            let mut content = Vec::with_capacity(size as usize + 1);
+            content.reserve_exact(size as usize + 1);
             // (one byte more tells a file that grew)
             file.by_ref().take(HELD + 1).read_to_end(&mut content)?;
             failpoint("lfs:entered")?;
@@ -262,7 +307,15 @@ impl<'a> Entering<'a> {
             if self.is_there(&pointer, &mut &content[..], &stop)? {
                 return Ok(Some(pointer::text(&pointer.oid, pointer.size).into_bytes()));
             }
+            marks::spent("lfs: read, hashed, not there", &mut now);
+            let is_free = ["lfs-free", "lfs-own", "lfs-last"].into_iter().any(marks::tries);
+            _turn = (ONE_AT_A_TIME && !is_free).then(|| self.turn.lock().unwrap_or_else(PoisonError::into_inner));
+            marks::spent("lfs: waited", &mut now);
             let room = self.room(size)?;
+            marks::spent("lfs: room", &mut now);
+            if marks::tries("lfs-last") {
+                super::waiting::PLACE.set(self.store.path(&pointer.oid).parent().map(Path::to_path_buf));
+            }
             Waiting::copy(&self.store, &content[..], &stop, &|now| {
                 room.is_written(now, size);
                 told(now);
@@ -279,18 +332,27 @@ impl<'a> Entering<'a> {
             }
             waiting
         };
+        marks::spent("lfs: copied", &mut now);
         let pointer = waiting.pointer();
-        let mut copy = plain_file::open(waiting.path())?;
-        if !self.is_there(&pointer, &mut copy, &stop)? {
-            // (Windows removes and renames no open file)
-            drop(copy);
+        if marks::tries("lfs-batch") && !content.is_empty() {
+            let mut waiting = waiting;
+            waiting.write_out()?;
+            self.unnamed.lock().unwrap_or_else(PoisonError::into_inner).push(waiting);
+            marks::spent("lfs: written out", &mut now);
+            return Ok(Some(pointer::text(&pointer.oid, pointer.size).into_bytes()));
+        }
+        let is_there = match &content[..] {
+            [] => self.is_there(&pointer, &mut plain_file::open(waiting.path())?, &stop)?,
+            mut content => self.is_there(&pointer, &mut content, &stop)?,
+        };
+        if !is_there {
+            marks::spent("lfs: not there", &mut now);
             let path = waiting.into_object(&self.store)?;
-            self.reading.is_placed(&path);
-            if let Some(seen) = seen(&path) {
+            marks::spent("lfs: flushed and named", &mut now);
+            if let Some(seen) = self.reading.is_placed(&path) {
                 self.arrived().objects.insert(path, seen);
             }
-        } else {
-            drop(copy);
+            marks::spent("lfs: noted", &mut now);
         }
         Ok(Some(pointer::text(&pointer.oid, pointer.size).into_bytes()))
     }

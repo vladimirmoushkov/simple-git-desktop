@@ -10,7 +10,10 @@ Measured on a Windows machine that GitHub hosts (four processors, 16 GB), RC1 wi
 
 - Start until you can work: with 5,000 files it takes about 70 % of RC1's time. With 100,000 files it takes about as long as RC1, and the first diff is there in about 75 % of the time.
 - A refresh takes about 35 % of RC1's time, a diff of 60,000 lines about 75 %, and opening a commit that changes 5,000 files less than half. History opens a little sooner. A file's diff takes as long as in RC1.
+- A very large text file's comparison is there sooner. With every line changed, a file of 7 MiB is read in about half the time that `git diff` takes, which RC1 ran, and one of 64 MiB in about two thirds.
+- In a repository with submodules, the first list of changes after a start is there sooner: which commit is checked out in a submodule is read from the submodule's own files.
 - Switching between History and Changes takes up to a millisecond longer than in RC1.
+- A clone's files are written by the app itself now: a clone of 6,000 or 20,000 files from a server on the same machine takes about two thirds of the time of `git clone`, which RC1 ran.
 
 ### The app's own Git engine
 

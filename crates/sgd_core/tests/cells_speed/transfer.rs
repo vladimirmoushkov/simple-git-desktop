@@ -93,7 +93,7 @@ impl Transfer {
             git_dated_ok(&side, T0 + 9_000, &["clone", "-q", &bare, "repo"]);
             git_ok(dir, &["config", "user.name", COMMITTER.0]);
             git_ok(dir, &["config", "user.email", COMMITTER.1]);
-            git_ok(dir, &["config", "core.autocrlf", "false"]);
+            set_line_ends(dir);
             git_ok(dir, &["config", "remote.origin.url", &remote.url]);
             settle(dir);
             made.borrow_mut().push(remote);

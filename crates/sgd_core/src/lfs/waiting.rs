@@ -6,7 +6,7 @@ use super::pointer::Pointer;
 use super::store::{Store, Written, copy};
 use crate::native_write::flush::{self, Own};
 use crate::native_write::lock_owner::volume_allows_recovery;
-use crate::native_write::{failpoint, sharing};
+use crate::native_write::{failpoint, marks, sharing};
 use std::fs::File;
 use std::io::{Read, Result, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,11 @@ const ENDED: Duration = Duration::from_secs(60);
 
 /// The same where it is not certain that the process ended: it can be another computer's or another container's.
 const FORGOTTEN: Duration = Duration::from_secs(24 * 60 * 60);
+
+thread_local! {
+    /// (Probe.) Where the next copy of this thread is made.
+    pub(super) static PLACE: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+}
 
 #[derive(Debug)]
 pub(crate) struct Waiting {
@@ -54,7 +59,12 @@ impl<W: Write> Write for Told<'_, W> {
 impl Waiting {
     /// Copies `from`; `stop` is asked and `told` hears the bytes so far at every part. Nothing is flushed.
     pub(crate) fn copy(store: &Store, from: impl Read, stop: &dyn Fn() -> bool, told: &dyn Fn(u64)) -> Result<Waiting> {
-        let folder = store.root().join(FOLDER);
+        let mut folder = store.root().join(FOLDER);
+        if let Some(place) = PLACE.take() {
+            folder = place;
+        } else if marks::tries("lfs-own") {
+            folder = folder.join(format!("sgd-{:?}", std::thread::current().id()));
+        }
         sharing::create_lfs_folders(&folder)?;
         let path = folder.join(owner::name(&crate::revisions::unique_name()));
         let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
@@ -101,6 +111,24 @@ impl Waiting {
         // (a network disk tells a full quota here at the latest)
         self.close()?;
         failpoint("lfs:rename")?;
+        std::fs::rename(&self.path, &target)?;
+        self.is_ours = false;
+        Ok(target)
+    }
+
+    /// (Probe.) Written out and closed. It is to be flushed with others before it gets its name.
+    pub(crate) fn write_out(&mut self) -> Result<()> {
+        if let Some(file) = &self.file {
+            sharing::lfs_file(file, &self.path)?;
+            flush::probe_written_out(file)?;
+        }
+        self.close()
+    }
+
+    /// (Probe.) The end of [`Waiting::into_object`], after that flush.
+    pub(crate) fn get_name(mut self, store: &Store) -> Result<PathBuf> {
+        let target = store.path(&self.oid);
+        sharing::create_lfs_folders(target.parent().expect("a folder above"))?;
         std::fs::rename(&self.path, &target)?;
         self.is_ours = false;
         Ok(target)

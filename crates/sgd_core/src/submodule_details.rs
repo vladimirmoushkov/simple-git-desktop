@@ -319,20 +319,70 @@ pub(crate) fn read_submodule_head(git_directory: &Path) -> (Option<String>, Opti
     read_head(git_directory).unwrap_or((None, None))
 }
 
-/// [`plain_head`] of the submodule in this folder, whose `.git` has to be a folder or a file with `gitdir: `, not a link.
+/// [`plain_head`] of the submodule in this folder, whose `.git` has to be a folder or a file with `gitdir: `, not a link, and
+/// has to lead to a repository that Git takes for one.
 pub(crate) fn plain_commit(folder: &Path) -> Option<String> {
     let dot_git = folder.join(".git");
     let found = dot_git.symlink_metadata().ok()?;
-    let is_plain = found.is_dir() || found.is_file() && read_trimmed(&dot_git)?.starts_with(b"gitdir: ");
-    is_plain.then(|| submodule_git_directory(folder)).flatten().and_then(|git_directory| plain_head(&git_directory))
+    let git_directory = if found.is_dir() {
+        dot_git
+    } else if found.is_file() {
+        let text = crate::held_file::read(&dot_git).ok()?;
+        let end = text.iter().rposition(|byte| !matches!(byte, b'\n' | b'\r'))? + 1;
+        // (a blank at either end is part of the path)
+        let path = text[..end].strip_prefix(b"gitdir: ").filter(|path| path.trim_ascii() == *path)?;
+        full_path(folder.join(crate::paths::from_bytes(path)?))
+    } else {
+        return None;
+    };
+    let digits = plain_format(&git_directory)?.hex_len();
+    plain_head(&git_directory).filter(|head| head.len() == digits)
+}
+
+/// How the ids of this Git folder are written, if Git takes it for a repository and its `config` has no extension but that one. In one
+/// with a mistake in its `config` Git stops, one with a later format it passes over. Where `include` is set nothing is told: Git
+/// leaves that out when it looks at the format.
+fn plain_format(git_directory: &Path) -> Option<Format> {
+    let look = |name: &str| git_directory.join(name).symlink_metadata();
+    if !look("objects").ok()?.is_dir() || !look("refs").ok()?.is_dir() {
+        return None;
+    }
+    match look("config") {
+        Ok(found) if found.is_file() => {}
+        Err(error) if crate::not_there::is_absent(&error) => return Some(Format::Sha1),
+        _ => return None,
+    }
+    let config = git2::Config::open(&git_directory.join("config")).ok()?;
+    let mut entries = config.entries(None).ok()?;
+    let (mut version, mut format) = (None, Format::Sha1);
+    while let Some(entry) = entries.next() {
+        let entry = entry.ok().filter(|entry| entry.has_value())?;
+        let value = entry.value_bytes();
+        match entry.name_bytes() {
+            b"core.repositoryformatversion" if version.is_none() => version = Some(value.to_vec()),
+            b"core.repositoryformatversion" => return None,
+            b"core.bare" if value != b"false" && value != b"true" => return None,
+            b"extensions.objectformat" if value == b"sha256" => format = Format::Sha256,
+            name if name.starts_with(b"extensions.") || name.starts_with(b"include") => return None,
+            _ => {}
+        }
+    }
+    match (version.as_deref(), format) {
+        (None | Some(b"0"), Format::Sha1) | (Some(b"1"), _) => Some(format),
+        _ => None,
+    }
 }
 
 /// The commit that is checked out in the submodule with this Git directory, when its files say it plainly: an id in `HEAD`, or
 /// the branch that `HEAD` names in a file of its own or, without that, in `packed-refs`. `None` for all else, so also for a table
 /// of references, a linked worktree and anything that cannot be looked at: `packed-refs` can have an older commit of a branch
-/// whose own file is out of reach. For a caller that asks libgit2 then.
-pub(crate) fn plain_head(git_directory: &Path) -> Option<String> {
-    let id = |bytes: &[u8]| std::str::from_utf8(bytes).ok().filter(|id| is_object_id(id)).map(str::to_lowercase);
+/// whose own file is out of reach. Nor for an id of zeros, or one after a blank: no commit to Git. For a caller that asks libgit2
+/// then.
+fn plain_head(git_directory: &Path) -> Option<String> {
+    let is_id =
+        |bytes: &[u8]| std::str::from_utf8(bytes).is_ok_and(is_object_id) && bytes.iter().any(|byte| *byte != b'0');
+    let id = |bytes: &[u8]| is_id(bytes).then(|| String::from_utf8_lossy(bytes).to_lowercase());
+    let read = |path: &Path| Some(crate::held_file::read(path).ok()?.trim_ascii_end().to_vec());
     let is_file = |path: &Path| match path.symlink_metadata() {
         Ok(found) if found.is_file() => Some(true),
         Err(error) if crate::not_there::is_absent(&error) => Some(false),
@@ -344,23 +394,45 @@ pub(crate) fn plain_head(git_directory: &Path) -> Option<String> {
     if crate::ref_store::uses_tables(git_directory).ok()? {
         return None;
     }
-    let head = read_trimmed(&git_directory.join("HEAD"))?;
+    let head = read(&git_directory.join("HEAD"))?;
     if let Some(id) = id(&head) {
         return Some(id);
     }
     let branch = head.strip_prefix(b"ref: ").filter(|name| name.starts_with(b"refs/heads/"))?;
-    let name = std::str::from_utf8(branch).ok().filter(|name| !name.contains("..") && !name.contains(['\\', ':']))?;
+    let name = std::str::from_utf8(branch).ok().filter(|name| git2::Reference::is_valid_name(name))?;
     let own = git_directory.join(name);
     if is_file(&own)? {
-        return id(&read_trimmed(&own)?);
+        return id(&read(&own)?);
     }
     let packed = git_directory.join("packed-refs");
     if !is_file(&packed)? {
         return None;
     }
+    // (in a damaged table Git stops, also when the damage is in another line; and it relies on the order of the names)
     let packed = crate::held_file::read(&packed).ok()?;
-    let mut lines = packed.split(|byte| *byte == b'\n');
-    lines.find_map(|line| id(line.strip_suffix(branch)?.strip_suffix(b" ")?))
+    let (mut commit, mut last) = (None, [].as_slice());
+    for (number, line) in packed.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\n")?;
+        if number == 0 && line.starts_with(b"#") {
+            continue;
+        }
+        if let Some(peeled) = line.strip_prefix(b"^") {
+            if last.is_empty() || !is_id(peeled) {
+                return None;
+            }
+            continue;
+        }
+        let (target, name) = line.split_at_checked(line.iter().position(|byte| *byte == b' ')?)?;
+        let name = &name[1..];
+        if !is_id(target) || name <= last {
+            return None;
+        }
+        if name == branch {
+            commit = id(target);
+        }
+        last = name;
+    }
+    commit
 }
 
 /// `None` on an I/O error (C#: the `catch` of `ReadSubmoduleHead`).
@@ -474,6 +546,11 @@ mod plain_head_tests {
     /// A name with its text; `None` stands for a folder.
     type File<'a> = (&'a str, Option<String>);
 
+    /// What makes the folder a repository, beside `HEAD`.
+    fn rest() -> [File<'static>; 2] {
+        [("objects", None), ("refs", None)]
+    }
+
     /// A folder with the files of a repository that this look needs.
     fn folder(at: &Path, files: &[File<'_>]) {
         std::fs::create_dir_all(at).unwrap();
@@ -515,6 +592,30 @@ mod plain_head_tests {
             ("a HEAD that names no branch", vec![(head, text("ref: refs/tags/main")), old()], None),
             ("a folder in the place of packed-refs", vec![on_main(), (packed, None)], None),
             ("a packed line that is cut", vec![on_main(), line(format!("{} refs/heads/main", &NOW[1..]))], None),
+            ("a packed line without an end", vec![on_main(), (packed, Some(format!("{NOW} refs/heads/main")))], None),
+            ("another line that is damaged", vec![on_main(), line(format!("{NOW} refs/heads/main\njunk"))], None),
+            ("an empty line", vec![on_main(), line(format!("{NOW} refs/heads/main\n"))], None),
+            (
+                "a branch packed twice",
+                vec![on_main(), line([NOW, OLD].map(|id| format!("{id} refs/heads/main")).join("\n"))],
+                None,
+            ),
+            (
+                "names out of order",
+                vec![
+                    on_main(),
+                    line([(NOW, "main"), (OLD, "a")].map(|(id, name)| format!("{id} refs/heads/{name}")).join("\n")),
+                ],
+                None,
+            ),
+            ("an id of zeros", vec![(head, Some("0".repeat(40)))], None),
+            ("an id after a blank", vec![(head, Some(format!(" {NOW}\n")))], None),
+            ("an id after a blank in the branch", vec![on_main(), (own, Some(format!(" {NOW}\n")))], None),
+            (
+                "a name that no branch has",
+                vec![(head, text("ref: refs/heads/x.lock")), ("refs/heads/x.lock", Some(NOW.to_string()))],
+                None,
+            ),
             ("a linked worktree", vec![(head, Some(NOW.to_string())), ("commondir", text(".."))], None),
         ];
         for (number, (what, files, told)) in states.iter().enumerate() {
@@ -529,6 +630,7 @@ mod plain_head_tests {
     fn only_a_plain_git_folder_or_file_is_followed() {
         let sandbox = Sandbox::new("plain_commit");
         let real = sandbox.path(&["real"]);
+        folder(&real, &rest());
         folder(&real, &[("HEAD", Some(NOW.to_string()))]);
         let with = |name: &str, text: &str| {
             let at = sandbox.path(&[name]);
@@ -537,11 +639,15 @@ mod plain_head_tests {
         };
         assert_eq!(with("file", "gitdir: ../real\n").as_deref(), Some(NOW));
         assert_eq!(with("without a blank", "gitdir:../real\n"), None);
+        assert_eq!(with("with two", "gitdir:  ../real\n"), None);
+        assert_eq!(with("with one after it", "gitdir: ../real \n"), None);
         assert_eq!(with("other words", "../real\n"), None);
         assert_eq!(with("empty", ""), None);
         assert_eq!(with("to nothing", "gitdir: ../none\n"), None);
         let own = sandbox.path(&["folder"]);
         folder(&own, &[(".git/HEAD", Some(NOW.to_string()))]);
+        assert_eq!(plain_commit(&own), None, "no `objects` and `refs`");
+        folder(&own.join(".git"), &rest());
         assert_eq!(plain_commit(&own).as_deref(), Some(NOW));
         assert_eq!(plain_commit(&sandbox.path(&["none"])), None);
         #[cfg(unix)]
@@ -551,6 +657,47 @@ mod plain_head_tests {
             std::os::unix::fs::symlink(&real, at.join(".git")).unwrap();
             assert_eq!(plain_commit(&at), None, "`.git` is a link");
         }
+    }
+
+    /// Beside Git: `tests/native_submodule_content.rs`.
+    #[test]
+    fn a_format_that_the_config_does_not_say_plainly_is_left_to_libgit2() {
+        let sandbox = Sandbox::new("plain_repository");
+        let said = |name: &str, config: Option<&str>| {
+            let at = sandbox.path(&[name]);
+            folder(&at.join(".git"), &rest());
+            folder(&at.join(".git"), &[("HEAD", Some(NOW.to_string())), ("config", config.map(String::from))]);
+            plain_commit(&at)
+        };
+        let sha256 = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n";
+        let plain =
+            ["", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n", "[core]\n\trepositoryformatversion = 1\n"];
+        for (number, plain) in plain.iter().enumerate() {
+            assert_eq!(said(&format!("plain{number}"), Some(plain)).as_deref(), Some(NOW), "{plain}");
+        }
+        let others = [
+            "[core",
+            "[core]\n\trepositoryformatversion = 2\n",
+            "[core]\n\trepositoryformatversion\n",
+            "[core]\n\trepositoryformatversion = 0\n\trepositoryformatversion = 5\n",
+            "[core]\n\tbare = other\n",
+            "[core]\n\tworktree\n",
+            "[extensions]\n\tobjectFormat = sha256\n",
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tother = true\n",
+            "[include]\n\tpath = more\n",
+            "[includeIf \"gitdir:x\"]\n\tpath = more\n",
+            // (its ids are longer)
+            sha256,
+        ];
+        for (number, other) in others.iter().enumerate() {
+            assert_eq!(said(&format!("other{number}"), Some(other)), None, "{other}");
+        }
+        assert_eq!(said("a folder", None), None);
+        let at = sandbox.path(&["longer"]);
+        folder(&at.join(".git"), &rest());
+        let id = "3".repeat(64);
+        folder(&at.join(".git"), &[("HEAD", Some(id.clone())), ("config", Some(sha256.to_string()))]);
+        assert_eq!(plain_commit(&at), Some(id));
     }
 
     #[test]

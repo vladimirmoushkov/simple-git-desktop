@@ -68,7 +68,8 @@ pub(crate) struct Known {
     pub staged: BTreeMap<String, Staged>,
     pub gone: Vec<String>,
     /// What the look at the file alone tells: another executable bit (modified), a link in the place of a plain file or a plain
-    /// file in the place of a link (another type), a file that is there under another name only (deleted). Nobody reads these.
+    /// file in the place of a link (another type), a file that is there under another name only (deleted). Nobody reads these. And
+    /// the submodules with another commit than the recorded one.
     pub changed: HashMap<String, Status>,
     /// Tracked files that are there, although no folder lists their names: the disk takes another spelling of the letters for
     /// the same (`Tracked::meet_by_name`). libgit2 calls them deleted.

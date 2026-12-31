@@ -657,3 +657,39 @@ fn binary_files_and_conflicts_are_refused() {
     );
     assert_eq!(run(&dir, &["diff", "--cached"]), "");
 }
+
+/// What is only looked at is read as `git diff` reads it, without the look whether an object is that of its name. What a
+/// write is cut from looks: the same diff stages no line.
+#[test]
+fn lines_of_a_diff_that_only_shows_are_not_staged_from_an_object_under_a_wrong_name() {
+    let sandbox = Sandbox::new("lines_wrong_name");
+    let dir = sandbox.init("repo");
+    commit_file(&sandbox, &dir, "f.txt", b"one\ntwo\n");
+    sandbox.write(&dir, "other.txt", "one\nanother\n");
+    let loose = |id: &str| dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let old = run(&dir, &["rev-parse", "HEAD:f.txt"]).trim().to_string();
+    let other = run(&dir, &["hash-object", "-w", "other.txt"]).trim().to_string();
+    std::fs::remove_file(dir.join("other.txt")).unwrap();
+    let wrong = std::fs::read(loose(&other)).unwrap();
+    // (a loose object is read-only)
+    std::fs::remove_file(loose(&old)).unwrap();
+    std::fs::write(loose(&old), wrong).unwrap();
+    sandbox.write(&dir, "f.txt", "one\nthree\n");
+
+    let git = common::native([]);
+    let location = location(&git, &dir);
+    let request = request(&dir, "f.txt", None, DiffKind::Worktree);
+    let shown: Vec<String> = git.patch(&location, &request).unwrap().into_iter().map(|line| line.text).collect();
+    assert!(shown.contains(&"-another".to_string()), "{shown:?}");
+    let mut exported = Vec::new();
+    git.export_patch(&location, &request, &mut exported, None).unwrap();
+    let expected = run_bytes(&dir, None, &["diff", "--no-color", "--no-ext-diff"]).1;
+    assert_eq!(String::from_utf8_lossy(&exported), String::from_utf8_lossy(&expected));
+
+    let before = run(&dir, &["ls-files", "-s"]);
+    let picked = pick(&git, &location, &request, &[('+', "three")]);
+    let refused =
+        format!("{:#}", git.apply_lines(&location, &request, &picked).expect_err("not the object of its name"));
+    assert!(refused.contains("could not be read"), "{refused}");
+    assert_eq!(run(&dir, &["ls-files", "-s"]), before);
+}

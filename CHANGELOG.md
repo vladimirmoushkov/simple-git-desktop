@@ -4,16 +4,22 @@
 
 Compared with 1.0.0-rc.1. Every single change, with its reason, is in [docs/CHANGELOG-1.0.0-rc.2-full.md](docs/CHANGELOG-1.0.0-rc.2-full.md).
 
-Speed: TO FILL
+### Speed
+
+Measured on a Windows machine that GitHub hosts (four processors, 16 GB), RC1 with Git 2.56.1 and this version by turns. The figures are medians.
+
+- Start until you can work: with 5,000 files it takes about 70 % of RC1's time. With 100,000 files it takes about as long as RC1, and the first diff is there in about 75 % of the time.
+- A refresh takes about 35 % of RC1's time, a diff of 60,000 lines about 75 %, and opening a commit that changes 5,000 files less than half. History opens a little sooner. A file's diff takes as long as in RC1.
+- Switching between History and Changes takes up to a millisecond longer than in RC1.
 
 ### The app's own Git engine
 
 - RC1 ran the Git installed on your computer (2.36 or later). This version doesn't need it: it has an engine of its own. The "Git executable" field in Settings and the "Git is required" panel are gone.
 - On Linux the packages no longer ask for Git. They ask for OpenSSL 3 instead, which the app needs. On Arch Linux and Fedora 45 the usual OpenSSL is version 4: there the `.tar.gz` needs the package `openssl-3` (Arch) or `openssl3-libs` (Fedora).
-- When the app can't do something, it says so, with the reason and what you can do. What RC1 could do with your Git and this version can't is listed at the end.
+- Some things that RC1 did with your Git, this version can't do. They are listed at the end.
 - Your hooks run as before, also those that your Git settings name. On Windows they need the `sh` of Git for Windows; without it, an action that has a hook is refused before anything is written. In a clone, a hook whose program is a file of the repository you are cloning isn't run, and the app says so.
 - With `commit.gpgSign`, commits, merges, squashes and cherry-picks are signed with your own `gpg`, `gpgsm` or `ssh-keygen`. Nothing is committed without the signature. On Windows, an SSH key that has a passphrase signs only when it is in an agent.
-- Speed up Git is gone. In its place Repository settings has "Refresh from file changes". Git's own file monitor and untracked-files cache stay as they are in your repositories; where they are on, a line says so and "Turn off" removes them.
+- "Speed up Git" is gone. In its place Repository settings has "Refresh from file changes". Git's own file monitor and untracked-files cache stay as they are in your repositories; where they are on, a line says so and "Turn off" removes them.
 - "Copy commit details" in a commit's menu takes the place of "Show commit in terminal". "Copy diagnostics" shows the app's own Git engine with its version, in place of the version and path of an installed Git.
 
 ### Signing in
@@ -23,7 +29,7 @@ Speed: TO FILL
 - A repository can have a sign-in of its own, for two accounts on one server: choose it while cloning, or later in Repository settings.
 - When a server answers "not found" or "forbidden", a clone asks for another account instead of failing, and the message says whether a sign-in was sent.
 - There are four ways to sign in: Automatic, HTTPS with an account name, SSH with a private key file, and SSH with an agent (OpenSSH or Pageant). The choice of an SSH client and the Plink path are gone. Your own SSH program is still used where your Git or SSH settings ask for it.
-- GitHub accounts signs in with a user name and a personal access token. RC1 opened the browser through Git Credential Manager.
+- "GitHub accounts" signs in with a user name and a personal access token. RC1 opened the browser through Git Credential Manager.
 - Sign-ins that Git Credential Manager saved are still used. Other credential helpers are not run: the app asks you instead. An empty `credential.helper` switches saved sign-ins off here too.
 - The Clone dialog says why a way to sign in doesn't fit the address, and what was found of an SSH agent, as Repository settings does.
 
@@ -46,7 +52,7 @@ Speed: TO FILL
 - Commit, Continue, Skip and Abort act only on the merge or cherry-pick you see. Where a terminal ended or replaced it meanwhile, nothing is committed or thrown away, and the app says so.
 - The message of a merge names the branch as you would type it ("Merge branch 'feature/x'"), not "refs/heads/feature/x".
 - Cherry-picking several commits without committing no longer starts while something is staged, because Skip or Abort would throw it away.
-- A cherry-pick shows its band also when its state can't be read in full or the subject of the commit isn't UTF-8 text, so that it can be aborted. One that stops halfway says how many commits were picked.
+- A cherry-pick shows its band also when the app can't read everything about it, so that you can abort it. One that stops halfway says how many commits were picked.
 - When your branch and the one it follows have both moved on, the button in the title bar says "Merge". It tells how many commits each side has, asks, and joins the two with a merge commit. RC1 opened a terminal there. A Pull that finds this only after its fetch names the button.
 - "Undo commit" and "Squash" say when the commits are already on the remote.
 - In a shortened clone (`git clone --depth`), undoing the oldest commit left the branch without any commit, and squashing down to it made a branch that has nothing in common with the server's. Both are refused now, and so is a cherry-pick of that commit; the message names the command that gets the rest of the history.
@@ -71,7 +77,7 @@ Speed: TO FILL
 - "History of this file", in the same menus, lists the commits that changed one file, also under its earlier names, each with the file's comparison. "Show all commits" or Esc brings the whole history back.
 - "Delete file…" and "Discard changes…" in the lists of changes, also with the Delete key (on a Mac also ⌘⌫). The app asks first and names the files, those that will be deleted before the others. It puts a copy into the stash list, and Undo in the status row brings the files back, with what was staged. Where it can't keep a copy (no commit yet, or more than 100 MB of new files) the question says that it can't be undone.
 - "Compare branches" shows what one branch has that another lacks, in both directions, or every file that differs between them.
-- Staging or unstaging single lines at the end of a file without a line feed could join two lines into one in what you commit.
+- Staging or unstaging single lines at the end of a file without a line feed could join two lines into one in what you commit. They stay apart now.
 - "Not pushed", and how many commits a branch is ahead or behind, are right where commit dates are out of order.
 - On Windows, a file that changed just as the app began to follow a repository is no longer missed by the next refresh.
 - A right click on a file in the other list offers the right one of Stage and Unstage.
@@ -86,8 +92,8 @@ Speed: TO FILL
 - Removing a worktree could delete the only copy of a large file that the repository's store doesn't have. The file is put into the store first; where that can't be done, the worktree stays.
 - A worktree shown as "Missing" can be found again: "Move…" asks where its folder is now.
 - A worktree whose creation was cut off is listed as "Unfinished", with "Remove what is left…".
-- Of two worktrees whose folders differ only in capitals, removing, moving or locking one could take the other.
-- On Windows and macOS, branches whose names differ only in capitals (`topic`, `Topic`) are kept apart: a commit, a new branch or a push into a local folder no longer hides one behind the other, deleting one leaves the other, and a branch in use under other capitals can't be deleted. Where `HEAD` has other capitals than the branch, the list offers to put it right.
+- Of two worktrees whose folders differ only in capitals, removing, moving or locking one could take the other. It takes the right one now.
+- On Windows and macOS, branches whose names differ only in capitals (`topic`, `Topic`) are kept apart: a commit, a new branch or a push into a local folder no longer hides one behind the other, deleting one leaves the other, and a branch in use under other capitals can't be deleted. Where the repository names the checked-out branch in other capitals than the branch has, the list offers to put it right.
 - On Windows and macOS, a remote that differs from another one only in capitals can't be added: a fetch of one could remove the branches of the other.
 - Push asks first when your branch follows a branch of another name (such as `origin/main`), or when your Git settings name another remote for pushes: you choose where it goes. RC1 pushed to the branch it follows at once, where `git push` would have refused or gone elsewhere.
 
@@ -124,14 +130,15 @@ Speed: TO FILL
 
 ### Network and safety
 
-- Git's library in the app is libgit2 2.0.0, with the security fixes of December 2026. A clone or a new worktree whose tree has two entries of one name is refused.
+- The library libgit2, which the app's engine is built on, is now version 2.0.0, with the security fixes of December 2026.
+- A clone or a new worktree is refused when a folder in the commit has two entries of one name.
 - The app refuses an SSH address with a line break or a character that a shell acts on, because it can come from the `.gitmodules` of a repository somebody else made.
 - On Windows, Git in a terminal could fail while the app was reading the same repository. It no longer does.
 - A clone that was killed left a hidden `.sgd-…` folder beside its destination. The next clone into the same folder removes it. One that RC1 left stays, and a notice names it.
 
 ### What RC1 did with your Git and this version doesn't
 
-The app says so and leaves things as they were. Every refusal, with its message, is in [docs/REFUSALS.md](docs/REFUSALS.md).
+The app says so, with the reason and what you can do, and leaves things as they were. Every refusal, with its message, is in [docs/REFUSALS.md](docs/REFUSALS.md).
 
 - Files with a filter program of your own that is set up on your computer (git-crypt or nbstripout, for example) or a `working-tree-encoding` can't be staged, stashed, discarded or written. Other files in the same repository can.
 - A file that has to be merged by a merge driver of your own stops a merge, a cherry-pick or an applied stash.
@@ -141,8 +148,7 @@ The app says so and leaves things as they were. Every refusal, with its message,
 - In a partial clone, what needs a file that was not downloaded yet is refused, with the command that downloads everything.
 - A repository with a reftable can only be read. In one with SHA-256 names you can't add, move, lock or remove worktrees, change submodules or save a remote. A sparse or a split index isn't read; the app names the commands that write it in full.
 - Where `git replace` or grafts changed the history, most changes are refused.
-- `submodule.recurse`: submodules aren't moved with a switch or a pull; the app names them, and "Check out recorded" does it. A push that would have to push submodules first is refused.
-- A fetch or a pull doesn't fetch inside submodules. "Check out recorded" gets the commit it needs, so you need the network then.
+- With `submodule.recurse`, a switch or a pull doesn't move submodules; the app names those that stay behind. A fetch or a pull doesn't fetch inside them. "Check out recorded" moves them and gets the commit it needs, so you need the network then. A push that would have to push submodules first is refused.
 - Resolutions that `rerere` recorded are not used; a notice says so at the conflict.
 - A new file that you announced with `git add -N` isn't in the list of changes; the app says that it can't read it. After `git add` or `git reset` for that file it is there.
 - A push into a folder whose repository has a working tree or receive hooks is refused, and so is a remote that names another program for the server's side (`uploadpack`, `receivepack`).

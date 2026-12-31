@@ -212,7 +212,10 @@ only `CHANGELOG.md` and files under `docs/`):
 - `<commit>.txt`: the full suites and self-checks passed. Steps that passed only on a second try need `-AcceptFlaky`
   with their names.
 - `bench-<commit>.txt`: made with `pwsh packaging/release.ps1 -Version <v> -RecordBenchmarks <log folder>`. Every cell
-  of `packaging/release-cells.txt` must be there with a ratio to Git of at most 1.00.
+  of `packaging/release-cells.txt` must be there with a ratio to Git of at most 1.00. On Windows that Git has
+  `core.fscache=true`, as its installer sets it. A cell that the owner lets be slower has a line
+  `accepted <highest ratio> <cell> | <reason>` in that file; preflight prints it with its ratio, and fails when the line is
+  not needed any more.
 
 **The privacy sweep** matches `artifacts/handoff/privacy-pattern.txt` (local, ignored), GitHub tokens, user folders and
 addresses; public names go into `artifacts/handoff/privacy-accepted.txt`.

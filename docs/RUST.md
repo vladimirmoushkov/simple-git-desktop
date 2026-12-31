@@ -6,12 +6,12 @@ the comparison with 0.34.3 and GitHub Desktop. Follow [AGENTS.md](../AGENTS.md),
 
 ## Branches and worktrees
 
-- `main` now contains the Rust edition. The former `gpui/main` integration branch was merged in PR #1.
+- `main` holds the app. The former `gpui/main` integration branch was merged in PR #1.
 - Branch from `main` in a dedicated worktree with its own `target\`. On the maintainer's Windows machine,
   run `pwsh -NoProfile -File tools/gpui/wait-memory.ps1` before each Cargo command, use
   `CARGO_BUILD_JOBS=3` and run one Cargo command at a time.
 - `c_sharp/main` preserves the code of the .NET edition, which shipped through 0.34.3.
-- The Rust edition is licensed under GPL-3.0-or-later. Release candidates are tagged on the verified integration commit.
+- The app is licensed under GPL-3.0-or-later since 1.0. Release candidates are tagged on the verified integration commit.
 
 ## Crates
 
@@ -27,7 +27,7 @@ Rules of thumb: a type that a view only displays lives in `sgd_workspace`; anyth
 everything about a repository lives in `sgd_core`. `sgd_workspace` never has a `Render` impl or anything that draws.
 
 The crates' version (`[workspace.package] version` in `Cargo.toml`) is the product version: the update check, About,
-Copy diagnostics and the packages read it (`CARGO_PKG_VERSION`). The Rust edition is version 1.0 (pre-releases
+Copy diagnostics and the packages read it (`CARGO_PKG_VERSION`). It is version 1.0 (pre-releases
 `1.0.0-rc.N`, written `rc.N` so that rc.10 sorts after rc.2, and ordered before 1.0.0 as Semantic Versioning orders
 them); the .NET edition ended at 0.34.3.
 

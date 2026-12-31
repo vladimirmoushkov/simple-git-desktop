@@ -18,7 +18,7 @@ use crate::object_id::{Format, IdSet};
 use crate::parse::{InProgress, in_progress};
 use crate::paths::full_path;
 use crate::submodule_folder::{Stands, SubmoduleFolder};
-use crate::tree_deltas::tree_deltas;
+use crate::tree_deltas::tree_deltas_with_helpers;
 use git2::{Delta, Oid, Repository, StatusOptions};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -3556,7 +3556,14 @@ pub(crate) fn files_between(
 ) -> Result<Option<Vec<CommitFile>>, String> {
     // Only the folders that differ are opened (as Git's own tree comparison does): the files of a large tree that did
     // not change are never read.
-    let mut deltas = tree_deltas(repo, before, after, stop)?;
+    let with_handle = |work: &mut dyn FnMut(&Repository)| {
+        if let Some(lease) = git.engine().open(git, &object_directory(location), location) {
+            work(lease.repository());
+            // (few are kept idle: that shall be `repo`, which has read more than these)
+            lease.discard();
+        }
+    };
+    let mut deltas = tree_deltas_with_helpers(repo, before, after, &with_handle, stop)?;
     leave_out(&mut deltas)?;
     paired_files(git, location, repo, config, &deltas, limit, stop)
 }

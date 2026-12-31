@@ -4,6 +4,16 @@
 # One cell per line. A line matches a recorded cell that is the same text, or that starts with it and a space: a name
 # alone ("speed switch") therefore asks for at least one cell of that name, and says nothing about its sizes.
 #
+# A cell may be slower than Git in a release only when the owner of the project has said so for this cell. Then it has a
+# line of its own:
+#
+#     accepted <highest ratio> <cell, spelled as recorded> | <reason in words>
+#
+# "accepted 1.30 speed switch files=1000 | the reason" lets this one cell have a ratio of up to 1.30. The name is the whole
+# one of the record, not a beginning. Preflight lists the cell with its ratio, the highest ratio and the reason. It fails when
+# the record does not have the cell, when the cell is not above 1.00 any more, and for a highest ratio of 1.00 or less, a
+# line without a reason, or a cell with two lines: no exception outlives its cause.
+#
 # NOT FINAL: the cells planned so far. When the list is complete, the coordinator changes the next line to "final: yes";
 # preflight fails until then.
 final: no

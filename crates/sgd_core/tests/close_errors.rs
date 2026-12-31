@@ -79,6 +79,8 @@ struct Watch {
     fails: usize,
     /// The files of the calls so far, by their [`plain`] names below it.
     files: Vec<String>,
+    /// The open files that were flushed, each until it is closed: a deleted file's number goes to the next new file on most
+    /// disks (not on a `tmpfs`), and that one was not flushed.
     flushed: HashSet<(u64, u64)>,
     failed: Option<PathBuf>,
 }
@@ -232,9 +234,9 @@ unsafe extern "C" fn close(fd: c_int) -> c_int {
     let fails = watched(|watch| {
         if let Some(watch) = watch.as_mut()
             && let Some((path, metadata)) = written(fd, &watch.below)
+            && !watch.flushed.remove(&(metadata.dev(), metadata.ino()))
             // (an empty file loses nothing)
             && metadata.len() > 0
-            && !watch.flushed.contains(&(metadata.dev(), metadata.ino()))
         {
             let fails = watch.counts(Call::Close, path);
             if fails {

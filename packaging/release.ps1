@@ -211,6 +211,33 @@ function Read-BenchmarkRecord([string] $Path) {
     $cells
 }
 
+# The cells that may be slower than Git in this release, from the "accepted" lines of release-cells.txt: Accepted (Cell,
+# Limit, Reason) and Problems. A line that says less than it has to accepts nothing.
+function Read-AcceptedCells([string[]] $Lines) {
+    $accepted = [System.Collections.Generic.List[object]]::new()
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $named = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($line in $Lines) {
+        if ($line -notmatch '^accepted\s+(?<limit>[0-9]+(?:\.[0-9]+)?)\s+(?<cell>[^|]*[^|\s])\s*(?:\|(?<reason>.*))?$') {
+            $problems.Add("release-cells.txt: not `"accepted <highest ratio> <cell> | <reason>`": $line")
+            continue
+        }
+        $cell = $Matches['cell']
+        $reason = "$($Matches['reason'])".Trim()
+        $limit = [double]::Parse($Matches['limit'], [cultureinfo]::InvariantCulture)
+        $faults = @(
+            if (-not $named.Add($cell)) { 'the cell is accepted twice' }
+            if (-not $reason) { 'no reason' }
+            if ($limit -le 1.0) { 'the highest ratio is not above 1.00' }
+        )
+        if ($faults) { $problems.Add("release-cells.txt: $($faults -join ', '): $line") }
+        else { $accepted.Add([pscustomobject]@{ Cell = $cell; Limit = $limit; Reason = $reason }) }
+    }
+    [pscustomobject]@{ Accepted = $accepted; Problems = $problems }
+}
+
+function Format-Ratio([double] $Ratio) { $Ratio.ToString('0.00##', [cultureinfo]::InvariantCulture) }
+
 function Save-BenchmarkRecord([string] $Folder) {
     $commitFile = Join-Path $Folder 'commit.txt'
     if (-not (Test-Path -LiteralPath $commitFile)) { Fail "$commitFile is missing: the runner writes the commit its programs were built from there." }
@@ -551,7 +578,9 @@ function Invoke-Preflight {
     $list = Join-Path $Repository 'packaging/release-cells.txt'
     $wanted = @(Get-Content -LiteralPath $list | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
     if ($wanted -notcontains 'final: yes') { $problems.Add('packaging/release-cells.txt is not marked final') }
-    $wanted = @($wanted | Where-Object { $_ -notlike 'final:*' })
+    $exceptions = Read-AcceptedCells @($wanted | Where-Object { $_ -match '^accepted(\s|$)' })
+    foreach ($problem in $exceptions.Problems) { $problems.Add($problem) }
+    $wanted = @($wanted | Where-Object { $_ -notlike 'final:*' -and $_ -notmatch '^accepted(\s|$)' })
     if (-not $wanted) { $problems.Add('packaging/release-cells.txt lists no cell') }
     if (-not $bench.Path) { $problems.Add("no benchmark record for $($head.Substring(0, 8))$(if ($bench.Refusal) { ": $($bench.Refusal)" })") }
     else {
@@ -561,7 +590,19 @@ function Invoke-Preflight {
         foreach ($entry in $wanted) {
             if (-not @($cells.Keys | Where-Object { $_ -ceq $entry -or $_.StartsWith("$entry ", [StringComparison]::Ordinal) })) { $problems.Add("benchmark cell missing: $entry") }
         }
-        foreach ($cell in @($cells.Keys | Sort-Object)) { if ($cells[$cell] -gt 1.0) { $problems.Add("slower than Git: $cell, ratio $($cells[$cell])") } }
+        foreach ($cell in @($cells.Keys | Sort-Object)) {
+            if ($cells[$cell] -le 1.0) { continue }
+            $exception = $exceptions.Accepted | Where-Object { $_.Cell -ceq $cell }
+            if (-not $exception) { $problems.Add("slower than Git: $cell, ratio $($cells[$cell])") }
+            elseif ($cells[$cell] -gt $exception.Limit) { $problems.Add("slower than Git: $cell, ratio $($cells[$cell]), accepted up to $(Format-Ratio $exception.Limit)") }
+            else { $notes.Add("slower than Git, accepted: $cell, ratio $(Format-Ratio $cells[$cell]), at most $(Format-Ratio $exception.Limit): $($exception.Reason)") }
+        }
+        # an exception does not outlive its cause
+        foreach ($exception in $exceptions.Accepted) {
+            $cell = @($cells.Keys | Where-Object { $_ -ceq $exception.Cell })
+            if (-not $cell) { $problems.Add("release-cells.txt accepts a cell that the record does not have: $($exception.Cell)") }
+            elseif ($cells[$cell[0]] -le 1.0) { $problems.Add("release-cells.txt accepts a cell that is not slower than Git, ratio $(Format-Ratio $cells[$cell[0]]): $($exception.Cell)") }
+        }
     }
 
     if (-not (Test-Path -LiteralPath $GhPath)) { $problems.Add("gh is not at $GhPath") }

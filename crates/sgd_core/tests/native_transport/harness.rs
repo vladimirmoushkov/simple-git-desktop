@@ -28,6 +28,8 @@
 //! with `serial()`, and gated.
 #![allow(dead_code)]
 
+#[path = "../common/as_installed.rs"]
+pub mod as_installed;
 #[path = "../common/no_ssh.rs"]
 pub mod no_ssh;
 
@@ -1009,6 +1011,13 @@ pub fn oracle_command(dir: &Path) -> Command {
 }
 
 /// Runs the harness's Git (the oracle) and returns its output; panics on failure.
+/// As [`oracle_command`], for a Git that is timed: on Windows with what the installer sets (`as_installed`).
+pub fn timed_command(dir: &Path) -> Command {
+    let mut command = oracle_command(dir);
+    command.envs(as_installed::variables().iter().cloned());
+    command
+}
+
 pub fn run_git(dir: &Path, args: &[&str]) -> String {
     let output = oracle_command(dir).args(args).output().expect("run git");
     assert!(
@@ -1141,6 +1150,47 @@ pub fn side_by_side<T: Sync>(rows: &[T], row: impl Fn(&T) + Sync) {
     });
     if let Some(why) = failed.into_inner().unwrap() {
         std::panic::resume_unwind(why);
+    }
+}
+
+/// When a wait of libgit2 hears of a cancel. The answer of a fetch or a clone comes later: it removes its half pack or its folder
+/// first, and that takes as long as the system's disk does.
+pub mod heard {
+    use std::cell::Cell;
+    use std::ffi::c_int;
+    use std::time::Instant;
+
+    // `streams/socket.h`
+    const STOP: c_int = 0;
+
+    unsafe extern "C" {
+        fn git_server_wait_set_callback(callback: Option<extern "C" fn(c_int, c_int) -> c_int>);
+    }
+
+    thread_local! {
+        static HEARD: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// Between libgit2 and the engine, which gives the answers.
+    extern "C" fn between(what: c_int, value: c_int) -> c_int {
+        let answer = sgd_core::server_wait_answer_for_tests(what, value);
+        if what == STOP && answer != 0 && HEARD.get().is_none() {
+            HEARD.set(Some(Instant::now()));
+        }
+        answer
+    }
+
+    /// Listens to the waits of every thread from now on. To be called when an operation waits, just before its cancel: the
+    /// program's first connection sets the engine's own function.
+    pub fn listen() {
+        static LISTENS: std::sync::Once = std::sync::Once::new();
+        // SAFETY: a plain function that lives as long as the process, and gives the engine's answers
+        LISTENS.call_once(|| unsafe { git_server_wait_set_callback(Some(between)) });
+    }
+
+    /// When a wait of this thread was first told to stop, since the last time this was asked.
+    pub fn take() -> Option<Instant> {
+        HEARD.take()
     }
 }
 

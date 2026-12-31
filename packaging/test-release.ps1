@@ -389,8 +389,54 @@ try {
     $fx.Head = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
     Set-SuiteRecord $fx $fx.Head; Set-BenchRecord $fx $fx.Head
     Fails 'a cell list that is not final fails' 'not marked final'
+
+    # cells that may be slower than Git: the list and the record of one commit, and what preflight says of them
+    $fast = "speed switch a`t0.90"
+    $slow = "speed commit files=1000 staged=10`t1.25"
+    function Get-Preflight([string[]] $Accepted, [string[]] $Record) {
+        Write-Text $cells ((@('final: yes', 'speed commit files=1000', 'speed switch') + $Accepted -join "`n") + "`n")
+        if (Invoke-FixtureGit $fx.Repo status --porcelain --untracked-files=no) { Invoke-FixtureGit $fx.Repo commit -qam 'the list of cells' | Out-Null }
+        $fx.Head = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
+        Set-SuiteRecord $fx $fx.Head; Set-BenchRecord $fx $fx.Head $Record
+        $result = Invoke-Release $fx $only
+        Remove-Item -LiteralPath (Join-Path $fx.Release 'state.json') -ErrorAction Ignore
+        $result
+    }
+    # exactly these problems, one for each pattern, and no other
+    function Refuses([string] $What, [string[]] $Patterns, [string[]] $Accepted, [string[]] $Record = @($slow, $fast)) {
+        $result = Get-Preflight $Accepted $Record
+        $said = @(if ($result.Text -match '(?s)FAILED: preflight:\r?\n(?<problems>.*?)\r?\nNext: ') { $Matches['problems'] -split '\r?\n' | ForEach-Object { $_.Trim() } })
+        $right = $result.Code -eq 1 -and $said.Count -eq $Patterns.Count
+        foreach ($pattern in $Patterns) { if (-not ($said -match "^$pattern$")) { $right = $false } }
+        Check $What $right "wanted only /$($Patterns -join '/ and /')/`n$($result.Text)"
+    }
+    $cell = 'speed commit files=1000 staged=10'
+    $why = 'the hooks are asked first'
+    $passes = Get-Preflight "accepted 1.30 $cell | $why" $slow, $fast
+    Check 'an accepted cell passes, and a note has its ratio, its limit and the reason' ($passes.Code -eq 0 -and
+        $passes.Text -match "(?m)^\s*slower than Git, accepted: $cell, ratio 1\.25, at most 1\.30: $why\r?$") $passes.Text
+    $passes = Get-Preflight "accepted 1.25 $cell | $why" $slow, $fast
+    Check 'the highest ratio itself passes' ($passes.Code -eq 0 -and $passes.Text -match 'ratio 1\.25, at most 1\.25') $passes.Text
+    Refuses 'a cell above its highest ratio fails' "slower than Git: $cell, ratio 1\.25, accepted up to 1\.20" "accepted 1.2 $cell | $why"
+    Refuses 'another slow cell is not covered' 'slower than Git: speed switch a, ratio 1\.01' "accepted 1.30 $cell | $why" $slow, "speed switch a`t1.01"
+    Refuses 'the beginning of a cell''s name accepts nothing' "slower than Git: $cell, ratio 1\.25", 'release-cells\.txt accepts a cell that the record does not have: speed commit files=1000' 'accepted 1.30 speed commit files=1000 | the hooks'
+    Refuses 'other capitals are another cell' "slower than Git: $cell, ratio 1\.25", 'release-cells\.txt accepts a cell that the record does not have: Speed commit files=1000 staged=10' 'accepted 1.30 Speed commit files=1000 staged=10 | the hooks'
+    Refuses 'an accepted cell that is not in the record fails' 'release-cells\.txt accepts a cell that the record does not have: speed fetch' "accepted 1.30 $cell | $why", 'accepted 1.10 speed fetch | the line is long'
+    foreach ($ratio in '1.00', '0.80') {
+        Refuses "an accepted cell with the ratio $ratio is not slower any more" "release-cells\.txt accepts a cell that is not slower than Git, ratio $([regex]::Escape($ratio)): $cell" "accepted 1.30 $cell | $why" "$cell`t$ratio", $fast
+    }
+    foreach ($limit in '1.00', '0.95') {
+        Refuses "a highest ratio of $limit accepts nothing" "release-cells\.txt: the highest ratio is not above 1\.00: accepted $([regex]::Escape($limit)) $cell \| $why", "slower than Git: $cell, ratio 1\.25" "accepted $limit $cell | $why"
+    }
+    foreach ($end in '', ' |', ' | ') {
+        Refuses "a line without a reason accepts nothing (it ends with '$end')" "release-cells\.txt: no reason: accepted 1\.30 $cell.*", "slower than Git: $cell, ratio 1\.25" "accepted 1.30 $cell$end"
+    }
+    Refuses 'the same cell twice fails' "release-cells\.txt: the cell is accepted twice: accepted 1\.40 $cell \| again" "accepted 1.30 $cell | $why", "accepted 1.40 $cell | again"
+    foreach ($line in 'accepted', "accepted $cell | $why", "accepted 1,30 $cell | $why", 'accepted 1.30 | the hooks') {
+        Refuses "a line that can't be read accepts nothing: $line" "release-cells\.txt: not `"accepted <highest ratio> <cell> \| <reason>`": $([regex]::Escape($line))", "slower than Git: $cell, ratio 1\.25" $line
+    }
     Write-Text $cells "final: yes`nspeed commit files=1000`nspeed switch`n"
-    $null = Invoke-FixtureGit $fx.Repo commit -qam 'cells final'
+    $null = Invoke-FixtureGit $fx.Repo commit -qam 'cells final, and none accepted'
     $fx.Head = (Invoke-FixtureGit $fx.Repo rev-parse HEAD) -join ''
     Set-SuiteRecord $fx $fx.Head; Set-BenchRecord $fx $fx.Head
     $recorded = $fx.Head

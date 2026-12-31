@@ -9,7 +9,7 @@
 #[path = "native_transport/harness.rs"]
 mod harness;
 
-use harness::{Scratch, init, oracle_command, run_git, serial};
+use harness::{Scratch, init, oracle_command, run_git, serial, timed_command};
 use sgd_core::{Cancel, Git};
 use std::io::Write;
 use std::process::Stdio;
@@ -82,7 +82,7 @@ fn clone_speed() {
                 let started = Instant::now();
                 match which {
                     "git" => {
-                        let status = oracle_command(&scratch.path(""))
+                        let status = timed_command(&scratch.path(""))
                             .args(["clone", "--quiet", &address, target.to_str().unwrap()])
                             .status()
                             .unwrap();
@@ -257,7 +257,7 @@ fn checkout_pieces() {
             git2::opts::set_cache_object_limit(git2::ObjectType::Blob, 0).unwrap();
         }
         timed(&format!("1b git cat-file --batch, all blobs (round {round})"), || {
-            let mut child = oracle_command(&source)
+            let mut child = timed_command(&source)
                 .args(["cat-file", "--batch"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -352,7 +352,8 @@ fn checkout_pieces() {
         let repo = git2::Repository::open(&target).unwrap();
         timed(&format!("3 checkout {label}"), || match variant {
             4 => {
-                run_git(&target, &["checkout", "-q", "-f", "main"]);
+                let status = timed_command(&target).args(["checkout", "-q", "-f", "main"]).status().unwrap();
+                assert!(status.success());
             }
             other => {
                 let mut options = git2::build::CheckoutBuilder::new();
@@ -434,7 +435,7 @@ fn clone_with_attributes() {
             let _ = std::fs::remove_dir_all(&target);
             let target = scratch.path(&format!("g-{label}-{round}").replace('=', "-"));
             let started = Instant::now();
-            let status = oracle_command(&scratch.path(""))
+            let status = timed_command(&scratch.path(""))
                 .args(["clone", "--quiet", &address, target.to_str().unwrap()])
                 .status()
                 .unwrap();
@@ -486,7 +487,7 @@ fn clone_matrix() {
                 let _ = std::fs::remove_dir_all(&target);
                 let target = scratch.path(&format!("g{files}-{round}-{}", label.replace('=', "-")));
                 let started = Instant::now();
-                let status = oracle_command(&scratch.path(""))
+                let status = timed_command(&scratch.path(""))
                     .args(["clone", "--quiet", &address, target.to_str().unwrap()])
                     .status()
                     .unwrap();

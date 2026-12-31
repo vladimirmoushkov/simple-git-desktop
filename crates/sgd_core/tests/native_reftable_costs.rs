@@ -22,7 +22,9 @@ fn median(times: &mut [Duration]) -> f64 {
 }
 
 fn by_git(repo: &Path, args: &[&str]) -> usize {
-    let output = common::command().current_dir(repo).env("GIT_OPTIONAL_LOCKS", "0").args(args).output().unwrap();
+    let mut command = common::command();
+    command.current_dir(repo).env("GIT_OPTIONAL_LOCKS", "0").args(args);
+    let output = command.envs(common::as_installed::variables().iter().cloned()).output().unwrap();
     assert!(output.status.success(), "{args:?}");
     output.stdout.iter().filter(|byte| **byte == b'\n').count()
 }

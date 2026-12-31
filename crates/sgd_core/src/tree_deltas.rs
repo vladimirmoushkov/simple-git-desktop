@@ -5,12 +5,18 @@
 //! trees are walked side by side, line by line, and nothing is kept of a line that both have. That needs lines in Git's order: a
 //! pair of folders that is not plainly so is compared by name (`by_name`). When something can't be read, the whole comparison is
 //! made again that way: the words of the error are libgit2's then, and one folder is named, whichever pairs came first.
+//!
+//! Reading the trees is nearly all of the work, and the folders don't depend on each other. So where many wait, a few
+//! threads take them (`Helpers`).
 
 use crate::native::{TreeDelta, check_tree_depth};
 use crate::object_id::Format;
 use git2::{Delta, ObjectType, Odb, OdbObject, Oid, Repository};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 const KIND: u32 = 0o170_000;
 const TREE: u32 = 0o040_000;
@@ -26,8 +32,35 @@ pub(crate) fn tree_deltas(
     after: Oid,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<TreeDelta>, String> {
+    compared_with(repo, before, after, None, stop)
+}
+
+/// The same with the help of other threads when files changed in many folders. `with_handle` does the work it is given with
+/// a handle of its own on the same repository (the reads of one handle come one after the other), or not at all when there
+/// is none to be had.
+pub(crate) fn tree_deltas_with_helpers(
+    repo: &Repository,
+    before: Option<Oid>,
+    after: Oid,
+    with_handle: WithHandle<'_>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<TreeDelta>, String> {
+    // (asked only when they are wanted: on Linux the answer is read from files)
+    let threads = || std::thread::available_parallelism().map_or(1, |count| count.get()).min(MOST_THREADS);
+    let helpers = Helpers { with_handle, threads, alone: ALONE, worth: WORTH_HELP };
+    compared_with(repo, before, after, Some(&helpers), stop)
+}
+
+fn compared_with(
+    repo: &Repository,
+    before: Option<Oid>,
+    after: Oid,
+    helpers: Option<&Helpers<'_>>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<TreeDelta>, String> {
     let odb = repo.odb().ok();
-    compared(repo, odb.as_ref(), before, after, stop).or_else(|_| compared(repo, None, before, after, stop))
+    let found = compared(repo, odb.as_ref(), before, after, helpers, stop);
+    found.or_else(|_| compared(repo, None, before, after, None, stop))
 }
 
 /// Two folders in the same place: where they are, the old tree, the new tree, how deep. One of them can be missing.
@@ -38,30 +71,33 @@ struct Pair {
     depth: usize,
 }
 
+/// (the caller knows why it stopped and says so in its own words)
+const STOPPED: &str = "the read was stopped";
+
 /// The comparison. `lines`: the pairs are compared line by line where that is possible, from these objects.
 fn compared(
     repo: &Repository,
     lines: Option<&Odb<'_>>,
     before: Option<Oid>,
     after: Oid,
+    helpers: Option<&Helpers<'_>>,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<TreeDelta>, String> {
-    let mut found = Found { pending: Vec::new(), files: Vec::new() };
+    let mut found = Found::default();
     if before != Some(after) {
         found.pending.push(Pair { prefix: Vec::new(), old: before, new: Some(after), depth: 0 });
     }
+    let (begun, mut done) = (Instant::now(), 0);
     while let Some(pair) = found.pending.pop() {
-        // (the caller knows why it stopped and says so in its own words)
         if stop() {
-            return Err("the read was stopped".to_string());
+            return Err(STOPPED.to_string());
         }
-        check_tree_depth(pair.depth).map_err(|error| format!("fatal: {error}"))?;
-        let is_done = match lines {
-            Some(odb) => found.by_line(odb, &pair).map_err(|error| error.message().to_string())?,
-            None => false,
-        };
-        if !is_done {
-            found.by_name(repo, &pair)?;
+        found.compare(repo, lines, &pair)?;
+        done += 1;
+        if let Some(helpers) = helpers
+            && helpers.are_worth_it(begun.elapsed(), done, found.pending.len())
+        {
+            found = helpers.share(found, repo, stop)?;
         }
     }
     found.files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -69,12 +105,22 @@ fn compared(
 }
 
 /// What is known so far: the pairs of folders still to compare, and the changed files.
+#[derive(Default)]
 struct Found {
     pending: Vec<Pair>,
     files: Vec<TreeDelta>,
 }
 
 impl Found {
+    fn compare(&mut self, repo: &Repository, lines: Option<&Odb<'_>>, pair: &Pair) -> Result<(), String> {
+        check_tree_depth(pair.depth).map_err(|error| format!("fatal: {error}"))?;
+        let is_done = match lines {
+            Some(odb) => self.by_line(odb, pair).map_err(|error| error.message().to_string())?,
+            None => false,
+        };
+        if is_done { Ok(()) } else { self.by_name(repo, pair) }
+    }
+
     /// Compares the entries of two folders by their names. The trees are read by libgit2, which says what is wrong with one.
     fn by_name(&mut self, repo: &Repository, pair: &Pair) -> Result<(), String> {
         type Entries = BTreeMap<Vec<u8>, (Oid, u32)>;
@@ -175,6 +221,143 @@ impl Pair {
     }
 }
 
+/// Does the work with a handle of its own on the repository, or not at all.
+pub(crate) type WithHandle<'h> = &'h (dyn Fn(&mut dyn FnMut(&Repository)) + Sync);
+
+/// With the calling one. All handles read the same pack, and some of its locks are for all of them.
+const MOST_THREADS: usize = 4;
+/// The calling thread compares alone for so long: most commits are done by then.
+const ALONE: Duration = Duration::from_millis(2);
+/// The others come when the folders that wait would take the calling thread so long, at its pace so far. (That is less than
+/// what is left: nobody knows yet how many are below them.) Trees that the handle still has in memory are compared so fast
+/// that opening another handle would take longer.
+const WORTH_HELP: Duration = Duration::from_micros(500);
+/// A thread takes at most so many folders at once.
+const TAKEN_AT_ONCE: usize = 8;
+/// While other threads work and there is nothing to take, `stop` is asked so often.
+const ASKED_AGAIN: Duration = Duration::from_millis(20);
+
+/// Threads that help the calling one.
+struct Helpers<'h> {
+    with_handle: WithHandle<'h>,
+    /// how many, with the calling one
+    threads: fn() -> usize,
+    /// `ALONE` and `WORTH_HELP`
+    alone: Duration,
+    worth: Duration,
+}
+
+/// What the threads share.
+struct Shared {
+    state: Mutex<State>,
+    /// Folders came, or the last thread is done.
+    changed: Condvar,
+    /// There was an error, or the caller wants no more.
+    is_over: AtomicBool,
+}
+
+struct State {
+    found: Found,
+    /// The threads that compare now: more folders can come from each.
+    busy: usize,
+    error: Option<String>,
+}
+
+impl Helpers<'_> {
+    /// Whether other threads should come, when `done` folders took so long and so many wait.
+    fn are_worth_it(&self, took: Duration, done: u32, waiting: usize) -> bool {
+        let left = (took / done.max(1)).saturating_mul(waiting as u32);
+        waiting > 0 && took >= self.alone && left >= self.worth
+    }
+
+    /// Compares the pairs that wait, and all below them. No thread is left when this returns.
+    fn share(&self, found: Found, repo: &Repository, stop: &dyn Fn() -> bool) -> Result<Found, String> {
+        let threads = (self.threads)();
+        let shared = Shared {
+            state: Mutex::new(State { found, busy: 0, error: None }),
+            changed: Condvar::new(),
+            is_over: AtomicBool::new(false),
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                let help = || {
+                    // (all can be done before a thread begins)
+                    if !shared.lock().found.pending.is_empty() {
+                        let work = || (self.with_handle)(&mut |repo| shared.work(repo, threads, None));
+                        // (the others do what this one does not)
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                    }
+                };
+                // (a thread that can't be had is not needed)
+                let _ = std::thread::Builder::new().name("changed folders".into()).spawn_scoped(scope, help);
+            }
+            shared.work(repo, threads, Some(stop));
+        });
+        let state = shared.state.into_inner().unwrap_or_else(PoisonError::into_inner);
+        state.error.map_or(Ok(state.found), Err)
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes pairs until none is left and no thread is busy. Only the calling thread can ask `stop`; it tells the others.
+    fn work(&self, repo: &Repository, threads: usize, stop: Option<&dyn Fn() -> bool>) {
+        let odb = repo.odb().ok();
+        let is_stopped = || stop.is_some_and(|stop| stop());
+        let mut own = Found::default();
+        let mut state = self.lock();
+        while !self.is_over.load(Relaxed) {
+            let waiting = state.found.pending.len();
+            if waiting == 0 {
+                if state.busy == 0 {
+                    break;
+                }
+                let waited = self.changed.wait_timeout(state, ASKED_AGAIN).unwrap_or_else(PoisonError::into_inner);
+                state = waited.0;
+                if is_stopped() {
+                    self.end(&mut state, STOPPED.to_string());
+                }
+                continue;
+            }
+            let taken = state.found.pending.split_off(waiting - (waiting / (2 * threads)).clamp(1, TAKEN_AT_ONCE));
+            state.busy += 1;
+            drop(state);
+            // A panic must not leave `busy` raised: the other threads would wait for ever. (All is compared again then.)
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for pair in &taken {
+                    if is_stopped() {
+                        return Err(STOPPED.to_string());
+                    }
+                    if self.is_over.load(Relaxed) {
+                        break;
+                    }
+                    own.compare(repo, odb.as_ref(), pair)?;
+                }
+                Ok(())
+            }));
+            state = self.lock();
+            state.busy -= 1;
+            state.found.pending.append(&mut own.pending);
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.end(&mut state, error),
+                Err(_) => self.end(&mut state, "a folder could not be compared (an internal error)".to_string()),
+            }
+            self.changed.notify_all();
+        }
+        state.found.files.append(&mut own.files);
+    }
+
+    fn end(&self, state: &mut State, error: String) {
+        state.error.get_or_insert(error);
+        self.is_over.store(true, Relaxed);
+        self.changed.notify_all();
+    }
+}
+
 /// No object: the lines of an empty tree.
 fn data<'o>(object: &'o Option<OdbObject<'_>>) -> &'o [u8] {
     object.as_ref().map_or(&[], |object| object.data())
@@ -261,6 +444,7 @@ impl<'t> Lines<'t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     /// (a fixed row of numbers: the same trees in every run)
     fn next(state: &mut u64, below: usize) -> usize {
@@ -282,6 +466,16 @@ mod tests {
         entries.sort_by_key(key);
     }
 
+    /// Threads that come as soon as a folder waits.
+    fn at_once(with_handle: WithHandle<'_>, threads: fn() -> usize) -> Helpers<'_> {
+        Helpers { with_handle, threads, alone: Duration::ZERO, worth: Duration::ZERO }
+    }
+
+    fn with_handle(folder: &std::path::Path) -> impl Fn(&mut dyn FnMut(&Repository)) + Sync {
+        let folder = folder.to_path_buf();
+        move |work| work(&Repository::open(&folder).unwrap())
+    }
+
     /// `NAMES` has those that Git sorts apart as a file and as a folder.
     const NAMES: [&[u8]; 9] = [b"a", b"a-b", b"a.c", b"a0", b"ab", b"b", b"b\xff", b"Case", b"case"];
 
@@ -300,6 +494,8 @@ mod tests {
             let missing = format.hash(ObjectType::Tree, b"nowhere").unwrap();
             let (mut state, mut below) = (20_261_230_u64, vec![format.hash(ObjectType::Tree, b"").unwrap()]);
             odb.write(ObjectType::Tree, b"").unwrap();
+            let with_handle = with_handle(&folder);
+            let helpers = at_once(&with_handle, || 3);
             // how often: line by line, by name, an error
             let mut ways = [0; 3];
             for round in 0..1_500 {
@@ -342,15 +538,18 @@ mod tests {
                 let (one, other) = (tree(), tree());
                 // (few folders are below others: a tree must not have millions of files. And none that can't be read, or most
                 // comparisons would be an error)
-                if below.len() < 6 && compared(&repo, None, None, one, &|| false).is_ok() {
+                if below.len() < 6 && compared(&repo, None, None, one, None, &|| false).is_ok() {
                     below.push(one);
                 }
                 let answer = |way: Result<Vec<TreeDelta>, String>| {
                     way.map(|all| all.into_iter().map(|d| (d.status, d.path, d.old, d.new)).collect::<Vec<_>>())
                 };
                 for before in [Some(other), None] {
-                    let by_name = answer(compared(&repo, None, before, one, &|| false));
+                    let by_name = answer(compared(&repo, None, before, one, None, &|| false));
                     assert_eq!(answer(tree_deltas(&repo, before, one, &|| false)), by_name, "round {round}");
+                    // (threads for each folder that waits: the answer is the same, and the error, too)
+                    let with_helpers = compared_with(&repo, before, one, Some(&helpers), &|| false);
+                    assert_eq!(answer(with_helpers), by_name, "round {round}");
                     let mut found = Found { pending: Vec::new(), files: Vec::new() };
                     let pair = Pair { prefix: b"x".to_vec(), old: before, new: Some(one), depth: 0 };
                     let is_by_line = found.by_line(&odb, &pair).unwrap();
@@ -398,6 +597,149 @@ mod tests {
             let mut found = Found { pending: Vec::new(), files: Vec::new() };
             assert_eq!(found.by_line(&odb, &pair).unwrap(), is_by_line, "{}", String::from_utf8_lossy(&old));
         }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Two trees of `folders` folders with ten folders each, in which each file differs; and the number of the files.
+    fn many_folders(repo: &Repository, folders: usize) -> (Oid, Oid, usize) {
+        let odb = repo.odb().unwrap();
+        let tree = |mark: &str| {
+            let outer: Vec<Oid> = (0..folders)
+                .map(|number| {
+                    let inner: Vec<Oid> = (0..10)
+                        .map(|below| {
+                            let blob =
+                                odb.write(ObjectType::Blob, format!("{mark} {number} {below}").as_bytes()).unwrap();
+                            odb.write(ObjectType::Tree, &bytes(&vec![("100644", b"file", blob)])).unwrap()
+                        })
+                        .collect();
+                    folder_of(&odb, &inner)
+                })
+                .collect();
+            folder_of(&odb, &outer)
+        };
+        (tree("old"), tree("new"), folders * 10)
+    }
+
+    fn folder_of(odb: &Odb<'_>, folders: &[Oid]) -> Oid {
+        let line = |(number, id): (usize, &Oid)| [format!("40000 d{number:04}\0").as_bytes(), id.as_bytes()].concat();
+        odb.write(ObjectType::Tree, &folders.iter().enumerate().flat_map(line).collect::<Vec<u8>>()).unwrap()
+    }
+
+    /// Other threads come when it is worth it; each gives its handle back before the answer is there.
+    #[test]
+    fn helpers_come_when_it_is_worth_it() {
+        let folder = std::env::temp_dir().join(format!("sgd-tree-helpers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let repo = Repository::init_bare(&folder).unwrap();
+        let (taken, held) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let own = with_handle(&folder);
+        let with_handle = |work: &mut dyn FnMut(&Repository)| {
+            taken.fetch_add(1, Relaxed);
+            held.fetch_add(1, Relaxed);
+            own(work);
+            held.fetch_sub(1, Relaxed);
+        };
+        let (old, new, files) = many_folders(&repo, 300);
+        let one = tree_deltas(&repo, Some(old), new, &|| false).unwrap();
+        assert_eq!(one.len(), files);
+        let paths = |all: &[TreeDelta]| all.iter().map(|delta| delta.path.clone()).collect::<Vec<_>>();
+        let long = Duration::from_secs(3_600);
+        for (threads, alone, worth, most) in [
+            ((|| 4) as fn() -> usize, Duration::ZERO, Duration::ZERO, 3),
+            (|| 2, Duration::ZERO, Duration::ZERO, 1),
+            (|| 1, Duration::ZERO, Duration::ZERO, 0),
+            (|| 4, long, Duration::ZERO, 0),
+            (|| 4, Duration::ZERO, long, 0),
+        ] {
+            taken.store(0, Relaxed);
+            let helpers = Helpers { with_handle: &with_handle, threads, alone, worth };
+            for turn in 1..=20 {
+                // (the caller is asked before each pair: from the second on it waits until another thread is there)
+                let (before, asked, begun) = (taken.load(Relaxed), std::cell::Cell::new(0), Instant::now());
+                let stop = || {
+                    asked.set(asked.get() + 1);
+                    while most > 0 && asked.get() > 1 && taken.load(Relaxed) == before {
+                        assert!(begun.elapsed() < Duration::from_secs(60), "nobody came");
+                        std::thread::yield_now();
+                    }
+                    false
+                };
+                let found = compared_with(&repo, Some(old), new, Some(&helpers), &stop).unwrap();
+                assert_eq!(held.load(Relaxed), 0, "at most {most}");
+                assert!(paths(&found) == paths(&one), "at most {most}");
+                // (one that begins when all is done takes no handle)
+                let taken = taken.load(Relaxed);
+                assert!(taken <= turn * most, "at most {most}: {taken}");
+            }
+        }
+        // no handle to be had, for one of the threads or for all
+        for some in [true, false] {
+            let turn = AtomicUsize::new(0);
+            let seldom = |work: &mut dyn FnMut(&Repository)| {
+                if some && turn.fetch_add(1, Relaxed).is_multiple_of(2) {
+                    with_handle(work);
+                }
+            };
+            let helpers = at_once(&seldom, || 4);
+            let found = compared_with(&repo, Some(old), new, Some(&helpers), &|| false).unwrap();
+            assert!(paths(&found) == paths(&one), "{some}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A cancel is heard at once at any place, a folder that is not there is named as by one thread, and after a panic
+    /// nobody waits for ever.
+    #[test]
+    fn helpers_end_with_the_caller() {
+        let folder = std::env::temp_dir().join(format!("sgd-tree-ends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let repo = Repository::init_bare(&folder).unwrap();
+        let (old, new, files) = many_folders(&repo, 300);
+        let own = with_handle(&folder);
+        let held = AtomicUsize::new(0);
+        let counted = |work: &mut dyn FnMut(&Repository)| {
+            held.fetch_add(1, Relaxed);
+            own(work);
+            held.fetch_sub(1, Relaxed);
+        };
+        let helpers = at_once(&counted, || 4);
+        for after in [0, 1, 2, 5, 30, 100, 400] {
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() > after
+            };
+            let error =
+                compared_with(&repo, Some(old), new, Some(&helpers), &stop).map(|found| found.len()).unwrap_err();
+            assert_eq!((error.as_str(), held.load(Relaxed)), (STOPPED, 0), "after {after}");
+            // (and once more by the way that would name a fault)
+            assert!(asked.get() <= after + 4, "asked {} times, stopped after {after}", asked.get());
+        }
+        // a folder is missing in the middle
+        let odb = repo.odb().unwrap();
+        let missing = Format::Sha1.hash(ObjectType::Tree, b"nowhere").unwrap();
+        let mut outer: Vec<Oid> = repo.find_tree(new).unwrap().iter().map(|entry| entry.id()).collect();
+        outer[170] = missing;
+        let gap = folder_of(&odb, &outer);
+        let error =
+            compared_with(&repo, Some(old), gap, Some(&helpers), &|| false).map(|found| found.len()).unwrap_err();
+        assert_eq!(error, tree_deltas(&repo, Some(old), gap, &|| false).map(|found| found.len()).unwrap_err());
+        assert!(error.contains(&missing.to_string()), "{error}");
+        // a panic while the others work, and one of a helper before it has a handle: nobody waits for ever
+        let panics = std::panic::AssertUnwindSafe(|| {
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                assert!(asked.get() < 40, "a panic for the test");
+                false
+            };
+            compared_with(&repo, Some(old), new, Some(&helpers), &stop).map(|found| found.len())
+        });
+        assert!(std::panic::catch_unwind(panics).is_err());
+        assert_eq!(held.load(Relaxed), 0);
+        let helpers = at_once(&|_| panic!("a panic for the test"), || 4);
+        assert_eq!(compared_with(&repo, Some(old), new, Some(&helpers), &|| false).unwrap().len(), files);
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

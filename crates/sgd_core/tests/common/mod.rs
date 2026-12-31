@@ -5,6 +5,7 @@
 //! `common::git()` or `Sandbox::new(..)`, which set up the environment first.
 #![allow(dead_code)]
 
+pub mod as_installed;
 pub mod cache_tree;
 pub mod every_step;
 #[cfg(windows)]

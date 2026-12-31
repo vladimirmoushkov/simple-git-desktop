@@ -662,6 +662,57 @@ fn threads_do_not_change_the_pack() {
     }
 }
 
+unsafe extern "C" {
+    /// Of the last search for deltas: the bytes to compare, and the most that one piece of it had (libgit2 patch 149).
+    static mut git_packbuilder__compared: isize;
+    static mut git_packbuilder__compared_in_one: isize;
+}
+
+/// What has to be compared can lie close together among the objects: here the files of one new commit, beside many in a pack. One
+/// thread had all of it then. The pack stays the same for any number of threads, and versions of one file stay together.
+#[test]
+fn what_is_compared_is_shared_among_the_threads() {
+    let _one = THREADS.lock().unwrap_or_else(|broken| broken.into_inner());
+    let sandbox = Sandbox::new("pack_reuse_shares");
+    let work = many_loose(&sandbox, "work", 2_500);
+    repack(&work, &[]);
+    // (twelve files of each name: only the folder is another one)
+    for file in 0..240 {
+        let content = text(file / 12, 900) + &format!("{file}\n") + &text(file, 40);
+        sandbox.write(&work, &format!("new{}/part-{}.txt", file % 12, file / 12), &content);
+    }
+    sandbox.commit(&work, "larger files");
+    let four_times = |of: &str| {
+        let mut packs = Vec::new();
+        for (nth, threads) in [1, 2, 8, 8].into_iter().enumerate() {
+            run(&work, &["config", "pack.threads", &threads.to_string()]);
+            packs.push(push_with_threads(&sandbox, &work, &format!("{of}-{nth}"), 1_000).0);
+        }
+        assert!(packs.iter().all(|pack| *pack == packs[0]), "{of}");
+        // SAFETY: two counters; nothing is pushed while they are read.
+        let (all, one) = unsafe { (git_packbuilder__compared, git_packbuilder__compared_in_one) };
+        println!("EVIDENCE|shares: {of}: {one} of {all} bytes to compare in one piece, a pack of {}", packs[0].len());
+        (all, one, entries(&sandbox.path(&[&format!("{of}-0")])))
+    };
+    let (all, one, stored) = four_times("many");
+    assert!(all > 3_000_000 && one < all / 4, "{one} of {all}");
+    assert!(stored.values().filter(|entry| entry.base.is_some()).count() > 200);
+
+    // two versions of a file that is like no other, and larger than all of them together
+    let mut lines: Vec<String> =
+        (0..700_000).map(|line: u64| format!("{:x}", line.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
+    for version in 0..2 {
+        lines[350_000] = format!("version {version}");
+        sandbox.write(&work, "large.bin", &lines.join("\n"));
+        sandbox.commit(&work, &format!("a large file, version {version}"));
+    }
+    let versions = [1, 0].map(|back| run(&work, &["rev-parse", &format!("HEAD~{back}:large.bin")]));
+    let (all, one, stored) = four_times("one-large");
+    let large: isize = versions.iter().map(|id| run(&work, &["cat-file", "-s", id]).parse::<isize>().unwrap()).sum();
+    assert_eq!(versions.iter().filter(|id| stored[*id].base.is_some()).count(), 1, "one of them is a delta");
+    assert!(one >= large && one < all - (all - large) / 2, "{one} of {all}, and the large file has {large}");
+}
+
 /// What a thread can't read ends the push with its words, and a cancel reaches all of them.
 #[test]
 fn threads_end_with_an_error_and_with_a_cancel() {

@@ -98,6 +98,18 @@ GIT_INLINE(git_hash_algorithm_t) git_oid_algorithm(git_oid_t type)
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: for a checksum that tells damage of what we wrote
+ * ourselves, and judges nothing that came from others: without the search for a
+ * collision attack. See third_party/libgit2-sys/README.md, patches 63 and 153.
+ */
+GIT_INLINE(git_hash_algorithm_t) git_oid__checksum_algorithm(git_oid_t type)
+{
+	return type == GIT_OID_SHA1 ?
+		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
+		git_oid_algorithm(type);
+}
+
 /**
  * Format a git_oid into a newly allocated c-string.
  *

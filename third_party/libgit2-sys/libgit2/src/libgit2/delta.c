@@ -377,6 +377,28 @@ next_part:
 					ref_size = (unsigned int)(top - src);
 				if (ref_size <= msize)
 					break;
+
+				/*
+				 * Simple Git Desktop: README.md, patch 151. Only a longer
+				 * one counts, and it is the same at this place, too (both
+				 * have it: ref_size is more than msize).
+				 */
+				if (ref[msize] != src[msize])
+					continue;
+
+				for (; ref_size >= sizeof(uint64_t); ref_size -= sizeof(uint64_t)) {
+					uint64_t ours, theirs;
+
+					memcpy(&ours, ref, sizeof(ours));
+					memcpy(&theirs, src, sizeof(theirs));
+
+					if (ours != theirs)
+						break;
+
+					ref += sizeof(ours);
+					src += sizeof(theirs);
+				}
+
 				while (ref_size-- && *src++ == *ref)
 					ref++;
 				if (msize < (unsigned int)(ref - entry->ptr)) {

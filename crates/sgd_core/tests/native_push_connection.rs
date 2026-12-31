@@ -36,6 +36,8 @@ mod last_part;
 #[cfg(not(windows))]
 #[path = "native_push_connection/once_more.rs"]
 mod once_more;
+#[path = "native_push_connection/one_connection.rs"]
+mod one_connection;
 #[path = "native_push_connection/refused.rs"]
 mod refused;
 #[path = "native_push_connection/sign_in.rs"]

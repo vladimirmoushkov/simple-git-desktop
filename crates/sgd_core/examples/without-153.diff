@@ -1,0 +1,112 @@
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/index.c b/third_party/libgit2-sys/libgit2/src/libgit2/index.c
+index 280259ee7..c9e824804 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/index.c
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/index.c
+@@ -3301,7 +3301,9 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
+  */
+ static git_hash_algorithm_t checksum_algorithm(const git_index *index)
+ {
+-	return git_oid__checksum_algorithm(index->oid_type);
++	return index->oid_type == GIT_OID_SHA1 ?
++		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
++		git_oid_algorithm(index->oid_type);
+ }
+ 
+ /*
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/indexer.c b/third_party/libgit2-sys/libgit2/src/libgit2/indexer.c
+index 3afd09c8c..cae52fbf6 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/indexer.c
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/indexer.c
+@@ -501,29 +501,6 @@ out:
+ 	return error;
+ }
+ 
+-/*
+- * Simple Git Desktop: the caller has written the pack itself, in this process,
+- * so its checksum is made without the search for a collision attack; that of
+- * every other pack, and the names of all objects, are made with it. To be said
+- * before the first byte comes (README.md, patch 153).
+- */
+-int git_indexer__set_own_pack(git_indexer *idx)
+-{
+-	git_hash_ctx own;
+-
+-	if (idx->pack->mwf.size > 0) {
+-		git_error_set(GIT_ERROR_INDEXER, "the pack has begun already");
+-		return -1;
+-	}
+-
+-	if (git_hash_ctx_init(&own, git_oid__checksum_algorithm(idx->oid_type)) < 0)
+-		return -1;
+-
+-	git_hash_ctx_cleanup(&idx->trailer);
+-	idx->trailer = own;
+-	return 0;
+-}
+-
+ void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside)
+ {
+ 	idx->outside = outside;
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/indexer.h b/third_party/libgit2-sys/libgit2/src/libgit2/indexer.h
+index fd166129f..df13a3761 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/indexer.h
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/indexer.h
+@@ -13,7 +13,6 @@
+ 
+ extern void git_indexer__set_fsync(git_indexer *idx, int do_fsync);
+ extern void git_indexer__set_promisor(git_indexer *idx, int promisor);
+-extern int git_indexer__set_own_pack(git_indexer *idx);
+ extern void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside);
+ extern void git_indexer__set_threads(git_indexer *idx, unsigned int threads, size_t keep_most);
+ 
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/oid.h b/third_party/libgit2-sys/libgit2/src/libgit2/oid.h
+index b8c65e135..ce5c1c68f 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/oid.h
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/oid.h
+@@ -98,18 +98,6 @@ GIT_INLINE(git_hash_algorithm_t) git_oid_algorithm(git_oid_t type)
+ 	return 0;
+ }
+ 
+-/*
+- * Simple Git Desktop: for a checksum that tells damage of what we wrote
+- * ourselves, and judges nothing that came from others: without the search for a
+- * collision attack. See third_party/libgit2-sys/README.md, patches 63 and 153.
+- */
+-GIT_INLINE(git_hash_algorithm_t) git_oid__checksum_algorithm(git_oid_t type)
+-{
+-	return type == GIT_OID_SHA1 ?
+-		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
+-		git_oid_algorithm(type);
+-}
+-
+ /**
+  * Format a git_oid into a newly allocated c-string.
+  *
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/pack-objects.c b/third_party/libgit2-sys/libgit2/src/libgit2/pack-objects.c
+index 952ab3dfe..361539eb1 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/pack-objects.c
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/pack-objects.c
+@@ -351,8 +351,7 @@ int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
+ 
+ 	pb->oid_type = repo->oid_type;
+ 
+-	/* (README.md, patch 153) */
+-	hash_algorithm = git_oid__checksum_algorithm(pb->oid_type);
++	hash_algorithm = git_oid_algorithm(pb->oid_type);
+ 	GIT_ASSERT(hash_algorithm);
+ 
+ 	if (init_locks(pb) < 0) {
+@@ -2677,13 +2676,6 @@ int git_packbuilder_write(
+ 	if (!git_repository__configmap_lookup(&t, pb->repo, GIT_CONFIGMAP_FSYNCOBJECTFILES) && t)
+ 		git_indexer__set_fsync(indexer, 1);
+ 
+-	/*
+-	 * Simple Git Desktop: whoever calls this has written the pack: what
+-	 * comes is from `pb` (README.md, patch 153)
+-	 */
+-	if ((error = git_indexer__set_own_pack(indexer)) < 0)
+-		goto cleanup;
+-
+ 	/* Simple Git Desktop: as for a fetch */
+ 	git_indexer__use_settings(indexer, pb->odb);
+ 	git_indexer__set_outside(indexer, pb->odb->outside);

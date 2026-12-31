@@ -351,7 +351,8 @@ int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
 
 	pb->oid_type = repo->oid_type;
 
-	hash_algorithm = git_oid_algorithm(pb->oid_type);
+	/* (README.md, patch 153) */
+	hash_algorithm = git_oid__checksum_algorithm(pb->oid_type);
 	GIT_ASSERT(hash_algorithm);
 
 	if (init_locks(pb) < 0) {
@@ -1993,15 +1994,92 @@ on_error:
  */
 #define PIECE_LEAST 256
 #define PIECES_MOST 64
+#define SHARES 16 /* a piece that has clearly more than one of them of the work is cut again */
+#define WORK_LEAST (1024 * 1024)
 
 struct searchers {
 	git_packbuilder *pb;
 	git_pobject **list;
-	size_t ends[PIECES_MOST];
+	size_t ends[PIECES_MOST + SHARES];
 	size_t nr_pieces, next, window, depth, at_work;
 	int error;
 	git_error *why;
 };
+
+/*
+ * How many bytes are to be compared for an object: none for one that goes out
+ * whole from the pack that all those before it in the window are in, too (see
+ * try_delta). `same` counts those; it begins with 0 for the first of the list.
+ */
+static size_t work_of(struct searchers *all, size_t i, size_t *same)
+{
+	git_pobject *po = all->list[i];
+
+	*same = (i && po->pack && po->pack == all->list[i - 1]->pack) ? *same + 1 : 0;
+
+	return po->pack && !po->remade && *same >= min(i, all->window - 1) ? 0 : po->size;
+}
+
+/* Of the last search that had enough for it: all that was to be compared, and the most that one piece had. For tests. */
+git_atomic_ssize git_packbuilder__compared, git_packbuilder__compared_in_one;
+
+/*
+ * README.md, patch 149: what has to be compared can lie close together in the
+ * list, and one thread would then have most of the work. A piece with much of
+ * it is cut again, only where a name begins, and there where the first object
+ * loses least when it can't be a delta of one before it.
+ */
+static void cut_by_work(struct searchers *all, size_t len)
+{
+	size_t by_number[PIECES_MOST], pieces = all->nr_pieces, same = 0, nth, i;
+	uint64_t work = 0, most = 0, share;
+
+	for (i = 0; i < len; i++)
+		work += work_of(all, i, &same);
+
+	/* (nothing can become a delta that isn't one) */
+	if (!work)
+		all->nr_pieces = 0;
+
+	if (work < WORK_LEAST)
+		return;
+
+	git_atomic_ssize_set(&git_packbuilder__compared, (ssize_t)work);
+	share = work / SHARES;
+	memcpy(by_number, all->ends, pieces * sizeof(*by_number));
+	all->nr_pieces = 0;
+
+	for (nth = 0, i = 0, same = 0; nth < pieces; nth++) {
+		size_t cut = 0, least = 0;
+		uint64_t before = 0;
+
+		for (work = 0; i < by_number[nth]; i++) {
+			git_pobject *po = all->list[i];
+			size_t own = work_of(all, i, &same);
+
+			if (work >= share && (!cut || own < least) &&
+			    (!po->hash || po->hash != all->list[i - 1]->hash)) {
+				cut = i;
+				least = own;
+				before = work;
+			}
+
+			work += own;
+
+			if (cut && work >= share + share / 2) {
+				all->ends[all->nr_pieces++] = cut;
+				most = max(most, before);
+				work -= before;
+				cut = 0;
+			}
+		}
+
+		all->ends[all->nr_pieces++] = by_number[nth];
+		most = max(most, work);
+	}
+
+	git_atomic_ssize_set(&git_packbuilder__compared_in_one, (ssize_t)most);
+}
 
 static void cut_into_pieces(struct searchers *all, size_t len)
 {
@@ -2019,6 +2097,8 @@ static void cut_into_pieces(struct searchers *all, size_t len)
 	}
 
 	all->ends[all->nr_pieces++] = len;
+
+	cut_by_work(all, len);
 }
 
 static int search_piece(struct searchers *all, size_t nth, bool is_alone)
@@ -2597,6 +2677,13 @@ int git_packbuilder_write(
 	if (!git_repository__configmap_lookup(&t, pb->repo, GIT_CONFIGMAP_FSYNCOBJECTFILES) && t)
 		git_indexer__set_fsync(indexer, 1);
 
+	/*
+	 * Simple Git Desktop: whoever calls this has written the pack: what
+	 * comes is from `pb` (README.md, patch 153)
+	 */
+	if ((error = git_indexer__set_own_pack(indexer)) < 0)
+		goto cleanup;
+
 	/* Simple Git Desktop: as for a fetch */
 	git_indexer__use_settings(indexer, pb->odb);
 	git_indexer__set_outside(indexer, pb->odb->outside);
@@ -2727,6 +2814,24 @@ int git_packbuilder_insert_recur(git_packbuilder *pb, const git_oid *id, const c
 cleanup:
 	git_object_free(obj);
 	return error;
+}
+
+int git_packbuilder_foreach_object(git_packbuilder *pb, git_packbuilder_object_cb cb, void *payload)
+{
+	size_t i;
+	int error;
+
+	GIT_ASSERT_ARG(pb);
+	GIT_ASSERT_ARG(cb);
+
+	for (i = 0; i < pb->nr_objects; i++) {
+		git_pobject *po = pb->object_list + i;
+
+		if ((error = cb(&po->id, po->type, po->size, payload)) != 0)
+			return error;
+	}
+
+	return 0;
 }
 
 size_t git_packbuilder_object_count(git_packbuilder *pb)

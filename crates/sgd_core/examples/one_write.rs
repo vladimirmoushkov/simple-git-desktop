@@ -8,6 +8,7 @@ use sgd_core::native_write::{self, CommitRequest};
 use sgd_core::{Cancel, Change, CherryPickOptions, ConflictSide, Git, Remote, RepositoryLocation, Worktree};
 use std::io::BufRead;
 use std::path::Path;
+use std::time::Instant;
 
 fn id(folder: &str, name: &str) -> anyhow::Result<String> {
     Ok(git2::Repository::open(folder)?.revparse_single(name)?.peel_to_commit()?.id().to_string())
@@ -30,7 +31,8 @@ fn picked(done: sgd_core::CherryPickResult) -> String {
     if done.completed() { noticed(done.notices) } else { format!("stopped {}", done.message) }
 }
 
-fn run(git: &Git, operation: &str, folder: &str) -> anyhow::Result<String> {
+/// `begun`: when the operation began, for the time it took.
+fn run(git: &Git, operation: &str, folder: &str, begun: &mut Instant) -> anyhow::Result<String> {
     let cancel = Cancel::new();
     let at = git.open(Path::new(folder))?;
     let options = CherryPickOptions { record_origin: false, ..Default::default() };
@@ -102,7 +104,13 @@ fn run(git: &Git, operation: &str, folder: &str) -> anyhow::Result<String> {
         "pick-abort" => return Ok(noticed(git.abort_cherry_pick_noticing(&at, None, &cancel)?)),
         "merge-abort" => {
             let lost = git.count_lost_with_merge(&at)?;
-            return Ok(noticed(git.abort_merge(&at, &lost, None, &cancel)?));
+            // (that is shown to a person, whose answer begins the abort; the abort asks again by itself)
+            *begun = Instant::now();
+            native_write::marks::start();
+            let done = git.abort_merge(&at, &lost, None, &cancel)?;
+            native_write::marks::mark("end");
+            eprintln!("{} | all threads together: {}", native_write::marks::take(), native_write::marks::take_spent());
+            return Ok(noticed(done));
         }
         "take-ours" | "take-theirs" => {
             let side = if operation == "take-ours" { ConflictSide::Ours } else { ConflictSide::Theirs };
@@ -135,9 +143,9 @@ fn main() {
     for line in std::io::stdin().lock().lines() {
         let line = line.expect("a line");
         let (operation, folder) = line.split_once(' ').expect("an operation and a folder");
-        let start = std::time::Instant::now();
-        let done = run(&git, operation, folder);
-        let taken = start.elapsed().as_micros();
+        let mut begun = Instant::now();
+        let done = run(&git, operation, folder, &mut begun);
+        let taken = begun.elapsed().as_micros();
         let said = match done {
             Ok(text) => format!("DONE {text}"),
             Err(error) if sgd_core::unsupported(&error).is_some() => format!("REFUSED {error:#}"),

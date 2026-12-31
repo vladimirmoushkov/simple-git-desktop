@@ -188,7 +188,9 @@ impl<'a> Entering<'a> {
             }
             entered
         };
+        worktree_writer::set_workers(crate::native_write::marks::threads("lfs"));
         let answers = worktree_writer::parallel_sized(total, &looked, &stop, || (), work, &tick, 1);
+        worktree_writer::set_workers(None);
         self.reading.check()?;
         let mut all = Vec::with_capacity(paths.len());
         let mut unanswered = false;

@@ -43,12 +43,14 @@ pub mod guards;
 pub mod half_made;
 pub mod hooks;
 pub mod identity;
+mod index_apart;
 pub(crate) mod index_tree;
 pub mod index_txn;
 pub mod init;
 pub mod integrate;
 pub mod interrupted_merge;
 pub(crate) mod kept_modules;
+pub(crate) mod kept_trees;
 mod large_file;
 pub mod leading_link;
 pub(crate) mod left_name;
@@ -79,6 +81,7 @@ pub(crate) mod stand;
 pub(crate) mod state_files;
 pub mod stopped_switch;
 pub(crate) mod submodules_left;
+mod takeover;
 pub(crate) mod template;
 pub(crate) mod tree_paths;
 pub mod worktree_guard;
@@ -560,6 +563,10 @@ pub(crate) fn failpoint_armed() -> bool {
 
 /// The step `name` is about to run: an injected failure, or a death.
 pub(crate) fn failpoint(name: &str) -> std::io::Result<()> {
+    // (what has the name of a file in it is a step of that file)
+    if name.bytes().filter(|byte| *byte == b':').count() == 1 {
+        marks::mark(name);
+    }
     let answer = FAILPOINT.with(|slot| slot.borrow_mut().as_mut().and_then(|hook| hook(name)));
     match answer {
         None => Ok(()),

@@ -543,8 +543,8 @@ pub(super) struct Prepared {
     pub first_checkout: bool,
     /// Heard while the content of a Git LFS file is written, which may take minutes. Other files are written to the end.
     pub cancel: crate::Cancel,
-    /// The index goes with the working folder (see [`Token::without_the_index`]).
-    pub index_goes: bool,
+    /// The index in memory stays as it is (see [`Token::without_the_index`]).
+    pub leaves_the_index: bool,
     /// What the proof has to tell the person about files that the move leaves alone.
     pub notices: Vec<String>,
     /// The operation's name, for the record.
@@ -670,10 +670,10 @@ impl Token {
         self.0.jobs.iter().filter(|job| matches!(job.seen.kind, Kind::File | Kind::Link)).count()
     }
 
-    /// The move leaves the entries of the files it removes in the index: a worktree is being removed, and its index goes
-    /// with its registration (taking 20,000 entries out one by one is work for nothing).
+    /// The move leaves the index in memory as it is. Its entries are of no use when a worktree is removed, whose index goes with
+    /// its registration (taking 20,000 of them out one by one is work for nothing), nor for files that stay untracked.
     pub(crate) fn without_the_index(mut self) -> Token {
-        self.0.index_goes = true;
+        self.0.leaves_the_index = true;
         self
     }
 }
@@ -1355,11 +1355,35 @@ struct Worker<'a> {
     checked: HashSet<PathBuf>,
     /// Writes since `checked` was cleared.
     since_flush: u32,
+    #[cfg(windows)]
+    held: HeldFolder,
+}
+
+/// The folder that a worker removes files from, held open (Windows, NTFS). While it is, neither it nor a folder above it can be
+/// moved, removed or exchanged for a link. So the folders are looked at once and not for each file, and a file is opened
+/// by its name in that very folder.
+#[cfg(windows)]
+#[derive(Default)]
+struct HeldFolder {
+    /// Where the working folder really is, when its file system keeps that promise. None: not asked yet.
+    root: Option<Option<std::ffi::OsString>>,
+    /// The folder's path below the working folder, and its handle.
+    now: Option<(String, std::fs::File)>,
 }
 
 /// How many files a worker writes before it looks at the folders above them again (Git itself keeps its leading-path
 /// check for a whole checkout; a folder replaced by a link is noticed within this many files).
 const FOLDER_CACHE_FILES: u32 = 16;
+
+/// How many files of one folder a worker removes at a time.
+const REMOVED_TOGETHER: usize = 64;
+
+/// The removals in pieces of work: files of one folder. Workers that remove files of the same folder wait for each other.
+fn by_folder<'j>(removals: &'j [&'j Job]) -> Vec<&'j [&'j Job]> {
+    let folder = |job: &Job| job.path.rfind('/').map(|at| at + 1).unwrap_or_default();
+    let together = |a: &&Job, b: &&Job| a.path[..folder(a)] == b.path[..folder(b)];
+    removals.chunk_by(together).flat_map(|jobs| jobs.chunks(REMOVED_TOGETHER)).collect()
+}
 
 /// How many removals a worker makes between two looks at the working folder's identity.
 const ROOT_LOOK_EVERY: u32 = 32;
@@ -1844,6 +1868,61 @@ impl<'a> Worker<'a> {
         outcome
     }
 
+    /// [`second_look`] by the file's name in its folder, which is held from its first file on. None: the folder cannot be held,
+    /// or the look has no clear answer there; the look by the whole path is made then, with the folders above looked at.
+    #[cfg(windows)]
+    fn look_in_held_folder(
+        &mut self,
+        job: &Job,
+        path: &Path,
+    ) -> Option<(Seen, Option<std::fs::Metadata>, Option<std::fs::File>)> {
+        let (folder, name) = job.path.rsplit_once('/').unwrap_or(("", &job.path));
+        if self.held.now.as_ref().is_none_or(|(held, _)| held != folder) {
+            self.held.now = None;
+            let workdir = &self.prepared.workdir;
+            let real_root = || {
+                let root = super::path_removal::hold_folder(workdir)?;
+                super::path_removal::pinned_walk_holds(workdir).then(|| super::path_removal::real_path(&root))?
+            };
+            let mut place = self.held.root.get_or_insert_with(real_root).clone()?;
+            for part in folder.split('/').filter(|part| !part.is_empty()) {
+                place.push("\\");
+                place.push(part);
+            }
+            let held = super::path_removal::hold_folder(path.parent()?)?;
+            super::failpoint("worktree:folder-opened").ok()?;
+            // The way to it may have led through a link that is gone again, so the folder itself is asked where it is. That
+            // stays so until it is let go, and so does what is looked at now.
+            if super::path_removal::real_path(&held)? != place
+                || !matches!(self.walk_parents(&job.path, false), Ok(Some(_)))
+                || !self.prepared.root_holds()
+            {
+                return None;
+            }
+            self.held.now = Some((folder.to_string(), held));
+            super::failpoint("worktree:folder-held").ok()?;
+        }
+        let (_, held) = self.held.now.as_ref()?;
+        let access = READ_ATTRIBUTES | WRITE_ATTRIBUTES;
+        match super::path_removal::open_below(held, std::ffi::OsStr::new(name), access, false) {
+            Ok(file) => {
+                let meta = file.metadata().ok()?;
+                Some((seen_open(&file, &meta, path), Some(meta), Some(file)))
+            }
+            Err(error) if crate::not_there::is_absent(&error) => Some((MISSING, None, None)),
+            Err(_) => None,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn look_in_held_folder(
+        &mut self,
+        _job: &Job,
+        _path: &Path,
+    ) -> Option<(Seen, Option<std::fs::Metadata>, Option<std::fs::File>)> {
+        None
+    }
+
     fn remove_job(&mut self, job: &Job) -> Outcome {
         if self.since_root_look.is_multiple_of(ROOT_LOOK_EVERY) {
             self.checked.clear();
@@ -1854,13 +1933,17 @@ impl<'a> Worker<'a> {
         }
         self.since_root_look = self.since_root_look.wrapping_add(1);
         let path = self.target(job);
-        // a folder above may have been replaced by a link (or moved away) since the proof: never remove through one
-        match self.walk_parents(&job.path, false) {
-            Ok(None) => return Outcome::Removed,
-            Ok(Some(_)) => {}
-            Err(reason) => return Outcome::Kept(format!("{} was left as it is ({reason})", job.path)),
-        }
         let was_gitlink = job.old.is_some_and(|(_, mode)| mode == GITLINK);
+        let is_file = !was_gitlink && matches!(job.seen.kind, Kind::File | Kind::Link);
+        let looked = if is_file { self.look_in_held_folder(job, &path) } else { None };
+        // a folder above may have been replaced by a link (or moved away) since the proof: never remove through one
+        if looked.is_none() {
+            match self.walk_parents(&job.path, false) {
+                Ok(None) => return Outcome::Removed,
+                Ok(Some(_)) => {}
+                Err(reason) => return Outcome::Kept(format!("{} was left as it is ({reason})", job.path)),
+            }
+        }
         if was_gitlink {
             // a submodule's folder goes only when it is empty (or is gone already), and stays with what it holds, as with Git
             let removed = std::fs::remove_dir(&path);
@@ -1872,7 +1955,7 @@ impl<'a> Worker<'a> {
             };
         }
         // the second look and the delete on one handle (see `write_in_place_with`)
-        let (now, meta, held) = second_look(&path);
+        let (now, meta, held) = looked.unwrap_or_else(|| second_look(&path));
         if now.kind == Kind::Missing {
             return Outcome::Removed;
         }
@@ -2086,6 +2169,7 @@ impl<'a> Worker<'a> {
     /// nothing). A disk that is full at the create or the write leaves the old file gone, as Git does, and says so; what
     /// was written of the new one goes again ([`Worker::take_back`]), so that the next try finds nothing in its way.
     fn write_in_place(&self, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
+        let mut now_is = std::time::Instant::now();
         // (the blob's bytes are read in place, copied only where the conversion changes them)
         let blob = match self.odb().map(|odb| super::find_blob(odb, id)) {
             Ok(Ok(blob)) => blob,
@@ -2094,6 +2178,7 @@ impl<'a> Worker<'a> {
         };
         let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
         let content = self.prepared.converter.to_worktree(plan, blob.data(), id);
+        super::marks::spent("write: object read", &mut now_is);
         // the second look: the target is what the proof saw, or it stays (the kind from the metadata's own attributes);
         // made on a handle that also deletes it, so what is deleted is what was looked at
         let (now, meta, held) = if self.prepared.first_checkout { (MISSING, None, None) } else { second_look(path) };
@@ -2107,6 +2192,7 @@ impl<'a> Worker<'a> {
                 ));
             }
         }
+        super::marks::spent("write: second look", &mut now_is);
         let removed_old = matches!(now.kind, Kind::File | Kind::Link);
         if removed_old {
             if let Err(error) = delete_seen(held, path, meta.as_ref()) {
@@ -2134,7 +2220,9 @@ impl<'a> Worker<'a> {
         if let Err(error) = super::failpoint(&format!("worktree:create:{}", job.path)) {
             return Outcome::Failed(format!("{} was not written ({}){gone_note}{shows}", job.path, reason(&error)));
         }
+        super::marks::spent("write: old one deleted", &mut now_is);
         let created = create_after_delete(path, &options, self.prepared.first_checkout);
+        super::marks::spent("write: created", &mut now_is);
         let mut file = match created {
             Ok(file) => {
                 Made::file(self.made, path);
@@ -2150,10 +2238,13 @@ impl<'a> Worker<'a> {
         };
         let mut result = fill(&mut file, job, &content);
         // (the open handle's: by its name it could be somebody else's file)
+        super::marks::spent("write: filled", &mut now_is);
         let written = file.metadata();
+        super::marks::spent("write: its times", &mut now_is);
         // a file that could not be finished goes again, while it is open: its number cannot be given to another file
         let mut taken_back = result.is_err().then(|| self.take_back(job, path, &content, written.as_ref().ok(), false));
         let closed = crate::written::close(file, path);
+        super::marks::spent("write: closed", &mut now_is);
         if let (Ok(()), Err(error)) = (&result, closed) {
             taken_back = Some(self.take_back(job, path, &content, written.as_ref().ok(), true));
             result = Err(error);
@@ -2972,6 +3063,8 @@ fn apply_counting(
         since_root_look: 0,
         checked: HashSet::new(),
         since_flush: 0,
+        #[cfg(windows)]
+        held: HeldFolder::default(),
     };
     // the worker of this thread
     let own_worker = || Worker { odb: repo.odb().ok().map_or_else(Default::default, Into::into), ..make_worker() };
@@ -2994,22 +3087,34 @@ fn apply_counting(
     if !prepared.root_holds() {
         return Err(replaced(changed, notices));
     }
+    let folders = by_folder(&removals);
     let answers = parallel_lent(
         0,
-        &removals,
+        &folders,
         &stop,
         Some(own_worker()),
         make_worker,
-        |worker, job| {
-            let outcome = worker.remove(job);
-            if matches!(outcome, Outcome::Full(_) | Outcome::Replaced) {
-                stop.store(true, Ordering::Relaxed);
+        |worker, jobs| {
+            let mut outcomes = Vec::with_capacity(jobs.len());
+            for job in jobs.iter() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let outcome = worker.remove(job);
+                if matches!(outcome, Outcome::Full(_) | Outcome::Replaced) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                outcomes.push(outcome);
             }
-            outcome
+            outcomes
         },
         tick,
         1,
     );
+    let answers = folders.iter().zip(answers).flat_map(|(jobs, outcomes)| {
+        let mut outcomes = outcomes.unwrap_or_default().into_iter();
+        jobs.iter().map(move |_| outcomes.next()).collect::<Vec<_>>()
+    });
     let mut removed_paths: Vec<&str> = Vec::new();
     let mut dropped: Vec<&str> = Vec::new();
     let mut full: Option<String> = None;
@@ -3099,7 +3204,11 @@ fn apply_counting(
         answers.into_iter().enumerate().collect()
     };
     let mut done: Vec<(&Job, Option<Outcome>)> = Vec::new();
-    for (job, (_, answer)) in small.iter().zip(run(&small)) {
+    set_workers(super::marks::threads("write"));
+    let answers = run(&small);
+    set_workers(None);
+    super::marks::mark("small files written");
+    for (job, (_, answer)) in small.iter().zip(answers) {
         done.push((job, answer));
     }
     if !stop.load(Ordering::Relaxed) {
@@ -3279,8 +3388,9 @@ fn apply_counting(
         .map(|job| (job.path.as_str(), ()))
         .collect();
     // the old entries stay until the removals below; a path that is both removed and written keeps nothing, so that a file and a folder of one name never meet in it
-    if prepared.index_goes {
+    if prepared.leaves_the_index {
         dropped.clear();
+        entries.clear();
     }
     for path in &dropped {
         let _ = index.remove(Path::new(path), 0);

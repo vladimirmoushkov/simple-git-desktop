@@ -36,7 +36,8 @@ pub fn pairs() -> usize {
 /// The cell's `(files, changed)` sizes, or the one size `SGD_SPEED_FILES` asks for (with the first `changed`).
 pub fn sizes(default: &[(usize, usize)]) -> Vec<(usize, usize)> {
     match std::env::var("SGD_SPEED_FILES").ok().and_then(|v| v.parse::<usize>().ok()) {
-        Some(files) => vec![(files, default[0].1.min(files))],
+        // (probe: `SGD_SPEED_CHANGED`, how many of them change)
+        Some(files) => vec![(files, env_usize("SGD_SPEED_CHANGED", default[0].1).min(files))],
         None => default.to_vec(),
     }
 }

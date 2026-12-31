@@ -1673,9 +1673,10 @@ pub(crate) fn abort_cherry_pick(
 /// [`super::abort::staged_lost_with_pick`] and [`super::abort::edited_lost_with_pick`] for a checkout.
 pub(crate) fn lost(git: &Git, location: &RepositoryLocation) -> Result<LostWithPick> {
     let repo = super::open_for_write(git, location, OP)?;
-    let index = repo.read_index().map_err(|e| super::fatal(&e))?;
+    let _keeping = super::kept_trees::keep(&repo);
+    let mut index = repo.read_index().map_err(|e| super::fatal(&e))?;
     Ok(LostWithPick {
-        staged: super::abort::staged_lost_with_pick(&repo, &index)?,
+        staged: super::abort::staged_lost_with_pick(&repo, &mut index)?,
         in_conflict: super::abort::edited_lost_with_pick(git, &repo, &index)?,
     })
 }
@@ -1721,7 +1722,7 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
     };
     super::state_files_free(repo.path(), "abort or skip the cherry-pick", &["ORIG_HEAD"])?;
     // (asked before, too; now nothing gets in between: a file saved from here on is not what was taken over)
-    let went = go_back(&how, repo, &|| refuse_other_pick(repo.path(), run.seen, true))?;
+    let went = go_back(&how, repo, &|_| refuse_other_pick(repo.path(), run.seen, true))?;
     run.notices.extend(went.notices.iter().cloned());
     if went.rewritten {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);

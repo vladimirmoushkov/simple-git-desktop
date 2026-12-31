@@ -321,11 +321,13 @@ pub(crate) struct Storing<'a> {
     pub takes_extended: bool,
     /// Contents were stored.
     pub is_used: std::cell::Cell<bool>,
+    /// So many threads read many files and store their objects, at most.
+    pub at_once: usize,
 }
 
 impl<'a> Storing<'a> {
     pub(crate) fn new(reading: &'a Reading, progress: Option<&'a dyn Fn(Progress)>) -> Storing<'a> {
-        Storing { reading, progress, takes_extended: true, is_used: false.into() }
+        Storing { reading, progress, takes_extended: true, is_used: false.into(), at_once: WORKERS }
     }
 
     /// The store, when one of `ways` leads there. What is not followed in its settings is refused here.
@@ -378,6 +380,12 @@ impl ConversionNames {
         self.converter.clone().map_err(|reason| undecided(operation, &reason))
     }
 
+    /// Whether the attributes give `path` to Git LFS.
+    pub(crate) fn is_large(&self, operation: &str, path: &str, index: &dyn IndexBlobs) -> Result<bool> {
+        let resolved = self.resolved(operation, path, index)?;
+        Ok(matches!(resolved.get("filter"), Setting::Value(value) if value == settings::FILTER))
+    }
+
     /// What Git does to the content of `path` on its way into the index; a `filter` or a `working-tree-encoding`
     /// that applies is refused by name.
     pub(crate) fn plan(&self, operation: &str, path: &str, index: &dyn IndexBlobs) -> Result<Plan> {
@@ -412,6 +420,26 @@ impl ConversionNames {
                 ),
             )
         })
+    }
+
+    /// Stores the file of `workdir` at `path`, for which `index` has no entry, as `git add` does: the object, and what the file
+    /// was just before it was read. None: it is no file, or something is wrong, which this does not tell.
+    ///
+    /// For a file that is thrown away: `core.safecrlf` is not asked (`core_safecrlf_does_not_stop_an_abort`).
+    pub(crate) fn stored(
+        &self,
+        repo: &Repository,
+        index: &Index,
+        workdir: &Path,
+        path: &str,
+        cancel: &Cancel,
+    ) -> Option<(git2::Oid, Box<std::fs::Metadata>)> {
+        let plan = self.plan(STAGE, path, &IndexView::new(repo, index)).ok()?;
+        let (odb, converter) = (repo.odb().ok()?, self.converter(STAGE).ok()?.without_safecrlf());
+        match store_file(&odb, workdir, path, plan, None, false, &converter, cancel).ok()? {
+            Added::Stored(id, meta) => Some((id, meta)),
+            Added::LeftToLibgit2 => None,
+        }
     }
 }
 
@@ -1414,6 +1442,33 @@ fn cannot_add(path: &str) -> anyhow::Error {
     git_error(format!("error: {path}: {reason}\nfatal: updating files failed"), 128)
 }
 
+/// (Probe.) What a thread that only reads made of a file.
+enum OnlyRead {
+    Content(Vec<u8>, Box<std::fs::Metadata>),
+    /// The thread that stores does all of it.
+    Untouched,
+}
+
+/// (Probe.) What [`store_file`] does before it stores.
+fn only_read(
+    odb: &git2::Odb<'_>,
+    workdir: &Path,
+    path: &str,
+    plan: Plan,
+    existing: Option<&IndexEntry>,
+    left: bool,
+    converter: &Converter,
+) -> Result<OnlyRead> {
+    let full = workdir.join(path);
+    let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(OnlyRead::Untouched) };
+    if left || !meta.is_file() || meta.len() > READ_LIMIT {
+        return Ok(OnlyRead::Untouched);
+    }
+    let Ok(bytes) = crate::plain_file::read(&full) else { return Ok(OnlyRead::Untouched) };
+    let content = converter.to_git(plan, path, bytes, &mut index_copy(odb, existing)).map_err(stopped_error)?;
+    Ok(OnlyRead::Content(content, Box::new(meta)))
+}
+
 /// Reads `path`, converts it as Git does and stores the blob (unless it is there). A file that Git does not convert
 /// is streamed into the object store without being held.
 #[allow(clippy::too_many_arguments)]
@@ -1643,8 +1698,13 @@ fn add_files(
     let workers = if paths.len() < PARALLEL_FROM {
         1
     } else {
-        std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS)
+        std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS).min(storing.at_once)
     };
+    let tried = [("one-thread", 1), ("two-threads", 2), ("four-threads", 4)];
+    let tried = tried.into_iter().find(|(way, _)| super::marks::tries(way) && paths.len() >= PARALLEL_FROM);
+    let workers = tried.map_or(workers, |(_, threads)| threads);
+    let readers = [("several-read-4", 4), ("several-read-8", 8)];
+    let readers = readers.into_iter().find(|(way, _)| super::marks::tries(way) && paths.len() >= PARALLEL_FROM);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = |odb: &git2::Odb<'_>| {
         loop {
@@ -1667,7 +1727,57 @@ fn add_files(
             }
         }
     };
-    if workers == 1 {
+    if let Some((_, readers)) = readers {
+        let objects = super::Objects::of(&txn.repo);
+        let opened: Vec<git2::Odb<'_>> =
+            (0..readers).map(|_| objects.open().map_err(|e| super::fatal(&e))).collect::<Result<_>>()?;
+        let own = txn.repo.odb().map_err(|e| super::fatal(&e))?;
+        let (give, take) = std::sync::mpsc::sync_channel(2 * readers);
+        std::thread::scope(|scope| {
+            let (next, jobs, converter, is_large) = (&next, &jobs, &converter, &is_large);
+            for odb in opened {
+                let give = give.clone();
+                scope.spawn(move || {
+                    loop {
+                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if at >= paths.len() {
+                            return;
+                        }
+                        if is_large(at) {
+                            continue;
+                        }
+                        let (Way::AsGit(plan) | Way::Large(plan)) = plans[at];
+                        let (existing, left) = (jobs[at].0.as_ref(), jobs[at].1);
+                        let read = cancel
+                            .check()
+                            .map_err(anyhow::Error::from)
+                            .and_then(|()| only_read(&odb, workdir, &paths[at], plan, existing, left, converter));
+                        if give.send((at, read)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(give);
+            for (at, read) in take {
+                let (Way::AsGit(plan) | Way::Large(plan)) = plans[at];
+                let (existing, left) = (jobs[at].0.as_ref(), jobs[at].1);
+                let outcome = read.and_then(|read| match read {
+                    OnlyRead::Content(content, meta) => {
+                        let id = own.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
+                        Ok(Added::Stored(id, meta))
+                    }
+                    OnlyRead::Untouched => {
+                        store_file(&own, workdir, &paths[at], plan, existing, left, converter, cancel)
+                    }
+                });
+                if outcome.is_err() {
+                    next.store(paths.len(), std::sync::atomic::Ordering::Relaxed);
+                }
+                *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+            }
+        });
+    } else if workers == 1 {
         work(&txn.repo.odb().map_err(|e| super::fatal(&e))?);
     } else {
         let objects = super::Objects::of(&txn.repo);

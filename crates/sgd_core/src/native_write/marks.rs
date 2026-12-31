@@ -2,29 +2,42 @@
 //! the thread was asked to ([`start`]).
 
 use std::cell::RefCell;
-use std::fmt::Write;
 use std::time::Instant;
 
+/// When the notes began, and each step with the milliseconds from there to its end.
+type Marks = (Instant, Vec<(String, f64)>);
+
 thread_local! {
-    static MARKS: RefCell<Option<(Instant, String)>> = const { RefCell::new(None) };
+    static MARKS: RefCell<Option<Marks>> = const { RefCell::new(None) };
+}
+
+/// (Probe.) Whether `SGD_TRY` names this other way.
+pub fn tries(what: &str) -> bool {
+    static ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| std::env::var("SGD_TRY").unwrap_or_default()).split(',').any(|one| one == what)
 }
 
 /// From now on this thread notes the steps of its writes.
 #[doc(hidden)]
 pub fn start() {
-    MARKS.set(Some((Instant::now(), String::new())));
+    MARKS.set(Some((Instant::now(), Vec::new())));
 }
 
 /// The steps since [`start`], each with the milliseconds from there to its end. Nothing more is noted.
 #[doc(hidden)]
 pub fn take() -> String {
-    MARKS.take().map_or_else(String::new, |(_, steps)| steps.trim_end_matches(", ").to_string())
+    let steps = MARKS.take().map(|(_, steps)| steps).unwrap_or_default();
+    steps.iter().map(|(step, ended)| format!("{step} {ended:.1}")).collect::<Vec<_>>().join(", ")
 }
 
-pub(crate) fn mark(step: &str) {
+pub fn mark(step: &str) {
     MARKS.with_borrow_mut(|marks| {
-        if let Some((started, steps)) = marks {
-            let _ = write!(steps, "{step} {:.0}, ", started.elapsed().as_secs_f64() * 1000.0);
+        let Some((started, steps)) = marks else { return };
+        let ended = started.elapsed().as_secs_f64() * 1000.0;
+        match steps.last_mut().filter(|(last, _)| last == step) {
+            // (a step for each file or object is one)
+            Some(last) => last.1 = ended,
+            None => steps.push((step.to_string(), ended)),
         }
     });
 }

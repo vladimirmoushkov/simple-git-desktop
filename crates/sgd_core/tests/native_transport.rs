@@ -904,6 +904,54 @@ fn https_refuses_an_untrusted_certificate_and_accepts_one_the_person_trusted() {
     assert!(untrusted_certificate(&error).is_some(), "{error:#}");
 }
 
+/// A certificate that is made for signing in, not for a server: it is refused, and named to the person. Where they accept it,
+/// Windows refuses it still (patch 152 of libgit2). Neither way the server gets a request.
+#[test]
+fn a_certificate_that_is_not_accepted_is_told_with_its_reason() {
+    gated!();
+    let (cert, key) = harness::certificate_for_clients("for-clients");
+    let server =
+        harness::backend("for-clients", &["--tls-cert", cert.to_str().unwrap(), "--tls-key", key.to_str().unwrap()]);
+    let scratch = Scratch::new("for_clients");
+    let (_, seed) = seeded(&server, &scratch, "a");
+    let address = url(&server, "https", "127.0.0.1", "a");
+    commit(&seed, "s.txt", "s\n", "to push");
+    run_git(&seed, &["remote", "add", "origin", &address]);
+    let requests = || server.log_lines().len();
+    for accepted in [false, true] {
+        for what in ["clone", "fetch", "push"] {
+            let git = engine();
+            if accepted {
+                git.trust_certificate("127.0.0.1", server.port, &harness::der_of(&cert));
+            }
+            let (before, at) = (requests(), git.open(&seed).unwrap());
+            let ended = no_launch(|| match what {
+                "clone" => git
+                    .clone_repository(&address, &scratch.path(&format!("copy-{accepted}")), &Cancel::new(), None)
+                    .map(drop),
+                "fetch" => git.fetch(&at, &Cancel::new(), None).map(drop),
+                _ => git.push(&at, "main", Some("origin"), None).map(drop),
+            });
+            println!(
+                "EVIDENCE|a certificate for clients|{what}, accepted {accepted}|{ended:?}|{} requests",
+                requests() - before
+            );
+            match ended {
+                Ok(()) => assert!(accepted && !cfg!(windows) && requests() > before, "{what}, accepted {accepted}"),
+                Err(error) => {
+                    let said = format!("{error:#}");
+                    assert_eq!(requests(), before, "{what}, accepted {accepted}: {said}");
+                    if accepted {
+                        assert!(cfg!(windows) && said.contains("not meant for a server"), "{what}: {said}");
+                    } else {
+                        assert!(untrusted_certificate(&error).is_some(), "{what}: {said}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- https through a proxy -----------------------------------------------------------------------------------------
 
 /// The HTTPS server under a name only the proxy knows, an engine that trusts its certificate there and has the server's

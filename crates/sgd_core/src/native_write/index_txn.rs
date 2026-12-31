@@ -372,6 +372,7 @@ impl SeenIndex {
         let file = repo.path().join("index");
         Ok(match read_whole(&file, ids, operation)? {
             Some((bytes, index)) => {
+                mark("index parsed");
                 let trees_proved = super::proved_trees::holds(&file, ids, &bytes);
                 SeenIndex { bytes: Some(bytes), index, trees_proved }
             }
@@ -1157,6 +1158,16 @@ impl IndexTxn {
             assert!(same, "the index that is kept is not the one in the file");
         }
         Ok((rewritten, kept))
+    }
+
+    /// [`IndexTxn::commit_if_changed`] where nobody has changed an entry, and the trees that the index remembers are those of
+    /// the file: nothing is written.
+    pub(crate) fn leave_unchanged(self) {
+        if self.trees_proved
+            && let Some(bytes) = &self.before
+        {
+            super::proved_trees::remember(&self.target, self.ids, bytes);
+        }
     }
 
     /// Ends the transaction with nothing written. The repository has the index as it is in its place.

@@ -53,6 +53,7 @@
 mod moved_names;
 
 use super::checkout_guards::Change;
+use super::kept_trees::{Folder, Trees};
 use super::merge_state::Labels;
 use super::tree_paths::TreePaths;
 use crate::Cancel;
@@ -62,7 +63,7 @@ use anyhow::Result;
 use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeFileOptions, MergeOptions, Oid, Repository, Tree};
 use moved_names::Meetings;
 pub(super) use moved_names::settled;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Why a merge is not computed here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2222,7 +2223,7 @@ fn refuse_changed_case_collisions(repo: &Repository, mine: &Side, theirs: &Side)
 /// or a folder of it, and that has another name beside it in `result` which differs only in capitals. The disk may hold
 /// only one of the two. Only the folders on the way to those paths are read, which the move reads too. Every caller that
 /// writes a merge's result asks this before it writes anything.
-pub(crate) fn case_clash(repo: &Repository, result: &Tree<'_>, changes: &[Change]) -> Result<Option<Refusal>> {
+pub(crate) fn case_clash(repo: &Repository, result: Oid, changes: &[Change]) -> Result<Option<Refusal>> {
     // (a value that is no boolean counts as on)
     if !crate::config_value::flag(&repo.config()?, "core.ignorecase").map_or(true, |value| value.unwrap_or(false)) {
         return Ok(None);
@@ -2240,23 +2241,24 @@ pub(crate) fn case_clash(repo: &Repository, result: &Tree<'_>, changes: &[Change
             path = folder;
         }
     }
+    if written.is_empty() {
+        return Ok(None);
+    }
+    let trees = Trees::of(repo)?;
+    let mut paths = TreePaths::of(repo, result)?;
     for (folder, names) in written {
-        let found;
-        let tree = if folder.is_empty() {
-            result
-        } else {
-            let Some((mode, id)) = entry_at(repo, result, folder.as_bytes()) else { continue };
-            if !is_folder(mode) {
-                continue;
-            }
-            found = repo.find_tree(id)?;
-            &found
+        let id = match paths.get(folder) {
+            _ if folder.is_empty() => result,
+            Ok(Some((id, mode))) if is_folder(mode) => id,
+            _ => continue,
         };
         // a spelling in small letters -> how many names have it
-        let mut spellings: BTreeMap<String, usize> = BTreeMap::new();
-        for entry in tree.iter() {
-            *spellings.entry(folded(entry.name_bytes())).or_default() += 1;
-        }
+        let mut spellings: HashMap<String, usize> = names.iter().map(|name| (folded(name.as_bytes()), 0)).collect();
+        Folder::open(repo, &trees, id)?.for_each(|name, _| {
+            if let Some(count) = spellings.get_mut(&folded(name)) {
+                *count += 1;
+            }
+        });
         if let Some(name) = names.iter().find(|name| spellings.get(&folded(name.as_bytes())).is_some_and(|n| *n > 1)) {
             let path = joined(folder.as_bytes(), name.as_bytes());
             return Ok(refuse::<()>(
@@ -2934,6 +2936,7 @@ fn compute_reading(
             )));
         }
     };
+    super::marks::mark("sides read");
     for check in [
         // (a merge built from the changed folders is asked by its caller, for the result: see `case_clash`)
         if whole { Ok(()) } else { refuse_changed_case_collisions(repo, &mine, &theirs_side) },

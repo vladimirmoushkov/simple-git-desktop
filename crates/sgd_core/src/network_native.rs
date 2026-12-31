@@ -1717,6 +1717,11 @@ the two.\n\n"
                         return Err(git2::Error::from_str("the submodules would have to be pushed"));
                     }
                 }
+                self.report(Progress::phase("Counting objects", true));
+                Ok(())
+            });
+            callbacks.push_listed(|updates, objects| {
+                self.cancel.check().map_err(|_| git2::Error::from_str("cancelled"))?;
                 // Git LFS: pointers go out only when something uploads their content
                 if crate::lfs::hook::missing(self.git, &self.repo, &hooks.borrow()).is_some() {
                     let values: Vec<(Oid, Oid)> = updates.iter().map(|update| (update.src(), update.dst())).collect();
@@ -1731,7 +1736,7 @@ the two.\n\n"
                             key: link.signed_in_with(),
                             reference: moved().find_map(|update| update.dst_refname().ok()),
                         };
-                        notes.uploads.look(self.git, &self.repo, &self.config, &pushes, self.cancel).err()
+                        notes.uploads.look(self.git, &self.repo, &self.config, &pushes, objects, self.cancel).err()
                     });
                     if let Some(error) = error {
                         let cancelled = crate::cancel::is_cancelled(&error);
@@ -2726,7 +2731,8 @@ impl Git {
             let config = repository.config().map_err(failed)?;
             crate::native_write::sharing::read(&repository, &config, "clone a repository")?;
             if repository.head().is_ok() {
-                // the engine's own writer, where it is asked for or libgit2 would lose files; `None`: libgit2 writes them
+                let _ = crate::native_write::failpoint("clone:checkout");
+                // the engine's own writer; `None`: libgit2 writes them (a name only it takes, or it was asked for)
                 if let Some(lines) = crate::network_clone_files::first_checkout(self, &repository, progress)? {
                     let mut notes = std::mem::take(&mut clone_notes);
                     notes.extend(lines);

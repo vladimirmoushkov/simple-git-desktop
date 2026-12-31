@@ -9,7 +9,8 @@
 //! `a_stash_that_takes_a_rule_away_leaves_the_files_clean_as_git_does`).
 //!
 //! - An entry is looked at with one `lstat` (several threads share them), and its file is read only when the stat data
-//!   differ and the size does not tell, or when the entry is racily clean.
+//!   differ and the size does not tell, or when the entry is racily clean. On Windows, where each `lstat` opens the file, the
+//!   listing of its folder is asked first ([`clean_in_listing`]).
 //! - Assume-unchanged, skip-worktree and intent-to-add entries, submodules and unmerged paths are left as they are.
 //!   `core.trustctime`, `core.checkstat`, `core.filemode` and `core.symlinks` are honoured. `core.fsmonitor` is not
 //!   asked: every file is looked at.
@@ -31,6 +32,7 @@ use crate::native_patch::convert::Plan;
 use crate::object_id::Format;
 use git2::{Error, IndexEntry, ObjectType, Oid};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -48,11 +50,18 @@ const INTENT_TO_ADD: u16 = 0x2000;
 /// 1.2 instead of 5.4, at 10,000 5.3 instead of 8.1, at 100,000 57 instead of 81. A switch at 200 files takes as long as before.
 const MANY_LOOKS: usize = 200;
 
+/// A folder is listed for the sake of its tracked files as long as it does not have many more names than they are: so many
+/// names for each of them, and some more. The files that the listing did not come to are looked at by their names.
+const NAMES_FOR_A_FILE: usize = 8;
+const NAMES_MORE: usize = 16;
+
 /// What a refresh did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Refreshed {
-    /// Entries whose file was looked at (`lstat`).
+    /// Entries whose file was looked at.
     pub looked_at: usize,
+    /// Those of them that were looked at by their names (`lstat`). The others are clean by the listing of their folder.
+    pub by_name: usize,
     /// Files whose content was read.
     pub read: usize,
     /// Entries whose stat data were renewed.
@@ -70,6 +79,7 @@ struct Rules {
     index_seconds: i64,
 }
 
+#[derive(PartialEq, Eq, Debug)]
 enum Look {
     /// The file is what the entry says.
     Clean,
@@ -302,6 +312,122 @@ fn is_compared(flags: u16, flags_extended: u16, mode: u32) -> bool {
         && flags_extended & (SKIP_WORKTREE | INTENT_TO_ADD) == 0
 }
 
+thread_local! {
+    static BY_FOLDERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a test: the refreshes of this thread ask the listings of the folders first (or never). `None` gives back the rule: on
+/// Windows they do.
+#[doc(hidden)]
+pub fn set_by_folders(on: Option<bool>) {
+    BY_FOLDERS.with(|cell| cell.set(on));
+}
+
+/// What a look said, and whether the file was asked by its name.
+type Looked = (Look, bool);
+
+fn look_by_name(workdir: &Path, path: &str, known: &Known, rules: Rules) -> Looked {
+    (std::fs::symlink_metadata(workdir.join(path)).map_or(Look::Changed, |meta| rules.look(known, &meta)), true)
+}
+
+/// The looks at `entries`, in their order.
+fn looks_by_name(
+    entries: &Arc<Vec<Place>>,
+    paths: &Arc<String>,
+    workdir: &Path,
+    rules: Rules,
+) -> impl Iterator<Item = Looked> {
+    let (workdir, paths) = (workdir.to_path_buf(), Arc::clone(paths));
+    let look = move |beyond_link: &mut HashMap<String, bool>, place: &Place| {
+        let path = &paths[place.path.clone()];
+        if let Some((folder, _)) = path.rsplit_once('/') {
+            let known = beyond_link.get(folder).copied();
+            let beyond = known.unwrap_or_else(|| {
+                let found = leading_link(&workdir, path).is_some();
+                beyond_link.insert(folder.to_string(), found);
+                found
+            });
+            if beyond {
+                return (Look::Changed, false);
+            }
+        }
+        look_by_name(&workdir, path, &place.known, rules)
+    };
+    look_at_many(MANY_LOOKS, entries, 64, HashMap::<String, bool>::new, look)
+}
+
+/// [`looks_by_name`], which asks only for the files that are not clean by the listing of their folder.
+fn looks_by_folder(
+    entries: &Arc<Vec<Place>>,
+    paths: &Arc<String>,
+    workdir: &Path,
+    rules: Rules,
+) -> impl Iterator<Item = Looked> {
+    // (the files of a folder need not follow each other: `a/b.c` is between `a/b` and `a/b/c`)
+    let mut numbers: HashMap<&str, usize> = HashMap::new();
+    let mut folders: Vec<Vec<usize>> = Vec::new();
+    for (at, place) in entries.iter().enumerate() {
+        let folder = paths[place.path.clone()].rsplit_once('/').map_or("", |(folder, _)| folder);
+        let number = *numbers.entry(folder).or_insert(folders.len());
+        if number == folders.len() {
+            folders.push(Vec::new());
+        }
+        folders[number].push(at);
+    }
+    let folders = Arc::new(folders);
+    let (all, paths, workdir) = (Arc::clone(entries), Arc::clone(paths), workdir.to_path_buf());
+    let look = move |(): &mut (), those: &Vec<usize>| {
+        let path_of = |at: usize| &paths[all[at].path.clone()];
+        if leading_link(&workdir, path_of(those[0])).is_some() {
+            return those.iter().map(|_| (Look::Changed, false)).collect::<Vec<_>>();
+        }
+        let files: Vec<(&str, &Known)> = those.iter().map(|at| (path_of(*at), &all[*at].known)).collect();
+        let clean = clean_in_listing(&workdir, &files, rules);
+        // Of a listing only "clean" is believed. The entry of a clean file stays as it was, with the old times, so that the next
+        // look by name shows a change that the listing was late with. What a move replaces or removes is always asked by name: by
+        // its proof, never here. (tests/native_refresh.rs, `a_change_that_a_listing_is_late_with_stays_visible`)
+        let look = |((path, known), clean): (&(&str, &Known), bool)| match clean {
+            true => (Look::Clean, false),
+            false => look_by_name(&workdir, path, known, rules),
+        };
+        files.iter().zip(clean).map(look).collect()
+    };
+    let many = if entries.len() >= MANY_LOOKS { 2 } else { usize::MAX };
+    let answers = look_at_many(many, &folders, 4, || (), look);
+    let mut looks: Vec<(usize, Looked)> = folders.iter().flatten().copied().zip(answers.flatten()).collect();
+    looks.sort_unstable_by_key(|(at, _)| *at);
+    looks.into_iter().map(|(_, look)| look)
+}
+
+/// Which of `files`, all of one folder, are clean by what its listing says of them. That is all that a look by name says, but
+/// Windows can be late with it: the size and the times that a file got through another name (a hard link), or that a program
+/// gives it which still has it open, come into the listing when the file is next opened by this name, or closed. Nothing in the
+/// listing tells which files these are.
+///
+/// A name that the listing spells in another way (other capitals, a short name) is not in it.
+fn clean_in_listing(workdir: &Path, files: &[(&str, &Known)], rules: Rules) -> Vec<bool> {
+    let mut clean = vec![false; files.len()];
+    // (one file is asked by its name as fast)
+    if files.len() < 2 {
+        return clean;
+    }
+    let (folder, name_at) = files[0].0.rsplit_once('/').map_or(("", 0), |(folder, _)| (folder, folder.len() + 1));
+    let Ok(listing) = std::fs::read_dir(workdir.join(folder)) else { return clean };
+    let mut wanted: HashMap<&OsStr, usize> =
+        files.iter().enumerate().map(|(at, (path, _))| (OsStr::new(&path[name_at..]), at)).collect();
+    for file in listing.take(NAMES_FOR_A_FILE * files.len() + NAMES_MORE).flatten() {
+        if let Some(at) = wanted.remove(file.file_name().as_os_str())
+            && let Ok(meta) = file.metadata()
+        {
+            clean[at] = rules.look(files[at].1, &meta) == Look::Clean;
+        }
+        if wanted.is_empty() {
+            break;
+        }
+    }
+    clean
+}
+
 /// Compares `entries` with their files, renews those that are clean, and returns the names of the ones that the write of the index
 /// has to look at itself.
 fn compare(
@@ -320,32 +446,10 @@ fn compare(
 
     let ToCompare { entries, paths, copies } = to_compare;
     let (entries, paths) = (Arc::new(entries), Arc::new(paths));
-    let (folder_of_all, all_paths) = (workdir.clone(), Arc::clone(&paths));
-    let looks = look_at_many(
-        MANY_LOOKS,
-        &entries,
-        64,
-        HashMap::<String, bool>::new,
-        move |beyond_link: &mut HashMap<String, bool>, place: &Place| {
-            let workdir = &folder_of_all;
-            let path = &all_paths[place.path.clone()];
-            if let Some((folder, _)) = path.rsplit_once('/') {
-                let known = beyond_link.get(folder).copied();
-                let beyond = known.unwrap_or_else(|| {
-                    let found = leading_link(workdir, path).is_some();
-                    beyond_link.insert(folder.to_string(), found);
-                    found
-                });
-                if beyond {
-                    return Look::Changed;
-                }
-            }
-            match std::fs::symlink_metadata(workdir.join(path)) {
-                Ok(meta) => rules.look(&place.known, &meta),
-                Err(_) => Look::Changed,
-            }
-        },
-    );
+    let looks: Box<dyn Iterator<Item = Looked> + '_> = match BY_FOLDERS.get().unwrap_or(cfg!(windows)) {
+        true => Box::new(looks_by_folder(&entries, &paths, &workdir, rules)),
+        false => Box::new(looks_by_name(&entries, &paths, &workdir, rules)),
+    };
     done.looked_at = entries.len();
     mark("files asked");
 
@@ -353,7 +457,8 @@ fn compare(
     let names = std::cell::OnceCell::new();
     let mut to_read: Vec<(IndexEntry, Stat, bool, Plan)> = Vec::new();
     let mut renewed: Vec<IndexEntry> = Vec::new();
-    for (at, look) in looks.enumerate() {
+    for (at, (look, by_name)) in looks.enumerate() {
+        done.by_name += usize::from(by_name);
         let path = &paths[entries[at].path.clone()];
         match look {
             Look::Clean => {}

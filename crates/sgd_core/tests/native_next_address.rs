@@ -364,8 +364,7 @@ fn when_no_address_answers_one_limit_counts_for_all() {
                     // Windows refuses, it waits for the refusal of each all the same, and says that there is no connection.
                     took < limit * 10
                 } else {
-                    // (the clock that Windows gives libgit2 goes in steps of up to 16 ms)
-                    is_timeout(&error) && took >= limit * 9 / 10 && took < limit * 9 / 5
+                    is_timeout(&error) && took >= limit && took < limit * 9 / 5
                 };
                 if !right {
                     wrong.push(format!("{what}: {took:?}: {error:#}"));

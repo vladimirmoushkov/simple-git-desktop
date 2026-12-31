@@ -138,6 +138,52 @@ fn an_answer_ends_where_its_head_says() {
     });
 }
 
+/// The next transfer has its own answers, whatever came behind the last one of the transfer before.
+#[test]
+fn the_next_transfer_begins_anew() {
+    gated!();
+    let rows: Vec<_> = [false, true].iter().flat_map(|secure| ["list", "post"].map(|to| (to, *secure))).collect();
+    side_by_side(&rows, |&(to, secure)| {
+        let ends = Ends::new(&format!("next-{to}"), secure, "fetch", &["--behind-to", to]);
+        for turn in 0..8 {
+            let row = format!("after {to}, https {secure}, turn {turn}");
+            went_well(&ends.place, "fetch", ends.run("fetch"), &row);
+            // (something to fetch each time)
+            let last = run_git(&ends.place.bare, &["rev-parse", "more"]);
+            let tree = run_git(&ends.place.bare, &["rev-parse", "main^{tree}"]);
+            let next = run_git(&ends.place.bare, &["commit-tree", &tree, "-p", &last, "-m", &format!("turn {turn}")]);
+            run_git(&ends.place.bare, &["update-ref", "refs/heads/more", &next]);
+        }
+    });
+}
+
+/// A sign-in in two steps needs one connection for both, and works.
+#[cfg(windows)]
+#[test]
+fn a_sign_in_in_two_steps_works() {
+    gated!();
+    let mut rows = Vec::new();
+    for secure in [false, true] {
+        rows.extend([("clone", Size::Small), ("fetch", Size::Small)].map(|(what, size)| (what, size, secure)));
+        rows.extend([Size::Small, Size::Middle, Size::Large].map(|size| ("push", size, secure)));
+    }
+    side_by_side(&rows, |&(what, size, secure)| {
+        let row = format!("two steps, {what} {size:?}, https {secure}");
+        let place = Place::with_size(&format!("two-steps-{what}"), secure, &["--two-steps"], size);
+        something_to_fetch(&place);
+        place.sign_in(PASSWORD);
+        let (done, folder) = run(&place, what);
+        done.unwrap_or_else(|error| panic!("{row}: {error:#}"));
+        let has = run_git(&folder, &["for-each-ref", "--format=%(refname)"]);
+        assert!(
+            if what == "push" { place.arrived() } else { has.contains("refs/remotes/origin/more") },
+            "{row}: {has}"
+        );
+        let (connections, requests) = used(&place);
+        println!("EVIDENCE|a sign-in in two steps|{row}|{connections} connections, {requests} requests");
+    });
+}
+
 /// An answer without a body that ends the transfer: the person is told that one.
 #[test]
 fn an_error_ends_where_its_head_says() {

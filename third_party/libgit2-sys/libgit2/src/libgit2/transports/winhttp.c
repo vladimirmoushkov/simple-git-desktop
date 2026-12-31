@@ -204,7 +204,52 @@ typedef struct {
 
 	HINTERNET session;
 	HINTERNET connection;
+	bool asked; /* probe: the session had a request */
+	bool one_only; /* probe: a sign-in belongs to a connection, so none is opened ahead */
 } winhttp_subtransport;
+
+/*
+ * Probe: SGD_PROBE_WAY, the sum of 1 (own pool), 2 (no keep-alive), 4 (a new session for each request), 8 (given up),
+ * 16 (some opened ahead: SGD_PROBE_AHEAD), 32 (the first connection that is ready)
+ */
+static int probe_number(volatile LONG *number, const wchar_t *name)
+{
+	wchar_t text[8] = L"";
+
+	if (*number < 0) {
+		GetEnvironmentVariableW(name, text, 8);
+		InterlockedExchange(number, _wtoi(text));
+	}
+
+	return *number;
+}
+
+static int probe_way(void)
+{
+	static volatile LONG way = -1;
+	return probe_number(&way, L"SGD_PROBE_WAY");
+}
+
+static int probe_ahead(void)
+{
+	static volatile LONG ahead = -1;
+	return probe_number(&ahead, L"SGD_PROBE_AHEAD");
+}
+
+static void probe_tell(const char *what, BOOL set)
+{
+	static volatile LONG told;
+
+	if (InterlockedIncrement(&told) <= 4)
+		fprintf(stderr, "PROBE way %d, %s: %lu\n", probe_way(), what, set ? 0 : GetLastError());
+}
+
+/* A sign-in of two or three steps needs the same connection for them, and the next request has it, too. */
+static bool belongs_to_connection(winhttp_server *server)
+{
+	return server->cred &&
+		(server->auth_mechanisms & (GIT_WINHTTP_AUTH_NTLM | GIT_WINHTTP_AUTH_NEGOTIATE)) != 0;
+}
 
 static int apply_userpass_credentials(HINTERNET request, DWORD target, int mechanisms, git_credential *cred)
 {
@@ -665,7 +710,11 @@ static int winhttp_receive_response(winhttp_stream *s)
 	if ((error = winhttp_begin(s)) < 0)
 		return error;
 
-	return winhttp_wait(s, WinHttpReceiveResponse(s->request, 0), true);
+	if ((error = winhttp_wait(s, WinHttpReceiveResponse(s->request, 0), true)) == 0 && (probe_way() & 8) &&
+	    !belongs_to_connection(&OWNING_SUBTRANSPORT(s)->server) && !belongs_to_connection(&OWNING_SUBTRANSPORT(s)->proxy))
+		probe_tell("given up", WinHttpSetOption(s->request, 143, NULL, 0));
+
+	return error;
 }
 
 /*
@@ -731,6 +780,18 @@ static bool is_first_of_its_name(const git_strarray *headers, size_t which)
 	return true;
 }
 
+static int push_reconnect(winhttp_subtransport *t);
+
+/* Probe: the steps of the sign-in, and what comes after it, need one connection: none may be ready beside it. */
+static int probe_one_only(winhttp_subtransport *t)
+{
+	if (!(probe_way() & 16) || t->one_only || (!belongs_to_connection(&t->server) && !belongs_to_connection(&t->proxy)))
+		return 0;
+
+	t->one_only = 1;
+	return push_reconnect(t);
+}
+
 static int winhttp_stream_connect(winhttp_stream *s)
 {
 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
@@ -749,6 +810,13 @@ static int winhttp_stream_connect(winhttp_stream *s)
 	const char *service_url = s->service_url;
 	size_t i;
 	const git_proxy_options *proxy_opts;
+
+	bool keep = belongs_to_connection(&t->server) || belongs_to_connection(&t->proxy);
+
+	if ((probe_way() & 4) && t->asked && !keep && push_reconnect(t) < 0)
+		return -1;
+
+	t->asked = 1;
 
 	/* If path already ends in /, remove the leading slash from service_url */
 	if ((git__suffixcmp(t->server.url.path, "/") == 0) && (git__prefixcmp(service_url, "/") == 0))
@@ -887,6 +955,9 @@ static int winhttp_stream_connect(winhttp_stream *s)
 	 */
 	if (!t->server.cred && !t->proxy.cred)
 		disable_redirects |= WINHTTP_DISABLE_AUTHENTICATION;
+
+	if ((probe_way() & 2) && !keep)
+		disable_redirects |= WINHTTP_DISABLE_KEEP_ALIVE;
 
 	if (!WinHttpSetOption(s->request,
 		WINHTTP_OPTION_DISABLE_FEATURE,
@@ -1483,6 +1554,7 @@ static int winhttp_connect(
 
 	t->session = NULL;
 	t->connection = NULL;
+	t->asked = 0;
 
 	/* Simple Git Desktop: never read a missing host or port (the address parser refuses such an address too) */
 	if (!t->server.url.host || !t->server.url.host[0] || !t->server.url.port) {
@@ -1553,6 +1625,21 @@ static int winhttp_connect(
 	 * (README.md, patch 147). Systems before Windows 10 2004 do not have it.
 	 */
 	WinHttpSetOption(t->session, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
+
+	if (probe_way() & 1) {
+		BOOL own = TRUE;
+		probe_tell("own pool", WinHttpSetOption(t->session, 195, &own, sizeof(own)));
+	}
+
+	if ((probe_way() & 16) && !t->one_only) {
+		DWORD ahead = probe_ahead();
+		probe_tell("opened ahead", WinHttpSetOption(t->session, 172, &ahead, sizeof(ahead)));
+	}
+
+	if (probe_way() & 32) {
+		BOOL first = TRUE;
+		probe_tell("the first that is ready", WinHttpSetOption(t->session, 173, &first, sizeof(first)));
+	}
 
 	/*
 	 * Enable TLS 1.3 and 1.2. A Windows without TLS 1.3 refuses both.
@@ -2218,7 +2305,7 @@ replay:
 				s->signed_in = 1;
 				winhttp_stream_close(s);
 
-				if (s->is_push && push_reconnect(t) < 0)
+				if ((s->is_push && push_reconnect(t) < 0) || probe_one_only(t) < 0)
 					return -1;
 
 				goto replay;
@@ -2238,7 +2325,7 @@ replay:
 				s->signed_in = 1;
 				winhttp_stream_close(s);
 
-				if (s->is_push && push_reconnect(t) < 0)
+				if ((s->is_push && push_reconnect(t) < 0) || probe_one_only(t) < 0)
 					return -1;
 
 				goto replay;

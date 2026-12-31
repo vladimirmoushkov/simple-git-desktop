@@ -527,6 +527,8 @@ pub struct git_remote_callbacks {
     pub push_transfer_progress: git_push_transfer_progress_cb,
     pub push_update_reference: git_push_update_reference_cb,
     pub push_negotiation: git_push_negotiation,
+    // Simple Git Desktop: README.md, patch 150
+    pub push_listed: git_push_listed_cb,
     pub transport: git_transport_cb,
     pub remote_ready: git_remote_ready_cb,
     pub payload: *mut c_void,
@@ -618,6 +620,17 @@ pub type git_transport_certificate_check_cb =
     Option<extern "C" fn(*mut git_cert, c_int, *const c_char, *mut c_void) -> c_int>;
 pub type git_push_negotiation =
     Option<extern "C" fn(*mut *const git_push_update, size_t, *mut c_void) -> c_int>;
+
+pub type git_push_listed_cb = Option<
+    extern "C" fn(
+        *mut *const git_push_update,
+        size_t,
+        *mut *const git_remote_head,
+        size_t,
+        *mut git_packbuilder,
+        *mut c_void,
+    ) -> c_int,
+>;
 
 pub type git_push_update_reference_cb =
     Option<extern "C" fn(*const c_char, *const c_char, *mut c_void) -> c_int>;
@@ -2296,6 +2309,9 @@ pub type git_stash_cb = Option<
 
 pub type git_packbuilder_foreach_cb =
     Option<extern "C" fn(*const c_void, size_t, *mut c_void) -> c_int>;
+
+pub type git_packbuilder_object_cb =
+    Option<extern "C" fn(*const git_oid, git_object_t, size_t, *mut c_void) -> c_int>;
 
 pub type git_odb_foreach_cb =
     Option<extern "C" fn(id: *const git_oid, payload: *mut c_void) -> c_int>;
@@ -4787,6 +4803,11 @@ extern "C" {
     pub fn git_packbuilder_foreach(
         pb: *mut git_packbuilder,
         cb: git_packbuilder_foreach_cb,
+        payload: *mut c_void,
+    ) -> c_int;
+    pub fn git_packbuilder_foreach_object(
+        pb: *mut git_packbuilder,
+        cb: git_packbuilder_object_cb,
         payload: *mut c_void,
     ) -> c_int;
     pub fn git_packbuilder_object_count(pb: *mut git_packbuilder) -> size_t;

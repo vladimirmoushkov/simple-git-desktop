@@ -210,8 +210,8 @@ fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<Vec<u8>
                 panic!("{label}: bytes differ from `git diff` (not valid UTF-8 on one side)");
             }
             let git_text = String::from_utf8_lossy(&git_bytes).into_owned();
-            let native_lines = parse_patch(&split_patch_lines(&String::from_utf8_lossy(&text), 1024 * 1024));
-            let git_lines = parse_patch(&split_patch_lines(&git_text, 1024 * 1024));
+            let native_lines = parse_patch(split_patch_lines(&String::from_utf8_lossy(&text), 1024 * 1024));
+            let git_lines = parse_patch(split_patch_lines(&git_text, 1024 * 1024));
             assert_eq!(native_lines, git_lines, "{label}: parsed PatchLine sequences differ");
             println!("PARITY {label}: match ({} bytes, {} lines)", text.len(), git_lines.len());
         }

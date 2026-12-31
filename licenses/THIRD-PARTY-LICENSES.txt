@@ -24,7 +24,7 @@ Part 1: components that are not crates, and source code
   instead of crashes. The changed source is that folder, and its README has the diffs.
   Changed files of libgit2:
     deps/reftable: blocksource.c, reftable-stack.h, reftable-system.h, stack.c, system.c, writer.c
-    include/git2: credential.h, diff.h, errors.h, merge.h, odb.h, remote.h
+    include/git2: credential.h, diff.h, errors.h, merge.h, odb.h, pack.h, remote.h
     include/git2/sys: refdb_backend.h, stream.h, transport.h
     src/libgit2: attr.c, attr_file.c, attr_file.h, cache.c, checkout.c, config.c, config.h, config_file.c,
       config_list.c, config_list.h, config_snapshot.c, delta.c, diff_file.c, diff_generate.c, diff_xdiff.c,
@@ -49,10 +49,10 @@ Part 1: components that are not crates, and source code
 * git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes, so that text that
   is not UTF-8 does not end the program and the functions that the changed libgit2 adds can be called. The
   changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files are unchanged.
-  Changed files (13) and added ones (1):
+  Changed files (13) and added ones (2):
     src: config.rs, cred.rs, diff.rs, error.rs, index.rs, lib.rs, merge.rs, odb.rs, remote.rs,
       remote_callbacks.rs, repo.rs, submodule.rs, util.rs
-    src: reftable.rs
+    src: push_objects.rs, reftable.rs
 * Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,
   BoringSSL code in ring): covered by the licence files of those crates, in part 3.
 

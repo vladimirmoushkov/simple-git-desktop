@@ -4,6 +4,9 @@
 //! - what `core.fsync` asks for is flushed, in the way `core.fsyncMethod` says, as Git does; without them Git's own
 //!   default for the system counts (`FSYNC_COMPONENTS_PLATFORM_DEFAULT`): packs with their indexes everywhere, on Windows
 //!   loose objects too;
+//! - how is Git's default too, except on Windows: Git flushes each loose object there by itself (2.56.1 counts 1,043 full
+//!   flushes for a stash of 1,000 files in 40 folders). Here those of one write are written out one by one, and one full
+//!   flush follows before anything names them ([`Method::Batch`]);
 //! - more than that is flushed where a power cut would leave something Git cannot read, or lose work: see [`wanted`] and
 //!   [`Own`].
 //!
@@ -46,7 +49,8 @@ struct Rules {
     references: bool,
 }
 
-/// What Git does where nothing is set, on each system (`native_flush_rules`).
+/// What counts where nothing is set, on each system: what Git does (`native_flush_rules`), but for the method on Windows, which
+/// is `fsync` with Git.
 const DEFAULT: Rules = Rules {
     asked: Asked { loose_object: cfg!(windows), pack: true, index: false, reference: false },
     method: if cfg!(windows) {

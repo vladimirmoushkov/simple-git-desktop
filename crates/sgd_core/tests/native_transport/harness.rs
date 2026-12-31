@@ -373,10 +373,16 @@ pub fn ssh_backend(name: &str, extra: &[&str]) -> Server {
 /// DER form).
 pub fn certificate(folder: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = init().root.clone();
-    let (cert, key) = make_certificate(&root, folder);
+    let (cert, key) = make_certificate(&root, folder, "serverAuth");
     let der = root.join(folder).join("leaf.der");
     fs::write(&der, der_of(&cert)).unwrap();
     (cert, key, der)
+}
+
+/// A certificate for 127.0.0.1 that is made for signing in (`clientAuth`), not for a server: (certificate, key).
+#[allow(dead_code)]
+pub fn certificate_for_clients(folder: &str) -> (PathBuf, PathBuf) {
+    make_certificate(&init().root.clone(), folder, "clientAuth")
 }
 
 /// A server's own self-signed certificate as `openssl req -x509` makes one, which is marked as an authority: (certificate,
@@ -553,9 +559,9 @@ pub fn init() -> &'static Init {
             .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
 
         let keys = make_keys(&root, &ssh_keygen);
-        let (cert, key) = make_certificate(&root, "tls");
+        let (cert, key) = make_certificate(&root, "tls", "serverAuth");
         // A second certificate, which no server uses: the "wrong pin" of the TLS tests.
-        make_certificate(&root, "tls-other");
+        make_certificate(&root, "tls-other", "serverAuth");
         let ca_der = root.join("tls").join("ca.der");
         let other_ca_der = root.join("tls-other").join("ca.der");
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport");
@@ -753,9 +759,9 @@ fn make_keys(root: &Path, ssh_keygen: &Path) -> Keys {
 }
 
 /// A test CA and a server certificate for localhost signed by it (made with the OpenSSL command line of the harness).
-/// The tests pin the CA (`ca.der`), never the server certificate: webpki (rustls) refuses a certificate that is a CA
+/// `usage` is what the certificate is made for. The tests pin the CA (`ca.der`), never the server certificate: webpki (rustls) refuses a certificate that is a CA
 /// as an end-entity certificate (`CaUsedAsEndEntity`), which is what `openssl req -x509` makes by default.
-fn make_certificate(root: &Path, folder: &str) -> (PathBuf, PathBuf) {
+fn make_certificate(root: &Path, folder: &str, usage: &str) -> (PathBuf, PathBuf) {
     let openssl = find_program(&["openssl.exe", "openssl"]).expect("openssl is needed to make a test certificate");
     let dir = root.join(folder);
     fs::create_dir_all(&dir).unwrap();
@@ -772,7 +778,9 @@ fn make_certificate(root: &Path, folder: &str) -> (PathBuf, PathBuf) {
     let os = |text: &'static str| std::ffi::OsStr::new(text);
     fs::write(
         dir.join("server.ext"),
-        "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n",
+        format!(
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage={usage}\n"
+        ),
     )
     .unwrap();
     fs::write(

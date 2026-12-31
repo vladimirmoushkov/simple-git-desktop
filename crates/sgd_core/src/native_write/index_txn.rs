@@ -27,6 +27,7 @@
 //!   deleted once it is gone again.
 
 use super::capitals::Capitals;
+use super::index_apart::Apart;
 use super::marks::{self, mark};
 use super::worktree_writer::{self, Applied, MadeList, Stopped, Token};
 use crate::errors::unsupported_error;
@@ -372,6 +373,7 @@ impl SeenIndex {
         let file = repo.path().join("index");
         Ok(match read_whole(&file, ids, operation)? {
             Some((bytes, index)) => {
+                mark("index parsed");
                 let trees_proved = super::proved_trees::holds(&file, ids, &bytes);
                 SeenIndex { bytes: Some(bytes), index, trees_proved }
             }
@@ -1159,6 +1161,16 @@ impl IndexTxn {
         Ok((rewritten, kept))
     }
 
+    /// [`IndexTxn::commit_if_changed`] where nobody has changed an entry, and the trees that the index remembers are those of
+    /// the file: nothing is written.
+    pub(crate) fn leave_unchanged(self) {
+        if self.trees_proved
+            && let Some(bytes) = &self.before
+        {
+            super::proved_trees::remember(&self.target, self.ids, bytes);
+        }
+    }
+
     /// Ends the transaction with nothing written. The repository has the index as it is in its place.
     pub(crate) fn leave(self) -> Result<(), Error> {
         self.end().map(drop)
@@ -1239,6 +1251,12 @@ impl IndexTxn {
         mark("new trees remembered");
         // (only a shortcut failed: the write proves what is there and reports what it cannot read)
         let _: Result<(), Error> = done;
+    }
+
+    /// What the index and `tree` do not have alike ([`super::index_apart::apart`]).
+    pub(super) fn apart_from(&mut self, tree: git2::Oid) -> Result<Vec<Apart>, Error> {
+        self.prove_trees()?;
+        super::index_apart::apart(&self.repo, &self.index, tree)
     }
 
     /// No index is written with trees that do not fit its entries, whoever put them there.

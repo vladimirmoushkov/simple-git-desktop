@@ -817,6 +817,83 @@ fn the_objects_of_a_merge_are_on_the_disk_before_anything_names_them() {
     }
 }
 
+/// What the files in conflict hold when a merge or a pick is aborted: it is on the disk before the first of them is replaced, with
+/// one flush for all. Nothing names it, and it is all that is left of a resolution that was begun. When the flush fails nothing
+/// is changed, and the next try, which finds the objects there, flushes them.
+#[test]
+fn what_an_abort_replaces_is_on_the_disk_first() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const FILES: [&str; 3] = ["one.txt", "two.txt", "three.txt"];
+    for (what, fails) in [("merge", false), ("merge", true), ("cherry-pick", false), ("cherry-pick", true)] {
+        let case = Case::new("flush_abort", &[TOGETHER]);
+        let write = |text: &str| {
+            FILES.iter().for_each(|file| std::fs::write(case.folder.join(file), format!("{file} {text}\n")).unwrap());
+        };
+        let commit = |text: &str| {
+            write(text);
+            run(&case.folder, &["add", "-A"]);
+            run(&case.folder, &["commit", "-qm", text]);
+        };
+        commit("base");
+        run(&case.folder, &["checkout", "-qb", "side"]);
+        commit("side");
+        run(&case.folder, &["checkout", "-q", "main"]);
+        commit("main");
+        let stopped = common::command().current_dir(&case.folder).args([what, "side"]).output().unwrap();
+        assert!(!stopped.status.success(), "{what}: Git finds conflicts");
+        write("half done");
+
+        // (what was flushed when the first file is about to be replaced)
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let abort = |fails: bool| {
+            let note = seen.clone();
+            record_for_tests(true);
+            set_failpoint(Some(Box::new(move |step: &str| {
+                if step.starts_with("worktree:") && note.borrow().is_none() {
+                    *note.borrow_mut() = Some(record_for_tests(false));
+                }
+                (fails && step == "flush:batch").then_some(false)
+            })));
+            let (at, cancel) = (case.at(), Cancel::new());
+            let done = match what {
+                "merge" => {
+                    let lost = case.git.count_lost_with_merge(&at).unwrap();
+                    case.git.abort_merge(&at, &lost, None, &cancel)
+                }
+                _ => case.git.abort_cherry_pick_noticing(&at, None, &cancel),
+            };
+            set_failpoint(None);
+            record_for_tests(false);
+            done
+        };
+        if fails {
+            let before = case.state();
+            let error = abort(true).expect_err("the flush failed").to_string();
+            assert!(error.contains("cannot flush the objects"), "{what}: {error}");
+            assert_eq!(case.state(), before, "{what}");
+            let text = std::fs::read_to_string(case.folder.join(FILES[0])).unwrap();
+            assert_eq!(text, "one.txt half done\n", "{what}");
+            assert!(seen.borrow().is_none(), "{what}: a file was replaced");
+        }
+        abort(false).unwrap();
+        let notes = seen.borrow_mut().take().expect("the files were replaced");
+        // (three files, and nothing else: the abort writes no tree)
+        let (objects, last) = (if fails { 0 } else { 3 }, notes.iter().rposition(|note| note == "the batch"));
+        let counts = ["written out", "the batch", "flushed"].map(|what| count(&notes, what));
+        assert_eq!(counts, [objects, 1, 1], "{what}, failed before {fails}: {notes:?}");
+        assert!(notes.iter().rposition(|note| note == "written out") < last, "{what}: {notes:?}");
+        for file in FILES {
+            assert_eq!(std::fs::read_to_string(case.folder.join(file)).unwrap(), format!("{file} main\n"), "{what}");
+            let kept = case.folder.join("kept");
+            std::fs::write(&kept, format!("{file} half done\n")).unwrap();
+            let id = run(&case.folder, &["hash-object", "kept"]);
+            std::fs::remove_file(kept).unwrap();
+            assert_eq!(run(&case.folder, &["cat-file", "blob", id.trim()]), format!("{file} half done\n"), "{what}");
+        }
+        run(&case.folder, &["fsck", "--strict"]);
+    }
+}
+
 /// While one write flushes its objects, another in the same process finds one of them there and stores nothing itself: it
 /// flushes too before it names the object. (In the app the second one waits: both worktrees have one write lock. Here each
 /// has an engine of its own.) So does one that comes after the first flush has failed.

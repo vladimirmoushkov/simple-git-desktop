@@ -542,6 +542,16 @@ impl SwitchOwner {
     /// are `LockHeld`, naming the locks; the locks of a dead switch of ours are removed here, and the old owner file
     /// with them.
     pub(crate) fn claim(git_dir: &Path, operation: &str) -> Result<SwitchOwner> {
+        Self::claim_locks(git_dir, operation, true)
+    }
+
+    /// [`SwitchOwner::claim`] for a clone's first checkout, which writes the index and leaves `HEAD` as it is: a
+    /// `HEAD.lock` that another program holds is not in its way, as it is not in the way of `git clone`'s checkout.
+    pub(crate) fn claim_for_index(git_dir: &Path, operation: &str) -> Result<SwitchOwner> {
+        Self::claim_locks(git_dir, operation, false)
+    }
+
+    fn claim_locks(git_dir: &Path, operation: &str, moves_head: bool) -> Result<SwitchOwner> {
         let path = git_dir.join(OWNER);
         let mine = Owner {
             host: host_name(),
@@ -557,7 +567,8 @@ impl SwitchOwner {
                 Ok(()) => {
                     let owner = SwitchOwner { path, git_dir: git_dir.to_path_buf(), owner: mine };
                     // locks with no owner file are nobody's we know: named together, before any is taken
-                    let existing = existing_locks(git_dir);
+                    let mut existing = existing_locks(git_dir);
+                    existing.retain(|name| moves_head || *name != HEAD_LOCK);
                     if !existing.is_empty() {
                         return Err(super::lock_error_in(git_dir, operation, existing.join(" and ")));
                     }

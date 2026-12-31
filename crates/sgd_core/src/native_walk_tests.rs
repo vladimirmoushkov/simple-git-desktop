@@ -495,8 +495,15 @@ fn the_walk_and_git_give_the_same_status() {
             let same_second: BTreeSet<&str> = done.iter().filter_map(|step| step.strip_prefix("0 ")).collect();
             for change in &ours.changes {
                 let row = format!("{change:?}");
-                if same_second.contains(change.path.as_str()) && change.worktree_code == 'M' && !gits.contains(&row) {
-                    mine.remove(&row);
+                // (it can have been staged under another name afterwards)
+                let was_written = |path: &str| same_second.contains(path);
+                let was_written = was_written(&change.path) || change.old_path.as_deref().is_some_and(was_written);
+                if was_written && change.worktree_code == 'M' && !gits.contains(&row) {
+                    // (what is staged about the file has to be in Git's answer all the same)
+                    let staged = format!("{:?}", crate::Change { worktree_code: '.', ..change.clone() });
+                    if change.index_code == '.' || gits.remove(&staged) {
+                        mine.remove(&row);
+                    }
                 }
             }
             if theirs.changes.iter().any(|change| change.is_unmerged) {
@@ -684,6 +691,115 @@ fn a_file_that_was_read_and_is_the_same_is_not_read_again() {
             run(&repo, &["update-index", "--cacheinfo", &format!("100644,{},f4.txt", id.trim())]);
             let (_, rows) = status();
             assert_eq!(rows, ["f1.txt", "f4.txt", ".gitattributes"]);
+        },
+    );
+}
+
+/// A file is written again, to the same size and with its old time, between the question when it last changed and the reading, or right
+/// after the reading. This status says what it read; the note it makes is of the file before, so the next one reads the file again.
+#[test]
+fn a_write_beside_the_reading_is_not_hidden_by_a_note() {
+    use crate::native::{AT_THE_READING, FILES_READ};
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::network_stage::in_own_process(
+        "native_walk_tests::a_write_beside_the_reading_is_not_hidden_by_a_note",
+        || {
+            let sandbox = Sandbox::new("write_beside_reading");
+            let (repo, past) = whole_seconds(&sandbox, 12);
+            let time = past + Duration::from_millis(7);
+            let (same, other) = ("0003\n", "beef\n");
+            // (the file at first, what is written, when, whether this status lists it and whether the next one does)
+            let cases = [
+                (same, other, false, true, true),
+                (other, same, false, false, false),
+                (same, other, true, false, true),
+                (other, same, true, true, false),
+            ];
+            for (first, then, is_over, now, next) in cases {
+                let file = repo.join("f3.txt");
+                write_at(&file, first, time);
+                // (its times have to be old enough for a note)
+                std::thread::sleep(Duration::from_millis(2300));
+                let git = common::native([]);
+                let location = git.open(&repo).unwrap();
+                let status = || {
+                    let before = FILES_READ.load(Relaxed);
+                    let status = read_status_stoppable(&git, &location, &|| false).unwrap();
+                    assert_eq!(status.unread, []);
+                    let rows: Vec<String> = status.changes.iter().map(|change| change.path.clone()).collect();
+                    (FILES_READ.load(Relaxed) - before, !rows.is_empty())
+                };
+                let what = format!("{first:?}, then {then:?}, after the reading: {is_over}");
+                AT_THE_READING.set(Some(Box::new(move |path, over| {
+                    if over == is_over && path.ends_with("f3.txt") {
+                        write_at(path, then, time);
+                    }
+                })));
+                assert_eq!(status(), (1, now), "{what}");
+                AT_THE_READING.set(None);
+                assert_eq!(status(), (1, next), "{what}: the next one");
+            }
+        },
+    );
+}
+
+/// Another program has the file open. What it wrote is seen at the latest when it closes the file (Windows moves the times of a file
+/// then), whatever was read meanwhile. One that it shares with nobody (only Windows has that) is named as unread, and read when it is
+/// free again.
+#[test]
+fn a_file_that_another_program_holds_open_is_read_again_when_it_is_closed() {
+    use std::io::{Seek, Write};
+    crate::network_stage::in_own_process(
+        "native_walk_tests::a_file_that_another_program_holds_open_is_read_again_when_it_is_closed",
+        || {
+            let sandbox = Sandbox::new("held_open");
+            let (repo, past) = whole_seconds(&sandbox, 12);
+            let time = past + Duration::from_millis(7);
+            let file = repo.join("f3.txt");
+            write_at(&file, "0003\n", time);
+            std::thread::sleep(Duration::from_millis(2300));
+            let git = common::native([]);
+            let location = git.open(&repo).unwrap();
+            let status = || {
+                let status = read_status_stoppable(&git, &location, &|| false).unwrap();
+                let rows: Vec<String> = status.changes.iter().map(|change| change.path.clone()).collect();
+                (rows, status.unread.iter().map(|unread| unread.path.clone()).collect::<Vec<_>>())
+            };
+            let (none, it) = (Vec::<String>::new(), vec!["f3.txt".to_string()]);
+            let hold = || std::fs::File::options().write(true).open(&file).unwrap();
+
+            let mut held = hold();
+            assert_eq!(status(), (none.clone(), none.clone()), "held, and the same");
+            held.write_all(b"beef\n").unwrap();
+            held.set_modified(time).unwrap();
+            drop(held);
+            assert_eq!(status(), (it.clone(), none.clone()), "written and closed");
+
+            let mut held = hold();
+            held.write_all(b"0003\n").unwrap();
+            held.rewind().unwrap();
+            held.write_all(b"dead\n").unwrap();
+            assert_eq!(status(), (it.clone(), none.clone()), "written and still held");
+            held.rewind().unwrap();
+            held.write_all(b"0003\n").unwrap();
+            held.set_modified(time).unwrap();
+            drop(held);
+            assert_eq!(status(), (none.clone(), none.clone()), "written back and closed");
+
+            #[cfg(windows)]
+            for (text, rows) in [("0003\n", &none), ("beef\n", &it)] {
+                use std::os::windows::fs::OpenOptionsExt;
+                write_at(&file, text, time);
+                std::thread::sleep(Duration::from_millis(2300));
+                let held = std::fs::File::options().read(true).share_mode(0).open(&file).unwrap();
+                let git = common::native([]);
+                let location = git.open(&repo).unwrap();
+                let one = read_status_stoppable(&git, &location, &|| false).unwrap();
+                let unread: Vec<_> = one.unread.iter().map(|unread| unread.path.as_str()).collect();
+                assert_eq!((one.changes.len(), unread), (0, vec!["f3.txt"]), "{text:?}: shared with nobody");
+                drop(held);
+                assert_eq!(status(), (rows.clone(), none.clone()), "{text:?}: free again");
+            }
         },
     );
 }
@@ -1605,11 +1721,12 @@ fn two_spellings_of_a_branch_are_not_written_over_each_other() {
     });
 }
 
-/// libgit2 reads `.gitmodules` for each submodule it is asked about: 3 ms with 500 of them declared. So a status asks it only about
-/// those that moved, of the ones outside a sparse checkout that are checked out all the same.
+/// libgit2 reads the whole index before it answers about a submodule, and `.gitmodules` for each: 3 ms with 500 of them declared. So
+/// a status asks it about none whose files say plainly which commit is checked out. Outside a sparse checkout (where they are checked
+/// out all the same) as inside.
 #[test]
-fn submodules_outside_that_did_not_move_are_not_asked_of_libgit2() {
-    const TEST: &str = "native_walk_tests::submodules_outside_that_did_not_move_are_not_asked_of_libgit2";
+fn submodules_that_are_told_by_their_files_are_not_asked_of_libgit2() {
+    const TEST: &str = "native_walk_tests::submodules_that_are_told_by_their_files_are_not_asked_of_libgit2";
     crate::network_stage::in_own_process(TEST, || {
         let sandbox = Sandbox::new("walk_submodules_outside");
         let top = sandbox.init("top");
@@ -1649,7 +1766,85 @@ fn submodules_outside_that_did_not_move_are_not_asked_of_libgit2() {
         sandbox.write(&top, "out/sub3/a", "edited\n");
         assert_eq!(asked(&[]), 0, "an edit in it is read apart");
         sandbox.commit(&top.join("out/sub3"), "moved");
-        assert_eq!(asked(&["out/sub3"]), 1);
+        assert_eq!(asked(&["out/sub3"]), 0);
+        run(&top, &["config", "core.sparseCheckout", "false"]);
+        for n in 0..5 {
+            run(&top, &["update-index", "--no-skip-worktree", &format!("out/sub{n}")]);
+        }
+        assert_eq!(asked(&["out/sub3"]), 0, "all inside");
+        // (a repository that only libgit2 reads: its HEAD is a link)
+        #[cfg(unix)]
+        {
+            let head = top.join("out/sub3/.git/HEAD");
+            std::fs::remove_file(&head).unwrap();
+            std::os::unix::fs::symlink("refs/heads/main", &head).unwrap();
+            assert_eq!(asked(&["out/sub3"]), 1, "its HEAD is a link");
+        }
+    });
+}
+
+/// Another program writes the index while a status is read, at each place where the status asks whether to go on: it has the rows of
+/// one moment, or says that the checkout changed (and the caller reads again). One submodule moved and its new commit is staged then,
+/// one is taken out of the index.
+#[test]
+fn an_index_written_during_the_status_gives_no_rows_of_two_moments() {
+    const TEST: &str = "native_walk_tests::an_index_written_during_the_status_gives_no_rows_of_two_moments";
+    crate::network_stage::in_own_process(TEST, || {
+        let sandbox = Sandbox::new("walk_index_written");
+        let rows = |repo: &Path| {
+            let changes = common::oracle::workspace_status(repo).unwrap().changes;
+            changes.iter().map(|change| format!("{change:?}")).collect::<BTreeSet<_>>()
+        };
+        let (mut busy, mut answered) = (0, 0);
+        for at in 0.. {
+            let top = sandbox.init(&format!("top{at}"));
+            for name in ["moved", "same"] {
+                let sub = top.join(name);
+                std::fs::create_dir_all(&sub).unwrap();
+                run(&sub, &["init", "--quiet", "--initial-branch=main"]);
+                sandbox.write(&sub, "a", "a\n");
+                sandbox.commit(&sub, "a");
+            }
+            sandbox.write(&top, "a", "a\n");
+            sandbox.commit(&top, "base");
+            sandbox.write(&top, "moved/a", "b\n");
+            sandbox.commit(&top.join("moved"), "b");
+            sandbox.write(&top, "a", "changed\n");
+            let before = rows(&top);
+            let git = common::native([]);
+            let location = git.open(&top).unwrap();
+            let times = std::cell::Cell::new(0);
+            let write = || {
+                if times.replace(times.get() + 1) == at {
+                    run(&top, &["update-index", "--add", "moved", "a"]);
+                    run(&top, &["update-index", "--force-remove", "same"]);
+                }
+                false
+            };
+            let ours = read_status_stoppable(&git, &location, &write);
+            if times.get() <= at {
+                break; // (it was not asked that often: nothing was written)
+            }
+            let after = rows(&top);
+            assert_ne!(before, after, "{at}");
+            match ours {
+                Ok(status) => {
+                    answered += 1;
+                    assert_eq!(status.unread, [], "{at}");
+                    let ours: BTreeSet<_> = status.changes.iter().map(|change| format!("{change:?}")).collect();
+                    assert_eq!(ours, after, "{at}");
+                }
+                Err(decline) => {
+                    busy += 1;
+                    assert!(decline.reason().ends_with("changed while it was read"), "{at}: {}", decline.reason());
+                    let again = read_status_stoppable(&git, &location, &|| false).unwrap();
+                    let again: BTreeSet<_> = again.changes.iter().map(|change| format!("{change:?}")).collect();
+                    assert_eq!(again, after, "{at}, read again");
+                }
+            }
+        }
+        println!("EVIDENCE|{answered} places answered, at {busy} it said that the checkout changed");
+        assert!(answered > 0 && busy > 2, "{answered}, {busy}");
     });
 }
 

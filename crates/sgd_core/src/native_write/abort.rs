@@ -160,10 +160,11 @@ fn settle(
     workdir: &Path,
     unmerged: &[(String, Option<Oid>)],
     target: Oid,
+    names: Option<&ConversionNames>,
     reading: &Reading,
 ) -> Result<()> {
     for (path, commit) in unmerged {
-        adopt_working_files(txn, workdir, std::slice::from_ref(path), reading)?;
+        adopt_working_files(txn, workdir, std::slice::from_ref(path), names, reading)?;
         if let Some(commit) = commit
             && is_folder(&workdir.join(path))
         {
@@ -236,7 +237,11 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn(
     let workdir = txn.repo.workdir().map(Path::to_path_buf).unwrap_or_default();
     let unmerged = unmerged_paths(&txn.index, how.operation)?;
     let reading = Reading::that_ends_a_conflict(how.cancel);
-    settle(&mut txn, &workdir, &unmerged, how.target, &reading)?;
+    // What the files in conflict hold is stored, and flushed once, before the first of them is replaced: nothing names it, and
+    // it is all that is left of a resolution that was begun.
+    let batch = super::flush::batch(&txn.repo);
+    let names = ConversionNames::new(how.git, &txn.repo, how.operation).ok();
+    settle(&mut txn, &workdir, &unmerged, how.target, names.as_ref(), &reading)?;
     failpoint("abort:between").map_err(|e| fatal_io("nothing was changed", &e))?;
     // Only now, with the files taken over: one that is saved before this is looked at as it is, and one that is saved later
     // is not what was taken over, which the proof below refuses.
@@ -250,8 +255,9 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn(
     let left = submodules_left(&workdir, &changes);
     if !left.is_empty() {
         changes.retain(|change| !left.contains(&change.path));
-        adopt_working_files(&mut txn, &workdir, &left, &reading)?;
+        adopt_working_files(&mut txn, &workdir, &left, None, &reading)?;
     }
+    batch.finish()?;
 
     failpoint("abort:settled").map_err(|e| fatal_io("nothing was changed", &e))?;
 
@@ -484,7 +490,7 @@ impl Files<'_> {
         mut left: Option<&mut TreePaths<'_>>,
         head: &git2::Tree<'_>,
     ) -> Result<Vec<String>> {
-        let mut head = TreePaths::of(self.repo, head.id()).map_err(|e| super::fatal(&e))?;
+        let mut head = TreePaths::in_tree(self.repo, head.clone()).map_err(|e| super::fatal(&e))?;
         let mut is_edited = |path: &String| {
             // (the folder of a submodule is not touched, and a folder where a file was stops the abort)
             let there = std::fs::symlink_metadata(self.workdir.join(path)).is_ok_and(|meta| !meta.is_dir());

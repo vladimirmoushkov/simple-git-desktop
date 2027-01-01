@@ -32,12 +32,14 @@ impl Seen {
     }
 
     /// With its change time, when both times are older than `begun` by the margin.
+    #[cfg_attr(not(windows), allow(unused_variables, unused_mut))]
     pub(crate) fn settled(mut self, file: &Path, begun: SystemTime) -> Option<Seen> {
         if self.modified.checked_add(crate::native_lfs::RACY_MARGIN).is_none_or(|settled| settled > begun) {
             return None;
         }
+        #[cfg(windows)]
         if self.changed.is_none() {
-            self.changed = crate::native_lfs::change_stamp(file, &std::fs::symlink_metadata(file).ok()?);
+            self.changed = crate::native_lfs::change_stamp_of(&std::fs::File::open(file).ok()?);
         }
         crate::native_lfs::change_is_settled(self.changed?, begun).then_some(self)
     }

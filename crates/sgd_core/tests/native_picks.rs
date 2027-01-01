@@ -3,8 +3,10 @@
 //! staging) must equal what Git answers.
 
 mod common;
+#[path = "common/histories.rs"]
+mod histories;
 
-use common::{Sandbox, run};
+use common::{Sandbox, run, run_input};
 use sgd_core::{Cancel, CherryPickState, Git};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -394,6 +396,204 @@ fn the_attribute_check_of_line_staging_equals_gits() {
         blocked += usize::from(want.is_some());
     }
     assert_eq!(blocked, 3, "the quoted pattern, the textconv driver and the subfolder rule block");
+}
+
+/// Files whose names mean something else to a pattern or end with a blank, a file that becomes a folder and a folder that becomes
+/// a file: the same change on both branches, and another one with the same names. (No checkout: Windows has no such files.)
+#[test]
+fn names_that_a_pattern_would_read_otherwise_equal_gits_cherry_marks() {
+    /// What a commit does in its folder; None deletes the file.
+    type Change = &'static [(&'static str, Option<&'static str>)];
+    const CASES: [(&str, Change); 9] = [
+        ("a star", &[("star*", Some("new"))]),
+        ("a star and what it stands for", &[("star*", Some("new")), ("star-1", Some("new"))]),
+        ("a set", &[("[ab]", Some("new"))]),
+        ("a set and what it stands for", &[("[ab]", Some("new")), ("a", None)]),
+        ("a blank at the end", &[("blank ", Some("new"))]),
+        ("a blank at the end of a folder", &[("room /file ", Some("new"))]),
+        ("marks", &[("!not", Some("new")), ("#mark", None), (":(top)a", Some("new"))]),
+        ("a file becomes a folder", &[("thing", None), ("thing/inner", Some("new"))]),
+        ("a folder becomes a file", &[("place/inner", None), ("place", Some("new"))]),
+    ];
+    const FILES: [&str; 12] = [
+        "star*",
+        "star-1",
+        "[ab]",
+        "a",
+        "b",
+        "blank ",
+        "blank",
+        "room /file ",
+        "!not",
+        "#mark",
+        "thing",
+        "place/inner",
+    ];
+    let text = |word: &str| format!("one\ntwo\n{word}\nfour\n");
+    let put = |path: &str, word: &str| format!("M 100644 inline {path}\ndata {}\n{}\n", text(word).len(), text(word));
+    let commit = |branch: &str, message: &str, from: &str, changes: &str| {
+        let who = "committer A <a@example.com> 1700000000 +0000";
+        format!(
+            "commit refs/heads/{branch}\nmark :{}\n{who}\ndata {}\n{message}\n{from}{changes}\n",
+            if message == "base" { 1 } else { 2 },
+            message.len()
+        )
+    };
+    // each case in two folders: one for the change that both branches have, one for the changes that differ
+    let mut stream = String::new();
+    let folders = |number: usize| [format!("same{number}"), format!("differs{number}")];
+    let all: String = (0..CASES.len())
+        .flat_map(folders)
+        .flat_map(|folder| FILES.map(|file| put(&format!("{folder}/{file}"), "three")))
+        .collect();
+    stream.push_str(&commit("main", "base", "", &all));
+    let mut messages = Vec::new();
+    for branch in ["main", "other"] {
+        for (number, (what, change)) in CASES.iter().enumerate() {
+            for (folder, word) in folders(number).iter().zip(["", branch]) {
+                let changes = change.iter().map(|(file, new)| match new {
+                    Some(new) => put(&format!("{folder}/{file}"), &format!("{new}{word}")),
+                    None => format!("D {folder}/{file}\n"),
+                });
+                let is_first = messages.len() == CASES.len() * 2;
+                let from = if is_first { "from :1\n" } else { "" };
+                let message = format!("{branch}: {what}, {folder}");
+                stream.push_str(&commit(branch, &message, from, &changes.collect::<String>()));
+                messages.push(message);
+            }
+        }
+    }
+    let sandbox = Sandbox::new("picks_odd_names");
+    let path = sandbox.init("repo");
+    run_input(&path, &stream, &["fast-import", "--quiet"]);
+    let [main, other] = ["main", "other"].map(|branch| run(&path, &["rev-parse", branch]).trim().to_string());
+    let built_in = native();
+    for (from, to) in [(&main, &other), (&other, &main)] {
+        let want = common::oracle::missing(&path, Some(from), to);
+        assert_eq!(want.len(), CASES.len(), "Git takes one of the two changes of each case for the same: {want:?}");
+        assert_eq!(missing_of(&built_in, &path, Some(from), to), want);
+    }
+}
+
+/// A folder whose tree is missing or damaged stops neither Git nor this while no commit of the two branches changed anything in it.
+/// Both stop for one in which a commit did.
+#[test]
+fn only_a_folder_that_a_commit_changed_has_to_be_readable() {
+    for is_missing in [true, false] {
+        for (folder, is_changed) in [("still", false), ("moving", true)] {
+            let what = format!("{folder}, missing: {is_missing}");
+            let sandbox = Sandbox::new(&format!("picks_tree_{folder}_{is_missing}"));
+            let path = sandbox.init("repo");
+            // (each with another text: two folders of the same content are one tree)
+            for file in ["still/a.txt", "moving/a.txt", "top.txt"] {
+                sandbox.write(&path, file, &format!("{file}\n"));
+            }
+            sandbox.commit(&path, "base");
+            let tree = run(&path, &["rev-parse", &format!("HEAD:{folder}")]).trim().to_string();
+            run(&path, &["checkout", "--quiet", "-b", "other"]);
+            sandbox.write(&path, "moving/a.txt", "two\n");
+            sandbox.commit(&path, "the same change on the other branch");
+            sandbox.write(&path, "top.txt", "two\n");
+            let lacking = sandbox.commit(&path, "a change that main lacks");
+            run(&path, &["checkout", "--quiet", "main"]);
+            sandbox.write(&path, "moving/a.txt", "two\n");
+            let main = sandbox.commit(&path, "the change on main");
+            histories::damage(&sandbox, &path, &tree, is_missing);
+
+            let range = format!("{main}...{lacking}");
+            let mut git = common::command();
+            git.current_dir(&path).args(["rev-list", "--cherry-mark", "--right-only", &range, "--"]);
+            assert_eq!(git.output().unwrap().status.success(), !is_changed, "Git: {what}");
+            if is_changed {
+                let built_in = native();
+                let location = built_in.open(&path).expect("open");
+                assert!(
+                    built_in.list_missing_commits(&location, Some(&main), &lacking, &Cancel::new()).is_err(),
+                    "{what}"
+                );
+            } else {
+                let want = common::oracle::missing(&path, Some(&main), &lacking);
+                assert_eq!(want, BTreeSet::from([lacking.clone()]), "Git: {what}");
+                assert_eq!(missing_of(&native(), &path, Some(&main), &lacking), want, "{what}");
+            }
+        }
+    }
+}
+
+/// A folder whose content is that of another one. Git's list takes it as it is, and so does ours, or ours is refused: for
+/// a commit that both branches have, the folder is looked at. Nothing is kept of it: a pick of the commit reads it again and
+/// changes nothing. That holds for a small folder and for a large one, damaged before the list or after it.
+#[test]
+fn a_pick_looks_at_the_folder_that_the_list_took_as_it_is() {
+    for (files, is_on_both, is_damaged_before) in [
+        (1, false, true),
+        (1, false, false),
+        (1, true, true),
+        (200, false, true),
+        (200, false, false),
+        (200, true, true),
+    ] {
+        let what = format!("files: {files}, on both: {is_on_both}, before the list: {is_damaged_before}");
+        let sandbox = Sandbox::new(&format!("picks_wrong_tree_{files}_{is_on_both}_{is_damaged_before}"));
+        let path = sandbox.init("repo");
+        for number in 0..files {
+            sandbox.write(&path, &format!("folder/file{number:04}.txt"), &format!("{number}\n"));
+        }
+        sandbox.write(&path, "top.txt", "one\n");
+        sandbox.commit(&path, "base");
+        run(&path, &["checkout", "--quiet", "-b", "other"]);
+        sandbox.write(&path, "folder/file0000.txt", "two\n");
+        let changed = sandbox.commit(&path, "a change in the folder");
+        sandbox.write(&path, "top.txt", "two\n");
+        let tip = sandbox.commit(&path, "a change at the top");
+        run(&path, &["checkout", "--quiet", "main"]);
+        // (so the folder is another one than that of the commit, whatever it has in common with it)
+        sandbox.write(&path, "folder/main.txt", "main\n");
+        let mut main = sandbox.commit(&path, "a file on main");
+        if is_on_both {
+            sandbox.write(&path, "folder/file0000.txt", "two\n");
+            main = sandbox.commit(&path, "the same change on main");
+        }
+
+        let object = |id: &str| path.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let tree = run(&path, &["rev-parse", &format!("{changed}:folder")]).trim().to_string();
+        let damage = || {
+            sandbox.write(&path, "wrong.tmp", "WRONG\n");
+            let blob = run(&path, &["hash-object", "-w", "wrong.tmp"]).trim().to_string();
+            std::fs::remove_file(path.join("wrong.tmp")).unwrap();
+            let listed = run(&path, &["ls-tree", &tree]);
+            let right = run(&path, &["rev-parse", &format!("{changed}:folder/file0000.txt")]).trim().to_string();
+            let wrong = run_input(&path, &listed.replace(&right, &blob), &["mktree"]).trim().to_string();
+            assert_ne!(wrong, tree);
+            histories::make_writable(&object(&tree));
+            std::fs::remove_file(object(&tree)).unwrap();
+            std::fs::rename(object(&wrong), object(&tree)).unwrap();
+        };
+        let built_in = native();
+        let location = built_in.open(&path).expect("open");
+        let list = || {
+            let want = common::oracle::missing(&path, Some(&main), &tip);
+            match built_in.list_missing_commits(&location, Some(&main), &tip, &Cancel::new()) {
+                Ok(found) => assert_eq!(found.missing.into_iter().collect::<BTreeSet<_>>(), want, "{what}"),
+                Err(error) => assert!(is_on_both && is_damaged_before, "{what}: {error:#}"),
+            }
+        };
+        if is_damaged_before {
+            damage();
+            list();
+        } else {
+            list();
+            damage();
+        }
+
+        let options = sgd_core::CherryPickOptions::default();
+        let picked = built_in.cherry_pick(&location, &[changed], &options, None, &Cancel::new());
+        let error = format!("{:#}", picked.expect_err(&what));
+        assert!(error.contains(&tree), "{what}: {error}");
+        assert_eq!(head(&path), main, "{what}");
+        assert_eq!(run(&path, &["status", "--porcelain"]), "", "{what}");
+        assert!(!path.join(".git/CHERRY_PICK_HEAD").exists() && !path.join(".git/index.lock").exists(), "{what}");
+    }
 }
 
 /// G2 recheck N2: two branches change one binary file differently. libgit2 gives both commits one patch ID (their

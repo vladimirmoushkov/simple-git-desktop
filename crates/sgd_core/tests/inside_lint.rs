@@ -142,6 +142,7 @@ const PLACES: &[Place] = &[
     ("sgd_core/src/native_write/lfs_conflict.rs", "taken_over", 1, LOOKED),
     ("sgd_core/src/native_write/lock_file.rs", "*", 0, GIT),
     ("sgd_core/src/native_write/lock_owner.rs", "*", 0, GIT),
+    ("sgd_core/src/native_write/mod.rs", "has_file", 1, GIT),
     ("sgd_core/src/native_write/mod.rs", "real_folder", 1, TOP),
     ("sgd_core/src/native_write/path_removal.rs", "*", 0, BOUNDARY),
     ("sgd_core/src/native_write/sharing.rs", "*", 0, GIT),

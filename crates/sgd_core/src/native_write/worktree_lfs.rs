@@ -19,6 +19,7 @@ use crate::native_patch::attributes::{IndexBlob, IndexBlobs, ReadOrder, Resolved
 use crate::native_patch::convert::{Converter, Plan};
 use anyhow::Result;
 use git2::{Oid, Repository};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -37,6 +38,36 @@ pub(super) fn without_lfs(resolved: Resolved, ours: bool) -> (Resolved, bool) {
 /// A blob of the size of a pointer that is one.
 pub(super) fn is_pointer(odb: &git2::Odb<'_>, id: Oid) -> bool {
     pointer_of(odb, id).is_some()
+}
+
+/// The most bytes that the file of a loose object has when its text may be a pointer. Such a text has at most 1,023 bytes, with
+/// the object's own header (`blob 1023` and a zero) 1,033. Where a writer compresses nothing, zlib adds 6 bytes and 5 for each
+/// block: 1,044 with one. The format sets no limit to the blocks; that nobody writes so short a text in more than twelve is
+/// an assumption, with room.
+const POINTERS_OBJECT: u64 = 1_033 + 6 + 12 * 5 + 1;
+
+/// Those of the blobs `ids` that may be pointers of Git LFS: all but those of which it is known that they are none.
+///
+/// No file of the working folder is opened for it, and no object's own file: on Windows opening a file is dear.
+/// A loose object whose file is too large for a pointer is none. One that is not stays in: the caller opens the working
+/// file, which costs the same. An object in a pack has no file of its own. (Only the loose ones of another repository that
+/// this one borrows from are opened.)
+pub(super) fn may_be_pointers(repo: &Repository, ids: &[Oid], stop: &AtomicBool) -> HashSet<Oid> {
+    let objects = super::Objects::of(repo);
+    let own = || objects.open().ok();
+    let folder = repo.commondir().join("objects");
+    let look = |odb: &mut Option<git2::Odb<'_>>, id: &Oid| {
+        let name = id.to_string();
+        if let Ok(meta) = std::fs::symlink_metadata(folder.join(&name[..2]).join(&name[2..])) {
+            return !meta.is_file() || meta.len() <= POINTERS_OBJECT;
+        }
+        let Some(Ok((size, kind))) = odb.as_ref().map(|odb| odb.read_header(*id)) else { return true };
+        kind == git2::ObjectType::Blob
+            && (pointer::SHORTEST..pointer::LIMIT).contains(&size)
+            && odb.as_ref().and_then(|odb| odb.read(*id).ok()).is_none_or(|blob| pointer::decode(blob.data()).is_some())
+    };
+    let answers = parallel_lent(0, ids, stop, Some(repo.odb().ok()), own, look, &|| {}, 64);
+    ids.iter().zip(answers).filter(|(_, answer)| answer.unwrap_or(true)).map(|(id, _)| *id).collect()
 }
 
 fn pointer_of(odb: &git2::Odb<'_>, id: Oid) -> Option<Pointer> {
@@ -523,4 +554,85 @@ fn look_ahead_by(
     let coming = coming.iter().fold(0u64, |sum, (_, size)| sum.saturating_add(*size));
     room_for(operation, workdir, &store, space::needed(&written, removed, MOST_WRITERS), coming)?;
     Err(not_here(operation, missing, &std::collections::BTreeSet::new(), reading))
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+    use crate::index_tests::common::{self, Sandbox, run, run_input};
+
+    /// The longest pointer there is: its extension has a long name.
+    fn longest() -> String {
+        let text = |name: usize| {
+            let digest = "0123456789abcdef".repeat(4);
+            let extension = format!("ext-0-{} sha256:{digest}", "n".repeat(name));
+            let version = "version https://git-lfs.github.com/spec/v1";
+            format!("{version}\n{extension}\noid sha256:{digest}\nsize 12345\n")
+        };
+        let text = text(pointer::LIMIT - 1 - text(0).len());
+        assert_eq!(text.len(), pointer::LIMIT - 1);
+        assert!(pointer::decode(text.as_bytes()).is_some());
+        text
+    }
+
+    fn file_of(repo: &Path, id: &str) -> std::path::PathBuf {
+        repo.join(".git/objects").join(&id[..2]).join(&id[2..])
+    }
+
+    #[test]
+    fn the_longest_pointer_fits_into_the_bound_also_when_nothing_is_compressed() {
+        crate::network_stage::in_own_process(
+            "native_write::worktree_lfs::blob_tests::the_longest_pointer_fits_into_the_bound_also_when_nothing_is_compressed",
+            || {
+                let sandbox = Sandbox::new("longest_pointer");
+                let repo = sandbox.init("repo");
+                run(&repo, &["config", "core.looseCompression", "0"]);
+                let id = run_input(&repo, &longest(), &["hash-object", "-w", "--stdin"]);
+                let length = std::fs::metadata(file_of(&repo, id.trim())).unwrap().len();
+                assert!((1_034..=POINTERS_OBJECT).contains(&length), "{length}");
+                let opened = Repository::open(&repo).unwrap();
+                let id = Oid::from_str(id.trim()).unwrap();
+                assert_eq!(may_be_pointers(&opened, &[id], &AtomicBool::new(false)), HashSet::from([id]));
+            },
+        );
+    }
+
+    /// However the objects are stored, and in whose store: the pointers, what cannot be read, and the small ones that have a file
+    /// of their own here, which is not opened.
+    #[test]
+    fn a_blob_that_is_no_pointer_is_known_for_what_it_is() {
+        crate::network_stage::in_own_process(
+            "native_write::worktree_lfs::blob_tests::a_blob_that_is_no_pointer_is_known_for_what_it_is",
+            || {
+                let sandbox = Sandbox::new("no_pointer");
+                let repo = sandbox.init("repo");
+                let large: String = (0..4_000u32).map(|n| format!("{:08x}\n", n.wrapping_mul(2_654_435_761))).collect();
+                let as_long_as_one = "a line of a text that is as long as a pointer\n".repeat(12);
+                let short = pointer::text(&"0123456789abcdef".repeat(4), 7);
+                let nearly = short.replace("version", "Version");
+                let texts = [("short", "text\n"), ("large", &large), ("as-long", &as_long_as_one), ("nearly", &nearly)];
+                for (name, text) in texts.into_iter().chain([("pointer", short.as_str()), ("longest", &longest())]) {
+                    sandbox.write(&repo, name, text);
+                }
+                sandbox.commit(&repo, "one");
+                let id = |name: &str| Oid::from_str(run(&repo, &["rev-parse", name]).trim()).unwrap();
+                let others = texts.map(|(name, _)| id(&format!("HEAD:{name}")));
+                let missing = Oid::from_str(&"1".repeat(common::id_digits())).unwrap();
+                let wanted = HashSet::from([id("HEAD:pointer"), id("HEAD:longest"), missing]);
+                let all: Vec<Oid> =
+                    others.into_iter().chain([id("HEAD^{tree}")]).chain(wanted.iter().copied()).collect();
+                let all_but_the_large: HashSet<Oid> = all.iter().copied().filter(|id| *id != others[1]).collect();
+                let ask =
+                    |folder: &Path| may_be_pointers(&Repository::open(folder).unwrap(), &all, &AtomicBool::new(false));
+                assert!(std::fs::metadata(file_of(&repo, &others[1].to_string())).unwrap().len() > POINTERS_OBJECT);
+                assert_eq!(ask(&repo), all_but_the_large, "each in a file");
+                let borrower = sandbox.path(&["borrower"]);
+                run(&repo, &["clone", "--quiet", "--shared", ".", &borrower.to_string_lossy()]);
+                assert_eq!(ask(&borrower), wanted, "in the store of another repository");
+                run(&repo, &["gc", "--quiet"]);
+                assert!(!file_of(&repo, &others[1].to_string()).exists());
+                assert_eq!(ask(&repo), wanted, "in a pack");
+            },
+        );
+    }
 }

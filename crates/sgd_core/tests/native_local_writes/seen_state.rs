@@ -656,6 +656,90 @@ fn a_conflict_edited_while_a_pick_is_given_up_stays() {
     }
 }
 
+/// Nothing but its content tells that a file in conflict was changed after the person was asked: it has the size and the time
+/// that it had. It was changed before the abort, or when the abort had taken it over already. The abort reads each of them
+/// again.
+#[test]
+fn a_conflict_changed_in_its_old_size_and_time_is_not_thrown_away() {
+    let git = native_dated(T0 + 100);
+    let cancel = Cancel::new();
+    let large = |last: u8| [vec![b'a'; 9 << 20], vec![last, b'\n']].concat();
+    let rows = [
+        ("written again", b"mine 1\n".to_vec(), b"mine 2\n".to_vec()),
+        ("another file", b"mine 1\n".to_vec(), b"mine 2\n".to_vec()),
+        ("converted", b"mine 1\r\n".to_vec(), b"mine 2\r\n".to_vec()),
+        ("large", large(b'1'), large(b'2')),
+    ];
+    for what in ["merge", "skip", "abort"] {
+        for (row, shown, changed) in &rows {
+            for taken_over in [false, true] {
+                let label = format!("{what}, {row}, taken over {taken_over}");
+                let (_sb, pair) = merging("seen_same_size");
+                let (d, place) = (&pair.native, pair.location());
+                if *row == "converted" {
+                    write(&git_dir(d), "info/attributes", "a.txt text eol=crlf\n");
+                }
+                git_ok(d, &["merge", "--abort"]);
+                let begin: &[&str] = if what == "merge" { &["merge", "-q", "side"] } else { &["cherry-pick", "side"] };
+                assert!(!git_dated_try(d, T0 + 40, begin).ok(), "{label}");
+                let file = d.join("a.txt");
+                std::fs::write(&file, shown).unwrap();
+
+                let (content, aside) = (changed.clone(), git_dir(d).join("aside"));
+                let (to, is_another) = (file.clone(), *row == "another file");
+                let change = move || {
+                    let time = std::fs::metadata(&to).unwrap().modified().unwrap();
+                    let written = if is_another { &aside } else { &to };
+                    std::fs::write(written, &content).unwrap();
+                    std::fs::File::options().write(true).open(written).unwrap().set_modified(time).unwrap();
+                    if is_another {
+                        std::fs::rename(written, &to).unwrap();
+                    }
+                };
+                let merge = (what == "merge").then(|| git.merge_to_abort(&place).unwrap());
+                let pick = (what != "merge").then(|| git.read_cherry_pick_state(&place).unwrap().unwrap());
+                let lost = match (&merge, &pick) {
+                    (Some(merge), _) => merge.lost.clone(),
+                    (_, pick) => git.lost_with_pick(&place, pick.as_ref().unwrap()).unwrap().in_conflict,
+                };
+                assert_eq!(lost, ["a.txt"], "{label}");
+                let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+                if taken_over {
+                    let hit = hits.clone();
+                    sgd_core::native_write::set_failpoint(Some(Box::new(move |step: &str| {
+                        if step == "abort:between" {
+                            hit.set(hit.get() + 1);
+                            change();
+                        }
+                        None
+                    })));
+                } else {
+                    change();
+                }
+                let done = match (&merge, &pick) {
+                    (Some(merge), _) => git.abort_merge_as_seen(&place, merge, None, &cancel).map(drop),
+                    (_, Some(pick)) if what == "skip" => {
+                        git.skip_cherry_pick_as_seen(&place, pick, None, &cancel).map(drop)
+                    }
+                    (_, pick) => git.abort_cherry_pick_as_seen(&place, pick.as_ref().unwrap(), None, &cancel).map(drop),
+                };
+                sgd_core::native_write::set_failpoint(None);
+                assert_eq!(hits.get(), usize::from(taken_over), "{label}: the step was not met");
+                let error = done.expect_err(&label).to_string();
+                let words = match what {
+                    "merge" => "error: the merge in progress is not as it was when it was shown. Nothing was changed",
+                    _ => "The cherry-pick in progress is not where it was when it was shown. Nothing was changed",
+                };
+                assert!(error.starts_with(words), "{label}: {error}");
+                assert!(std::fs::read(&file).unwrap() == *changed, "{label}: what was written is gone");
+                assert!(lock_files(d).is_empty(), "{label}: {:?}", lock_files(d));
+                let in_progress = if what == "merge" { "MERGE_HEAD" } else { "CHERRY_PICK_HEAD" };
+                assert!(git_dir(d).join(in_progress).is_file(), "{label}");
+            }
+        }
+    }
+}
+
 /// A file in conflict whose folder has the name of a file (or a link) in HEAD, and the other way round. With HEAD's file at the
 /// folder's name Git does not give up the pick at all (`Entry 'f/a' not uptodate`, edited or not). This engine does, and asks
 /// the person first: the edited file is named, a call that was made before the edit changes nothing, and one that names it

@@ -5,8 +5,21 @@
 use std::path::{Path, PathBuf};
 
 /// File below `src`, how often, reason.
-const JUDGED: &[(&str, usize, &str)] =
-    &[("submodule_folder.rs", 1, "a test asks whether the mark is there, which is no link")];
+const JUDGED: &[(&str, usize, &str)] = &[
+    (
+        "lfs/part.rs",
+        1,
+        "each file that a driver answers for, also one that is no link (OneDrive, deduplicated), is asked by its name as before; \
+         the handle does not follow, and what it says of such a file was not proved to be the same",
+    ),
+    (
+        "plain_file.rs",
+        1,
+        "what is left to the reading by its name is no question about links: each file whose content a driver or another program \
+         brings (OneDrive, deduplicated, packed), as it could be opened as a reparse point without that",
+    ),
+    ("submodule_folder.rs", 1, "a test asks whether the mark is there, which is no link"),
+];
 
 const WORDS: &[&str] = &["0x400", "0x0400", "0x0000_0400", "0x00000400", "ATTRIBUTE_REPARSE_POINT"];
 

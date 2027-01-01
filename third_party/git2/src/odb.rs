@@ -127,15 +127,22 @@ impl<'repo> Odb<'repo> {
     ) -> Result<io::Result<Option<Oid>>, Error> {
         struct Content<'a> {
             read: &'a mut dyn FnMut(&mut [u8]) -> io::Result<usize>,
+            /// Up to the size, and one more, which shows a content that is longer.
+            left: u64,
             failed: Option<io::Error>,
         }
         extern "C" fn read_cb(buffer: *mut c_char, len: size_t, payload: *mut c_void) -> c_int {
             panic::wrap(|| unsafe {
                 let content = &mut *(payload as *mut Content<'_>);
+                // (the buffer is new for each content, and most of it stays untouched for a small one)
+                let len = content.left.min(len as u64) as usize;
                 let buffer = slice::from_raw_parts_mut(buffer as *mut u8, len);
                 buffer.fill(0);
                 match (content.read)(buffer) {
-                    Ok(count) => count as c_int,
+                    Ok(count) => {
+                        content.left -= count.min(len) as u64;
+                        count as c_int
+                    }
                     Err(error) => {
                         content.failed = Some(error);
                         -1
@@ -144,7 +151,7 @@ impl<'repo> Odb<'repo> {
             })
             .unwrap_or(-1)
         }
-        let mut content = Content { read, failed: None };
+        let mut content = Content { read, left: size.saturating_add(1), failed: None };
         let mut out = crate::util::zeroed_raw_oid();
         let mut found = 0;
         let done = crate::call::c_try(unsafe {

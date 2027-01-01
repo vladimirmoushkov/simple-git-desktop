@@ -49,6 +49,8 @@ pub(crate) struct Batch {
     /// Commits whose text is not as long as the pack says: position, stated and real length.
     pub(crate) damaged: Vec<(u32, u64, u64)>,
     bytes: u64,
+    /// (probe: the texts, when they are checked)
+    pub(crate) texts: Vec<u8>,
 }
 
 /// How many commits were read out of packs here in this process (for tests).
@@ -77,7 +79,9 @@ pub(crate) struct Packs {
     total: u32,
     format: Format,
     name: usize,
-    threads: usize,
+    pub(crate) threads: usize,
+    /// (probe: compute the hash of each commit and keep its text)
+    pub(crate) checks: bool,
 }
 
 fn be32(data: &[u8], at: usize) -> u32 {
@@ -224,7 +228,7 @@ impl Packs {
             packs.push(pack);
         }
         let threads = std::thread::available_parallelism().map_or(2, |count| count.get().clamp(1, 6));
-        (total > 0).then_some(Packs { packs, total, format, name, threads })
+        (total > 0).then_some(Packs { packs, total, format, name, threads, checks: false })
     }
 
     /// The number of positions.
@@ -346,6 +350,13 @@ impl Packs {
                 continue;
             }
             let text = &tools.text[..long as usize];
+            if self.checks {
+                if self.format.hash(git2::ObjectType::Commit, text).ok()?.as_bytes() != pack.name(local, self.name) {
+                    batch.damaged.push((pack.first + local, stated, long));
+                    continue;
+                }
+                batch.texts.extend_from_slice(text);
+            }
             let Some(date) = parse(text, self.format, &mut tools.parents) else { continue };
             let from = batch.parents.len() as u32;
             for parent in &tools.parents {

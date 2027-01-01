@@ -53,6 +53,7 @@
 mod moved_names;
 
 use super::checkout_guards::Change;
+use super::kept_trees::{ByName, Folder, Raw, Together, Trees, in_a_tree};
 use super::merge_state::Labels;
 use super::tree_paths::TreePaths;
 use crate::Cancel;
@@ -62,7 +63,7 @@ use anyhow::Result;
 use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeFileOptions, MergeOptions, Oid, Repository, Tree};
 use moved_names::Meetings;
 pub(super) use moved_names::settled;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Why a merge is not computed here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,8 +274,7 @@ impl Computed {
     /// The tree of `entries` (sorted by path, stage 0 only): the merged tree, or the tree of the working folder with
     /// the conflict markers in it.
     pub fn write_entries(&self, repo: &Repository, entries: &[(&[u8], u32, Oid)]) -> Result<Oid> {
-        let known: Vec<Tree<'_>> = self.known_trees.iter().filter_map(|id| repo.find_tree(*id).ok()).collect();
-        write_level(repo, entries, &known)
+        write_level(repo, entries, &self.known_trees)
     }
 
     /// The entries with every folder line replaced by the files under it (with their modes as the tree has them),
@@ -323,41 +323,35 @@ impl std::error::Error for BothNames {}
 ///
 /// (The folders are a list and no function that calls itself, here and in the other walks of this file: a job may have half a
 /// megabyte of stack.)
-fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)], known: &[Tree<'_>]) -> Result<Oid> {
+fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)], known: &[Oid]) -> Result<Oid> {
     /// A folder whose tree is being made: the entries `from..to` lie in it, below the first `skip` bytes of their paths.
-    struct Open<'r> {
-        name: Vec<u8>,
+    struct Open<'e, 'r> {
+        name: &'e [u8],
         skip: usize,
         from: usize,
         to: usize,
-        known: Vec<Tree<'r>>,
-        level: Vec<Line>,
+        known: Vec<(Oid, Folder<'r>)>,
+        level: Vec<Line<'e>>,
     }
-    let format = crate::object_id::Format::of(repo)?;
-    let known = known.to_vec();
-    let mut open = vec![Open { name: Vec::new(), skip: 0, from: 0, to: entries.len(), known, level: Vec::new() }];
+    let trees = Trees::of(repo)?;
+    let opened = |id: Oid| Some((id, Folder::open(repo, &trees, id).ok()?));
+    let known = known.iter().filter_map(|id| opened(*id)).collect();
+    let mut open = vec![Open { name: b"", skip: 0, from: 0, to: entries.len(), known, level: Vec::new() }];
     loop {
         let depth = open.len();
         let folder = open.last_mut().expect("the last one returns");
         if folder.from == folder.to {
-            let id = write_lines(repo, format, &mut folder.level, &folder.known)?;
-            let mut key = std::mem::take(&mut folder.name);
+            let id = write_lines(&trees, &mut folder.level, &folder.known)?;
+            let name = folder.name;
             open.pop();
             let Some(above) = open.last_mut() else { return Ok(id) };
-            let name = key.clone();
-            key.push(b'/');
-            above.level.push((key, name, 0o040000, id));
+            above.level.push((name, TREE_MODE, id));
             continue;
         }
         let (path, mode, id) = entries[folder.from];
         let path = &path[folder.skip..];
         let Some(slash) = path.iter().position(|b| *b == b'/') else {
-            // a folder line: Git sorts a folder as if its name ended in `/`
-            let mut key = path.to_vec();
-            if is_folder(mode) {
-                key.push(b'/');
-            }
-            folder.level.push((key, path.to_vec(), mode, id));
+            folder.level.push((path, mode, id));
             folder.from += 1;
             continue;
         };
@@ -366,48 +360,44 @@ fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)], known: &[Tree<'
         let (from, skip, name_and_slash) = (folder.from, folder.skip, &path[..=slash]);
         folder.from +=
             entries[from..folder.to].iter().take_while(|(path, ..)| path[skip..].starts_with(name_and_slash)).count();
-        let below = folder.known.iter().filter_map(|tree| {
-            let entry = tree.get_name_bytes(name)?;
-            if entry.kind() != Some(git2::ObjectType::Tree) {
-                return None;
-            }
-            repo.find_tree(entry.id()).ok()
+        let below = folder.known.iter().filter_map(|(_, tree)| match tree.get(name)? {
+            (id, mode) if is_folder(mode) => opened(id),
+            _ => None,
         });
         let (known, skip, to) = (below.collect(), skip + slash + 1, folder.from);
-        open.push(Open { name: name.to_vec(), skip, from, to, known, level: Vec::new() });
+        open.push(Open { name, skip, from, to, known, level: Vec::new() });
     }
 }
 
-/// A line of a tree: the name as Git sorts it, the name, the mode and the id.
-type Line = (Vec<u8>, Vec<u8>, u32, Oid);
+/// A line of a tree: the name, the mode and the id.
+type Line<'e> = (&'e [u8], u32, Oid);
 
 /// The tree with these lines, written unless it is one of `known`.
-fn write_lines(
-    repo: &Repository,
-    format: crate::object_id::Format,
-    level: &mut [Line],
-    known: &[Tree<'_>],
-) -> Result<Oid> {
+fn write_lines(trees: &Trees<'_>, level: &mut [Line<'_>], known: &[(Oid, Folder<'_>)]) -> Result<Oid> {
     // Git writes no tree with a file and a folder of one name (`verify_cache`): it would hide one of them
-    let mut names: Vec<&[u8]> = level.iter().map(|(_, name, ..)| name.as_slice()).collect();
+    let mut names: Vec<&[u8]> = level.iter().map(|(name, ..)| *name).collect();
     names.sort_unstable();
     if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
         let name = String::from_utf8(pair[0].to_vec()).unwrap_or_else(|_| pair[0].escape_ascii().to_string());
         return Err(anyhow::Error::new(BothNames(name)));
     }
-    level.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut bytes: Vec<u8> = Vec::new();
-    for (_, name, mode, id) in level.iter() {
-        bytes.extend_from_slice(format!("{mode:o} ").as_bytes());
+    // (Git sorts a folder as if its name ended in `/`)
+    level.sort_by(|a, b| in_a_tree((a.0, is_folder(a.1)), (b.0, is_folder(b.1))));
+    let mut bytes: Vec<u8> =
+        Vec::with_capacity(level.iter().map(|(name, _, id)| name.len() + id.as_bytes().len() + 8).sum());
+    for (name, mode, id) in level.iter() {
+        match mode {
+            0o100644 => bytes.extend_from_slice(b"100644 "),
+            mode => bytes.extend_from_slice(format!("{mode:o} ").as_bytes()),
+        }
         bytes.extend_from_slice(name);
         bytes.push(0);
         bytes.extend_from_slice(id.as_bytes());
     }
-    let id = format.hash(git2::ObjectType::Tree, &bytes)?;
-    if known.iter().any(|tree| tree.id() == id) {
-        return Ok(id);
+    if let Some((id, _)) = known.iter().find(|(_, tree)| tree.is_text(&bytes)) {
+        return Ok(*id);
     }
-    Ok(repo.odb()?.write(git2::ObjectType::Tree, &bytes)?)
+    Ok(trees.write(bytes)?)
 }
 
 /// The diff a content merge is made with. Near repeated lines the result depends on it: the layout of a conflict, whether
@@ -1160,8 +1150,8 @@ struct Side {
 /// A folder's entries (name → raw mode and id) in the base and in the tip; empty where the folder is not there.
 #[derive(Debug, Default)]
 struct Opened {
-    base: BTreeMap<Vec<u8>, (u32, Oid)>,
-    tip: BTreeMap<Vec<u8>, (u32, Oid)>,
+    base: ByName,
+    tip: ByName,
 }
 
 /// A folder's mode as Git writes it.
@@ -1215,17 +1205,12 @@ impl Side {
 ///
 /// `other` is what the other side of the merge has at `folder`. A folder that is one in the base and here, and that the
 /// other side has exactly as the base has it, is then not opened but listed in `whole`. `None`: every folder is opened.
-fn changed_walk(
-    repo: &Repository,
-    base: Option<&Tree<'_>>,
-    tip: Option<&Tree<'_>>,
-    other: Option<Option<&Tree<'_>>>,
-    out: &mut Side,
-) -> Result<()> {
-    let mut open = changed_in(base, tip, other, b"", 0, out);
+fn changed_walk(repo: &Repository, base: Oid, tip: Oid, other: Option<Oid>, out: &mut Side) -> Result<()> {
+    let trees = Trees::of(repo)?;
+    let mut open: Vec<Below> = vec![(Vec::new(), 0, Some(base), Some(tip), other)];
     while let Some((path, depth, old, new, kept)) = open.pop() {
         crate::native::check_tree_depth(depth).map_err(anyhow::Error::msg)?;
-        let [old, new, kept] = [old, new, kept].map(|id| id.map(|id| repo.find_tree(id)).transpose());
+        let [old, new, kept] = [old, new, kept].map(|id| id.map(|id| Folder::open(repo, &trees, id)).transpose());
         let (old, new, kept) = (old?, new?, kept?);
         open.extend(changed_in(old.as_ref(), new.as_ref(), other.map(|_| kept.as_ref()), &path, depth, out));
     }
@@ -1237,27 +1222,21 @@ type Below = (Vec<u8>, usize, Option<Oid>, Option<Oid>, Option<Oid>);
 
 /// What changed right in `folder`. Gives the folders below it to open, the first one last.
 fn changed_in(
-    base: Option<&Tree<'_>>,
-    tip: Option<&Tree<'_>>,
-    other: Option<Option<&Tree<'_>>>,
+    base: Option<&Folder<'_>>,
+    tip: Option<&Folder<'_>>,
+    other: Option<Option<&Folder<'_>>>,
     folder: &[u8],
     depth: usize,
     out: &mut Side,
 ) -> Vec<Below> {
-    let entries = |tree: Option<&Tree<'_>>| -> BTreeMap<Vec<u8>, (u32, Oid)> {
-        tree.map(|tree| {
-            tree.iter().map(|e| (e.name_bytes().to_vec(), (as_git_reads(e.filemode_raw() as u32), e.id()))).collect()
-        })
-        .unwrap_or_default()
-    };
+    let entries = |tree: Option<&Folder<'_>>| tree.map(|tree| ByName::of(tree, as_git_reads)).unwrap_or_default();
     let opened = Opened { base: entries(base), tip: entries(tip) };
-    let names: BTreeSet<&Vec<u8>> = opened.base.keys().chain(opened.tip.keys()).collect();
     let mut below: Vec<Below> = Vec::new();
-    for name in names {
-        let (old, new) = (opened.base.get(name).copied(), opened.tip.get(name).copied());
-        if old == new && old.is_some_and(|(_, id)| !id.is_zero()) {
+    for (name, [old, new]) in Together::of([&opened.base, &opened.tip]) {
+        if old == new && old.is_some_and(|entry| entry.id.iter().any(|byte| *byte != 0)) {
             continue;
         }
+        let (old, new) = (old.and_then(|entry| entry.leaf()), new.and_then(|entry| entry.leaf()));
         let mut path = folder.to_vec();
         if !path.is_empty() {
             path.push(b'/');
@@ -1266,10 +1245,7 @@ fn changed_in(
         let folder_id = |entry: Option<(u32, Oid)>| entry.filter(|(mode, _)| is_folder(*mode)).map(|(_, id)| id);
         let (old_folder, new_folder) = (folder_id(old), folder_id(new));
         if old_folder.is_some() || new_folder.is_some() {
-            let kept = other
-                .flatten()
-                .and_then(|tree| tree.get_name_bytes(name))
-                .map(|entry| (as_git_reads(entry.filemode_raw() as u32), entry.id()));
+            let kept = other.flatten().and_then(|tree| tree.entry(name)).map(|(mode, id)| (as_git_reads(mode), id));
             if old_folder.is_some() && new_folder.is_some() && other.is_some() && kept == old {
                 out.whole.insert(path);
                 continue;
@@ -1344,7 +1320,7 @@ fn added_to_a_removed_folder(removed: &Opened, kept: Option<&Opened>) -> bool {
     !removed.base.is_empty()
         && removed.tip.is_empty()
         && kept.is_some_and(|kept| {
-            kept.tip.iter().any(|(name, (mode, _))| !is_folder(*mode) && !kept.base.contains_key(name))
+            kept.tip.iter().any(|entry| !is_folder(entry.mode) && kept.base.get(entry.name).is_none())
         })
 }
 
@@ -1373,7 +1349,15 @@ struct Merged {
 }
 
 /// A folder being merged, the names in it that are left, and whether every folder below it is opened.
-type OpenFolder<'a> = (Vec<u8>, std::vec::IntoIter<Met<'a>>, bool);
+type OpenFolder<'a> = (Vec<u8>, Names<'a>, bool);
+
+/// The names in a folder that is being merged.
+struct Names<'a> {
+    entries: Together<'a, 3>,
+    /// Every folder below it is opened, or those that our side, their side changed.
+    all: bool,
+    opens: (bool, bool),
+}
 
 /// A name in a folder being merged, with its entries in the base, our side and their side.
 struct Met<'a> {
@@ -1385,9 +1369,30 @@ struct Met<'a> {
     opened: bool,
 }
 
+impl<'a> Iterator for Names<'a> {
+    type Item = Met<'a>;
+
+    fn next(&mut self) -> Option<Met<'a>> {
+        let (name, [eb, eo, et]) = self.entries.next()?;
+        let (all, opens) = (self.all, self.opens);
+        let leaf = |entry: Option<Raw<'_>>| entry.and_then(|entry| entry.leaf());
+        let (taken, opened) = if eo == eb {
+            (Some(leaf(et)), et != eb && (all || opens.1))
+        } else if et == eb {
+            (Some(leaf(eo)), all || opens.0)
+        } else if eo == et {
+            (Some(leaf(eo)), true)
+        } else {
+            (None, true)
+        };
+        let opened = opened && [eb, eo, et].iter().flatten().any(|entry| is_folder(entry.mode));
+        Some(Met { name, entries: [eb, eo, et].map(leaf), taken, opened })
+    }
+}
+
 impl FromChanges<'_> {
     /// The names of `folder`, and whether every folder below it is opened (`all`, see [`FromChanges::merge`]).
-    fn names(&self, folder: &[u8], all: bool, opens: (bool, bool)) -> Option<(Vec<Met<'_>>, bool)> {
+    fn names(&self, folder: &[u8], all: bool, opens: (bool, bool)) -> Option<(Names<'_>, bool)> {
         let (mine, theirs) = (self.mine.opened.get(folder), self.theirs.opened.get(folder));
         let any = mine.or(theirs)?;
         // a side that did not open it has it as the base has it
@@ -1397,22 +1402,7 @@ impl FromChanges<'_> {
             || !folder.is_empty()
                 && (mine.is_some_and(|m| added_to_a_removed_folder(m, theirs))
                     || theirs.is_some_and(|t| added_to_a_removed_folder(t, mine)));
-        let names: BTreeSet<&Vec<u8>> = b.keys().chain(o.keys()).chain(t.keys()).collect();
-        let met = names.into_iter().map(|name| {
-            let entries @ [eb, eo, et] = [b, o, t].map(|side| side.get(name).copied());
-            let (taken, opened) = if eo == eb {
-                (Some(et), et != eb && (all || opens.1))
-            } else if et == eb {
-                (Some(eo), all || opens.0)
-            } else if eo == et {
-                (Some(eo), true)
-            } else {
-                (None, true)
-            };
-            let opened = opened && entries.iter().flatten().any(|(mode, _)| is_folder(*mode));
-            Met { name, entries, taken, opened }
-        });
-        Some((met.collect(), all))
+        Some((Names { entries: Together::of([b, o, t]), all, opens }, all))
     }
 
     /// How many paths Git looks at below `folder` when it opens the folders of `opens`.
@@ -1421,8 +1411,12 @@ impl FromChanges<'_> {
         let mut open = vec![(folder.to_vec(), all)];
         while let Some((folder, all)) = open.pop() {
             let Some((names, all)) = self.names(&folder, all, opens) else { continue };
-            count += names.len();
-            open.extend(names.iter().filter(|met| met.opened).map(|met| (joined(&folder, met.name), all)));
+            for met in names {
+                count += 1;
+                if met.opened {
+                    open.push((joined(&folder, met.name), all));
+                }
+            }
         }
         count
     }
@@ -1487,7 +1481,7 @@ impl FromChanges<'_> {
             return Err("a folder that was not read");
         }
         let (names, all) = self.names(&folder, all, self.opens).ok_or("a folder no side opened")?;
-        Ok((folder, names.into_iter(), all))
+        Ok((folder, names, all))
     }
 
     /// Merges the entries of one name. `Ok(true)`: it is a folder whose entries are merged one by one, now.
@@ -1607,10 +1601,36 @@ fn git_score(src: &[u8], dst: &[u8]) -> u32 {
     percent(Stock::of(content(src)).score(content(dst))) as u32
 }
 
+/// A tree of a merge. Most merges need nothing of it but its entries, which [`Trees`] keeps: libgit2 takes it apart anew, and
+/// only for those who ask.
+struct TopTree<'r> {
+    repo: &'r Repository,
+    id: Oid,
+    read: std::cell::OnceCell<Tree<'r>>,
+}
+
+impl<'r> TopTree<'r> {
+    fn of(repo: &'r Repository, id: Oid) -> TopTree<'r> {
+        TopTree { repo, id, read: std::cell::OnceCell::new() }
+    }
+
+    fn tree(&self) -> std::result::Result<&Tree<'r>, git2::Error> {
+        if self.read.get().is_none() {
+            let _ = self.read.set(self.repo.find_tree(self.id)?);
+        }
+        self.read.get().ok_or_else(|| git2::Error::from_str("the tree was not kept"))
+    }
+
+    fn all<'t>(trees: &'t [TopTree<'r>; 3]) -> std::result::Result<[&'t Tree<'r>; 3], git2::Error> {
+        let [base, ours, theirs] = trees;
+        Ok([base.tree()?, ours.tree()?, theirs.tree()?])
+    }
+}
+
 /// `renames`: the limit of the search for them, or none is made.
-fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, renames: Option<usize>) -> Result<Side> {
+fn side(repo: &Repository, base: &TopTree<'_>, tip: &TopTree<'_>, renames: Option<usize>) -> Result<Side> {
     let mut out = Side::empty();
-    changed_walk(repo, Some(base), Some(tip), None, &mut out)?;
+    changed_walk(repo, base.id, tip.id, None, &mut out)?;
     if let Some(limit) = renames { with_renames(repo, base, tip, out, limit) } else { Ok(out) }
 }
 
@@ -1620,16 +1640,16 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, renames: Option<usiz
 /// kind of anything, or added or deleted a path the other side touched as well.
 fn both_sides(
     repo: &Repository,
-    [base, ours, theirs]: [&Tree<'_>; 3],
+    [base, ours, theirs]: &[TopTree<'_>; 3],
     renames: Option<usize>,
     whole: bool,
 ) -> Result<(Side, Side)> {
     if !whole {
         return Ok((side(repo, base, ours, renames)?, side(repo, base, theirs, renames)?));
     }
-    let walk = |tip: &Tree<'_>, other: &Tree<'_>| -> Result<Side> {
+    let walk = |tip: &TopTree<'_>, other: &TopTree<'_>| -> Result<Side> {
         let mut out = Side::empty();
-        changed_walk(repo, Some(base), Some(tip), Some(Some(other)), &mut out)?;
+        changed_walk(repo, base.id, tip.id, Some(other.id), &mut out)?;
         Ok(out)
     };
     let (mine, their) = (walk(ours, theirs)?, walk(theirs, ours)?);
@@ -1637,7 +1657,7 @@ fn both_sides(
         !a.whole.is_empty() && (!a.deleted.is_empty() || !a.typechanged.is_empty() || met_unpaired(a, b).is_some())
     };
     let (all_mine, all_their) = (content_matters(&mine, &their), content_matters(&their, &mine));
-    let settle = |walked: Side, tip: &Tree<'_>, all: bool| match (all, renames) {
+    let settle = |walked: Side, tip: &TopTree<'_>, all: bool| match (all, renames) {
         (true, _) => side(repo, base, tip, renames),
         (false, Some(limit)) => with_renames(repo, base, tip, walked, limit),
         (false, None) => Ok(walked),
@@ -1646,7 +1666,7 @@ fn both_sides(
 }
 
 /// `out`, the changed walk of `base` and `tip`, with the pairs that may be renames.
-fn with_renames(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, mut out: Side, limit: usize) -> Result<Side> {
+fn with_renames(repo: &Repository, base: &TopTree<'_>, tip: &TopTree<'_>, mut out: Side, limit: usize) -> Result<Side> {
     let mut options = DiffOptions::new();
     options.include_typechange(true);
     if out.added.len() * out.deleted.len() > 3000 {
@@ -1683,6 +1703,7 @@ fn with_renames(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, mut out: Sid
         }
     }
     out.ambiguous = seen_src.values().chain(seen_dst.values()).any(|n| *n > 1);
+    let (base, tip) = (base.tree()?, tip.tree()?);
     // what libgit2 pairs at a low threshold is a candidate too
     let mut diff = repo.diff_tree_to_tree(Some(base), Some(tip), Some(&mut options))?;
     let mut find = DiffFindOptions::new();
@@ -1760,9 +1781,9 @@ fn files_under(tree: &Tree<'_>, folder: &[u8]) -> std::result::Result<BTreeSet<V
 
 /// Renames of one side that moved folders, against what the other side added.
 fn refuse_directory_renames(
-    base: &Tree<'_>,
+    base: &TopTree<'_>,
     moved: &Side,
-    moved_tree: &Tree<'_>,
+    moved_tree: &TopTree<'_>,
     other: &Side,
     skip: &[&str],
 ) -> std::result::Result<(), Refusal> {
@@ -1785,8 +1806,9 @@ fn refuse_directory_renames(
     }
     for folder in old_folders {
         // the folder is gone on the side that moved it when none of its base files is left there
-        let left = files_under(moved_tree, &folder).or_else(|e| unread(&e))?;
-        let in_base = files_under(base, &folder).or_else(|e| unread(&e))?;
+        let files =
+            |tree: &TopTree<'_>| tree.tree().and_then(|tree| files_under(tree, &folder)).or_else(|e| unread(&e));
+        let (left, in_base) = (files(moved_tree)?, files(base)?);
         if in_base.is_empty() || !left.is_empty() {
             continue;
         }
@@ -2155,13 +2177,13 @@ fn refuse_submodule_changes(base: &Tree<'_>, ours: &Tree<'_>, theirs: &Tree<'_>)
 /// is not expected to be needed.
 fn refuse_submodule_changes_in(
     repo: &Repository,
-    [base, ours, theirs]: [&Tree<'_>; 3],
+    [base, ours, theirs]: &[TopTree<'_>; 3],
     mine: &Side,
     theirs_side: &Side,
 ) -> std::result::Result<(), Refusal> {
     let (a, b) = (mine.changed(), theirs_side.changed());
     for path in a.intersection(&b) {
-        let gitlink = |entry: Option<&(u32, Oid)>| entry.filter(|(mode, _)| *mode == GITLINK_MODE).map(|(_, id)| *id);
+        let gitlink = |entry: Option<(u32, Oid)>| entry.filter(|(mode, _)| *mode == GITLINK_MODE).map(|(_, id)| id);
         let (folder, name) = match path.iter().rposition(|b| *b == b'/') {
             Some(at) => (&path[..at], &path[at + 1..]),
             None => (&path[..0], &path[..]),
@@ -2169,7 +2191,7 @@ fn refuse_submodule_changes_in(
         let (vb, vo, vt) = match (mine.opened.get(folder), theirs_side.opened.get(folder)) {
             (Some(m), Some(t)) => (gitlink(m.base.get(name)), gitlink(m.tip.get(name)), gitlink(t.tip.get(name))),
             _ => {
-                let link = |tree: &Tree<'_>| gitlink(entry_at(repo, tree, path).as_ref());
+                let link = |tree: &TopTree<'_>| gitlink(tree.tree().ok().and_then(|tree| entry_at(repo, tree, path)));
                 (link(base), link(ours), link(theirs))
             }
         };
@@ -2192,19 +2214,26 @@ fn refuse_changed_case_collisions(repo: &Repository, mine: &Side, theirs: &Side)
     if !ignorecase {
         return Ok(());
     }
-    let empty = BTreeMap::new();
+    let empty = ByName::default();
     let folders: BTreeSet<&Vec<u8>> = mine.opened.keys().chain(theirs.opened.keys()).collect();
     for folder in folders {
         let (m, t) = (mine.opened.get(folder), theirs.opened.get(folder));
         let base = m.or(t).map(|opened| &opened.base).unwrap_or(&empty);
         let ours = m.map(|opened| &opened.tip).unwrap_or(base);
         let their = t.map(|opened| &opened.tip).unwrap_or(base);
-        let mut groups: BTreeMap<String, BTreeSet<&Vec<u8>>> = BTreeMap::new();
-        for name in base.keys().chain(ours.keys()).chain(their.keys()) {
-            groups.entry(String::from_utf8_lossy(name).to_lowercase()).or_default().insert(name);
+        let all = || Together::of([base, ours, their]);
+        let mut groups: BTreeMap<String, BTreeSet<&[u8]>> =
+            all().filter(|(_, [b, o, t])| b != o || b != t).map(|(name, _)| (folded(name), BTreeSet::new())).collect();
+        if groups.is_empty() {
+            continue;
+        }
+        for (name, _) in all() {
+            if let Some(names) = groups.get_mut(&folded(name)) {
+                names.insert(name);
+            }
         }
         for names in groups.values().filter(|names| names.len() > 1) {
-            let changed = |name: &Vec<u8>| base.get(name) != ours.get(name) || base.get(name) != their.get(name);
+            let changed = |name: &[u8]| base.get(name) != ours.get(name) || base.get(name) != their.get(name);
             if let Some(name) = names.iter().copied().find(|name| changed(name)) {
                 let mut path = folder.clone();
                 if !path.is_empty() {
@@ -2222,7 +2251,7 @@ fn refuse_changed_case_collisions(repo: &Repository, mine: &Side, theirs: &Side)
 /// or a folder of it, and that has another name beside it in `result` which differs only in capitals. The disk may hold
 /// only one of the two. Only the folders on the way to those paths are read, which the move reads too. Every caller that
 /// writes a merge's result asks this before it writes anything.
-pub(crate) fn case_clash(repo: &Repository, result: &Tree<'_>, changes: &[Change]) -> Result<Option<Refusal>> {
+pub(crate) fn case_clash(repo: &Repository, result: Oid, changes: &[Change]) -> Result<Option<Refusal>> {
     // (a value that is no boolean counts as on)
     if !crate::config_value::flag(&repo.config()?, "core.ignorecase").map_or(true, |value| value.unwrap_or(false)) {
         return Ok(None);
@@ -2240,23 +2269,24 @@ pub(crate) fn case_clash(repo: &Repository, result: &Tree<'_>, changes: &[Change
             path = folder;
         }
     }
+    if written.is_empty() {
+        return Ok(None);
+    }
+    let trees = Trees::of(repo)?;
+    let mut paths = TreePaths::of(repo, result)?;
     for (folder, names) in written {
-        let found;
-        let tree = if folder.is_empty() {
-            result
-        } else {
-            let Some((mode, id)) = entry_at(repo, result, folder.as_bytes()) else { continue };
-            if !is_folder(mode) {
-                continue;
-            }
-            found = repo.find_tree(id)?;
-            &found
+        let id = match paths.get(folder) {
+            _ if folder.is_empty() => result,
+            Ok(Some((id, mode))) if is_folder(mode) => id,
+            _ => continue,
         };
         // a spelling in small letters -> how many names have it
-        let mut spellings: BTreeMap<String, usize> = BTreeMap::new();
-        for entry in tree.iter() {
-            *spellings.entry(folded(entry.name_bytes())).or_default() += 1;
-        }
+        let mut spellings: HashMap<String, usize> = names.iter().map(|name| (folded(name.as_bytes()), 0)).collect();
+        Folder::open(repo, &trees, id)?.for_each(|name, _| {
+            if let Some(count) = spellings.get_mut(&folded(name)) {
+                *count += 1;
+            }
+        });
         if let Some(name) = names.iter().find(|name| spellings.get(&folded(name.as_bytes())).is_some_and(|n| *n > 1)) {
             let path = joined(folder.as_bytes(), name.as_bytes());
             return Ok(refuse::<()>(
@@ -2504,19 +2534,50 @@ fn compute_inner(
         Ok(rules) => rules,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let tree = |id: Oid| -> Result<Tree<'_>> { Ok(repo.find_object(id, None)?.peel_to_tree()?) };
+    let _keeping = super::kept_trees::keep(repo);
     let base = match bases.as_slice() {
-        [one] => tree(*one)?,
+        [one] => *one,
         several => match merged_bases(repo, several, [&Tip::Commit(ours), &Tip::Commit(theirs)], &rules, cancel)? {
-            Ok(tree) => tree,
+            Ok(tree) => tree.id(),
             Err(refusal) => return Ok(Err(refusal)),
         },
     };
-    let mut answer = compute_trees(repo, bases, [&base, &tree(ours)?, &tree(theirs)?], &rules)?;
+    let trees = top_trees(repo, [base, ours, theirs])?;
+    let mut answer = compute_trees(repo, bases, trees, &rules)?;
     if let Ok(computed) = &mut answer {
         computed.meetings.their_commit = Some(theirs);
     }
     Ok(answer)
+}
+
+/// The trees of three commits (or trees), each of them read. What cannot be read is told in the words of libgit2, which name the
+/// commit, and of the first one: so one after the other is asked for again.
+fn top_trees(repo: &Repository, ids: [Oid; 3]) -> Result<[Oid; 3]> {
+    let tree = |id: Oid| -> Result<Oid> {
+        if repo.odb()?.read_header(id)?.1 == git2::ObjectType::Tree {
+            return Ok(id);
+        }
+        let object = repo.find_object(id, None)?;
+        Ok(match object.as_commit() {
+            Some(commit) => commit.tree_id(),
+            None => object.peel_to_tree()?.id(),
+        })
+    };
+    let read = || -> Result<[Oid; 3]> {
+        let [base, ours, theirs] = ids;
+        let trees = [tree(base)?, tree(ours)?, tree(theirs)?];
+        super::kept_trees::read_ahead(repo, &trees);
+        for tree in trees {
+            super::kept_trees::check(repo, tree)?;
+        }
+        Ok(trees)
+    };
+    read().or_else(|error| {
+        for id in ids {
+            repo.find_object(id, None)?.peel_to_tree()?;
+        }
+        Err(error)
+    })
 }
 
 /// The best common ancestors of the first commit and a merge of the others.
@@ -2659,7 +2720,7 @@ impl<'r> Level<'r> {
     ) -> Result<std::result::Result<(), Refusal>> {
         let next = self.orders[self.turn][self.done.len()];
         let below = std::mem::take(&mut self.below);
-        let answer = compute_trees(repo, below, [base, &self.merged, &tree_of(repo, next)?], rules)?;
+        let answer = compute_trees(repo, below, [base.id(), self.merged.id(), tree_of(repo, next)?.id()], rules)?;
         let made_tree = match answer {
             Ok(computed) if computed.is_clean() => match computed.write_tree(repo) {
                 Ok(written) => written,
@@ -2875,7 +2936,7 @@ fn conflicting_bases(
 fn compute_trees(
     repo: &Repository,
     bases: Vec<Oid>,
-    trees: [&Tree<'_>; 3],
+    trees: [Oid; 3],
     rules: &Rules<'_>,
 ) -> Result<std::result::Result<Computed, Refusal>> {
     if rules.route == Route::Changed
@@ -2892,7 +2953,7 @@ fn compute_trees(
 fn compute_reading(
     repo: &Repository,
     bases: &[Oid],
-    [base_tree, our_tree, their_tree]: [&Tree<'_>; 3],
+    [base, ours, theirs]: [Oid; 3],
     rules: &Rules<'_>,
     whole: bool,
 ) -> Result<Option<std::result::Result<Computed, Refusal>>> {
@@ -2910,16 +2971,15 @@ fn compute_reading(
             "the setting merge.renormalize is on, and they were merged into each other before",
         )));
     }
-    let trees = [base_tree, our_tree, their_tree];
+    let trees = [base, ours, theirs].map(|id| TopTree::of(repo, id));
     // The two sides first: the checks of case and submodules read only what changed from them. A side that cannot
     // be read is refused as before, after the checks that came first then (they read every folder).
-    let sides = both_sides(repo, trees, settings.renames.then_some(settings.limits.side), whole);
+    let sides = both_sides(repo, &trees, settings.renames.then_some(settings.limits.side), whole);
     let (mine, theirs_side) = match sides {
         Ok(sides) => sides,
         Err(error) => {
-            for check in
-                [refuse_case_collisions(repo, &trees), refuse_submodule_changes(base_tree, our_tree, their_tree)]
-            {
+            let read = TopTree::all(&trees)?;
+            for check in [refuse_case_collisions(repo, &read), refuse_submodule_changes(read[0], read[1], read[2])] {
                 if let Err(refusal) = check
                     && !skip.contains(&refusal.reason)
                     && refusal.reason != UNREAD
@@ -2934,10 +2994,11 @@ fn compute_reading(
             )));
         }
     };
+    super::marks::mark("sides read");
     for check in [
         // (a merge built from the changed folders is asked by its caller, for the result: see `case_clash`)
         if whole { Ok(()) } else { refuse_changed_case_collisions(repo, &mine, &theirs_side) },
-        refuse_submodule_changes_in(repo, trees, &mine, &theirs_side),
+        refuse_submodule_changes_in(repo, &trees, &mine, &theirs_side),
     ] {
         if let Err(refusal) = check
             && !skip.contains(&refusal.reason)
@@ -2952,7 +3013,7 @@ fn compute_reading(
     let detect_renames = settings.renames && (pairable(&mine) || pairable(&theirs_side));
     // (without `merge.renormalize` Git reads none of the trees' attributes: each file is asked for below)
     if settings.renormalize
-        && let Err(refusal) = refuse_merge_attributes(repo, &trees, &mine, &theirs_side)
+        && let Err(refusal) = refuse_merge_attributes(repo, &TopTree::all(&trees)?, &mine, &theirs_side)
         && !skip.contains(&refusal.reason)
     {
         return Ok(Some(Err(refusal)));
@@ -2990,7 +3051,7 @@ fn compute_reading(
         )));
     }
     if settings.renormalize
-        && let Err(refusal) = refuse_renormalized_changes(repo, attributes, &trees, &mine, &theirs_side)
+        && let Err(refusal) = refuse_renormalized_changes(repo, attributes, &TopTree::all(&trees)?, &mine, &theirs_side)
         && !skip.contains(&refusal.reason)
     {
         return Ok(Some(Err(refusal)));
@@ -3003,10 +3064,10 @@ fn compute_reading(
         return Ok(Some(Err(refusal)));
     }
     if settings.renames && settings.directory_renames {
-        if let Err(refusal) = refuse_directory_renames(base_tree, &mine, our_tree, &theirs_side, skip) {
+        if let Err(refusal) = refuse_directory_renames(&trees[0], &mine, &trees[1], &theirs_side, skip) {
             return Ok(Some(Err(refusal)));
         }
-        if let Err(refusal) = refuse_directory_renames(base_tree, &theirs_side, their_tree, &mine, skip) {
+        if let Err(refusal) = refuse_directory_renames(&trees[0], &theirs_side, &trees[2], &mine, skip) {
             return Ok(Some(Err(refusal)));
         }
     }
@@ -3020,7 +3081,7 @@ fn compute_reading(
             Some((path.clone(), Asked { built_in, marker_size: found.marker_size }))
         })
         .collect();
-    let known_trees = vec![our_tree.id(), their_tree.id(), base_tree.id()];
+    let known_trees = vec![ours, theirs, base];
     if route == Route::Changed && lifted.is_empty() && !detect_renames {
         let mut merged = Merged::default();
         let opens = (opens_its_folders(&mine, &theirs_side), opens_its_folders(&theirs_side, &mine));
@@ -3086,6 +3147,7 @@ fn compute_reading(
         }
     }
     // (libgit2 cannot even put such an entry in conflict)
+    let trees @ [base_tree, our_tree, their_tree] = TopTree::all(&trees)?;
     if let Some(path) = old_mode(repo, &trees)? {
         return Ok(Some(refuse(
             "mode change",
@@ -3369,7 +3431,8 @@ mod tests {
             let (base_tree, tip_tree) = (write_tree(&repo, &base), write_tree(&repo, &tip));
             let (base_tree, tip_tree) = (repo.find_tree(base_tree).unwrap(), repo.find_tree(tip_tree).unwrap());
             for detect in [false, true] {
-                let ours = side(&repo, &base_tree, &tip_tree, detect.then_some(1_000)).unwrap();
+                let whole = |tree: &Tree<'_>| TopTree::of(&repo, tree.id());
+                let ours = side(&repo, &whole(&base_tree), &whole(&tip_tree), detect.then_some(1_000)).unwrap();
                 let oracle = side_libgit2(&repo, &base_tree, &tip_tree, detect).unwrap();
                 let shown = |side: &Side| {
                     format!(
@@ -3564,6 +3627,46 @@ mod tests {
         drop(whole);
         drop(repo);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A commit or its tree is not there: the merge says of the first such one what libgit2 says when it is asked for its tree.
+    #[test]
+    fn a_tree_that_is_missing_is_told_by_its_commit() {
+        let root = std::env::temp_dir().join(format!("sgd-no-tree-{}", std::process::id()));
+        let repo = Repository::init_bare(&root).unwrap();
+        let who = git2::Signature::new("A", "a@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+        let commit = |text: &str| {
+            let files = Files::from([("f".to_string(), (0o100644, repo.blob(text.as_bytes()).unwrap()))]);
+            let tree = repo.find_tree(write_tree(&repo, &files)).unwrap();
+            (repo.commit(None, &who, &who, text, &tree, &[]).unwrap(), tree.id())
+        };
+        let made = ["base", "ours", "theirs"].map(commit);
+        let [base, ours, theirs] = made.map(|(commit, _)| commit);
+        let of = |id: Oid| {
+            let name = id.to_string();
+            root.join("objects").join(&name[..2]).join(&name[2..])
+        };
+        for missing in 1..1_u32 << 6 {
+            let gone: Vec<Oid> = made
+                .iter()
+                .flat_map(|(commit, tree)| [*commit, *tree])
+                .enumerate()
+                .filter_map(|(n, id)| (missing >> n & 1 == 1).then_some(id))
+                .collect();
+            gone.iter().for_each(|id| std::fs::rename(of(*id), of(*id).with_extension("away")).unwrap());
+            let new = || Repository::open(&root).unwrap();
+            let asked = new();
+            let said = [base, ours, theirs]
+                .into_iter()
+                .find_map(|id| asked.find_object(id, None).and_then(|object| object.peel_to_tree()).err())
+                .expect("one is missing");
+            let Err(error) = compute_with_base(&new(), base, ours, theirs) else { panic!("{missing:06b}: a merge") };
+            assert_eq!(format!("{error:#}"), said.to_string(), "{missing:06b}");
+            gone.iter().for_each(|id| std::fs::rename(of(*id).with_extension("away"), of(*id)).unwrap());
+        }
+        assert!(compute_with_base(&repo, base, ours, theirs).is_ok());
+        drop(repo);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

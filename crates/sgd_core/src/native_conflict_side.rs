@@ -31,10 +31,11 @@ use crate::native_patch::attributes::ReadOrder;
 use crate::native_patch::convert::{Converter, Stopped};
 use crate::native_write::checkout_guards::Change;
 use crate::native_write::config_text::with_notices;
-use crate::native_write::guards::{self, FilterCheck, PickedView};
+use crate::native_write::guards::{self, FilterCheck, IndexView, PickedView};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::lfs_conflict;
 use crate::native_write::lock_file;
+use crate::native_write::staging::ConversionNames;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_with};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
@@ -111,7 +112,12 @@ pub(crate) fn take(
 
     // a path with a clean filter is refused by name before anything changes: `git add` would run the filter
     // (Git LFS is done here: every version is a pointer, and the entry that comes is one of them)
-    let of_lfs = lfs_conflict::has_only_pointers(&txn.repo, &txn.index, path);
+    let is_large = || -> Result<bool> {
+        let names = ConversionNames::new(git, &txn.repo, OP)?;
+        names.is_large(OP, path, &IndexView::new(&txn.repo, &txn.index))
+    };
+    // (a text can look like a pointer; where the attributes can't be read, the refusal below says so)
+    let of_lfs = lfs_conflict::has_only_pointers(&txn.repo, &txn.index, path) && is_large().unwrap_or(true);
     if of_lfs && txn.repo.config().is_ok_and(|config| crate::lfs::settings::foreign(&config).is_none()) {
         native_write::guards::refuse_filtered_staging_but_lfs(git, &txn.repo, &txn.index, OP, &[path])?;
     } else {

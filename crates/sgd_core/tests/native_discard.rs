@@ -630,6 +630,24 @@ fn undo_gives_the_bytes_back_that_a_conversion_would_change() {
     }
 }
 
+/// A file with CR LF whose content the copy has with LF is not stored a second time: Undo makes its bytes from the copy,
+/// whatever the rules of line ends are by then.
+#[test]
+fn undo_gives_the_bytes_back_after_the_rules_of_line_ends_changed() {
+    let sb = Sandbox::new("discard_rules");
+    let dir = sb.path("engine");
+    fixture(&dir);
+    git_ok(&dir, &["config", "core.autocrlf", "true"]);
+    let written = "one\r\nchanged\r\r\n\r\nno end\r";
+    write(&dir, "a.txt", written);
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &["a.txt"]).unwrap();
+    git_ok(&dir, &["config", "core.autocrlf", "false"]);
+    write(&dir, ".gitattributes", "a.txt text eol=crlf\n");
+    git.undo_discard(&location(&dir), &done, None, &Cancel::new()).unwrap();
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), written.as_bytes());
+}
+
 #[cfg(unix)]
 #[test]
 fn undo_gives_the_permissions_back() {

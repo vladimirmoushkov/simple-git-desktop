@@ -5,11 +5,14 @@
 //! files (1,000), `SGD_SPEED_REPS` the turns (3), `SGD_SPEED_MAX` the largest ratio that passes (1.5). Each result is
 //! an `EVIDENCE|speed conflict-side ...` line.
 
+#[path = "cells_speed/mod.rs"]
+mod cells;
 #[path = "common/mod.rs"]
 mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use cells::{in_checkout, row_name, set_line_ends};
 use sgd_core::{Cancel, ConflictSide};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -30,20 +33,20 @@ fn build(dir: &Path, files: usize) {
     git_ok(dir, &["init", "-q", "--initial-branch=main"]);
     git_ok(dir, &["config", "user.name", COMMITTER.0]);
     git_ok(dir, &["config", "user.email", COMMITTER.1]);
-    git_ok(dir, &["config", "core.autocrlf", "false"]);
+    set_line_ends(dir);
     for file in 0..files {
-        write(dir, &path_of(file), &format!("file {file}\nthe quick brown fox jumps over the lazy dog\n"));
+        write(dir, &path_of(file), &in_checkout(format!("file {file}\nthe quick brown fox jumps over the lazy dog\n")));
     }
     git_ok(dir, &["add", "."]);
     git_dated_ok(dir, T0, &["commit", "-q", "-m", "first"]);
     git_ok(dir, &["switch", "-q", "-c", "theirs"]);
     for file in 0..CONFLICTS {
-        write(dir, &path_of(file), &format!("theirs {file}\n"));
+        write(dir, &path_of(file), &in_checkout(format!("theirs {file}\n")));
     }
     git_ok(dir, &["commit", "-q", "-am", "theirs"]);
     git_ok(dir, &["switch", "-q", "main"]);
     for file in 0..CONFLICTS {
-        write(dir, &path_of(file), &format!("ours {file}\n"));
+        write(dir, &path_of(file), &in_checkout(format!("ours {file}\n")));
     }
     git_dated_ok(dir, T0 + 5, &["commit", "-q", "-am", "ours"]);
     let merged = git_dated_try(dir, T0 + 9, &["merge", "theirs"]);
@@ -84,7 +87,8 @@ fn taking_a_side_is_not_much_slower_than_git() {
     let (g, o) = (git_times[reps / 2], our_times[reps / 2]);
     let ratio = o.as_secs_f64() / g.as_secs_f64();
     println!(
-        "EVIDENCE|speed conflict-side files={files} conflicts={CONFLICTS} pairs={reps} git_ms={} ours_ms={} ratio={ratio:.2}{}",
+        "EVIDENCE|speed {} files={files} conflicts={CONFLICTS} pairs={reps} git_ms={} ours_ms={} ratio={ratio:.2}{}",
+        row_name("conflict-side"),
         g.as_millis(),
         o.as_millis(),
         if reps < 9 { " (functional run, not a measurement)" } else { "" }

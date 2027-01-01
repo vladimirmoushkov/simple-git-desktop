@@ -44,6 +44,7 @@ pub mod layout;
 mod lfs;
 mod line_staging;
 mod links;
+mod marks;
 mod message_text;
 mod model;
 mod names_above;
@@ -109,6 +110,8 @@ mod process_tree;
 mod program_arguments;
 mod program_lookup;
 mod progress;
+#[cfg(test)]
+mod reading_ways;
 mod reads;
 mod recorded_text;
 mod ref_store;

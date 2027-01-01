@@ -25,6 +25,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::errors::{git_error, unsupported_error};
 use crate::model::{Change as Listed, RepositoryLocation};
+use crate::native::{BytesOf, bytes_of_content, with_crs};
 use crate::native_lfs::{RACY_MARGIN, change_is_settled};
 use crate::native_patch::attributes::ReadOrder;
 use crate::native_stash_push::{entry_of, stash_ident, subject_of};
@@ -32,6 +33,7 @@ use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::native_write::identity::{self, Role};
 use crate::native_write::index_txn::{IndexTxn, Settings};
+use crate::native_write::many_looks::look_at_many;
 use crate::native_write::merge_compute::LOOK_FOR_DAMAGE;
 use crate::native_write::refs::HeadState;
 use crate::native_write::staging::{StashRules, Storing};
@@ -45,9 +47,11 @@ use crate::ref_store::{log_identity, stash_log};
 use crate::write_guard::WriteKind;
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 const OP: &str = "discard changes";
@@ -324,6 +328,17 @@ impl Item {
     }
 }
 
+/// The bytes a file had, as Undo gives them back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Raw {
+    /// The bytes of this object.
+    Object(Oid),
+    /// The copy's blob with a CR before every LF: no object of their own, and no rule is asked to make them again.
+    WithCrs,
+    /// The copy has the pointer, and the store of Git LFS the content.
+    Lfs,
+}
+
 /// What one path was before a discard and is after it.
 #[derive(Debug, Clone)]
 struct Undo {
@@ -334,10 +349,9 @@ struct Undo {
     /// What a checkout writes for this is what the discard left on the disk. None: no file, also where the old one went and
     /// the new one could not be written.
     left: Option<(Oid, u32)>,
-    /// The file as it was, in the form of the object store, and its bytes as they were. (None for a content of Git LFS,
-    /// which its store has.)
+    /// The file as it was, in the form of the object store, and its bytes as they were.
     work: Option<(Oid, u32)>,
-    raw: Option<Oid>,
+    raw: Option<Raw>,
     permissions: u32,
 }
 
@@ -804,24 +818,71 @@ fn digests(items: &[Item]) -> HashMap<String, u64> {
     items.iter().filter_map(|item| Some((item.path.clone(), item.look.digest?))).collect()
 }
 
-/// The bytes of the file as they are, as an object, for Undo: the one of `work` where nothing converts them, and none where
-/// `work` is the pointer that was just made of them, and the store of Git LFS has them.
-fn bytes_of(repo: &Repository, path: &Path, name: &str, work: (Oid, u32), stored_large: bool) -> Result<Option<Oid>> {
+/// From so many files on, their bytes are read with helpers from the start ([`look_at_many`]).
+const MANY_READS: usize = 32;
+
+/// What the file at `path` is to the content `work`. A file that is larger than what is read whole is only asked whether
+/// it is the content itself.
+fn form_of(path: &Path, name: &str, work: Oid) -> Result<BytesOf> {
     let fatal = |error: git2::Error| native_write::fatal(&error);
     let file = crate::plain_file::open(path).map_err(|error| unreadable(name, &error))?;
     let length = file.metadata().map_err(|error| unreadable(name, &error))?.len();
-    let id = Format::of_id(work.0).hash_open(git2::ObjectType::Blob, file, path).map_err(fatal)?;
-    if id == work.0 {
-        return Ok(Some(id));
+    if length <= crate::plain_file::HELD {
+        let bytes = crate::plain_file::content(file, length).map_err(|error| unreadable(name, &error))?;
+        return bytes_of_content(&bytes, work).map_err(fatal);
     }
-    if stored_large {
-        let odb = repo.odb().map_err(fatal)?;
-        let blob = native_write::find_blob(&odb, work.0).map_err(fatal)?;
-        if crate::lfs::pointer::decode(blob.data()).is_some_and(|pointer| pointer.size == length) {
-            return Ok(None);
-        }
+    let id = Format::of_id(work).hash_open(git2::ObjectType::Blob, file, path).map_err(fatal)?;
+    Ok(if id == work { BytesOf::Content } else { BytesOf::Other })
+}
+
+/// The bytes of each file that has a content in `work`, as Undo gives them back. They are read and compared by several
+/// threads; what has to be stored is stored by this one, in the order of the files.
+fn bytes_of(
+    repo: &Repository,
+    workdir: &Path,
+    items: &[Item],
+    work: &[Option<(Oid, u32)>],
+    stored_large: bool,
+    cancel: &Cancel,
+) -> Result<Vec<Option<Raw>>> {
+    let asked: Vec<(usize, String, Oid)> = items
+        .iter()
+        .zip(work)
+        .enumerate()
+        .filter(|(_, (item, _))| item.on_disk && item.look.seen.kind == Kind::File)
+        .filter_map(|(at, (item, work))| work.map(|work| (at, item.path.clone(), work.0)))
+        .collect();
+    let asked = Arc::new(asked);
+    let (folder, asking) = (workdir.to_path_buf(), cancel.clone());
+    let forms = look_at_many(
+        MANY_READS,
+        &asked,
+        16,
+        || (),
+        move |(), (_, name, work)| {
+            asking.check()?;
+            form_of(&folder.join(name), name, *work)
+        },
+    );
+    let fatal = |error: git2::Error| native_write::fatal(&error);
+    let mut raw = vec![None; items.len()];
+    for ((at, name, work), form) in asked.iter().zip(forms) {
+        raw[*at] = Some(match form? {
+            BytesOf::Content => Raw::Object(*work),
+            BytesOf::ContentWithCrs => Raw::WithCrs,
+            BytesOf::Other => {
+                let path = workdir.join(name);
+                let odb = repo.odb().map_err(fatal)?;
+                let is_large = stored_large && {
+                    let blob = native_write::find_blob(&odb, *work).map_err(fatal)?;
+                    let length = std::fs::symlink_metadata(&path).map_err(|error| unreadable(name, &error))?.len();
+                    crate::lfs::pointer::decode(blob.data()).is_some_and(|pointer| pointer.size == length)
+                };
+                if is_large { Raw::Lfs } else { Raw::Object(raw_blob(repo, &path, name)?) }
+            }
+        });
     }
-    raw_blob(repo, path, name).map(Some)
+    Ok(raw)
 }
 
 /// The bytes of the file as they are, as an object: no filter, no line ends.
@@ -1155,18 +1216,11 @@ fn discard(
     }
     refused_files.check(OP)?;
     // the bytes as they are, for Undo
-    let mut raw: Vec<Option<Oid>> = vec![None; items.len()];
-    if copies {
-        let stored_large = storing.is_used.get();
-        for (at, item) in items.iter().enumerate() {
-            if item.on_disk
-                && item.look.seen.kind == Kind::File
-                && let Some(work) = work[at]
-            {
-                raw[at] = bytes_of(&txn.repo, &workdir.join(&item.path), &item.path, work, stored_large)?;
-            }
-        }
-    }
+    let raw = if copies {
+        bytes_of(&txn.repo, &workdir, items, &work, storing.is_used.get(), cancel)?
+    } else {
+        vec![None; items.len()]
+    };
     let mut moves: Vec<Change> = Vec::new();
     {
         // (a file can have the content it goes back to and not be what a checkout writes for it: Git calls it changed for
@@ -1424,11 +1478,18 @@ fn give_back(
     if look.seen.kind != Kind::File {
         return Err(newer());
     }
-    if let Some(raw) = record.raw {
+    // the object that has the bytes, or that they are made of
+    let bytes_from = match record.raw {
+        Some(Raw::Object(id)) => Some((id, false)),
+        Some(Raw::WithCrs) => record.work.map(|work| (work.0, true)),
+        Some(Raw::Lfs) | None => None,
+    };
+    if let Some((id, add_crs)) = bytes_from {
         let odb = repo.odb().map_err(|error| failed(error.message().to_string()))?;
-        let blob = native_write::find_blob(&odb, raw).map_err(|error| failed(error.message().to_string()))?;
-        let is_there = look.seen.len == blob.data().len() as u64
-            && crate::plain_file::read(&full).is_ok_and(|now| now == blob.data());
+        let blob = native_write::find_blob(&odb, id).map_err(|error| failed(error.message().to_string()))?;
+        let bytes = if add_crs { Cow::Owned(with_crs(blob.data())) } else { Cow::Borrowed(blob.data()) };
+        let is_there =
+            look.seen.len == bytes.len() as u64 && crate::plain_file::read(&full).is_ok_and(|now| now == *bytes);
         if !is_there {
             // (the move wrote the file a moment ago: its times alone would not show a save that comes now)
             let known = digest(&full, look.seen.kind).map_err(|error| failed(error.to_string()))?;
@@ -1441,7 +1502,7 @@ fn give_back(
             let temporary = full.parent().unwrap_or(workdir).join(name);
             let write = || -> std::io::Result<bool> {
                 let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-                crate::written::finish(file, blob.data(), &temporary)?;
+                crate::written::finish(file, &bytes, &temporary)?;
                 set_permissions(&temporary, record.permissions)?;
                 failpoint("undo:bytes")?;
                 if !look.holds(workdir, path) {

@@ -536,7 +536,7 @@ pub fn patch_lines(patch: &[u8]) -> Vec<PatchLine> {
         } else {
             PatchLineKind::Header
         };
-        lines.push(PatchLine { text: line.to_string(), kind, old_line, new_line });
+        lines.push(PatchLine { text: line.into(), kind, old_line, new_line });
     }
     lines
 }

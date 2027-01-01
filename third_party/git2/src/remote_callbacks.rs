@@ -9,7 +9,7 @@ use crate::cert::Cert;
 use crate::util::Binding;
 use crate::{
     panic, raw, Cred, CredentialType, Error, IndexerProgress, Oid, PackBuilderStage, Progress,
-    PushUpdate,
+    PushObjects, PushUpdate,
 };
 
 /// A structure to contain the callbacks which are invoked when a repository is
@@ -27,6 +27,7 @@ pub struct RemoteCallbacks<'a> {
     certificate_check: Option<Box<CertificateCheck<'a>>>,
     push_update_reference: Option<Box<PushUpdateReference<'a>>>,
     push_negotiation: Option<Box<PushNegotiation<'a>>>,
+    push_listed: Option<Box<PushListed<'a>>>,
 }
 
 /// Callback used to acquire credentials for when a remote is fetched.
@@ -100,6 +101,13 @@ pub type PackProgress<'a> = dyn FnMut(PackBuilderStage, usize, usize) + 'a;
 /// The push is cancelled if an error is returned.
 pub type PushNegotiation<'a> = dyn FnMut(&[PushUpdate<'_>]) -> Result<(), Error> + 'a;
 
+/// The callback is called once when the objects that go out are listed, after
+/// the negotiation and before the first of them is sent.
+///
+/// The push is cancelled if an error is returned.
+pub type PushListed<'a> =
+    dyn FnMut(&[PushUpdate<'_>], &PushObjects<'_>) -> Result<(), Error> + 'a;
+
 impl<'a> Default for RemoteCallbacks<'a> {
     fn default() -> Self {
         Self::new()
@@ -119,6 +127,7 @@ impl<'a> RemoteCallbacks<'a> {
             push_update_reference: None,
             push_progress: None,
             push_negotiation: None,
+            push_listed: None,
         }
     }
 
@@ -250,6 +259,20 @@ impl<'a> RemoteCallbacks<'a> {
         self.push_negotiation = Some(Box::new(cb) as Box<PushNegotiation<'a>>);
         self
     }
+
+    /// The callback is called once after the negotiation step, when the
+    /// objects that go out are listed.
+    ///
+    /// The arguments are the updates as for `push_negotiation`, and the list.
+    ///
+    /// The push is cancelled if the callback returns an error.
+    pub fn push_listed<F>(&mut self, cb: F) -> &mut RemoteCallbacks<'a>
+    where
+        F: FnMut(&[PushUpdate<'_>], &PushObjects<'_>) -> Result<(), Error> + 'a,
+    {
+        self.push_listed = Some(Box::new(cb) as Box<PushListed<'a>>);
+        self
+    }
 }
 
 impl<'a> Binding for RemoteCallbacks<'a> {
@@ -299,6 +322,9 @@ impl<'a> Binding for RemoteCallbacks<'a> {
         }
         if self.push_negotiation.is_some() {
             callbacks.push_negotiation = Some(push_negotiation_cb);
+        }
+        if self.push_listed.is_some() {
+            callbacks.push_listed = Some(push_listed_cb);
         }
         callbacks.payload = self as *const _ as *mut _;
         callbacks
@@ -524,6 +550,35 @@ extern "C" fn push_negotiation_cb(
 
         let updates = unsafe { slice::from_raw_parts(updates as *mut PushUpdate<'_>, len) };
         match callback(updates) {
+            Ok(()) => 0,
+            Err(e) => unsafe { e.raw_set_git_error() },
+        }
+    })
+    .unwrap_or(-1)
+}
+
+extern "C" fn push_listed_cb(
+    updates: *mut *const raw::git_push_update,
+    len: size_t,
+    heads: *mut *const raw::git_remote_head,
+    heads_len: size_t,
+    pack: *mut raw::git_packbuilder,
+    payload: *mut c_void,
+) -> c_int {
+    panic::wrap(|| {
+        let payload = unsafe { &mut *(payload as *mut RemoteCallbacks<'_>) };
+        let callback = match payload.push_listed {
+            Some(ref mut c) => c,
+            None => return 0,
+        };
+
+        // (a vector that never had an element has no memory)
+        let updates = match len {
+            0 => &[],
+            _ => unsafe { slice::from_raw_parts(updates as *mut PushUpdate<'_>, len) },
+        };
+        let objects = unsafe { PushObjects::from_raw_parts(pack, heads, heads_len) };
+        match callback(updates, &objects) {
             Ok(()) => 0,
             Err(e) => unsafe { e.raw_set_git_error() },
         }

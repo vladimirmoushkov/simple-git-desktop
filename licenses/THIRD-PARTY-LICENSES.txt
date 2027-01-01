@@ -24,23 +24,23 @@ Part 1: components that are not crates, and source code
   instead of crashes. The changed source is that folder, and its README has the diffs.
   Changed files of libgit2:
     deps/reftable: blocksource.c, reftable-stack.h, reftable-system.h, stack.c, system.c, writer.c
-    include/git2: credential.h, diff.h, errors.h, merge.h, odb.h, remote.h
+    include/git2: credential.h, diff.h, errors.h, merge.h, odb.h, pack.h, remote.h
     include/git2/sys: refdb_backend.h, stream.h, transport.h
     src/libgit2: attr.c, attr_file.c, attr_file.h, cache.c, checkout.c, config.c, config.h, config_file.c,
       config_list.c, config_list.h, config_snapshot.c, delta.c, diff_file.c, diff_generate.c, diff_xdiff.c,
       fetch.c, grafts.c, ignore.c, ignore.h, index.c, index.h, index_map.c, index_map.h, indexer.c,
       indexer.h, iterator.c, iterator.h, merge.c, merge_file.c, mwindow.c, odb.c, odb.h, odb_loose.c,
-      odb_pack.c, pack-objects.c, pack-objects.h, pack.c, pack.h, patch_generate.c, pathspec.c, push.c,
-      refdb.c, refdb.h, refdb_fs.c, refdb_reftable.c, refs.c, refs.h, remote.c, remote.h, repository.c,
-      repository.h, revwalk.c, revwalk.h, status.c, stream.h, submodule.c, sysdir.c, transaction.c,
-      tree-cache.c, tree.c, tree.h
+      odb_pack.c, oid.h, pack-objects.c, pack-objects.h, pack.c, pack.h, patch_generate.c, pathspec.c,
+      push.c, refdb.c, refdb.h, refdb_fs.c, refdb_reftable.c, refs.c, refs.h, remote.c, remote.h,
+      repository.c, repository.h, revwalk.c, revwalk.h, status.c, stream.h, submodule.c, sysdir.c,
+      transaction.c, tree-cache.c, tree.c, tree.h
     src/libgit2/streams: openssl.c, socket.c, socket.h
-    src/libgit2/transports: credential.c, http.c, httpclient.c, httpclient.h, httpparser.c, httpparser.h,
-      local.c, smart.c, smart.h, smart_pkt.c, smart_protocol.c, ssh_libssh2.c, winhttp.c
-    src/util: filebuf.c, filebuf.h, futils.c, hash.c, hash.h, net.c, posix.c, posix.h, sortedcache.c,
-      tsort.c, wildmatch.c, wildmatch.h, zstream.c
+    src/libgit2/transports: auth.h, credential.c, http.c, httpclient.c, httpclient.h, httpparser.c,
+      httpparser.h, local.c, smart.c, smart.h, smart_pkt.c, smart_protocol.c, ssh_libssh2.c, winhttp.c
+    src/util: filebuf.c, filebuf.h, futils.c, futils.h, hash.c, hash.h, net.c, posix.c, posix.h,
+      sortedcache.c, tsort.c, wildmatch.c, wildmatch.h, zstream.c
     src/util/hash: win32.c
-    src/util/win32: posix_w32.c
+    src/util/win32: posix.h, posix_w32.c
   Files added to it (8):
     src/libgit2: pack_outside.c, pack_outside.h, pack_resolve.c, pack_resolve.h
     src/util: interrupt.c, interrupt.h
@@ -49,10 +49,10 @@ Part 1: components that are not crates, and source code
 * git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes, so that text that
   is not UTF-8 does not end the program and the functions that the changed libgit2 adds can be called. The
   changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files are unchanged.
-  Changed files (13) and added ones (1):
+  Changed files (13) and added ones (2):
     src: config.rs, cred.rs, diff.rs, error.rs, index.rs, lib.rs, merge.rs, odb.rs, remote.rs,
       remote_callbacks.rs, repo.rs, submodule.rs, util.rs
-    src: reftable.rs
+    src: push_objects.rs, reftable.rs
 * Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,
   BoringSSL code in ring): covered by the licence files of those crates, in part 3.
 

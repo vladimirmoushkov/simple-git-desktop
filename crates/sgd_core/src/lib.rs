@@ -114,6 +114,7 @@ mod recorded_text;
 mod ref_store;
 mod repository;
 mod revisions;
+mod same_change;
 mod same_names;
 mod scan_gate;
 mod set_aside;

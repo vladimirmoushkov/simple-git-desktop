@@ -70,7 +70,8 @@ impl Case for Blamed {
             at: BlameAt::Checkout,
             ignore_whitespace: false,
             lines: None,
-            ignored: BlameIgnored::AsGit,
+            // (as the app asks; the two differ only where a list of commits to leave out is set)
+            ignored: BlameIgnored::Shown,
         };
         self.answer = Some(git.blame(location, &request, &mut |_| {}, &Cancel::new()).expect("blame"));
     }

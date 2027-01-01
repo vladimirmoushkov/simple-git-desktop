@@ -164,7 +164,7 @@ impl Git {
         {
             return Err(crate::cancel::invalid_argument("a full commit id is needed"));
         }
-        if request.path.is_empty() || request.path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        if crate::native_write::path_rules::is_invalid_to_show(&request.path, request.at != BlameAt::Checkout) {
             return Err(git_error(format!("fatal: '{}' is outside repository", request.path), 128));
         }
         crate::held_file::one_answer(location, "who changed the lines", || {

@@ -1,5 +1,5 @@
-//! How long "History of this file" takes, in repositories of 1,000 and 10,000 files: 500 commits, every tenth of which
-//! changes the file asked about, which was renamed twice on the way.
+//! How long "History of this file" takes, in repositories of 1,000, 10,000 and 30,000 files: 500 commits, every tenth of which
+//! changes the file asked about, which was renamed twice on the way. With 30,000 files the topmost folder has 300 entries.
 //!
 //! `git --literal-pathspecs log --follow --name-status` against the first page of `Git::file_history`.
 //!
@@ -126,13 +126,14 @@ impl Case for History {
 #[ignore = "a measurement, not a check: run it with --ignored"]
 fn the_history_of_a_renamed_file_against_git() {
     let mut ratios = Vec::new();
-    for (files, _) in sizes(&[(1_000, 0), (10_000, 0)]) {
+    for (files, _) in sizes(&[(1_000, 0), (10_000, 0), (30_000, 0)]) {
         let sandbox = Sandbox::new("cell_file_history");
         let repo = sandbox.path("repo");
         build(&repo, files);
         let mut history =
             History { repo, engine: None, printed: Vec::new(), git: Vec::new(), page: None, ours: Vec::new() };
-        let detail = format!("files={files} commits={COMMITS} renames={}", RENAMED_AT.len());
+        let top_folders = if files < 30_000 { String::new() } else { format!(" top-folders={}", files / 100) };
+        let detail = format!("files={files} commits={COMMITS} renames={}{top_folders}", RENAMED_AT.len());
         ratios.push(measure("file-history", &detail, &mut history));
     }
     verdict(&ratios);

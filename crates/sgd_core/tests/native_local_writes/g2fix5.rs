@@ -416,6 +416,55 @@ fn n3_a_listed_temporary_file_is_swept_and_an_unlisted_one_stays() {
     assert!(names.contains(&unlisted), "the unlisted one is not: {names}");
 }
 
+/// N3: a link that a stopped move made under a temporary name is swept as a file is, and what it leads to stays.
+#[test]
+fn n3_a_listed_temporary_link_is_swept_and_not_what_it_leads_to() {
+    let sb = Sandbox::new("g2fix5_n3_listed_link");
+    let pair = Pair::new(&sb);
+    if !super::g2fix3_writer::can_make_links(&pair.native) {
+        evidence(
+            "n3_a_listed_temporary_link_is_swept_and_not_what_it_leads_to",
+            "not run: this account cannot make symbolic links",
+        );
+        return;
+    }
+    add_edit_branch(&pair);
+    let dead = {
+        let mut child = super::common::command().arg("--version").stdout(Stdio::null()).spawn().unwrap();
+        let id = child.id();
+        child.wait().unwrap();
+        id
+    };
+    let outside = sb.path("outside3");
+    std::fs::create_dir_all(outside.join("folder")).unwrap();
+    std::fs::write(outside.join("file.txt"), "not ours").unwrap();
+    std::fs::write(outside.join("folder/file.txt"), "not ours").unwrap();
+    let [to_a_file, to_a_folder, to_nothing, unlisted] =
+        ["a.txt", "b.txt", "c.txt", "not-listed.txt"].map(|path| temp_name_for(dead, path));
+    let links = [(&to_a_file, "file.txt"), (&to_a_folder, "folder"), (&to_nothing, "nothing"), (&unlisted, "file.txt")];
+    for (name, target) in links {
+        let (target, link) = (outside.join(target), pair.native.join(name));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        match target.is_dir() {
+            true => std::os::windows::fs::symlink_dir(target, link).unwrap(),
+            false => std::os::windows::fs::symlink_file(target, link).unwrap(),
+        }
+    }
+    let listed: String =
+        ["a.txt", "b.txt", "c.txt"].iter().map(|path| format!("120000 {} {path}\n", "0".repeat(40))).collect();
+    std::fs::write(git_dir(&pair.native).join("sgd-written"), format!("sgd-written 1\nowner {dead}\n{listed}"))
+        .unwrap();
+    switch_branch(&native(), &pair.location(), "edit", &Cancel::new()).expect("the switch");
+    let is_there = |name: &str| std::fs::symlink_metadata(pair.native.join(name)).is_ok();
+    assert_eq!([&to_a_file, &to_a_folder, &to_nothing].map(|name| is_there(name)), [false; 3], "the listed links go");
+    assert!(is_there(&unlisted), "a link that is not listed is somebody's");
+    for file in ["file.txt", "folder/file.txt"] {
+        assert_eq!(std::fs::read_to_string(outside.join(file)).unwrap(), "not ours", "{file}");
+    }
+}
+
 /// N6 (Windows): a drive-relative link target is resolved against the checkout when the link is made.
 #[cfg(windows)]
 #[test]

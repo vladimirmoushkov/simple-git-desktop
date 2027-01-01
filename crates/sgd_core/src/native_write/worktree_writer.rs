@@ -31,6 +31,7 @@ use crate::links::is_link;
 use crate::native_patch::convert::{Converter, Plan};
 use crate::object_id::Format;
 use git2::{Index, IndexEntry, IndexTime, Odb, Oid, Repository};
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -231,7 +232,7 @@ pub(super) fn look_once(path: &Path, replacing: bool) -> Looked {
 /// The writer's second look, on a handle that can delete what it finds (Windows): the look and the delete are then
 /// made on one file, which cannot be exchanged in between. Without such a handle (refused, or another system) the
 /// look is [`see_with_metadata`]'s and the delete goes by name, as before.
-fn second_look(path: &Path) -> (Seen, Option<std::fs::Metadata>, Option<std::fs::File>) {
+pub(super) fn second_look(path: &Path) -> (Seen, Option<std::fs::Metadata>, Option<std::fs::File>) {
     #[cfg(windows)]
     {
         match open_for_delete(path, READ_ATTRIBUTES | WRITE_ATTRIBUTES) {
@@ -251,7 +252,11 @@ fn second_look(path: &Path) -> (Seen, Option<std::fs::Metadata>, Option<std::fs:
 }
 
 /// Removes the file or link that [`second_look`] found (`held`, when it has a handle) and whose metadata is `meta`.
-fn delete_seen(held: Option<std::fs::File>, path: &Path, meta: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+pub(super) fn delete_seen(
+    held: Option<std::fs::File>,
+    path: &Path,
+    meta: Option<&std::fs::Metadata>,
+) -> std::io::Result<()> {
     let readonly = meta.is_some_and(|meta| meta.permissions().readonly());
     #[cfg(windows)]
     if let (Some(held), Some(meta)) = (held, meta) {
@@ -543,8 +548,8 @@ pub(super) struct Prepared {
     pub first_checkout: bool,
     /// Heard while the content of a Git LFS file is written, which may take minutes. Other files are written to the end.
     pub cancel: crate::Cancel,
-    /// The index goes with the working folder (see [`Token::without_the_index`]).
-    pub index_goes: bool,
+    /// The index in memory stays as it is (see [`Token::without_the_index`]).
+    pub leaves_the_index: bool,
     /// What the proof has to tell the person about files that the move leaves alone.
     pub notices: Vec<String>,
     /// The operation's name, for the record.
@@ -665,15 +670,21 @@ impl Token {
         self.0.jobs.iter().map(|job| job.path.as_str()).collect()
     }
 
-    /// How many of the paths the proof saw on the disk as a file or a link.
+    /// The paths that the proof saw on the disk as a file or a link.
+    pub(crate) fn those_seen(&self) -> HashSet<&[u8]> {
+        let seen = self.0.jobs.iter().filter(|job| matches!(job.seen.kind, Kind::File | Kind::Link));
+        seen.map(|job| job.path.as_bytes()).collect()
+    }
+
+    /// How many they are.
     pub(crate) fn files_seen(&self) -> usize {
         self.0.jobs.iter().filter(|job| matches!(job.seen.kind, Kind::File | Kind::Link)).count()
     }
 
-    /// The move leaves the entries of the files it removes in the index: a worktree is being removed, and its index goes
-    /// with its registration (taking 20,000 entries out one by one is work for nothing).
+    /// The move leaves the index in memory as it is. Its entries are of no use when a worktree is removed, whose index goes with
+    /// its registration (taking 20,000 of them out one by one is work for nothing), nor for files that stay untracked.
     pub(crate) fn without_the_index(mut self) -> Token {
-        self.0.index_goes = true;
+        self.0.leaves_the_index = true;
         self
     }
 }
@@ -706,6 +717,25 @@ impl Stopped {
     }
 }
 
+/// What the writer knows of the bytes of a file it wrote, without reading it again. It says nothing unless one of these
+/// is sure: a new way of writing is not taken for one of them by mistake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrittenAs {
+    /// The blob's bytes as they are.
+    TheBlob,
+    /// The blob's bytes with a CR before every LF.
+    WithCrs,
+}
+
+fn written_as(content: &[u8], is_the_blobs_own: bool, blob: &[u8], plan: Plan) -> Option<WrittenAs> {
+    if is_the_blobs_own {
+        return Some(WrittenAs::TheBlob);
+    }
+    // (line ends are all that was done, and each LF got a CR: none had one before)
+    (!plan.ident && content.len() == blob.len() + blob.iter().filter(|byte| **byte == b'\n').count())
+        .then_some(WrittenAs::WithCrs)
+}
+
 /// What a finished move reports.
 #[derive(Debug, Default)]
 pub struct Applied {
@@ -716,6 +746,8 @@ pub struct Applied {
     /// reads them again, and a file written with converted line ends gets size 0, which Git's index does not show (test
     /// `the_files_a_switch_wrote_keep_their_size_in_the_index_like_git_does`).
     pub written: Vec<Vec<u8>>,
+    /// One for each path of `written`, in its order: what its bytes are, where that is known without reading it.
+    pub written_as: Vec<Option<WrittenAs>>,
     /// The files, links and submodule folders this move created itself, in no particular order: a path is here only when
     /// the writer's own create (`create_new`, `create_dir`, or the rename of its temporary link) made it. A path whose
     /// create found a file somebody else had made in between is not, so a take-back that removes these removes only what
@@ -1311,6 +1343,8 @@ fn is_of_switch(git_dir: &Path) -> bool {
 enum Outcome {
     /// Written (or already right): the index entry to put in.
     Wrote(IndexEntry),
+    /// [`Outcome::Wrote`], and what its bytes are. Said only of a file that is written whole and closed without an error.
+    WroteAs(IndexEntry, WrittenAs),
     /// Written, but the target changed after the proof or the stat is not to be trusted: the entry is the target's with a
     /// stat that never matches, so the file shows as changed.
     WroteUntrusted(IndexEntry),
@@ -1355,11 +1389,35 @@ struct Worker<'a> {
     checked: HashSet<PathBuf>,
     /// Writes since `checked` was cleared.
     since_flush: u32,
+    #[cfg(windows)]
+    held: HeldFolder,
+}
+
+/// The folder that a worker removes files from, held open (Windows, NTFS). While it is, neither it nor a folder above it can be
+/// moved, removed or exchanged for a link. So the folders are looked at once and not for each file, and a file is opened
+/// by its name in that very folder.
+#[cfg(windows)]
+#[derive(Default)]
+struct HeldFolder {
+    /// Where the working folder really is, when its file system keeps that promise. None: not asked yet.
+    root: Option<Option<std::ffi::OsString>>,
+    /// The folder's path below the working folder, and its handle.
+    now: Option<(String, std::fs::File)>,
 }
 
 /// How many files a worker writes before it looks at the folders above them again (Git itself keeps its leading-path
 /// check for a whole checkout; a folder replaced by a link is noticed within this many files).
 const FOLDER_CACHE_FILES: u32 = 16;
+
+/// How many files of one folder a worker removes at a time.
+const REMOVED_TOGETHER: usize = 64;
+
+/// The removals in pieces of work: files of one folder. Workers that remove files of the same folder wait for each other.
+fn by_folder<'j>(removals: &'j [&'j Job]) -> Vec<&'j [&'j Job]> {
+    let folder = |job: &Job| job.path.rfind('/').map(|at| at + 1).unwrap_or_default();
+    let together = |a: &&Job, b: &&Job| a.path[..folder(a)] == b.path[..folder(b)];
+    removals.chunk_by(together).flat_map(|jobs| jobs.chunks(REMOVED_TOGETHER)).collect()
+}
 
 /// How many removals a worker makes between two looks at the working folder's identity.
 const ROOT_LOOK_EVERY: u32 = 32;
@@ -1844,6 +1902,61 @@ impl<'a> Worker<'a> {
         outcome
     }
 
+    /// [`second_look`] by the file's name in its folder, which is held from its first file on. None: the folder cannot be held,
+    /// or the look has no clear answer there; the look by the whole path is made then, with the folders above looked at.
+    #[cfg(windows)]
+    fn look_in_held_folder(
+        &mut self,
+        job: &Job,
+        path: &Path,
+    ) -> Option<(Seen, Option<std::fs::Metadata>, Option<std::fs::File>)> {
+        let (folder, name) = job.path.rsplit_once('/').unwrap_or(("", &job.path));
+        if self.held.now.as_ref().is_none_or(|(held, _)| held != folder) {
+            self.held.now = None;
+            let workdir = &self.prepared.workdir;
+            let real_root = || {
+                let root = super::path_removal::hold_folder(workdir)?;
+                super::path_removal::pinned_walk_holds(workdir).then(|| super::path_removal::real_path(&root))?
+            };
+            let mut place = self.held.root.get_or_insert_with(real_root).clone()?;
+            for part in folder.split('/').filter(|part| !part.is_empty()) {
+                place.push("\\");
+                place.push(part);
+            }
+            let held = super::path_removal::hold_folder(path.parent()?)?;
+            super::failpoint("worktree:folder-opened").ok()?;
+            // The way to it may have led through a link that is gone again, so the folder itself is asked where it is. That
+            // stays so until it is let go, and so does what is looked at now.
+            if super::path_removal::real_path(&held)? != place
+                || !matches!(self.walk_parents(&job.path, false), Ok(Some(_)))
+                || !self.prepared.root_holds()
+            {
+                return None;
+            }
+            self.held.now = Some((folder.to_string(), held));
+            super::failpoint("worktree:folder-held").ok()?;
+        }
+        let (_, held) = self.held.now.as_ref()?;
+        let access = READ_ATTRIBUTES | WRITE_ATTRIBUTES;
+        match super::path_removal::open_below(held, std::ffi::OsStr::new(name), access, false) {
+            Ok(file) => {
+                let meta = file.metadata().ok()?;
+                Some((seen_open(&file, &meta, path), Some(meta), Some(file)))
+            }
+            Err(error) if crate::not_there::is_absent(&error) => Some((MISSING, None, None)),
+            Err(_) => None,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn look_in_held_folder(
+        &mut self,
+        _job: &Job,
+        _path: &Path,
+    ) -> Option<(Seen, Option<std::fs::Metadata>, Option<std::fs::File>)> {
+        None
+    }
+
     fn remove_job(&mut self, job: &Job) -> Outcome {
         if self.since_root_look.is_multiple_of(ROOT_LOOK_EVERY) {
             self.checked.clear();
@@ -1854,13 +1967,17 @@ impl<'a> Worker<'a> {
         }
         self.since_root_look = self.since_root_look.wrapping_add(1);
         let path = self.target(job);
-        // a folder above may have been replaced by a link (or moved away) since the proof: never remove through one
-        match self.walk_parents(&job.path, false) {
-            Ok(None) => return Outcome::Removed,
-            Ok(Some(_)) => {}
-            Err(reason) => return Outcome::Kept(format!("{} was left as it is ({reason})", job.path)),
-        }
         let was_gitlink = job.old.is_some_and(|(_, mode)| mode == GITLINK);
+        let is_file = !was_gitlink && matches!(job.seen.kind, Kind::File | Kind::Link);
+        let looked = if is_file { self.look_in_held_folder(job, &path) } else { None };
+        // a folder above may have been replaced by a link (or moved away) since the proof: never remove through one
+        if looked.is_none() {
+            match self.walk_parents(&job.path, false) {
+                Ok(None) => return Outcome::Removed,
+                Ok(Some(_)) => {}
+                Err(reason) => return Outcome::Kept(format!("{} was left as it is ({reason})", job.path)),
+            }
+        }
         if was_gitlink {
             // a submodule's folder goes only when it is empty (or is gone already), and stays with what it holds, as with Git
             let removed = std::fs::remove_dir(&path);
@@ -1872,7 +1989,7 @@ impl<'a> Worker<'a> {
             };
         }
         // the second look and the delete on one handle (see `write_in_place_with`)
-        let (now, meta, held) = second_look(&path);
+        let (now, meta, held) = looked.unwrap_or_else(|| second_look(&path));
         if now.kind == Kind::Missing {
             return Outcome::Removed;
         }
@@ -2179,7 +2296,11 @@ impl<'a> Worker<'a> {
         }
         match written {
             Ok(meta) if meta.len() == content.len() as u64 => {
-                Outcome::Wrote(entry_from(&job.path, mode, id, Some(&stat_of(&meta))))
+                let entry = entry_from(&job.path, mode, id, Some(&stat_of(&meta)));
+                match written_as(&content, matches!(content, Cow::Borrowed(_)), blob.data(), plan) {
+                    Some(how) => Outcome::WroteAs(entry, how),
+                    None => Outcome::Wrote(entry),
+                }
             }
             _ => Outcome::WroteUntrusted(entry_from(&job.path, mode, id, None)),
         }
@@ -2574,6 +2695,14 @@ pub(super) fn most_workers(items: usize) -> usize {
     items.min(cpus).clamp(1, 8)
 }
 
+/// The most threads that delete files. On Windows two were as fast as four and eight or faster, with 1,000 and with 10,000
+/// files, in many folders and in one (NTFS, a machine with 4 processors): the deletes of one disk wait for each other. Both ways
+/// to remove files ask here, that of files that were proved and that of everything in a folder.
+pub(super) fn most_removers(items: usize) -> usize {
+    let most = most_workers(items);
+    if cfg!(windows) { most.min(2) } else { most }
+}
+
 #[cfg(test)]
 thread_local! {
     /// For a test: the threads that this thread asks for are not to be had.
@@ -2664,6 +2793,29 @@ pub(crate) fn parallel_sized<T: Sync, R: Send, S>(
     parallel_lent(bytes, items, stop, None, init, work, tick, chunk)
 }
 
+/// [`parallel_chunked`] of deletes ([`most_removers`]).
+#[cfg(windows)]
+pub(super) fn parallel_removal<T: Sync, R: Send, S>(
+    items: &[T],
+    stop: &AtomicBool,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+    tick: &dyn Fn(),
+    chunk: usize,
+) -> Vec<Option<R>> {
+    parallel_up_to(most_removers(items.len()), 0, items, stop, None, init, work, tick, chunk)
+}
+
+/// [`parallel_chunked`] of objects that are asked for beside a proof, which has threads of its own.
+pub(crate) fn parallel_beside<T: Sync, R: Send, S>(
+    items: &[T],
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+) -> Vec<Option<R>> {
+    let most = most_workers(items.len()).min(2);
+    parallel_up_to(most, 0, items, &AtomicBool::new(false), None, init, work, &|| {}, 64)
+}
+
 /// [`parallel_sized`] where the calling thread begins with what the caller has already (`lent`) and makes its own (`init`)
 /// only when the work looks as if it would pay for threads: they each need one, and its price is known only then.
 ///
@@ -2671,6 +2823,22 @@ pub(crate) fn parallel_sized<T: Sync, R: Send, S>(
 /// of a worker goes on in the calling thread, as if there were one thread.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parallel_lent<T: Sync, R: Send, S>(
+    bytes: u64,
+    items: &[T],
+    stop: &AtomicBool,
+    lent: Option<S>,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+    tick: &dyn Fn(),
+    chunk: usize,
+) -> Vec<Option<R>> {
+    parallel_up_to(most_workers(items.len()), bytes, items, stop, lent, init, work, tick, chunk)
+}
+
+/// [`parallel_lent`] with `most` threads at most.
+#[allow(clippy::too_many_arguments)]
+fn parallel_up_to<T: Sync, R: Send, S>(
+    most: usize,
     bytes: u64,
     items: &[T],
     stop: &AtomicBool,
@@ -2685,7 +2853,6 @@ pub(crate) fn parallel_lent<T: Sync, R: Send, S>(
     }
     let mut out: Vec<Option<R>> = Vec::with_capacity(items.len());
     out.resize_with(items.len(), || None);
-    let most = most_workers(items.len());
     let given = given_workers(items.len());
     let mut workers =
         given.unwrap_or_else(|| usize::try_from(bytes / A_WORKERS_BYTES).unwrap_or(usize::MAX).clamp(1, most));
@@ -2972,6 +3139,8 @@ fn apply_counting(
         since_root_look: 0,
         checked: HashSet::new(),
         since_flush: 0,
+        #[cfg(windows)]
+        held: HeldFolder::default(),
     };
     // the worker of this thread
     let own_worker = || Worker { odb: repo.odb().ok().map_or_else(Default::default, Into::into), ..make_worker() };
@@ -2994,22 +3163,35 @@ fn apply_counting(
     if !prepared.root_holds() {
         return Err(replaced(changed, notices));
     }
-    let answers = parallel_lent(
+    let folders = by_folder(&removals);
+    let answers = parallel_up_to(
+        most_removers(removals.len()),
         0,
-        &removals,
+        &folders,
         &stop,
         Some(own_worker()),
         make_worker,
-        |worker, job| {
-            let outcome = worker.remove(job);
-            if matches!(outcome, Outcome::Full(_) | Outcome::Replaced) {
-                stop.store(true, Ordering::Relaxed);
+        |worker, jobs| {
+            let mut outcomes = Vec::with_capacity(jobs.len());
+            for job in jobs.iter() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let outcome = worker.remove(job);
+                if matches!(outcome, Outcome::Full(_) | Outcome::Replaced) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                outcomes.push(outcome);
             }
-            outcome
+            outcomes
         },
         tick,
         1,
     );
+    let answers = folders.iter().zip(answers).flat_map(|(jobs, outcomes)| {
+        let mut outcomes = outcomes.unwrap_or_default().into_iter();
+        jobs.iter().map(move |_| outcomes.next()).collect::<Vec<_>>()
+    });
     let mut removed_paths: Vec<&str> = Vec::new();
     let mut dropped: Vec<&str> = Vec::new();
     let mut full: Option<String> = None;
@@ -3170,6 +3352,7 @@ fn apply_counting(
     }
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut written: Vec<Vec<u8>> = Vec::new();
+    let mut written_as = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut object_changed = None;
     let mut unreadable = None;
@@ -3198,7 +3381,13 @@ fn apply_counting(
                 }
                 entries.push(entry);
             }
+            Some(Outcome::WroteAs(entry, how)) => {
+                written_as.push(Some(how));
+                written.push(entry.path.clone());
+                entries.push(entry);
+            }
             Some(Outcome::Wrote(entry)) => {
+                written_as.push(None);
                 written.push(entry.path.clone());
                 entries.push(entry);
             }
@@ -3221,6 +3410,7 @@ fn apply_counting(
             Some(Outcome::Removed | Outcome::Replaced | Outcome::Cancelled) | None => {}
         }
     }
+    debug_assert_eq!(written.len(), written_as.len());
     if cfg!(windows) {
         for (at, lost) in clashes.lost.iter().filter(|(at, _)| replaced.contains(writes[**at].path.as_str())) {
             if let Some(taker) = writes.iter().find(|job| job.path == lost.taker && same_file(job, writes[*at])) {
@@ -3267,7 +3457,16 @@ fn apply_counting(
     })?;
     if prepared.first_checkout {
         let Made { files, folders, .. } = Made::take(made);
-        return Ok(Applied { notices, written, created: files, created_folders: folders, entries, failed, clashed });
+        return Ok(Applied {
+            notices,
+            written,
+            written_as,
+            created: files,
+            created_folders: folders,
+            entries,
+            failed,
+            clashed,
+        });
     }
     // 3. the index: removals first (the entries that had the skip-worktree flag are noted before they go)
     let old_skip: HashMap<&str, ()> = writes
@@ -3279,8 +3478,9 @@ fn apply_counting(
         .map(|job| (job.path.as_str(), ()))
         .collect();
     // the old entries stay until the removals below; a path that is both removed and written keeps nothing, so that a file and a folder of one name never meet in it
-    if prepared.index_goes {
+    if prepared.leaves_the_index {
         dropped.clear();
+        entries.clear();
     }
     for path in &dropped {
         let _ = index.remove(Path::new(path), 0);
@@ -3322,7 +3522,7 @@ fn apply_counting(
         }
     }
     let Made { files, folders, .. } = Made::take(made);
-    Ok(Applied { notices, written, created: files, created_folders: folders, ..Applied::default() })
+    Ok(Applied { notices, written, written_as, created: files, created_folders: folders, ..Applied::default() })
 }
 
 #[cfg(test)]

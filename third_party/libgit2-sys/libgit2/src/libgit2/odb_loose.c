@@ -49,6 +49,9 @@ typedef struct loose_backend {
 	git_odb_backend_loose_options options;
 	size_t oid_hexsize;
 
+	/* Simple Git Desktop: README.md, patch 155. The disk doesn't let an open file be renamed */
+	git_atomic32 not_movable;
+
 	size_t objects_dirlen;
 	char objects_dir[GIT_FLEX_ARRAY];
 } loose_backend;
@@ -944,18 +947,49 @@ static int filebuf_flags(loose_backend *backend)
 	return flags;
 }
 
-/* Simple Git Desktop: README.md, patch 34 */
-static int filebuf_open(git_filebuf *file, const char *path, loose_backend *backend)
+/* Simple Git Desktop: README.md, patches 34 and 155. `where`: 0 or GIT_FILEBUF_IN_PLACE */
+static int filebuf_open(git_filebuf *file, const char *path, loose_backend *backend, int where)
 {
 	int libgit2 = (backend->options.flags & GIT_ODB_BACKEND_LOOSE_FSYNC) ||
 		git_repository__fsync_gitdir ? P_FSYNC_HOW_LIBGIT2 : 0;
+	int movable = git_atomic32_get(&backend->not_movable) ? 0 : GIT_FILEBUF_MOVABLE;
+	int error;
 
-	if (git_filebuf_open(file, path, filebuf_flags(backend),
-			backend->options.file_mode) < 0)
-		return -1;
+	if ((error = git_filebuf_open(file, path, filebuf_flags(backend) | where | movable,
+			backend->options.file_mode)) < 0)
+		return error;
+
+	if (movable && !file->movable)
+		git_atomic32_set(&backend->not_movable, 1);
 
 	file->fsync_how = p_fsync_wanted(P_FSYNC_OBJECT, libgit2);
 	return 0;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 155. Makes the file of an object in the
+ * folder where it stays. Of what a stopped program leaves there, `git gc` removes
+ * tmp_obj_* and nothing else.
+ */
+static int open_in_place(git_filebuf *file, const git_str *final_path, loose_backend *backend)
+{
+	git_str path = GIT_STR_INIT;
+	int error;
+
+	if ((error = git_str_set(&path, final_path->ptr,
+			final_path->size - (backend->oid_hexsize - 2))) < 0 ||
+	    (error = git_str_puts(&path, "tmp_obj")) < 0)
+		goto done;
+
+	error = filebuf_open(file, path.ptr, backend, GIT_FILEBUF_IN_PLACE);
+
+	/* (the first object of this folder) */
+	if (error == GIT_ENOTFOUND && (error = object_mkdir(final_path, backend)) == 0)
+		error = filebuf_open(file, path.ptr, backend, GIT_FILEBUF_IN_PLACE);
+
+done:
+	git_str_dispose(&path);
+	return error;
 }
 
 static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backend *_backend, git_object_size_t length, git_object_t type)
@@ -987,7 +1021,7 @@ static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backe
 	stream->stream.mode = GIT_STREAM_WRONLY;
 
 	if (git_str_joinpath(&tmp_path, backend->objects_dir, "tmp_object") < 0 ||
-		filebuf_open(&stream->fbuf, tmp_path.ptr, backend) < 0 ||
+		filebuf_open(&stream->fbuf, tmp_path.ptr, backend, 0) < 0 ||
 		stream->stream.write((git_odb_stream *)stream, hdr, hdrlen) < 0)
 	{
 		git_filebuf_cleanup(&stream->fbuf);
@@ -1194,7 +1228,8 @@ done:
 static int loose_backend__write(git_odb_backend *_backend, const git_oid *oid, const void *data, size_t len, git_object_t type)
 {
 	int error = 0;
-	git_str final_path = GIT_STR_INIT;
+	bool is_in_place;
+	git_str final_path = GIT_STR_INIT, tmp_path = GIT_STR_INIT;
 	char header[MAX_HEADER_LEN];
 	size_t header_len;
 	git_filebuf fbuf = GIT_FILEBUF_INIT;
@@ -1207,18 +1242,28 @@ static int loose_backend__write(git_odb_backend *_backend, const git_oid *oid, c
 		header, sizeof(header), len, type)) < 0)
 		goto cleanup;
 
-	if (git_str_joinpath(&final_path, backend->objects_dir, "tmp_object") < 0 ||
-		filebuf_open(&fbuf, final_path.ptr, backend) < 0)
-	{
-		error = -1;
+	/* Simple Git Desktop: README.md, patch 155 */
+	if ((error = object_file_name(&final_path, backend, oid)) < 0)
 		goto cleanup;
+
+	is_in_place = !open_in_place(&fbuf, &final_path, backend);
+
+	if (!is_in_place) {
+		/* (once more in the folder above, and what goes wrong there is told) */
+		git_error_clear();
+
+		if (git_str_joinpath(&tmp_path, backend->objects_dir, "tmp_object") < 0 ||
+			filebuf_open(&fbuf, tmp_path.ptr, backend, 0) < 0)
+		{
+			error = -1;
+			goto cleanup;
+		}
 	}
 
 	git_filebuf_write(&fbuf, header, header_len);
 	git_filebuf_write(&fbuf, data, len);
 
-	if (object_file_name(&final_path, backend, oid) < 0 ||
-		object_mkdir(&final_path, backend) < 0 ||
+	if ((!is_in_place && object_mkdir(&final_path, backend) < 0) ||
 		git_filebuf_commit_at(&fbuf, final_path.ptr) < 0)
 		error = -1;
 
@@ -1226,6 +1271,7 @@ cleanup:
 	if (error < 0)
 		git_filebuf_cleanup(&fbuf);
 	git_str_dispose(&final_path);
+	git_str_dispose(&tmp_path);
 	return error;
 }
 

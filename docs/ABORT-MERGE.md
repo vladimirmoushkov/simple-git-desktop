@@ -40,13 +40,16 @@ Git loses work without a word in five places: files that `git add -A` staged alo
 - **An abort that stopped halfway can be repeated.** Git refuses a file that already is as HEAD has it. The engine accepts it when its own record says that it wrote the file, and the content and the kind (file, executable, link) are HEAD's. Without the record it refuses like Git: such a file can also be the person's own doing, over a staged version that would be lost.
 - **After Git's words a refusal says what to do.**
 - **Files that lose something are named first, and the abort refuses when there are others by the time it runs.** The paths are compared, not their number. The app also refuses when HEAD, the branch, the merge, what is staged or a file in conflict is no longer what was counted (`abort_merge_as_seen`), and asks again.
+- **A staged file below a file in conflict is named, and the abort goes on.** An example is `a.txt/b` in the index while `a.txt` is in conflict. Git refuses the abort when `a.txt/b` is not in the folder as it was staged ("Entry 'a.txt/b' not uptodate"). The engine names `a.txt/b` among the files that would be lost, and ends at HEAD. The app stages no such file. The abort of a cherry-pick and Skip do the same.
 
-Refused by name, with nothing changed: a sparse checkout where a link stands in the place of a folder outside, a `reference-transaction` hook, a name in the index that is not text (among the files in conflict or staged), an autostash that cannot be read, a branch without a commit, SHA-256 and reftable repositories.
+Refused by name, with nothing changed: a sparse checkout where a link stands in the place of a folder outside, a `reference-transaction` hook, a name in the index that is not UTF-8 text (among the files in conflict or staged; for one that another program staged, the refusal says to unstage it there, which keeps the file), an autostash that cannot be read, a branch without a commit, SHA-256 and reftable repositories.
 
 ## What counts as lost
 
 - A file in conflict that is neither what the merge left (`AUTO_MERGE`) nor what HEAD has.
 - A staged file that is neither what the merge staged nor what HEAD has.
+
+What a file in conflict holds goes into the object store before the file is replaced, as `git add` would store it. A file that is still what the merge left has nothing of the person's in it: its object is there from the merge, and does not get a new time. (Git stores nothing in an abort.)
 
 Content is compared as `git add` would read it, so converted line ends are no difference. A deleted file and a submodule do not count: the file is in HEAD, and the folder is not touched. A file that was edited after it was staged is not in the count either, because it stops the abort.
 

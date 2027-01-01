@@ -1,6 +1,7 @@
 //! What the person reads when a merge, a cherry-pick or a stash apply is declined: what is not done, why, that nothing was
 //! changed, and what they can do.
 
+use super::abort::{ABORT_PICK, SKIP_PICK};
 use super::merge_compute::LOOK_FOR_DAMAGE;
 use crate::Unsupported;
 
@@ -19,6 +20,11 @@ pub(crate) const PICK_SEVERAL: Words =
     Words { operation: "cherry-pick these commits", way_out: "You can cherry-pick them with Git in a terminal" };
 pub(crate) const PICK_ON: Words =
     Words { operation: "continue this cherry-pick", way_out: "You can continue it with Git in a terminal" };
+/// The way back of a Skip. What it can't do before and after that is said of the cherry-pick ([`PICK_ON`]).
+pub(crate) const PICK_SKIPPED: Words =
+    Words { operation: SKIP_PICK, way_out: "You can skip it with Git in a terminal" };
+pub(crate) const PICK_ABORTED: Words =
+    Words { operation: ABORT_PICK, way_out: "You can abort it with Git in a terminal" };
 pub(crate) const APPLY: Words =
     Words { operation: "apply this stash", way_out: "You can apply it with Git in a terminal" };
 

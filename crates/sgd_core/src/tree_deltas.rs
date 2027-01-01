@@ -12,8 +12,10 @@
 use crate::native::{TreeDelta, check_tree_depth};
 use crate::object_id::Format;
 use git2::{Delta, ObjectType, Odb, OdbObject, Oid, Repository};
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -33,6 +35,18 @@ pub(crate) fn tree_deltas(
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<TreeDelta>, String> {
     compared_with(repo, before, after, None, stop)
+}
+
+/// The same for a question about many commits, which only shows its answer: see [`Folders::of_one_question`].
+pub(crate) fn tree_deltas_from(
+    repo: &Repository,
+    folders: &Folders<'_>,
+    before: Option<Oid>,
+    after: Oid,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<TreeDelta>, String> {
+    let found = compared(repo, Some(folders), before, after, None, stop);
+    found.or_else(|_| compared(repo, None, before, after, None, stop))
 }
 
 /// The same with the help of other threads when files changed in many folders. `with_handle` does the work it is given with
@@ -59,8 +73,65 @@ fn compared_with(
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<TreeDelta>, String> {
     let odb = repo.odb().ok();
-    let found = compared(repo, odb.as_ref(), before, after, helpers, stop);
+    let found = compared(repo, odb.as_ref().map(Folders::as_asked).as_ref(), before, after, helpers, stop);
     found.or_else(|_| compared(repo, None, before, after, None, stop))
+}
+
+/// Where the bytes of the folders come from.
+pub(crate) struct Folders<'o> {
+    odb: &'o Odb<'o>,
+    /// None: each is read when it is asked for, and has to be what its name says.
+    kept: Option<RefCell<Kept<'o>>>,
+}
+
+/// What one question has read so far.
+struct Kept<'o> {
+    folders: HashMap<Oid, Rc<OdbObject<'o>>>,
+    size: usize,
+    most: usize,
+}
+
+/// The bytes of folders that are kept for one question at most (one that is larger is kept alone).
+const MOST_KEPT: usize = 64 << 20;
+/// What a folder takes beside its bytes, about.
+const BESIDE: usize = 200;
+
+impl<'o> Folders<'o> {
+    fn as_asked(odb: &'o Odb<'o>) -> Folders<'o> {
+        Folders { odb, kept: None }
+    }
+
+    /// For a question about many commits. A folder is asked for by the commit that made it and by the one that changed it
+    /// next, and libgit2 keeps none of more than 4 KB: here each is read once. It is taken as it is, as Git takes it, without
+    /// the look whether its content is that of its name, which is most of the time a folder takes. So nothing may be written
+    /// from the answer, and nobody else gets these folders: whoever writes reads them again, with that look.
+    pub(crate) fn of_one_question(odb: &'o Odb<'o>) -> Folders<'o> {
+        Folders::keeping(odb, MOST_KEPT)
+    }
+
+    fn keeping(odb: &'o Odb<'o>, most: usize) -> Folders<'o> {
+        Folders { odb, kept: Some(RefCell::new(Kept { folders: HashMap::new(), size: 0, most })) }
+    }
+
+    fn read(&self, id: Oid) -> Result<Rc<OdbObject<'o>>, git2::Error> {
+        let Some(kept) = &self.kept else { return self.odb.read(id).map(Rc::new) };
+        let mut kept = kept.borrow_mut();
+        if let Some(folder) = kept.folders.get(&id) {
+            return Ok(Rc::clone(folder));
+        }
+        let folder = Rc::new(self.odb.read_unchecked(id)?);
+        if folder.kind() == ObjectType::Tree {
+            let size = folder.len() + BESIDE;
+            // (the next commits ask for the folders of the last ones: few of those that go are read again)
+            if kept.size + size > kept.most {
+                kept.folders.clear();
+                kept.size = 0;
+            }
+            kept.size += size;
+            kept.folders.insert(id, Rc::clone(&folder));
+        }
+        Ok(folder)
+    }
 }
 
 /// Two folders in the same place: where they are, the old tree, the new tree, how deep. One of them can be missing.
@@ -74,10 +145,10 @@ struct Pair {
 /// (the caller knows why it stopped and says so in its own words)
 const STOPPED: &str = "the read was stopped";
 
-/// The comparison. `lines`: the pairs are compared line by line where that is possible, from these objects.
+/// The comparison. `lines`: the pairs are compared line by line where that is possible, from these folders.
 fn compared(
     repo: &Repository,
-    lines: Option<&Odb<'_>>,
+    lines: Option<&Folders<'_>>,
     before: Option<Oid>,
     after: Oid,
     helpers: Option<&Helpers<'_>>,
@@ -112,10 +183,10 @@ struct Found {
 }
 
 impl Found {
-    fn compare(&mut self, repo: &Repository, lines: Option<&Odb<'_>>, pair: &Pair) -> Result<(), String> {
+    fn compare(&mut self, repo: &Repository, lines: Option<&Folders<'_>>, pair: &Pair) -> Result<(), String> {
         check_tree_depth(pair.depth).map_err(|error| format!("fatal: {error}"))?;
         let is_done = match lines {
-            Some(odb) => self.by_line(odb, pair).map_err(|error| error.message().to_string())?,
+            Some(folders) => self.by_line(folders, pair).map_err(|error| error.message().to_string())?,
             None => false,
         };
         if is_done { Ok(()) } else { self.by_name(repo, pair) }
@@ -146,8 +217,8 @@ impl Found {
     }
 
     /// Compares the bytes of two trees side by side. False, and nothing is changed: a line can't be taken as it stands.
-    fn by_line(&mut self, odb: &Odb<'_>, pair: &Pair) -> Result<bool, git2::Error> {
-        let read = |id: Option<Oid>| id.map(|id| odb.read(id)).transpose();
+    fn by_line(&mut self, folders: &Folders<'_>, pair: &Pair) -> Result<bool, git2::Error> {
+        let read = |id: Option<Oid>| id.map(|id| folders.read(id)).transpose();
         let (old, new) = (read(pair.old)?, read(pair.new)?);
         if [&old, &new].into_iter().flatten().any(|object| object.kind() != ObjectType::Tree) {
             return Ok(false);
@@ -306,6 +377,7 @@ impl Shared {
     /// Takes pairs until none is left and no thread is busy. Only the calling thread can ask `stop`; it tells the others.
     fn work(&self, repo: &Repository, threads: usize, stop: Option<&dyn Fn() -> bool>) {
         let odb = repo.odb().ok();
+        let folders = odb.as_ref().map(Folders::as_asked);
         let is_stopped = || stop.is_some_and(|stop| stop());
         let mut own = Found::default();
         let mut state = self.lock();
@@ -334,7 +406,7 @@ impl Shared {
                     if self.is_over.load(Relaxed) {
                         break;
                     }
-                    own.compare(repo, odb.as_ref(), pair)?;
+                    own.compare(repo, folders.as_ref(), pair)?;
                 }
                 Ok(())
             }));
@@ -359,7 +431,7 @@ impl Shared {
 }
 
 /// No object: the lines of an empty tree.
-fn data<'o>(object: &'o Option<OdbObject<'_>>) -> &'o [u8] {
+fn data<'o>(object: &'o Option<Rc<OdbObject<'_>>>) -> &'o [u8] {
     object.as_ref().map_or(&[], |object| object.data())
 }
 
@@ -496,6 +568,9 @@ mod tests {
             odb.write(ObjectType::Tree, b"").unwrap();
             let with_handle = with_handle(&folder);
             let helpers = at_once(&with_handle, || 3);
+            // (room for some of the folders of a few rounds)
+            let (folders, as_asked) = (Folders::keeping(&odb, 9_000), Folders::as_asked(&odb));
+            let mut forgotten = 0;
             // how often: line by line, by name, an error
             let mut ways = [0; 3];
             for round in 0..1_500 {
@@ -547,17 +622,24 @@ mod tests {
                 for before in [Some(other), None] {
                     let by_name = answer(compared(&repo, None, before, one, None, &|| false));
                     assert_eq!(answer(tree_deltas(&repo, before, one, &|| false)), by_name, "round {round}");
+                    let size = || folders.kept.as_ref().unwrap().borrow().size;
+                    let size_before = size();
+                    let of_many = tree_deltas_from(&repo, &folders, before, one, &|| false);
+                    assert_eq!(answer(of_many), by_name, "round {round}");
+                    assert!(size() <= 9_000, "round {round}");
+                    forgotten += usize::from(size() < size_before);
                     // (threads for each folder that waits: the answer is the same, and the error, too)
                     let with_helpers = compared_with(&repo, before, one, Some(&helpers), &|| false);
                     assert_eq!(answer(with_helpers), by_name, "round {round}");
                     let mut found = Found { pending: Vec::new(), files: Vec::new() };
                     let pair = Pair { prefix: b"x".to_vec(), old: before, new: Some(one), depth: 0 };
-                    let is_by_line = found.by_line(&odb, &pair).unwrap();
+                    let is_by_line = found.by_line(&as_asked, &pair).unwrap();
                     assert!(is_by_line || (found.pending.is_empty() && found.files.is_empty()), "round {round}");
                     ways[if by_name.is_err() { 2 } else { usize::from(!is_by_line) }] += 1;
                 }
             }
             assert!(ways.iter().all(|times| *times > 200), "each of them happened: {ways:?}");
+            assert!(forgotten > 20, "there was no room for all: {forgotten}");
         }
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -595,9 +677,52 @@ mod tests {
                 depth: 0,
             };
             let mut found = Found { pending: Vec::new(), files: Vec::new() };
-            assert_eq!(found.by_line(&odb, &pair).unwrap(), is_by_line, "{}", String::from_utf8_lossy(&old));
+            assert_eq!(
+                found.by_line(&Folders::as_asked(&odb), &pair).unwrap(),
+                is_by_line,
+                "{}",
+                String::from_utf8_lossy(&old)
+            );
         }
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A folder is read once for one question, a small one and one that libgit2 keeps nowhere. It is taken as it is, and nobody
+    /// else gets it: who reads it with the look at its content is told what is wrong.
+    #[test]
+    fn what_was_read_for_one_question_is_for_nobody_else() {
+        for count in [1, 300] {
+            let folder = std::env::temp_dir().join(format!("sgd-tree-question-{}-{count}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let repo = Repository::init_bare(&folder).unwrap();
+            let odb = repo.odb().unwrap();
+            let tree = |text: &[u8]| {
+                let blob = odb.write(ObjectType::Blob, text).unwrap();
+                let names: Vec<String> = (0..count).map(|number| format!("file{number:04}")).collect();
+                let line = |name: &String| [format!("100644 {name}\0").as_bytes(), blob.as_bytes()].concat();
+                (odb.write(ObjectType::Tree, &names.iter().flat_map(line).collect::<Vec<u8>>()).unwrap(), blob)
+            };
+            let ((old, _), (new, _), (other, blob)) = (tree(b"old"), tree(b"new"), tree(b"other"));
+            let file = |id: Oid| folder.join("objects").join(&id.to_string()[..2]).join(&id.to_string()[2..]);
+            std::fs::remove_file(file(new)).unwrap();
+            std::fs::rename(file(other), file(new)).unwrap();
+
+            let repo = Repository::open_bare(&folder).unwrap();
+            let odb = repo.odb().unwrap();
+            let folders = Folders::of_one_question(&odb);
+            let found = |folders: &Folders<'_>| {
+                let found = tree_deltas_from(&repo, folders, Some(old), new, &|| false)?;
+                assert!(found.len() == count && found.iter().all(|file| file.new == Some((blob, 0o100644))));
+                Ok::<_, String>(())
+            };
+            found(&folders).unwrap();
+            assert!(odb.read(new).is_err() && repo.find_tree(new).is_err(), "{count}");
+            assert!(tree_deltas(&repo, Some(old), new, &|| false).is_err(), "{count}");
+            std::fs::remove_file(file(new)).unwrap();
+            found(&folders).unwrap();
+            assert!(found(&Folders::of_one_question(&odb)).unwrap_err().contains(&new.to_string()), "{count}");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
     }
 
     /// Two trees of `folders` folders with ten folders each, in which each file differs; and the number of the files.
@@ -710,9 +835,13 @@ mod tests {
                 asked.set(asked.get() + 1);
                 asked.get() > after
             };
-            let error =
-                compared_with(&repo, Some(old), new, Some(&helpers), &stop).map(|found| found.len()).unwrap_err();
-            assert_eq!((error.as_str(), held.load(Relaxed)), (STOPPED, 0), "after {after}");
+            let ended = compared_with(&repo, Some(old), new, Some(&helpers), &stop).map(|found| found.len());
+            assert_eq!(held.load(Relaxed), 0, "after {after}");
+            match ended {
+                Err(error) => assert_eq!(error, STOPPED, "after {after}"),
+                // (the caller asks for the folders it compares itself: where the helpers took most of them, it was done before)
+                Ok(count) => assert!(after >= 100 && asked.get() <= after && count == files, "after {after}: {count}"),
+            }
             // (and once more by the way that would name a fault)
             assert!(asked.get() <= after + 4, "asked {} times, stopped after {after}", asked.get());
         }

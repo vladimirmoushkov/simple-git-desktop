@@ -1,0 +1,134 @@
+diff --git a/crates/sgd_core/src/native_write/discard.rs b/crates/sgd_core/src/native_write/discard.rs
+index f21c03814..c86d05e2b 100644
+--- a/crates/sgd_core/src/native_write/discard.rs
++++ b/crates/sgd_core/src/native_write/discard.rs
+@@ -28,9 +28,7 @@ use crate::model::{Change as Listed, RepositoryLocation};
+ use crate::native::{BytesOf, bytes_of_content, with_crs};
+ use crate::native_lfs::{RACY_MARGIN, change_is_settled};
+ use crate::native_patch::attributes::ReadOrder;
+-use crate::native_patch::convert::{Converter, Plan};
+ use crate::native_stash_push::{entry_of, stash_ident, subject_of};
+-use crate::native_write::Objects;
+ use crate::native_write::checkout_guards::{self, Change};
+ use crate::native_write::hooks::{HookSet, Strength};
+ use crate::native_write::identity::{self, Role};
+@@ -41,9 +39,7 @@ use crate::native_write::merge_compute::LOOK_FOR_DAMAGE;
+ use crate::native_write::refs::HeadState;
+ use crate::native_write::staging::{StashRules, Storing};
+ use crate::native_write::tree_paths::TreePaths;
+-use crate::native_write::worktree_guard::{
+-    AsWritten, MoveRequest, Wording, disk_holds, expected_bytes, prove_move_across,
+-};
++use crate::native_write::worktree_guard::{AsWritten, MoveRequest, Wording, prove_move_across};
+ use crate::native_write::worktree_writer::{
+     self, Kind, Replace, Seen, WrittenAs, delete_seen, digest, second_look, see_with_metadata,
+ };
+@@ -1475,71 +1471,14 @@ impl<'a> Written<'a> {
+ 
+ /// Whether `look` is what the discard left at the path of `record`: a file whose content the repository has, or no file.
+ fn is_as_left(record: &Undo, look: &Look, written: &Written<'_>, settings: Settings) -> Result<bool> {
+-    match content_left(record, look, settings) {
+-        Ok(content) => written.holds(&record.path, content),
+-        Err(answer) => Ok(answer),
+-    }
+-}
+-
+-/// The content that [`is_as_left`] asks the file for, or its answer where there is none to ask for.
+-fn content_left(record: &Undo, look: &Look, settings: Settings) -> std::result::Result<(Oid, u32), bool> {
+     let Some((id, mode)) = record.left else {
+-        return Err(matches!(look.seen.kind, Kind::Missing | Kind::Dir));
++        return Ok(matches!(look.seen.kind, Kind::Missing | Kind::Dir));
+     };
+     let is_link = mode == SYMLINK && settings.symlinks;
+     let same_bit =
+         !cfg!(unix) || !settings.filemode || is_link || (mode & 0o100 != 0) == (look.permissions & 0o100 != 0);
+     let kind = if is_link { Kind::Link } else { Kind::File };
+-    if look.seen.kind == kind && same_bit { Ok((id, mode)) } else { Err(false) }
+-}
+-
+-/// What a thread needs to hold one file against what the first rules write for it.
+-struct Compared {
+-    path: String,
+-    content: (Oid, u32),
+-    plans: Vec<Plan>,
+-}
+-
+-/// For each record, whether the file is plainly what the discard left: what the first rules write for that content.
+-/// The files are read and compared by several threads; the rules are asked on the calling thread. No program runs on
+-/// any of them: [`AsWritten::plans`] has no filter (a file that names one has the stored text alone). False says nothing:
+-/// [`is_as_left`] asks the rest (the second rules, Git LFS, and whatever is not a content to compare).
+-fn plainly_as_left(
+-    repo: &Repository,
+-    workdir: &Path,
+-    written: &Written<'_>,
+-    (undo, items): (&[Undo], &[Item]),
+-    settings: Settings,
+-    cancel: &Cancel,
+-) -> Result<Vec<bool>> {
+-    let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|error| native_write::fatal(&error))?;
+-    let converter =
+-        Converter::from_config(&config).map_err(|reason| unsupported_error(UNDO.to_string(), reason.to_string()))?;
+-    let asked: Vec<Option<Compared>> = undo
+-        .iter()
+-        .zip(items)
+-        .map(|(record, item)| {
+-            if !record.on_disk || item.staged() != record.after {
+-                return None;
+-            }
+-            let content = content_left(record, &item.look, settings).ok().filter(|content| content.1 != GITLINK)?;
+-            Some(Compared { path: record.path.clone(), content, plans: written.0[0].plans(&record.path, content.1) })
+-        })
+-        .collect();
+-    let (workdir, objects, asking) = (workdir.to_path_buf(), Objects::of(repo), cancel.clone());
+-    let holds = move |odb: &mut Option<git2::Odb<'static>>, asked: &Option<Compared>| -> Result<bool> {
+-        asking.check()?;
+-        let (Some(odb), Some(Compared { path, content: (id, mode), plans })) = (odb, asked) else { return Ok(false) };
+-        // (a large one is left for the calling thread, which holds one at a time)
+-        if !odb.read_header(*id).is_ok_and(|(size, _)| size as u64 <= crate::plain_file::HELD) {
+-            return Ok(false);
+-        }
+-        Ok(plans.iter().any(|plan| {
+-            expected_bytes(odb, &converter, *plan, *id, *mode)
+-                .is_some_and(|bytes| disk_holds(&workdir, path, &bytes, settings.symlinks, *mode))
+-        }))
+-    };
+-    look_at_many(MANY_READS, &Arc::new(asked), 16, move || objects.open().ok(), holds).collect()
++    Ok(look.seen.kind == kind && same_bit && written.holds(&record.path, (id, mode))?)
+ }
+ 
+ /// The object that has the bytes a file had, or that they are made of, and whether a CR is put before every LF. None:
+@@ -1770,10 +1709,9 @@ fn undo(
+     let mut others: Vec<&str> = Vec::new();
+     {
+         let written = Written::new(git, &txn.repo, &txn.index, cancel)?;
+-        let plainly = plainly_as_left(&txn.repo, &workdir, &written, (undo, &items), settings, cancel)?;
+-        for ((record, item), plainly) in undo.iter().zip(&items).zip(plainly) {
++        for (record, item) in undo.iter().zip(&items) {
+             let same = item.staged() == record.after
+-                && (!record.on_disk || plainly || is_as_left(record, &item.look, &written, settings)?);
++                && (!record.on_disk || is_as_left(record, &item.look, &written, settings)?);
+             if !same {
+                 others.push(&record.path);
+             }
+diff --git a/crates/sgd_core/src/native_write/worktree_guard.rs b/crates/sgd_core/src/native_write/worktree_guard.rs
+index d2c57ab0c..cc32db526 100644
+--- a/crates/sgd_core/src/native_write/worktree_guard.rs
++++ b/crates/sgd_core/src/native_write/worktree_guard.rs
+@@ -1232,7 +1232,7 @@ impl<'a> AsWritten<'a> {
+     }
+ 
+     /// The rules for the file can be the other branch's by now, or not yet: the stored text counts as well.
+-    pub(super) fn plans(&self, path: &str, mode: u32) -> Vec<Plan> {
++    fn plans(&self, path: &str, mode: u32) -> Vec<Plan> {
+         let mut plans = vec![Plan::UNTOUCHED];
+         if mode != SYMLINK
+             && let Ok(resolved) = self.rules.resolve(path, &self.view)
+@@ -1324,7 +1324,7 @@ impl<'a> AsWritten<'a> {
+     }
+ }
+ 
+-pub(super) fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode: u32) -> bool {
++fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode: u32) -> bool {
+     let full = workdir.join(path);
+     if mode == SYMLINK
+         && symlinks

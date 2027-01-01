@@ -290,6 +290,20 @@ impl Index {
     /// given 'source_entry', it will be replaced. Otherwise, the 'source_entry'
     /// will be added.
     pub fn add(&mut self, entry: &IndexEntry) -> Result<(), Error> {
+        self.add_by(entry, raw::git_index_add)
+    }
+
+    /// [`Index::add`] without its question whether the object is there. The caller has just written the object itself: see
+    /// [`Odb::write_told`](crate::Odb::write_told). Everything else is asked and done as there. Added by Simple Git Desktop.
+    pub fn add_written(&mut self, entry: &IndexEntry) -> Result<(), Error> {
+        self.add_by(entry, raw::git_index__add_written)
+    }
+
+    fn add_by(
+        &mut self,
+        entry: &IndexEntry,
+        add: unsafe extern "C" fn(*mut raw::git_index, *const raw::git_index_entry) -> libc::c_int,
+    ) -> Result<(), Error> {
         let path = CString::new(&entry.path[..])?;
 
         // libgit2 encodes the length of the path in the lower bits of the
@@ -323,10 +337,7 @@ impl Index {
                 nanoseconds: entry.ctime.nanoseconds(),
             },
         };
-        unsafe {
-            try_call!(raw::git_index_add(self.raw, &raw));
-        }
-        Ok(())
+        crate::call::c_try(unsafe { add(self.raw, &raw) }).map(|_| ())
     }
 
     /// Add or update an index entry from a buffer in memory

@@ -630,6 +630,77 @@ fn undo_gives_the_bytes_back_that_a_conversion_would_change() {
     }
 }
 
+/// A file with CR LF whose content the copy has with LF is not stored a second time: Undo makes its bytes from the copy,
+/// whatever the rules of line ends are by then.
+#[test]
+fn undo_gives_the_bytes_back_after_the_rules_of_line_ends_changed() {
+    let sb = Sandbox::new("discard_rules");
+    let dir = sb.path("engine");
+    fixture(&dir);
+    git_ok(&dir, &["config", "core.autocrlf", "true"]);
+    let written = "one\r\nchanged\r\r\n\r\nno end\r";
+    write(&dir, "a.txt", written);
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &["a.txt"]).unwrap();
+    git_ok(&dir, &["config", "core.autocrlf", "false"]);
+    write(&dir, ".gitattributes", "a.txt text eol=crlf\n");
+    git.undo_discard(&location(&dir), &done, None, &Cancel::new()).unwrap();
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), written.as_bytes());
+}
+
+/// A file that another program makes at the name between the last look and the write of the bytes it had is theirs: it
+/// stays, and Undo says so.
+#[test]
+fn a_file_made_while_undo_writes_the_bytes_stays_and_is_named() {
+    let (_sb, dir) = case("made-at-the-name");
+    git_ok(&dir, &["config", "core.autocrlf", "true"]);
+    // (the writer gives this file CR LF, and it had none: Undo writes the bytes it had itself)
+    write(&dir, "a.txt", "one\nchanged\n");
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &["a.txt"]).unwrap();
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = reached.clone();
+    let at = dir.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+        if step == "undo:name" {
+            seen.store(true, std::sync::atomic::Ordering::Relaxed);
+            write(&at, "a.txt", "another program's\n");
+        }
+        None
+    })));
+    let notices = git.undo_discard(&location(&dir), &done, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let notices = notices.unwrap();
+    assert!(reached.load(std::sync::atomic::Ordering::Relaxed), "Undo wrote no bytes of its own");
+    assert_eq!(read(&dir, "a.txt"), "another program's\n");
+    assert!(notices.iter().any(|notice| notice.starts_with("a.txt changed while")), "{notices:?}");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.iter().all(|name| !name.to_string_lossy().contains("sgd")), "{left:?}");
+}
+
+/// The old file is gone before its name is taken: where that fails, Undo says so, and where the content is.
+#[test]
+fn an_undo_that_cannot_take_the_name_says_that_the_file_is_gone() {
+    let (_sb, dir) = case("name-not-taken");
+    git_ok(&dir, &["config", "core.autocrlf", "true"]);
+    write(&dir, "a.txt", "one\nchanged\n");
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &["a.txt"]).unwrap();
+    sgd_core::native_write::set_failpoint(Some(Box::new(|step| (step == "undo:name").then_some(false))));
+    let notices = git.undo_discard(&location(&dir), &done, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let notices = notices.unwrap();
+    assert!(!dir.join("a.txt").exists());
+    let said = notices.iter().find(|notice| notice.starts_with("a.txt could not be written as it was"));
+    assert!(
+        said.is_some_and(|said| said.contains("is gone from the folder") && said.contains("stash list")),
+        "{notices:?}"
+    );
+    assert_eq!(git_ok(&dir, &["show", "stash@{0}:a.txt"]), "one\nchanged\n");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.iter().all(|name| !name.to_string_lossy().contains("sgd")), "{left:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn undo_gives_the_permissions_back() {
@@ -997,6 +1068,138 @@ fn undo_never_writes_over_something_newer() {
     std::fs::remove_dir(dir.join("new")).unwrap();
     write(&dir, "new", "a file where the folder was\n");
     run(&dir, &done, "new is where new/x.txt has to be");
+}
+
+/// With many files, which are compared by several threads: those that changed are named in the order of the records.
+#[test]
+fn undo_names_the_newer_files_of_many_in_their_order() {
+    let (_sb, dir) = case("undo-many");
+    let names: Vec<String> = (0..700).map(|file| format!("many-{file:03}.txt")).collect();
+    for name in &names {
+        write(&dir, name, &format!("{name}\n"));
+    }
+    git_ok(&dir, &["add", "."]);
+    git_ok(&dir, &["commit", "-q", "-m", "many"]);
+    for name in &names {
+        write(&dir, name, "changed\n");
+    }
+    let git = engine();
+    let all: Vec<&str> = names.iter().map(String::as_str).collect();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &all).unwrap();
+    for file in [650, 7, 61] {
+        write(&dir, &names[file], "newer work\n");
+    }
+    let before = (state(&dir), stash_list(&dir));
+    let error = git.undo_discard(&location(&dir), &done, None, &Cancel::new()).expect_err("undone");
+    let said = "many-007.txt, many-061.txt, many-650.txt changed after the discard";
+    assert!(format!("{error:#}").contains(said), "{error:#}");
+    assert_eq!((state(&dir), stash_list(&dir)), before);
+}
+
+/// A folder that becomes a link after the files were looked at: nothing is written through it.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_becomes_a_link_while_undo_runs_is_not_written_through() {
+    let (_sb, dir) = case("undo-link-later");
+    write(&dir, "sub/x.txt", "x\n");
+    git_ok(&dir, &["add", "sub"]);
+    git_ok(&dir, &["commit", "-q", "-m", "sub"]);
+    write(&dir, "sub/x.txt", "changed\n");
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &["sub/x.txt"]).unwrap();
+    let before = stash_list(&dir);
+    let at = dir.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+        if step == "undo:looked" {
+            std::fs::rename(at.join("sub"), at.join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink("elsewhere", at.join("sub")).unwrap();
+        }
+        None
+    })));
+    let undone = git.undo_discard(&location(&dir), &done, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let error = undone.expect_err("undone");
+    println!("EVIDENCE|said {error:#}");
+    assert!(format!("{error:#}").contains("sub/x.txt changed after the discard"), "{error:#}");
+    assert_eq!(read(&dir, "elsewhere/x.txt"), "x\n");
+    assert_eq!(stash_list(&dir), before);
+}
+
+/// What another program writes over a file right after Undo wrote it stays, and shows as changed: the index has the times
+/// of the file that Undo wrote.
+#[test]
+fn what_is_written_over_a_file_of_an_undo_shows_as_changed() {
+    let (_sb, dir) = case("undo-then-written");
+    change_a(&dir);
+    git_ok(&dir, &["add", "a.txt"]);
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Staged, &["a.txt"]).unwrap();
+    let at = dir.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+        if step == "undo:written" {
+            write(&at, "a.txt", "one\nSIX\nthree\n");
+        }
+        None
+    })));
+    let undone = git.undo_discard(&location(&dir), &done, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    undone.unwrap();
+    assert_eq!(read(&dir, "a.txt"), "one\nSIX\nthree\n");
+    assert_eq!(git_ok(&dir, &["status", "--porcelain", "a.txt"]), "MM a.txt\n");
+}
+
+/// A file that another program writes while Undo runs, with the same length and the modification time put back, is still
+/// noticed: before the look is repeated (Undo refuses), and before the file is written over (it stays).
+#[test]
+fn a_file_saved_with_its_time_put_back_while_undo_runs_stays() {
+    for at_step in ["undo:read", "undo:files"] {
+        let (_sb, dir) = case(&format!("undo-behind-the-time-{}", &at_step[5..]));
+        change_a(&dir);
+        let git = engine();
+        let done = discard(&git, &dir, DiscardList::Unstaged, &["a.txt"]).unwrap();
+        // (old enough that the times count as sure)
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        let at = dir.clone();
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+            if step == at_step {
+                let time = std::fs::metadata(at.join("a.txt")).unwrap().modified().unwrap();
+                write(&at, "a.txt", "one\ntwo\nTHREE\n");
+                std::fs::File::options().write(true).open(at.join("a.txt")).unwrap().set_modified(time).unwrap();
+            }
+            None
+        })));
+        let undone = git.undo_discard(&location(&dir), &done, None, &Cancel::new());
+        sgd_core::native_write::set_failpoint(None);
+        match at_step {
+            "undo:read" => {
+                let error = undone.expect_err(at_step);
+                assert!(format!("{error:#}").contains("a.txt changed after the discard"), "{error:#}");
+            }
+            _ => {
+                let notices = undone.expect(at_step);
+                assert!(notices.iter().any(|notice| notice.starts_with("a.txt changed while")), "{notices:?}");
+            }
+        }
+        assert_eq!(read(&dir, "a.txt"), "one\ntwo\nTHREE\n", "{at_step}");
+    }
+}
+
+/// A file whose stored content has CRs that staging takes out: staging makes another object of the unchanged file, and
+/// its content decides.
+#[test]
+fn undo_takes_a_file_that_staging_makes_another_object_of() {
+    let (_sb, dir) = case("undo-crlf-stored");
+    write(&dir, "crlf.txt", "one\r\ntwo\r\n");
+    git_ok(&dir, &["-c", "core.autocrlf=false", "add", "crlf.txt"]);
+    git_ok(&dir, &["commit", "-q", "-m", "crlf"]);
+    write(&dir, ".gitattributes", "*.txt text\n");
+    git_ok(&dir, &["add", ".gitattributes"]);
+    git_ok(&dir, &["commit", "-q", "-m", "rules"]);
+    write(&dir, "crlf.txt", "one\r\nTWO\r\n");
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &["crlf.txt"]).unwrap();
+    git.undo_discard(&location(&dir), &done, None, &Cancel::new()).unwrap();
+    assert_eq!(read(&dir, "crlf.txt"), "one\r\nTWO\r\n");
 }
 
 /// `post-checkout` once for the whole call, after the files, with HEAD twice and 0, and not when only new files go; a

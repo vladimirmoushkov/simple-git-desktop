@@ -115,7 +115,9 @@ pub use crate::message::{
 };
 pub use crate::note::{Note, Notes};
 pub use crate::object::Object;
-pub use crate::odb::{Odb, OdbObject, OdbPackwriter, OdbReader, OdbWriter, Outside, PackOutside};
+pub use crate::odb::{
+    NewPacks, Odb, OdbObject, OdbPackwriter, OdbReader, OdbWriter, Outside, PackOutside,
+};
 pub use crate::oid::ObjectFormat;
 pub use crate::oid::Oid;
 pub use crate::packbuilder::{PackBuilder, PackBuilderStage};
@@ -123,6 +125,7 @@ pub use crate::patch::Patch;
 pub use crate::pathspec::{Pathspec, PathspecFailedEntries, PathspecMatchList};
 pub use crate::pathspec::{PathspecDiffEntries, PathspecEntries};
 pub use crate::proxy_options::ProxyOptions;
+pub use crate::push_objects::PushObjects;
 pub use crate::push_update::PushUpdate;
 pub use crate::rebase::{Rebase, RebaseOperation, RebaseOperationType, RebaseOptions};
 pub use crate::refdb::{RefFormat, Refdb};
@@ -749,6 +752,7 @@ mod packbuilder;
 mod patch;
 mod pathspec;
 mod proxy_options;
+mod push_objects;
 mod push_update;
 mod rebase;
 mod refdb;

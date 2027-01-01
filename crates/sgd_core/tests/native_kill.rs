@@ -126,6 +126,40 @@ fn relative_side(scene: &Scene) {
     assert!(std::fs::read_to_string(scene.fixture.side.join(".git")).unwrap().starts_with("gitdir: ../"));
 }
 
+/// A file with LF where the rules of the repository ask for CR LF: Undo of its discard writes the bytes it had itself,
+/// after the writer of the working files.
+fn a_file_without_crs(scene: &Scene) {
+    let (sandbox, repo) = (&scene.fixture.sandbox, &scene.fixture.repo);
+    sandbox.write(repo, "lines.txt", "one\ntwo\n");
+    run(repo, &["add", "lines.txt"]);
+    run(repo, &["commit", "--quiet", "-m", "lines"]);
+    run(repo, &["config", "core.autocrlf", "true"]);
+    sandbox.write(repo, "lines.txt", "one\nchanged\n");
+}
+
+/// The branch `links` has a link where there is another one, where there is a file, and where there is nothing.
+fn links_on_a_branch(scene: &Scene) {
+    let (sandbox, repo) = (&scene.fixture.sandbox, &scene.fixture.repo);
+    let link = |target: &str, name: &str| {
+        let _ = std::fs::remove_file(repo.join(name));
+        std::os::unix::fs::symlink(target, repo.join(name)).unwrap();
+    };
+    sandbox.write(repo, "a-file", "a file\n");
+    link("a-file", "another-link");
+    run(repo, &["add", "a-file", "another-link"]);
+    run(repo, &["commit", "--quiet", "-m", "a file and a link"]);
+    run(repo, &["switch", "--quiet", "-c", "links"]);
+    for name in ["a-file", "another-link", "nothing"] {
+        link("elsewhere", name);
+    }
+    run(repo, &["add", "a-file", "another-link", "nothing"]);
+    run(repo, &["commit", "--quiet", "-m", "links"]);
+    run(repo, &["switch", "--quiet", "-"]);
+}
+
+// (a name that ends in "discard": a kill inside its discard leaves one more copy in the stash list, as for the others)
+const BYTES_BACK: &str = "bytes written by undo_discard";
+
 fn rows() -> Vec<Row> {
     let mut rows = writes();
     rows.retain(|row| !THE_SAME.contains(&row.name));
@@ -135,6 +169,9 @@ fn rows() -> Vec<Row> {
     rows.push(after(large_files, "stage of large files", |git, on| {
         let paths = ["one.bin", "two.bin"].map(|path| writes::change(path, '.', 'M'));
         done(git.stage(&on.repo, &paths))
+    }));
+    rows.push(after(links_on_a_branch, "switch to links", |git, on| {
+        git.switch(&on.repo, "links", None, &Cancel::new())
     }));
     rows.push(after(sparse_with_settings, "add_worktree beside a sparse checkout", |git, on| {
         let path = on.fixture.sandbox.path(&["added"]);
@@ -151,6 +188,13 @@ fn rows() -> Vec<Row> {
         git.move_worktree(&on.repo, &on.worktree(&on.fixture.side), &on.fixture.sandbox.path(&["moved"]))
     }));
     rows.push(after(files_of_every_kind, "every kind: discard", |git, on| done(every_kind_discarded(git, on))));
+    rows.push(after(a_file_without_crs, BYTES_BACK, |git, on| {
+        let seen =
+            git.discard_preview(&on.repo, &[writes::change("lines.txt", '.', 'M')], sgd_core::DiscardList::Unstaged)?;
+        let keep = sgd_core::Keep::AsStash("Discarded: 1 file".to_string());
+        let discarded = git.discard(&on.repo, &seen, &keep, None, &Cancel::new())?;
+        writes::all_done(git.undo_discard(&on.repo, &discarded, None, &Cancel::new()))
+    }));
     rows.push(after(files_of_every_kind, "every kind: undo_discard", |git, on| {
         let discarded = every_kind_discarded(git, on)?;
         writes::all_done(git.undo_discard(&on.repo, &discarded, None, &Cancel::new()))
@@ -423,7 +467,7 @@ fn killed_at_each_step(row: &Row) -> Vec<String> {
             lost.into_iter().chain(had.intersection(&left).filter(|id| !at_the_end.contains(*id))).collect();
         // (a stash has the text of a file, as Git's has, and not the line ends that Git converts: those bytes are an object
         // for Undo, which nothing names)
-        if name == "every kind: undo_discard" {
+        if name == "every kind: undo_discard" || name == BYTES_BACK {
             lost.retain(|id| tried(&scene.fixture.repo, &["cat-file", "-e", id]).is_err());
         }
         let last = again.rsplit(" THEN ").next().unwrap();
@@ -511,6 +555,7 @@ const TOLD: &[(&str, &str)] = &[
     ("undo_discard", "changed since it was read"),
     ("every kind: discard", "changed since it was read"),
     ("every kind: undo_discard", "changed since it was read"),
+    (BYTES_BACK, "changed since it was read"),
 ];
 
 /// The writes that are killed nowhere, and why there is no step in them.
@@ -547,6 +592,36 @@ fn a_write_that_is_killed_can_be_made_again_or_says_what_is_left() {
     let wrong: Vec<&String> = report.iter().filter(|line| line.starts_with('!')).collect();
     assert!(wrong.is_empty(), "{} of {}:\n{wrong:#?}", wrong.len(), report.len());
     assert!(only.is_some() || report.len() > rows.len() * 2, "{} steps", report.len());
+}
+
+/// Between the delete of the file and the taking of its name, Undo of a discard can be killed: that one file is missing
+/// then and every other is as it was, and the copy in the stash list has it.
+#[test]
+fn a_kill_while_undo_writes_the_bytes_leaves_the_copy_in_the_stash_list() {
+    if std::env::var(TASK).is_ok() {
+        return;
+    }
+    let scene = Scene::new(Kind::FilesSha1, "bytes-back");
+    a_file_without_crs(&scene);
+    let repo = &scene.fixture.repo;
+    // (the temporary file that the next write takes away is not one of the person's)
+    let theirs = |file: &PathBuf| {
+        let name = file.file_name().unwrap().to_string_lossy();
+        name != "lines.txt" && !name.starts_with(".sgd-write-")
+    };
+    let others = || files(repo).into_iter().filter(theirs).collect::<std::collections::BTreeSet<_>>();
+    let stashes = || ask(repo, &["stash", "list"]).lines().count();
+    let (before, copies) = (others(), stashes());
+    let output = in_a_process(BYTES_BACK, "undo:name", &scene.fixture.sandbox.root);
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{output:?}");
+    assert!(!repo.join("lines.txt").exists());
+    assert_eq!(others(), before);
+    assert_eq!(stashes(), copies + 1);
+    assert_eq!(ask(repo, &["show", "stash@{0}:lines.txt"]), "one\nchanged\n");
+    // (the lock of the program that is gone is the person's to remove, as with Git)
+    std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
+    run(repo, &["checkout", "--quiet", "stash@{0}", "--", "lines.txt"]);
+    assert_eq!(std::fs::read(repo.join("lines.txt")).unwrap(), b"one\r\nchanged\r\n");
 }
 
 /// A kill between the making of a lock and its record in the owner file: nothing proves whose lock it is, so it stays, and

@@ -49,7 +49,7 @@ impl Compared {
             match ours.patch(&place, &asked) {
                 Err(error) => self.wrong.push(format!("{what}: {error:#}")),
                 Ok(lines) if lines != oracle::patch_lines(&theirs) => {
-                    let lines: Vec<_> = lines.into_iter().map(|line| line.text).collect();
+                    let lines: Vec<_> = lines.into_iter().map(|line| line.text.to_string()).collect();
                     let theirs = String::from_utf8_lossy(&theirs);
                     self.wrong.push(format!("{what}: shown\n{}\nby Git\n{theirs}", lines.join("\n")));
                 }

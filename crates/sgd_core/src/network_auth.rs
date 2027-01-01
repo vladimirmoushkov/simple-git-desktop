@@ -5,6 +5,7 @@
 //! Manager program is ever started.
 
 use crate::Git;
+use crate::network_certificates::{Accepted, Known, PassedOver, hash_of};
 use crate::network_error::{NeedsSignIn, SignInPlace, SignInReason};
 use crate::network_policy::percent_decode;
 use crate::network_sign_in_scope::{Scope, names_of};
@@ -387,6 +388,8 @@ pub(crate) struct NetworkSettings {
     trusted_certificates: Mutex<Vec<(String, u16, Vec<u8>)>>,
     /// The same decision restored from the settings of an earlier run: host, port and the certificate's fingerprint.
     trusted_fingerprints: Mutex<Vec<(String, u16, String)>>,
+    /// See there.
+    passed_over: PassedOver,
     /// (connect, read) in milliseconds; None is the default of [`DEFAULT_CONNECT_TIMEOUT`] and [`DEFAULT_READ_TIMEOUT`].
     timeouts: Mutex<Option<(u32, u32)>>,
     /// See [`Git::set_server_work_limit`].
@@ -573,6 +576,19 @@ impl NetworkSettings {
                     .iter()
                     .any(|(h, p, known)| *h == host && *p == port && *known == fingerprint)
             }
+    }
+
+    /// What [`Self::is_certificate_trusted`] goes by, for an operation that begins now with an address of this port.
+    pub(crate) fn known_certificates(&self, port: u16) -> Known {
+        let one = |host: &String, hash| Accepted { host: host.clone(), port, hash };
+        let trusted = self.trusted_certificates.lock().unwrap();
+        let mut all: Vec<Accepted> =
+            trusted.iter().filter(|(_, p, _)| *p == port).map(|(host, _, der)| one(host, hash_of(der))).collect();
+        drop(trusted);
+        let restored = self.trusted_fingerprints.lock().unwrap();
+        let restored = restored.iter().filter(|(_, p, _)| *p == port);
+        all.extend(restored.filter_map(|(host, _, text)| Some(one(host, crate::network_ssh::hash_in(text)?))));
+        Known::new(port, all, self.passed_over.clone())
     }
 
     /// Notes whether the person set the remote of the repository `scope` to the account `user` in the app.
@@ -1160,6 +1176,7 @@ impl Git {
     /// only.
     pub fn trust_certificate(&self, host: &str, port: u16, der: &[u8]) {
         let host = host.to_ascii_lowercase();
+        self.network().passed_over.lock().unwrap().retain(|one| !(one.host == host && one.port == port));
         // One certificate per host and port, as the settings keep it: trusting another one replaces the earlier one.
         self.network().trusted_fingerprints.lock().unwrap().retain(|(h, p, _)| !(*h == host && *p == port));
         let mut all = self.network().trusted_certificates.lock().unwrap();

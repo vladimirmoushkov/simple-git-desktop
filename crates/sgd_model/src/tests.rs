@@ -23,15 +23,20 @@ fn hunk(text: &str) -> PatchLine {
 }
 
 fn context(text: &str, old: u32, new: u32) -> PatchLine {
-    PatchLine { text: format!(" {text}"), kind: PatchLineKind::Context, old_line: Some(old), new_line: Some(new) }
+    PatchLine {
+        text: format!(" {text}").into(),
+        kind: PatchLineKind::Context,
+        old_line: Some(old),
+        new_line: Some(new),
+    }
 }
 
 fn removed(text: &str, old: u32) -> PatchLine {
-    PatchLine { text: format!("-{text}"), kind: PatchLineKind::Removed, old_line: Some(old), new_line: None }
+    PatchLine { text: format!("-{text}").into(), kind: PatchLineKind::Removed, old_line: Some(old), new_line: None }
 }
 
 fn added(text: &str, new: u32) -> PatchLine {
-    PatchLine { text: format!("+{text}"), kind: PatchLineKind::Added, old_line: None, new_line: Some(new) }
+    PatchLine { text: format!("+{text}").into(), kind: PatchLineKind::Added, old_line: None, new_line: Some(new) }
 }
 
 fn no_newline() -> PatchLine {

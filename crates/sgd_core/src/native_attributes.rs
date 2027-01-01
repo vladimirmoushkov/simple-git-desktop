@@ -279,8 +279,9 @@ fn builtin_rules() -> Arc<AttributeLines> {
 }
 
 /// `frames`: the file that decides first comes first.
-fn evaluate(frames: &[Frame], path: &str) -> Resolved {
-    let asked = Asked::new(path.as_bytes(), path.ends_with('/'));
+fn evaluate(frames: &[Frame], path: impl AsRef<[u8]>) -> Resolved {
+    let path = path.as_ref();
+    let asked = Asked::new(path, path.ends_with(b"/"));
     let mut values = HashMap::new();
     for frame in frames {
         let asked = asked.within(frame.base.as_bytes());
@@ -433,6 +434,41 @@ impl Attributes {
         }
         let directory = path.rfind('/').map_or("", |slash| &path[..slash]);
         Ok(self.of_folder(directory, index)?.resolve(path))
+    }
+
+    /// As [`Attributes::resolve`], for a name that need not be text. A folder with such a name must have no rules of its own.
+    pub fn resolve_bytes(&self, path: &[u8], index: &dyn IndexBlobs) -> Result<Resolved, Decline> {
+        if let Ok(path) = std::str::from_utf8(path) {
+            return self.resolve(path, index);
+        }
+        let above = |path: &[u8]| path.iter().rposition(|byte| *byte == b'/').unwrap_or(0);
+        let mut folder = &path[..above(path)];
+        let known = loop {
+            match std::str::from_utf8(folder) {
+                Ok(folder) => break folder,
+                Err(_) if self.sources.order == ReadOrder::Nowhere || self.has_no_file(folder) => {
+                    folder = &folder[..above(folder)];
+                }
+                Err(_) => return Err(Decline::new("the attributes of a folder whose name is not text are not read")),
+            }
+        };
+        Ok(evaluate(&self.of_folder(known, index)?.0, path))
+    }
+
+    /// Whether `folder`, whose name is not text, is known to have no `.gitattributes`. (Only where a name is bytes: elsewhere Git
+    /// gives such a folder another name.)
+    fn has_no_file(&self, folder: &[u8]) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let file = self.sources.worktree.join(std::ffi::OsStr::from_bytes(folder)).join(".gitattributes");
+            std::fs::symlink_metadata(file).is_err_and(|error| crate::not_there::is_absent(&error))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = folder;
+            false
+        }
     }
 
     /// What decides for the files directly in `directory` ("" for the top): for a caller with many files of one folder.

@@ -610,8 +610,14 @@ function Invoke-Preflight {
         if ($bench.Exception) { $notes.Add("benchmarks: $($bench.Exception)") }
         if ((Read-Values $bench.Path)['commit'] -ne $bench.Commit) { $problems.Add("the benchmark record $($bench.Path) names another commit") }
         $cells = Read-BenchmarkRecord $bench.Path
+        # A cell counts for the longest line that it matches: one of 10,000 files is not taken for the one that names no number.
+        $there = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($cell in $cells.Keys) {
+            $lines = @($list.Asked | Where-Object { $cell -ceq $_ -or $cell.StartsWith("$_ ", [StringComparison]::Ordinal) } | Sort-Object Length -Descending)
+            if ($lines) { [void] $there.Add($lines[0]) }
+        }
         foreach ($entry in $list.Asked) {
-            if (-not @($cells.Keys | Where-Object { $_ -ceq $entry -or $_.StartsWith("$entry ", [StringComparison]::Ordinal) })) { $problems.Add("benchmark cell missing: $entry") }
+            if (-not $there.Contains($entry)) { $problems.Add("benchmark cell missing: $entry") }
         }
         foreach ($cell in @($cells.Keys | Sort-Object)) {
             if ($cells[$cell] -le 1.0) { continue }

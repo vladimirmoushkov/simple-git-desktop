@@ -49,6 +49,8 @@ struct git_indexer {
 		promisor :1; /* Simple Git Desktop: README.md, patch 57 */
 	char *promisor_made; /* the file, until the pack is in its place */
 	git_pack_outside *outside; /* Simple Git Desktop: README.md, patch 60 */
+	git_odb_new_pack_cb new_pack; /* Simple Git Desktop: README.md, patch 164 */
+	void *new_pack_payload;
 	unsigned int threads; /* Simple Git Desktop: README.md, patch 26 */
 	size_t keep_most; /* the same */
 	int fsync_how; /* Simple Git Desktop: README.md, patch 34 */
@@ -172,7 +174,8 @@ static int indexer_new(
 	git_indexer_options opts = GIT_INDEXER_OPTIONS_INIT;
 	git_indexer *idx;
 	git_str path = GIT_STR_INIT, tmp_path = GIT_STR_INIT;
-	static const char suff[] = "/pack";
+	/* Simple Git Desktop: README.md, patch 164. `git gc` removes an old `tmp_*` */
+	static const char suff[] = "/tmp_pack";
 	git_hash_algorithm_t checksum_type;
 	int error, fd = -1;
 
@@ -499,6 +502,29 @@ out:
 	git_object_free(object);
 
 	return error;
+}
+
+/*
+ * Simple Git Desktop: the caller has written the pack itself, in this process,
+ * so its checksum is made without the search for a collision attack; that of
+ * every other pack, and the names of all objects, are made with it. To be said
+ * before the first byte comes (README.md, patch 153).
+ */
+int git_indexer__set_own_pack(git_indexer *idx)
+{
+	git_hash_ctx own;
+
+	if (idx->pack->mwf.size > 0) {
+		git_error_set(GIT_ERROR_INDEXER, "the pack has begun already");
+		return -1;
+	}
+
+	if (git_hash_ctx_init(&own, git_oid__checksum_algorithm(idx->oid_type)) < 0)
+		return -1;
+
+	git_hash_ctx_cleanup(&idx->trailer);
+	idx->trailer = own;
+	return 0;
 }
 
 void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside)
@@ -1081,6 +1107,29 @@ static int index_path(git_str *path, git_indexer *idx, const char *suffix)
 void git_indexer__set_promisor(git_indexer *idx, int promisor)
 {
 	idx->promisor = !!promisor;
+}
+
+void git_indexer__set_new_pack(
+	git_indexer *idx,
+	git_odb_new_pack_cb callback,
+	void *payload)
+{
+	idx->new_pack = callback;
+	idx->new_pack_payload = payload;
+}
+
+/* Simple Git Desktop: README.md, patch 164 */
+static int tell_new_pack(git_indexer *idx)
+{
+	git_str path = GIT_STR_INIT;
+	int error = -1;
+
+	if (git_str_sets(&path, idx->pack->pack_name) == 0 &&
+	    index_path(&path, idx, "") == 0)
+		error = idx->new_pack(path.ptr, idx->new_pack_payload);
+
+	git_str_dispose(&path);
+	return error;
 }
 
 /*
@@ -1705,20 +1754,40 @@ done:
 }
 
 /*
- * Simple Git Desktop: on Windows a pack that is open can't be replaced. When the
- * same one is there already, whole and with the same index, it stays; a damaged
- * one never does.
+ * Simple Git Desktop: README.md, patch 69. On Windows a pack that is open can't be
+ * replaced. When the same one is there already, whole, it stays; a damaged one
+ * never does. It is the same with an index (`is_whole`).
  */
-static bool is_there_already(git_indexer *idx, git_str *path, const unsigned char *index_checksum)
+static bool is_same_pack(const char *path, git_indexer *idx)
 {
 	struct stat st;
 
-	return index_path(path, idx, ".idx") == 0 &&
-		is_whole(path->ptr, index_checksum, idx) &&
-		index_path(path, idx, ".pack") == 0 &&
-		p_stat(path->ptr, &st) == 0 &&
+	return p_stat(path, &st) == 0 &&
 		(uint64_t)st.st_size == (uint64_t)idx->pack->mwf.size &&
-		is_whole(path->ptr, idx->checksum, idx);
+		is_whole(path, idx->checksum, idx);
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 164. A new pack whose index has not got its
+ * name goes again: nobody sees it. With any index at all somebody can be using it
+ * (one of another version has another checksum): then it stays.
+ */
+static void take_back(git_indexer *idx)
+{
+	git_str path = GIT_STR_INIT;
+	struct stat st;
+
+	if (git_str_sets(&path, idx->pack->pack_name) < 0 ||
+	    index_path(&path, idx, ".idx") < 0)
+		goto done;
+
+	if (p_stat(path.ptr, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+		idx->pack_committed = 1;
+	else if (index_path(&path, idx, ".pack") == 0)
+		p_unlink(path.ptr);
+
+done:
+	git_str_dispose(&path);
 }
 
 int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
@@ -1734,7 +1803,7 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 	void *packfile_trailer;
 	size_t checksum_size;
 	int filebuf_hash, pack_fd;
-	bool mismatch;
+	bool mismatch, was_there, new_name = false;
 
 	if (!idx->parsed_header) {
 		git_error_set(GIT_ERROR_INDEXER, "incomplete pack header");
@@ -1876,22 +1945,6 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 
 	git_filebuf_write(&index_file, checksum, checksum_size);
 
-	/* Figure out what the final name should be */
-	if (index_path(&filename, idx, ".idx") < 0)
-		goto on_error;
-
-	/* Before the index: with it, others see the pack */
-	if (idx->promisor && write_promisor(idx) < 0)
-		goto on_error;
-
-	/* Commit file */
-	if (git_filebuf_commit_at(&index_file, filename.ptr) < 0) {
-		if (!is_there_already(idx, &filename, checksum))
-			goto on_error;
-
-		git_error_clear();
-	}
-
 	if (git_mwindow_free_all(&idx->pack->mwf) < 0)
 		goto on_error;
 
@@ -1905,7 +1958,7 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 	 */
 	if (p_ftruncate(idx->pack->mwf.fd, idx->pack->mwf.size) < 0) {
 		git_error_set(GIT_ERROR_OS, "failed to truncate pack file '%s'", idx->pack->pack_name);
-		return -1;
+		goto on_error;
 	}
 #endif
 
@@ -1929,24 +1982,49 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 		goto on_error;
 	}
 
+	/* Before the index: with it, others see the pack */
+	if (idx->new_pack && tell_new_pack(idx) < 0)
+		goto on_error;
+	if (idx->promisor && write_promisor(idx) < 0)
+		goto on_error;
+
+	/*
+	 * Simple Git Desktop: README.md, patch 164. The pack gets its name first and
+	 * its index last: `git gc` removes an index that has no pack.
+	 */
 	if (index_path(&filename, idx, ".pack") < 0)
 		goto on_error;
 
-	/* And don't forget to rename the packfile to its new place. */
+	was_there = git_fs_path_exists(filename.ptr);
+
 	if (p_rename(idx->pack->pack_name, git_str_cstr(&filename)) < 0) {
 		git_error_set(GIT_ERROR_OS, "failed to rename the pack to '%s'", git_str_cstr(&filename));
 
-		if (!is_there_already(idx, &filename, checksum))
+		if (!is_same_pack(filename.ptr, idx))
 			goto on_error;
 
 		git_error_clear();
 		p_unlink(idx->pack->pack_name);
+	} else {
+		new_name = !was_there;
 	}
 
 	/* And fsync the parent directory if we're asked to. */
 	if ((idx->fsync_how & P_FSYNC_HOW_FOLDER) &&
 		git_futils_fsync_parent(git_str_cstr(&filename)) < 0)
 		goto on_error;
+
+	if (index_path(&filename, idx, ".idx") < 0)
+		goto on_error;
+
+	was_there = git_fs_path_exists(filename.ptr);
+
+	if (git_filebuf_commit_at(&index_file, filename.ptr) < 0) {
+		if (!was_there || !is_whole(filename.ptr, checksum, idx))
+			goto on_error;
+
+		git_error_clear();
+	}
 
 	idx->pack_committed = 1;
 
@@ -1957,6 +2035,9 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
 	return 0;
 
 on_error:
+	if (new_name)
+		take_back(idx);
+
 	git_mwindow_free_all(&idx->pack->mwf);
 	git_filebuf_cleanup(&index_file);
 	git_str_dispose(&filename);

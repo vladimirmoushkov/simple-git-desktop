@@ -671,6 +671,7 @@ struct Process {
 
 impl Process {
     fn start(mut command: Command) -> std::io::Result<Arc<Process>> {
+        crate::native_write::held_files::let_go();
         prepare(&mut command);
         let mut child = command.spawn()?;
         let tree = hooks::adopt_as(&child, hooks::Kind::Transfer);

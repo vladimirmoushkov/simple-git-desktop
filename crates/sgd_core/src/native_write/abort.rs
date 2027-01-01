@@ -4,20 +4,23 @@
 //! Everything is decided under `index.lock` and before the first file changes. The files come first and the index after
 //! them, and a stop in between can be repeated: the record of the first try says which files it wrote.
 
-use super::checkout_guards::{self, Change};
+use super::checkout_guards::{self, Change, exact_entry};
 use super::config_text::with_notices;
 use super::failpoint;
 use super::guards::IndexView;
 use super::head::{HeadLock, LogEntry};
 use super::hooks::{HookSet, RefTransaction, Strength, end_auto_merge, end_pseudo};
 use super::identity;
+use super::index_apart::{Apart, apart};
 use super::index_txn::{IndexTxn, Settings};
-use super::integrate::{MERGE_WORDING, adopt_working_files};
+use super::integrate::{MERGE_WORDING, adopt_working_file};
+use super::kept_trees;
 use super::lfs_conflict;
 use super::refs::HeadState;
 use super::sparse_move::{Border, Conflicts};
 use super::staging::ConversionNames;
 use super::stand::Stand;
+use super::takeover::{self, Taken};
 use super::tree_paths::TreePaths;
 use super::worktree_guard::{self, MoveRequest};
 use super::worktree_writer::{self, GITLINK};
@@ -34,6 +37,8 @@ use crate::repository::require_worktree;
 use crate::write_guard::WriteKind;
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, ObjectType, Oid, Repository};
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -136,34 +141,77 @@ fn text_of(bytes: &[u8], operation: &str) -> Result<String> {
     })
 }
 
-/// The unmerged paths of the index, sorted, each with the commit of a submodule that is one of its sides.
-fn unmerged_paths(index: &Index, operation: &str) -> Result<Vec<(String, Option<Oid>)>> {
-    let mut found: Vec<(String, Option<Oid>)> = Vec::new();
-    for entry in index.iter().filter(|entry| (entry.flags >> 12) & 3 != 0) {
-        let path = text_of(&entry.path, operation)?;
-        let commit = (entry.mode == GITLINK).then_some(entry.id);
+/// A path in conflict.
+pub(super) struct Unmerged {
+    path: String,
+    /// The commit of a submodule that is one of its versions.
+    commit: Option<Oid>,
+    /// Not only the base has a file there.
+    is_on_a_side: bool,
+}
+
+/// The unmerged paths of the index, sorted.
+fn unmerged_paths(index: &Index, operation: &str) -> Result<Vec<Unmerged>> {
+    let mut found: Vec<Unmerged> = Vec::new();
+    let mut views = index.views().map_err(|e| super::fatal(&e))?;
+    for entry in views.iter() {
+        let stage = (entry.flags() >> 12) & 3;
+        if stage == 0 {
+            continue;
+        }
+        let commit = (entry.mode() == GITLINK).then_some(entry.id());
+        let is_on_a_side = stage >= 2 && commit.is_none();
         // (the stages of a path follow each other)
-        match found.last_mut().filter(|last| last.0 == path) {
-            Some(last) => last.1 = last.1.or(commit),
-            None => found.push((path, commit)),
+        match found.last_mut().filter(|last| last.path.as_bytes() == entry.path()) {
+            Some(last) => {
+                last.commit = last.commit.or(commit);
+                last.is_on_a_side |= is_on_a_side;
+            }
+            None => found.push(Unmerged { path: text_of(entry.path(), operation)?, commit, is_on_a_side }),
         }
     }
     Ok(found)
+}
+
+/// Whether an attribute file is in conflict. The rules are then those of the index as it was found.
+fn has_attribute_file(unmerged: &[Unmerged]) -> bool {
+    unmerged.iter().any(|one| one.path == ".gitattributes" || one.path.ends_with("/.gitattributes"))
 }
 
 /// The index as the move is to see it: an unmerged path is an ordinary entry holding what the working folder has (the
 /// person's half-done resolution included), so the target's version replaces it, or it goes when the target has none.
 /// A submodule in conflict whose folder is there is at the target's commit, whatever is checked out in it: Git does not
 /// look into it. `target` is the commit.
+///
+/// The answer: the files whose content was stored here as it is, for the proof of the move.
 fn settle(
     txn: &mut IndexTxn,
     workdir: &Path,
-    unmerged: &[(String, Option<Oid>)],
+    unmerged: &[Unmerged],
     target: Oid,
+    names: Option<&ConversionNames>,
     reading: &Reading,
-) -> Result<()> {
-    for (path, commit) in unmerged {
-        adopt_working_files(txn, workdir, std::slice::from_ref(path), reading)?;
+) -> Result<Option<Taken>> {
+    // Whose files Git LFS has is for the attributes to say, as with Git. (Where they are in conflict themselves, or can't be
+    // read, the versions of a file say it.)
+    let names_to_ask = names.filter(|_| !has_attribute_file(unmerged));
+    let view = IndexView::new(&txn.repo, &txn.index);
+    let may_be_large =
+        |one: &Unmerged| names_to_ask.is_none_or(|names| names.is_large(MERGE, &one.path, &view).unwrap_or(true));
+    let may_be_large: Vec<bool> = unmerged.iter().map(may_be_large).collect();
+    let locked = takeover::Locked::at(txn.lock_path(), workdir);
+    let taken = names_to_ask.map(|names| {
+        let files = unmerged.iter().zip(&may_be_large).filter(|(one, is_large)| !**is_large && one.commit.is_none());
+        let mut left = left_in_progress(&txn.repo, &on_a_side(unmerged).collect::<Vec<_>>());
+        let paths = files.map(|(Unmerged { path, .. }, _)| {
+            (path.as_str(), left.as_mut().and_then(|tree| version_in(tree, path)).map(|(id, _)| id))
+        });
+        takeover::store(&txn.repo, &txn.index, workdir, names, MERGE, paths, reading.cancel()).under(locked)
+    });
+    reading.check()?;
+    for (Unmerged { path, commit, .. }, may_be_large) in unmerged.iter().zip(may_be_large) {
+        let stored = taken.as_ref().and_then(|taken| taken.get(path));
+        adopt_working_file(txn, workdir, path, may_be_large, stored, names, reading)?;
         if let Some(commit) = commit
             && is_folder(&workdir.join(path))
         {
@@ -173,7 +221,7 @@ fn settle(
             txn.index.add(&submodule_entry(path, id)).map_err(|e| super::fatal(&e))?;
         }
     }
-    Ok(())
+    Ok(taken)
 }
 
 fn submodule_entry(path: &str, id: Oid) -> IndexEntry {
@@ -203,9 +251,27 @@ pub(super) struct GoBack<'a> {
     /// What Git calls the target in its messages.
     pub label: &'a str,
     pub target: Oid,
+    /// The tree that is asked about the files in conflict while it is asked whether it may go on.
+    pub left: Option<Oid>,
     pub progress: Option<&'a dyn Fn(Progress)>,
     pub cancel: &'a Cancel,
     pub round: Round<'a>,
+}
+
+/// What the commit that is gone back to and the index as it was found do not have alike, or why that cannot be told: this is said
+/// where the answer is needed, after what is asked first.
+type Comparison = std::result::Result<Vec<Apart>, git2::Error>;
+
+/// What is known under the index lock when a [`go_back`] asks whether it may go on.
+pub(super) struct Known<'a> {
+    found: &'a Comparison,
+    unmerged: &'a [Unmerged],
+    /// The index in which each file in conflict is what `git add` makes of it.
+    settled: &'a Index,
+}
+
+fn versions_in(found: &[Apart]) -> usize {
+    found.iter().map(|apart| apart.versions).sum()
 }
 
 /// What [`go_back`] did.
@@ -225,39 +291,67 @@ pub(super) struct WentBack {
 /// One run of [`bring::rounds`]: large files that are not here are asked for before anything changes, and get their pointers
 /// when they can't be had.
 ///
-/// `allowed` is asked under the index lock before anything changes. The index file is still the one with the conflicts
+/// `allowed` is asked under the index lock before anything changes. The index file is still as it was found, with the conflicts
 /// ([`super::index_on_disk`]); that of `repo` is edited already.
-pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn() -> Result<()>) -> Result<WentBack> {
+pub(super) fn go_back(
+    how: &GoBack<'_>,
+    repo: &Rc<Repository>,
+    allowed: &dyn Fn(&Known<'_>) -> Result<()>,
+) -> Result<WentBack> {
     let refused = |said: String| {
         git_error(format!("{said}\nfatal: Could not reset index file to revision '{}'.", how.label), 128)
     };
+    let _keeping = kept_trees::keep(repo);
     let mut txn = IndexTxn::begin_in(repo, how.operation, None)?;
     failpoint("abort:locked").map_err(|e| fatal_io("nothing was changed", &e))?;
     let workdir = txn.repo.workdir().map(Path::to_path_buf).unwrap_or_default();
     let unmerged = unmerged_paths(&txn.index, how.operation)?;
     let reading = Reading::that_ends_a_conflict(how.cancel);
-    settle(&mut txn, &workdir, &unmerged, how.target, &reading)?;
+    let compared = |txn: &mut IndexTxn| -> Comparison {
+        let target = txn.repo.find_commit(how.target)?.tree_id();
+        if let Some(left) = how.left {
+            read_folders_ahead(&txn.repo, &[target, left], &unmerged, txn.index.len());
+        }
+        txn.apart_from(target)
+    };
+    let (mut found, entries) = (compared(&mut txn), txn.index.len());
+    // What the files in conflict hold is stored, and flushed once, before the first of them is replaced: nothing names it, and
+    // it is all that is left of a resolution that was begun.
+    let batch = super::flush::batch(&txn.repo);
+    let names = ConversionNames::new(how.git, &txn.repo, how.operation).ok();
+    let taken = settle(&mut txn, &workdir, &unmerged, how.target, names.as_ref(), &reading)?;
     failpoint("abort:between").map_err(|e| fatal_io("nothing was changed", &e))?;
-    // Only now, with the files taken over: one that is saved before this is looked at as it is, and one that is saved later
-    // is not what was taken over, which the proof below refuses.
-    allowed()?;
-    let settled = super::index_tree::write(&txn.repo, &mut txn.index, false).map_err(|e| super::fatal(&e))?;
-    let from = txn.repo.find_tree(settled).map_err(|e| super::fatal(&e))?;
-    let target = txn.repo.find_commit(how.target).and_then(|commit| commit.tree()).map_err(|e| super::fatal(&e))?;
-    let mut changes = checkout_guards::changes_for(&txn.repo, Some(&from), &target, how.operation)?;
-    drop((from, target));
+    // Only now, with the files taken over: a file that is saved from here on is not what was taken over, which the proof below
+    // refuses.
+    allowed(&Known { found: &found, unmerged: &unmerged, settled: &txn.index })?;
+    let settled = unmerged.iter().filter(|one| exact_entry(&txn.index, &one.path).is_some()).count();
+    // (an entry can take others with it: a file where the index has a folder)
+    if found.as_ref().is_ok_and(|found| entries - versions_in(found) + settled != txn.index.len()) {
+        found = compared(&mut txn);
+    }
+    let mut changes = Vec::new();
+    for Apart { path, tree, index, versions } in found.map_err(|e| super::fatal(&e))? {
+        let path = checkout_guards::text_of(path, how.operation)?;
+        let old =
+            if versions == 0 { index } else { exact_entry(&txn.index, &path).map(|entry| (entry.id, entry.mode)) };
+        if old != tree {
+            changes.push(Change { path, old, new: tree });
+        }
+    }
     // such a submodule is only taken out of the index: a path that is settled and has no file there is just that
     let left = submodules_left(&workdir, &changes);
     if !left.is_empty() {
         changes.retain(|change| !left.contains(&change.path));
-        adopt_working_files(&mut txn, &workdir, &left, &reading)?;
+        left.iter().try_for_each(|path| adopt_working_file(&mut txn, &workdir, path, true, None, None, &reading))?;
     }
+    batch.finish()?;
 
     failpoint("abort:settled").map_err(|e| fatal_io("nothing was changed", &e))?;
 
     // What Git refuses first: a staged path whose working file is not what the index has. A file that is not there is
     // accepted, as by Git, and a submodule may be at any commit: Git does not look.
-    let staged = changes.iter().filter(|change| !unmerged.iter().any(|(path, _)| *path == change.path));
+    let in_conflict: HashSet<&str> = unmerged.iter().map(|one| one.path.as_str()).collect();
+    let staged = changes.iter().filter(|change| !in_conflict.contains(change.path.as_str()));
     let staged: Vec<&str> = staged.map(|change| change.path.as_str()).collect();
     let mut dirty: Vec<String> = Vec::new();
     if !staged.is_empty() {
@@ -294,11 +388,11 @@ pub(super) fn go_back(how: &GoBack<'_>, repo: &Rc<Repository>, allowed: &dyn Fn(
     // bytes. It does not look at what kind of file it is, so that is asked here. A proof that ends before it judged the
     // files says nothing about them.
     // (the files that were in conflict stay on the disk, outside the patterns too)
-    let conflicts = Conflicts::at(unmerged.iter().map(|(path, _)| path.as_bytes()));
+    let conflicts = Conflicts::at(unmerged.iter().map(|one| one.path.as_bytes()));
     let border = Border::plan(&txn, &changes, &conflicts, how.operation)?;
     let from = bring::From { commit: how.target, reference: None, remote: bring::Remote::AsSet, stays: bring::NOTHING };
     let proof = match bring::listed_or_pointers(&request.reading, &from, how.round, || {
-        worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref())
+        worktree_guard::prove_move_of_taken(&request, &txn.repo, &txn.index, border.as_ref(), taken.as_ref())
     }) {
         // (it says nothing about the files in the way: the next run does)
         Err(lacks) if bring::ends_with_a_list(&lacks) => return Err(lacks),
@@ -415,10 +509,8 @@ fn commit_of(state: &HeadState) -> Result<Oid> {
     }
 }
 
-/// The tree of what this merge or pick (`head`: `MERGE_HEAD`, `CHERRY_PICK_HEAD`) left in the working folder (`AUTO_MERGE`,
-/// conflict markers included). `None` when it cannot be read or is not from this one: written at another time, or without a
-/// file that is in conflict.
-fn left_by_merge<'a>(repo: &'a Repository, index: &Index, head: &str) -> Option<TreePaths<'a>> {
+/// The id of the tree in `AUTO_MERGE`, when it was written together with `head` (`MERGE_HEAD`, `CHERRY_PICK_HEAD`).
+fn tree_left(repo: &Repository, head: &str) -> Option<Oid> {
     let git_dir = repo.path();
     let written = |name: &str| std::fs::metadata(git_dir.join(name)).and_then(|meta| meta.modified()).ok();
     let (merge, tree) = (written(head)?, written("AUTO_MERGE")?);
@@ -427,22 +519,70 @@ fn left_by_merge<'a>(repo: &'a Repository, index: &Index, head: &str) -> Option<
         return None;
     }
     let bytes = pseudo_bytes(git_dir, Pseudo::AutoMerge).ok()?;
-    let id = Format::of(repo).ok()?.parse(std::str::from_utf8(&bytes).ok()?.trim()).ok()?;
-    let mut tree = TreePaths::of(repo, id).ok()?;
+    Format::of(repo).ok()?.parse(std::str::from_utf8(&bytes).ok()?.trim()).ok()
+}
+
+/// The tree of what this merge or pick (`head`: `MERGE_HEAD`, `CHERRY_PICK_HEAD`) left in the working folder (`AUTO_MERGE`,
+/// conflict markers included). `None` when it cannot be read or is not from this one: written at another time, or without a
+/// file that is in conflict. `on_a_side`: the paths in conflict where not only the base has a file.
+fn left_by_merge<'r, 'p>(
+    repo: &'r Repository,
+    mut on_a_side: impl Iterator<Item = &'p [u8]>,
+    head: &str,
+) -> Option<TreePaths<'r>> {
+    let mut tree = TreePaths::of(repo, tree_left(repo, head)?).ok()?;
     // (a path that only the base has was moved or removed by both sides: nothing was left for it)
-    let missing = index.iter().any(|entry| {
-        (entry.flags >> 12) & 3 >= 2
-            && entry.mode != GITLINK
-            && (crate::paths::from_bytes(&entry.path).is_none() || !matches!(tree.get(&entry.path), Ok(Some(_))))
-    });
+    let missing =
+        on_a_side.any(|path| crate::paths::from_bytes(path).is_none() || !matches!(tree.get(path), Ok(Some(_))));
     (!missing).then_some(tree)
+}
+
+/// Reads what `trees` have in the folders of the files in conflict, where that can be very many names: a tree each on its own
+/// thread ([`kept_trees::read_ahead`]). `files`: how many the index has.
+fn read_folders_ahead(repo: &Repository, trees: &[Oid], unmerged: &[Unmerged], files: usize) {
+    let mut folders: Vec<&str> =
+        unmerged.iter().map(|one| one.path.rsplit_once('/').map_or("", |(folder, _)| folder)).collect();
+    folders.sort_unstable();
+    folders.dedup();
+    if files < MANY_FILES || folders.len() > FEW_FOLDERS {
+        return;
+    }
+    let mut found: Vec<Oid> = Vec::new();
+    for tree in trees {
+        if folders.first() == Some(&"") {
+            found.push(*tree);
+        }
+        let mut below = folders.iter().filter(|folder| !folder.is_empty()).peekable();
+        if below.peek().is_some()
+            && let Ok(mut paths) = TreePaths::of(repo, *tree)
+        {
+            found.extend(below.filter_map(|folder| version_in(&mut paths, folder)).map(|(id, _)| id));
+        }
+    }
+    kept_trees::read_ahead(repo, &found);
+}
+
+/// Fewer names make no tree that is worth a thread.
+const MANY_FILES: usize = 20_000;
+/// Of more folders none is asked about: hardly one of them is that great.
+const FEW_FOLDERS: usize = 4;
+
+fn on_a_side(unmerged: &[Unmerged]) -> impl Iterator<Item = &[u8]> {
+    unmerged.iter().filter(|one| one.is_on_a_side).map(|one| one.path.as_bytes())
 }
 
 /// What the merge or the pick in progress wrote into the file `path`, which is in conflict in `index`.
 pub(super) fn left_in_file(repo: &Repository, index: &Index, path: &str) -> Option<Oid> {
+    let mut views = index.views().ok()?;
+    let is_on_a_side = |entry: &git2::IndexEntryView<'_>| (entry.flags() >> 12) & 3 >= 2 && entry.mode() != GITLINK;
+    let paths: Vec<&[u8]> = views.iter().filter(is_on_a_side).map(|entry| entry.path()).collect();
+    version_in(&mut left_in_progress(repo, &paths)?, path).map(|(id, _)| id)
+}
+
+/// [`left_by_merge`] for whichever of the two is in progress.
+fn left_in_progress<'r>(repo: &'r Repository, on_a_side: &[&[u8]]) -> Option<TreePaths<'r>> {
     let mut heads = ["MERGE_HEAD", "CHERRY_PICK_HEAD"].into_iter();
-    let mut tree = heads.find_map(|head| left_by_merge(repo, index, head))?;
-    version_in(&mut tree, path).map(|(id, _)| id)
+    heads.find_map(|head| left_by_merge(repo, on_a_side.iter().copied(), head))
 }
 
 type Version = (Oid, u32);
@@ -453,18 +593,33 @@ fn version_in(tree: &mut TreePaths<'_>, path: &str) -> Option<Version> {
 
 /// Compares files with versions of them, as `git add` would read them.
 struct Files<'a> {
+    git: &'a Git,
     repo: &'a Repository,
     index: &'a Index,
     settings: Settings,
     workdir: &'a Path,
-    /// `None`: the attributes cannot be read, and only a file with the very bytes of a version is that version.
-    names: Option<ConversionNames>,
+    operation: &'a str,
+    /// Read for the first file that needs it. `None`: the attributes cannot be read, and only a file with the very bytes of a
+    /// version is that version.
+    names: OnceCell<Option<ConversionNames>>,
+    /// The index in which each file in conflict is what `git add` makes of it, when there is one. Such a file is not read again,
+    /// nor looked at when it is one of the versions: who saves it from then on has another file than the one that was taken over,
+    /// which the proof of the move refuses.
+    settled: Option<&'a Index>,
 }
 
-impl Files<'_> {
+impl<'a> Files<'a> {
+    fn new(git: &'a Git, repo: &'a Repository, index: &'a Index, workdir: &'a Path, operation: &'a str) -> Files<'a> {
+        let settings = Settings::read(repo);
+        Files { git, repo, index, settings, workdir, operation, names: OnceCell::new(), settled: None }
+    }
+
     fn holds(&self, path: &str, (id, mode): Version) -> bool {
         if !is_of_mode(self.settings, self.workdir, path, mode) {
             return false;
+        }
+        if self.settled.and_then(|index| exact_entry(index, path)).is_some_and(|entry| entry.id == id) {
+            return true;
         }
         let ids = Format::of_id(id);
         let file = self.workdir.join(path);
@@ -480,24 +635,28 @@ impl Files<'_> {
     /// Of the paths in conflict, those whose file is neither what the merge or the pick `left` there nor what `head` has.
     fn edited_in_conflict(
         &self,
-        unmerged: &[(String, Option<Oid>)],
+        unmerged: &[Unmerged],
         mut left: Option<&mut TreePaths<'_>>,
-        head: &git2::Tree<'_>,
+        head: &mut dyn FnMut(&str) -> Option<Version>,
     ) -> Result<Vec<String>> {
-        let mut head = TreePaths::of(self.repo, head.id()).map_err(|e| super::fatal(&e))?;
         let mut is_edited = |path: &String| {
+            let known = [left.as_deref_mut().and_then(|tree| version_in(tree, path)), head(path)];
+            let settled = self.settled.and_then(|index| exact_entry(index, path)).map(|entry| (entry.id, entry.mode));
+            if settled.is_some() && known.contains(&settled) {
+                return false;
+            }
             // (the folder of a submodule is not touched, and a folder where a file was stops the abort)
             let there = std::fs::symlink_metadata(self.workdir.join(path)).is_ok_and(|meta| !meta.is_dir());
-            let known = [left.as_deref_mut().and_then(|tree| version_in(tree, path)), version_in(&mut head, path)];
             there && !known.into_iter().flatten().any(|version| self.holds(path, version))
         };
-        Ok(unmerged.iter().map(|(path, _)| path).filter(|path| is_edited(path)).cloned().collect())
+        Ok(unmerged.iter().map(|one| &one.path).filter(|path| is_edited(path)).cloned().collect())
     }
 
     fn converted(&self, path: &str, file: &Path, version: Oid) -> Option<Oid> {
-        let names = self.names.as_ref()?;
-        let plan = names.plan(MERGE, path, &IndexView::new(self.repo, self.index)).ok()?;
-        let converter = names.converter(MERGE).ok()?.without_safecrlf();
+        let names =
+            self.names.get_or_init(|| ConversionNames::new(self.git, self.repo, self.operation).ok()).as_ref()?;
+        let plan = names.plan(self.operation, path, &IndexView::new(self.repo, self.index)).ok()?;
+        let converter = names.converter(self.operation).ok()?.without_safecrlf();
         // (line ends that the version itself has stay, as `git add` keeps those that the index has)
         let mut known =
             || self.repo.find_blob(version).map(|blob| Some(blob.content().to_vec())).map_err(|e| e.to_string());
@@ -513,88 +672,75 @@ impl Files<'_> {
 ///
 /// A file that was deleted, on the disk or in the index, is no loss, and a submodule's folder is not touched. When it cannot
 /// be told what the merge left ([`left_by_merge`]), every file that is not HEAD's counts.
-fn lost_with_merge(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<String>> {
+///
+/// `unmerged` are the paths in conflict, `found` is what HEAD and the index do not have alike. `index`: where the attributes are
+/// read that are not in the folder.
+fn lost_with_merge(
+    git: &Git,
+    repo: &Repository,
+    index: &Index,
+    settled: Option<&Index>,
+    unmerged: &[Unmerged],
+    found: &[Apart],
+) -> Result<Vec<String>> {
     let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
-    let head = repo
-        .find_commit(commit_of(&HeadState::read(repo)?)?)
-        .and_then(|commit| commit.tree())
-        .map_err(|e| super::fatal(&e))?;
-    let mut left = left_by_merge(repo, index, "MERGE_HEAD");
-    let files = Files {
-        repo,
-        index,
-        settings: Settings::read(repo),
-        workdir: &workdir,
-        names: ConversionNames::new(git, repo, MERGE).ok(),
+    let mut left = left_by_merge(repo, on_a_side(unmerged), "MERGE_HEAD");
+    let files = Files { settled, ..Files::new(git, repo, index, &workdir, MERGE) };
+    let head = |path: &str| {
+        let at = found.binary_search_by(|apart| apart.path.as_slice().cmp(path.as_bytes()));
+        at.ok().and_then(|at| found[at].tree)
     };
-    let unmerged = unmerged_paths(index, MERGE)?;
-    let mut lost = files.edited_in_conflict(&unmerged, left.as_mut(), &head)?;
-    let mut version_left = |path: &str| left.as_mut().and_then(|tree| version_in(tree, path));
-    let staged = repo.diff_tree_to_index(Some(&head), Some(index), None).map_err(|e| super::fatal(&e))?;
-    for delta in staged.deltas() {
-        let file = delta.new_file();
-        let (Some(bytes), mode) = (file.path_bytes(), u32::from(file.mode())) else { continue };
-        if delta.status() == git2::Delta::Deleted || mode == GITLINK {
-            continue;
-        }
-        let path = text_of(bytes, MERGE)?;
-        let in_conflict = unmerged.binary_search_by(|(known, _)| known.as_str().cmp(&path)).is_ok();
-        if !in_conflict && version_left(&path) != Some((file.id(), mode)) {
-            lost.push(path);
-        }
-    }
+    let mut lost = files.edited_in_conflict(unmerged, left.as_mut(), &mut { head })?;
+    lost.extend(staged_lost(found, left.as_mut(), MERGE)?);
     lost.sort();
     lost.dedup();
     Ok(lost)
+}
+
+/// The staged files that are neither HEAD's nor what the merge or the pick `left`. No submodules. A path in conflict counts only in
+/// a damaged index, where it has an ordinary entry as well.
+fn staged_lost(found: &[Apart], mut left: Option<&mut TreePaths<'_>>, operation: &str) -> Result<Vec<String>> {
+    let mut lost = Vec::new();
+    for Apart { path, index, .. } in found.iter().filter(|apart| apart.index != apart.tree) {
+        let Some(staged) = index.filter(|(_, mode)| *mode != GITLINK) else { continue };
+        let path = text_of(path, operation)?;
+        if left.as_deref_mut().and_then(|tree| version_in(tree, &path)) != Some(staged) {
+            lost.push(path);
+        }
+    }
+    Ok(lost)
+}
+
+/// What HEAD and `index`, which belongs to no transaction, do not have alike.
+fn apart_from_head(repo: &Repository, index: &mut Index) -> Result<Vec<Apart>> {
+    let head = commit_of(&HeadState::read(repo)?)?;
+    let found = super::index_tree::forget_if_wrong(repo, index)
+        .and_then(|()| repo.find_commit(head))
+        .and_then(|head| apart(repo, index, head.tree_id()));
+    found.map_err(|e| super::fatal(&e))
 }
 
 /// The files in conflict that Skip and Abort of the cherry-pick in progress throw away although somebody worked on them, in
 /// the order of the index: as with a merge ([`lost_with_merge`]).
 pub(super) fn edited_lost_with_pick(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<String>> {
     let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
-    let head = repo
+    let mut head = repo
         .find_commit(commit_of(&HeadState::read(repo)?)?)
-        .and_then(|commit| commit.tree())
+        .and_then(|commit| TreePaths::of(repo, commit.tree_id()))
         .map_err(|e| super::fatal(&e))?;
-    let files = Files {
-        repo,
-        index,
-        settings: Settings::read(repo),
-        workdir: &workdir,
-        names: ConversionNames::new(git, repo, PICK).ok(),
-    };
-    let mut left = left_by_merge(repo, index, "CHERRY_PICK_HEAD");
-    files.edited_in_conflict(&unmerged_paths(index, PICK)?, left.as_mut(), &head)
+    let files = Files::new(git, repo, index, &workdir, PICK);
+    let unmerged = unmerged_paths(index, PICK)?;
+    let mut left = left_by_merge(repo, on_a_side(&unmerged), "CHERRY_PICK_HEAD");
+    files.edited_in_conflict(&unmerged, left.as_mut(), &mut |path| version_in(&mut head, path))
 }
 
 /// The staged files that Skip and Abort of the cherry-pick in progress throw away, sorted: those that are not HEAD's, but for
 /// the files in conflict and what the stopped pick staged itself, which its commit still has. A pick that commits nothing has
 /// no such record (`CHERRY_PICK_HEAD`): there each staged file counts, also those of the commits picked before.
-pub(super) fn staged_lost_with_pick(repo: &Repository, index: &Index) -> Result<Vec<String>> {
-    let head = repo
-        .find_commit(commit_of(&HeadState::read(repo)?)?)
-        .and_then(|commit| commit.tree())
-        .map_err(|e| super::fatal(&e))?;
-    let mut left = left_by_merge(repo, index, "CHERRY_PICK_HEAD");
-    let unmerged = unmerged_paths(index, PICK)?;
-    let mut lost: Vec<String> = Vec::new();
-    let staged = repo.diff_tree_to_index(Some(&head), Some(index), None).map_err(|e| super::fatal(&e))?;
-    for delta in staged.deltas() {
-        let file = delta.new_file();
-        let (Some(bytes), mode) = (file.path_bytes(), u32::from(file.mode())) else { continue };
-        if delta.status() == git2::Delta::Deleted || mode == GITLINK {
-            continue;
-        }
-        let path = text_of(bytes, PICK)?;
-        let in_conflict = unmerged.iter().any(|(known, _)| *known == path);
-        let left = left.as_mut().and_then(|tree| version_in(tree, &path));
-        if !in_conflict && left != Some((file.id(), mode)) {
-            lost.push(path);
-        }
-    }
-    lost.sort();
-    lost.dedup();
-    Ok(lost)
+pub(super) fn staged_lost_with_pick(repo: &Repository, index: &mut Index) -> Result<Vec<String>> {
+    let found = apart_from_head(repo, index)?;
+    let mut left = left_by_merge(repo, on_a_side(&unmerged_paths(index, PICK)?), "CHERRY_PICK_HEAD");
+    staged_lost(&found, left.as_mut(), PICK)
 }
 
 const PICK: &str = "look at the cherry-pick in progress";
@@ -751,8 +897,9 @@ fn abort_merge(
     head_lock.verify(&state)?;
 
     super::state_files_free(repo.path(), MERGE, &["ORIG_HEAD"])?;
-    let how = GoBack { git, location, operation: MERGE, label: "HEAD", target: head, progress, cancel, round };
-    let went = go_back(&how, &repo, &|| {
+    let left = tree_left(&repo, "MERGE_HEAD");
+    let how = GoBack { git, location, operation: MERGE, label: "HEAD", target: head, left, progress, cancel, round };
+    let went = go_back(&how, &repo, &|known| {
         if seen.is_some_and(|seen| !seen.is_there(repo.path())) {
             return Err(git_error(
                 "error: the merge in progress is not as it was when it was shown. Nothing was changed; look at the files \
@@ -760,8 +907,10 @@ fn abort_merge(
                 1,
             ));
         }
-        let index = super::index_on_disk(&repo)?;
-        let mut more = lost_with_merge(git, &repo, &index)?;
+        let as_found = has_attribute_file(known.unmerged).then(|| super::index_on_disk(&repo)).transpose()?;
+        let (index, settled) = (as_found.as_ref().unwrap_or(known.settled), Some(known.settled));
+        let found = known.found.as_ref().map_err(super::fatal)?;
+        let mut more = lost_with_merge(git, &repo, index, settled, known.unmerged, found)?;
         more.retain(|path| !confirmed.contains(path));
         if more.is_empty() {
             return Ok(());
@@ -858,8 +1007,10 @@ impl Git {
     pub fn count_lost_with_merge(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
         let repo = super::open_for_write(self, location, MERGE)?;
         must_be_merging(repo.path())?;
-        let index = repo.read_index().map_err(|e| super::fatal(&e))?;
-        lost_with_merge(self, &repo, &index)
+        let _keeping = kept_trees::keep(&repo);
+        let mut index = repo.read_index().map_err(|e| super::fatal(&e))?;
+        let found = apart_from_head(&repo, &mut index)?;
+        lost_with_merge(self, &repo, &index, None, &unmerged_paths(&index, MERGE)?, &found)
     }
 
     /// `git merge --abort`: the files and the index go back to HEAD, and the changes that `--autostash` put aside come back.

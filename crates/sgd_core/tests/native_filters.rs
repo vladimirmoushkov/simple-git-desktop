@@ -403,7 +403,7 @@ fn a_file_whose_filter_has_no_command_is_shown_like_any_other() {
             let is_change = |line: &&sgd_core::PatchLine| {
                 matches!(line.kind, sgd_core::PatchLineKind::Added | sgd_core::PatchLineKind::Removed)
             };
-            lines.iter().filter(is_change).map(|line| line.text.clone()).collect::<Vec<_>>()
+            lines.iter().filter(is_change).map(|line| line.text.to_string()).collect::<Vec<_>>()
         });
         let blocked = git.line_staging_blocker(&at, "f.flt").unwrap();
         evidence("filters shown", format!("{}|{changed:?}|{shown:?}|{blocked:?}", filter.what));

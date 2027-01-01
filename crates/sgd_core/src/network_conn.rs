@@ -604,6 +604,9 @@ impl<'a> Link<'a> {
         } else if let Some(parsed) = Url::parse(url) {
             link.host = parsed.host.clone();
             link.port = parsed.port.or(parsed.default_port()).unwrap_or(0);
+            if cfg!(windows) {
+                link.waits.knows(git.network().known_certificates(link.port));
+            }
         }
         // (until a repository says more: [`Link::signs_in_for`])
         link.state.scope.replace(Scope::of_nothing(config)?);
@@ -1125,7 +1128,10 @@ impl<'a> Link<'a> {
             let judged = judge(self.network(), &mut self.state.accepted_certificate.borrow_mut(), host, port, der);
             match judged {
                 Err(changed) => return Err(self.fail(changed, "another certificate was shown")),
-                Ok(Judged::Trusted) => return Ok(CertificateCheckStatus::CertificateOk),
+                Ok(Judged::Trusted) => {
+                    self.waits.holds(host, der);
+                    return Ok(CertificateCheckStatus::CertificateOk);
+                }
                 Ok(Judged::AskTheSystem) => {}
             }
             // The system's own verdict decides everything else (`valid` is not given here). If the connection then
@@ -1345,6 +1351,16 @@ impl<'a> Link<'a> {
                 presented: "another certificate".to_string(),
             }
             .into();
+        }
+        // (WinHTTP offered connections of other operations only, see patch 158 in third_party: none of them was used)
+        if message == "the connections were taken by other operations" {
+            return git_error(
+                format!(
+                    "The connections to {} were taken by other operations, so this request was not sent. Try again.",
+                    self.host
+                ),
+                128,
+            );
         }
         // libgit2's OpenSSL and SecureTransport clients lose the code when the callback leaves the verdict to the system:
         // only their words are left
@@ -2031,6 +2047,20 @@ mod tests {
             "proxy authentication required but no callback set",
         ));
         assert!(crate::needs_sign_in(&proxy).is_none() && format!("{proxy:#}").contains("407"), "{proxy:#}");
+    }
+
+    /// The words of libgit2's WinHTTP client, when every connection that it was offered belongs to another operation.
+    #[test]
+    fn a_request_without_a_connection_of_its_own_says_that_it_was_not_sent() {
+        let git = Git::native(Vec::new());
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, "https://example.test:8443/r.git", None, &cancel).unwrap();
+        let words = "the connections were taken by other operations";
+        let error = link.map_error(git2::Error::new(git2::ErrorCode::GenericError, git2::ErrorClass::Http, words));
+        let wanted =
+            "The connections to example.test were taken by other operations, so this request was not sent. Try again.";
+        assert_eq!(format!("{error:#}"), wanted);
     }
 
     /// An address, a redirect's target and a server's own text can hold any word this function looks for.

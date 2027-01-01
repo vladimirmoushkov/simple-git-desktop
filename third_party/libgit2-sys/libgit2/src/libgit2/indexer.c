@@ -501,6 +501,29 @@ out:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: the caller has written the pack itself, in this process,
+ * so its checksum is made without the search for a collision attack; that of
+ * every other pack, and the names of all objects, are made with it. To be said
+ * before the first byte comes (README.md, patch 153).
+ */
+int git_indexer__set_own_pack(git_indexer *idx)
+{
+	git_hash_ctx own;
+
+	if (idx->pack->mwf.size > 0) {
+		git_error_set(GIT_ERROR_INDEXER, "the pack has begun already");
+		return -1;
+	}
+
+	if (git_hash_ctx_init(&own, git_oid__checksum_algorithm(idx->oid_type)) < 0)
+		return -1;
+
+	git_hash_ctx_cleanup(&idx->trailer);
+	idx->trailer = own;
+	return 0;
+}
+
 void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside)
 {
 	idx->outside = outside;

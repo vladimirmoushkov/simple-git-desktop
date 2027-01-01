@@ -53,8 +53,13 @@ pub struct Gits {
 impl Gits {
     /// The workspace status Git gives of the checkout.
     pub fn status(&self, checkout: &std::path::Path) -> sgd_core::RepositoryStatus {
+        self.try_status(checkout).expect("Git's status")
+    }
+
+    /// `Err`: what Git said when it stopped.
+    pub fn try_status(&self, checkout: &std::path::Path) -> Result<sgd_core::RepositoryStatus, String> {
         let set = [("GIT_CONFIG_GLOBAL", self.global.as_str()), ("GIT_CONFIG_NOSYSTEM", "1")];
-        common::oracle::status_in(checkout, &set, true).expect("Git's status")
+        common::oracle::status_in(checkout, &set, true)
     }
 }
 

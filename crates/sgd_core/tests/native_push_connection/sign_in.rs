@@ -89,7 +89,7 @@ impl Place {
     }
 
     /// `whole`, `ask` (4 bytes) or `chunked`, `+` with a sign-in, and the status.
-    fn story(&self) -> String {
+    pub(super) fn story(&self) -> String {
         let one = |sent: &Sent| {
             let kind = match sent.size.as_str() {
                 "4" => "ask",
@@ -219,8 +219,15 @@ fn a_push_that_is_not_allowed_is_refused() {
             let place = Place::with_size(&format!("forbidden-{name}"), secure, options, size);
             place.sign_in(PASSWORD);
             let error = place.push().unwrap_err();
-            is_no_push(&place, &error);
             let said = format!("{error:#}");
+            // (Windows drops an answer that has come when the connection is reset. If WinHTTP was given all of the push before, a 403
+            // to the small request doesn't say that the push was refused, and it is told as open.)
+            if cfg!(windows) && name == "unread" && size != Size::Large && push_unsure(&error).is_some() {
+                println!("EVIDENCE|push requests|403 is lost, {size:?}, https {secure}|{}|{said}", place.story());
+                assert!(!place.arrived());
+                continue;
+            }
+            is_no_push(&place, &error);
             // (Windows drops an answer that has come when the connection is reset, so in the middle of a pack the reason can be
             // lost there; what `is_no_push` asks for stays)
             if cfg!(windows) && name == "in-the-pack" {
@@ -248,6 +255,9 @@ fn a_question_in_the_middle_of_a_large_pack_is_a_refusal() {
         let error = place.push().unwrap_err();
         is_no_push(&place, &error);
         println!("asked in the pack, https {secure}: {error:#}");
+        // (on Windows the connection ends with the answer, and the reason can be lost)
+        let said = format!("{error:#}");
+        assert!(cfg!(windows) || (said.contains("when the pack came") && said.contains("http.postBuffer")), "{said}");
         went(&place, "ask 200, chunked 401", &format!("asked in the pack, https {secure}"));
     }
 }
@@ -273,7 +283,12 @@ fn only_a_request_with_the_pack_can_have_arrived() {
                 assert!(pushed.is_ok(), "{pushed:?}");
             }
             assert!(place.arrived());
-            assert_eq!(posts, 1);
+            // (WinHTTP's client asks once with the small request whether a sign-in was wanted, as there was none: `cut_off`. This
+            // server drops that, too, and a small request that got no answer goes once more, on a new connection, as before a large
+            // push.)
+            let small = place.sent().iter().filter(|sent| sent.size == "4").count();
+            assert_eq!(posts - small, 1);
+            assert!(small == 0 || (cfg!(windows) && small <= 2), "the small request may go twice: {small}");
         }
     });
 }
@@ -434,8 +449,9 @@ pub(super) fn through(place: &Place, proxy: &Server, user: Option<&str>) {
     run_git(&place.work, &["config", "http.proxy", &format!("http://{user}127.0.0.1:{}", proxy.port)]);
 }
 
-/// Whether the proxy's answer is lost. One that closes the connection and has not read the push resets it, and Windows drops an
-/// answer that has come then. If WinHTTP was given all of the push before, nobody knows whether it arrived, and that is said.
+/// Whether the proxy's answer to a push with a wrong sign-in is lost. One that closes the connection and has not read the push resets
+/// it, and Windows drops an answer that has come then. If WinHTTP was given all of the push before, nobody knows whether it arrived,
+/// and the person reads that the push may have arrived. (One without a sign-in goes again when its question is lost: `cut_off`.)
 fn is_answer_lost(error: &anyhow::Error, reads_the_push: bool, size: Size) -> bool {
     let unsure = push_unsure(error).is_some_and(|unsure| matches!(unsure.end, PushEnd::Interrupted(_)));
     cfg!(windows) && !reads_the_push && size != Size::Large && unsure
@@ -462,16 +478,7 @@ fn a_proxy_that_asks_at_the_push() {
                     through(&place, &proxy, Some(&right));
                     place.sign_in(PASSWORD);
                     let what = format!("{kind}, {size:?}, {server_asks}");
-                    let mut pushed = place.push();
-                    for _ in 0..4 {
-                        let Err(error) = &pushed else { break };
-                        if !is_answer_lost(error, kind == "keep", size) {
-                            break;
-                        }
-                        println!("EVIDENCE|the proxy's answer is lost|{what}|{:?}|{error:#}", at_the_proxy(&proxy));
-                        pushed = place.push();
-                    }
-                    pushed.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                    place.push().unwrap_or_else(|error| panic!("{what}: {error:#}: {:?}", at_the_proxy(&proxy)));
                     assert!(place.arrived());
                     let wanted = match (size, server_asks) {
                         (Size::Large, false) => "ask 200, chunked 200",
@@ -489,8 +496,9 @@ fn a_proxy_that_asks_at_the_push() {
                     let error = place.push().unwrap_err();
                     let said = format!("{error:#}");
                     assert!(needs_sign_in(&error).is_none(), "the server's sign-in is not asked for: {said}");
-                    if is_answer_lost(&error, kind == "keep", size) {
+                    if user.is_some() && is_answer_lost(&error, kind == "keep", size) {
                         assert!(!place.arrived() && place.sent().is_empty(), "{kind}, {size:?}: {said}");
+                        assert!(said.contains("it may have arrived. Fetch to check."), "{kind}, {size:?}: {said}");
                         let seen = at_the_proxy(&proxy).split_off(before);
                         println!("EVIDENCE|the proxy's answer is lost|{kind}, {size:?}, {user:?}|{seen:?}|{said}");
                         continue;

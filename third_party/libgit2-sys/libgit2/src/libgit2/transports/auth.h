@@ -14,7 +14,8 @@
 typedef enum {
 	GIT_HTTP_AUTH_BASIC = 1,
 	GIT_HTTP_AUTH_NEGOTIATE = 2,
-	GIT_HTTP_AUTH_NTLM = 4
+	GIT_HTTP_AUTH_NTLM = 4,
+	GIT_HTTP_AUTH_DIGEST = 8 /* Simple Git Desktop: known by name only */
 } git_http_auth_t;
 
 typedef struct git_http_auth_context git_http_auth_context;

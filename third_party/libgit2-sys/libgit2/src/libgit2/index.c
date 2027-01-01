@@ -2172,7 +2172,8 @@ int git_index__fill(git_index *index, const git_vector *source_entries)
 }
 
 
-int git_index_add(git_index *index, const git_index_entry *source_entry)
+static int index_add(
+	git_index *index, const git_index_entry *source_entry, bool trust_id)
 {
 	git_index_entry *entry = NULL;
 	int ret;
@@ -2186,11 +2187,22 @@ int git_index_add(git_index *index, const git_index_entry *source_entry)
 	}
 
 	if ((ret = index_entry_dup(&entry, index, source_entry)) < 0 ||
-		(ret = index_insert(index, &entry, 1, true, true, false)) < 0)
+		(ret = index_insert(index, &entry, 1, true, true, trust_id)) < 0)
 		return ret;
 
 	git_tree_cache_invalidate_path(index->tree, entry->path);
 	return 0;
+}
+
+int git_index_add(git_index *index, const git_index_entry *source_entry)
+{
+	return index_add(index, source_entry, false);
+}
+
+/* Simple Git Desktop: README.md, patch 159 */
+int git_index__add_written(git_index *index, const git_index_entry *source_entry)
+{
+	return index_add(index, source_entry, true);
 }
 
 int git_index_remove(git_index *index, const char *path, int stage)
@@ -3301,9 +3313,7 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
  */
 static git_hash_algorithm_t checksum_algorithm(const git_index *index)
 {
-	return index->oid_type == GIT_OID_SHA1 ?
-		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
-		git_oid_algorithm(index->oid_type);
+	return git_oid__checksum_algorithm(index->oid_type);
 }
 
 /*

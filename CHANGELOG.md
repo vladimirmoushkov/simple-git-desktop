@@ -10,7 +10,10 @@ Measured on a Windows machine that GitHub hosts (four processors, 16 GB), RC1 wi
 
 - Start until you can work: with 5,000 files it takes about 70 % of RC1's time. With 100,000 files it takes about as long as RC1, and the first diff is there in about 75 % of the time.
 - A refresh takes about 35 % of RC1's time, a diff of 60,000 lines about 75 %, and opening a commit that changes 5,000 files less than half. History opens a little sooner. A file's diff takes as long as in RC1.
+- A very large text file's comparison is there sooner. With every line changed, a file of 7 MiB is read in about half the time that `git diff` takes, which RC1 ran, and one of 64 MiB in about two thirds.
+- In a repository with submodules, the first list of changes after a start is there sooner: which commit is checked out in a submodule is read from the submodule's own files.
 - Switching between History and Changes takes up to a millisecond longer than in RC1.
+- A clone's files are written by the app itself now: a clone of 6,000 or 20,000 files from a server on the same machine takes about two thirds of the time of `git clone`, which RC1 ran.
 
 ### The app's own Git engine
 
@@ -145,7 +148,7 @@ The app says so, with the reason and what you can do, and leaves things as they 
 - Files with a filter program of your own that is set up on your computer (git-crypt or nbstripout, for example) or a `working-tree-encoding` can't be staged, stashed, discarded or written. Other files in the same repository can.
 - A file that has to be merged by a merge driver of your own stops a merge, a cherry-pick or an applied stash.
 - HTTPS with `http.sslVerify=false`, a client certificate, a certificate file of your own or `http.pinnedPubkey` is refused. The file that comes with Git for Windows is accepted.
-- SOCKS proxies and the proxy program of `core.gitProxy` can't be used, nor, on Windows, a proxy for a server on the same computer. Off Windows there is no Kerberos sign-in.
+- SOCKS proxies and the proxy program of `core.gitProxy` can't be used, nor, on Windows, a proxy for a server on the same computer. Off Windows there is no sign-in with Kerberos, NTLM or Digest. On Windows, a push with Digest that is larger than `http.postBuffer` is refused. That is 1 MiB if you haven't set it, and here it can be 16 MiB at most.
 - `fetch.fsckObjects` stops a fetch, `push.gpgSign` a push, and a remote with several push addresses isn't pushed to.
 - In a partial clone, what needs a file that was not downloaded yet is refused, with the command that downloads everything.
 - A repository with a reftable can only be read. In one with SHA-256 names you can't add, move, lock or remove worktrees, change submodules or save a remote. A sparse or a split index isn't read; the app names the commands that write it in full.

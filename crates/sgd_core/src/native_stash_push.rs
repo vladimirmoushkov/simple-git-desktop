@@ -44,6 +44,7 @@ use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::hooks::HookSet;
 use crate::native_write::identity::{self, Ident, Role};
 use crate::native_write::index_txn::{IndexTxn, PushedOut};
+use crate::native_write::path_rules::{self, Protect, System};
 use crate::native_write::refs::HeadState;
 use crate::native_write::sparse_move::{self, Border, Conflicts};
 use crate::native_write::staging::{StashRules, Storing};
@@ -210,6 +211,21 @@ fn refuse_file_and_folder(txn: &IndexTxn, changed: &[&str]) -> Result<()> {
     ))
 }
 
+/// Refuses names of HEAD's tree that no switch would write, before anything is looked at by them. (The proof of the move at the
+/// end asks the same, and by the kind of a file, too.)
+fn refuse_invalid_names<'a>(repo: &Repository, mut names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let system = System::here();
+    let config = crate::config_value::as_they_are(repo).map_err(|e| native_write::fatal(&e))?;
+    let protect = Protect::from_config(&config, system);
+    let found = names.find_map(|name| Some((name, path_rules::refuse_path_with(name, 0o100_644, system, protect)?)));
+    let Some((name, why)) = found else { return Ok(()) };
+    let name = name.escape_debug();
+    Err(unsupported_error(
+        OP,
+        format!("the last commit has a file with an invalid name, '{name}' ({why}); nothing was changed"),
+    ))
+}
+
 /// A named step: an injected failure (or death) before anything changed is a failure that changed nothing.
 fn step(name: &str) -> Result<()> {
     failpoint(name).map_err(nothing_changed)
@@ -331,6 +347,10 @@ pub(crate) fn push(
     }
     let tracked: Vec<&crate::model::Change> =
         status.changes.iter().filter(|c| !c.is_untracked && !c.is_submodule).collect();
+    // (names that only HEAD has)
+    let of_head = tracked.iter().filter(|c| c.index_code == 'D').map(|c| c.path.as_str());
+    let of_head = of_head.chain(tracked.iter().filter_map(|c| c.old_path.as_deref()));
+    refuse_invalid_names(&repo, of_head)?;
     // (a folder that holds another repository is one path that ends in a slash: it stays, and the rest is stashed)
     let (left, mut untracked): (Vec<&str>, Vec<&str>) = if include_untracked {
         status.changes.iter().filter(|c| c.is_untracked).map(|c| c.path.as_str()).partition(|path| path.ends_with('/'))

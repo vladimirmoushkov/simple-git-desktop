@@ -1,0 +1,297 @@
+diff --git a/crates/sgd_core/src/native_write/discard.rs b/crates/sgd_core/src/native_write/discard.rs
+index 7fcffc52f..54b3fd002 100644
+--- a/crates/sgd_core/src/native_write/discard.rs
++++ b/crates/sgd_core/src/native_write/discard.rs
+@@ -45,7 +45,7 @@ use crate::native_write::worktree_guard::{
+     AsWritten, MoveRequest, Wording, disk_holds, expected_bytes, prove_move_across,
+ };
+ use crate::native_write::worktree_writer::{
+-    self, Kind, Replace, Seen, WrittenAs, delete_seen, digest, second_look, see_with_change_time,
++    self, Kind, Replace, Seen, WrittenAs, delete_seen, digest, second_look, see_with_metadata,
+ };
+ use crate::native_write::{self, failpoint, partial_error};
+ use crate::object_id::Format;
+@@ -255,7 +255,7 @@ impl Look {
+             }
+         }
+         let full = workdir.join(path);
+-        let (seen, meta) = see_with_change_time(&full);
++        let (seen, meta) = see_with_metadata(&full);
+         let permissions = meta.as_ref().filter(|_| seen.kind == Kind::File).map_or(0, permissions_of);
+         Look { seen, permissions, digest: None }
+     }
+@@ -270,8 +270,7 @@ impl Look {
+             return Ok(self);
+         }
+         let young = self.seen.modified.is_none_or(|time| time.checked_add(RACY_MARGIN).is_none_or(|end| end > begun))
+-            // (a change time of 0 is no answer: some file systems keep none)
+-            || self.seen.stamp.is_none_or(|(changed, _)| changed == 0 || !change_is_settled(i128::from(changed), begun));
++            || self.seen.stamp.is_none_or(|(changed, _)| !change_is_settled(i128::from(changed), begun));
+         if young {
+             self.digest = Some(digest(&workdir.join(path), self.seen.kind).map_err(|error| unreadable(path, &error))?);
+         }
+@@ -1505,33 +1504,6 @@ struct Compared {
+     plans: Vec<Plan>,
+ }
+ 
+-/// The paths of the files that staging made another object of than the discard left, and whose content is not what it left.
+-fn not_as_left_any_more<'a>(
+-    git: &Git,
+-    txn: &IndexTxn,
+-    (undo, items): (&'a [Undo], &[Item]),
+-    now: &[Option<(Oid, u32)>],
+-    settings: Settings,
+-    cancel: &Cancel,
+-) -> Result<Vec<&'a str>> {
+-    let mut written = None;
+-    let mut others = Vec::new();
+-    for ((record, item), now) in undo.iter().zip(items).zip(now) {
+-        if !record.on_disk || now.is_none() || record.left.is_none() || *now == record.left {
+-            continue;
+-        }
+-        cancel.check()?;
+-        if written.is_none() {
+-            written = Some(Written::new(git, &txn.repo, &txn.index, cancel)?);
+-        }
+-        let written = written.as_ref().expect("made above");
+-        if !is_as_left(record, &item.look, written, settings)? {
+-            others.push(record.path.as_str());
+-        }
+-    }
+-    Ok(others)
+-}
+-
+ /// For each record, whether the file is plainly what the discard left: what the first rules write for that content.
+ /// The files are read and compared by several threads; the rules are asked on the calling thread. No program runs on
+ /// any of them: [`AsWritten::plans`] has no filter (a file that names one has the stored text alone). False says nothing:
+@@ -1599,38 +1571,28 @@ struct GivenBack {
+     add_crs: bool,
+     /// The writer wrote those very bytes: they are known.
+     known: bool,
+-    /// Nothing is left to look at: the bytes are known, and the new file had the permissions of the record.
+-    settled: bool,
+ }
+ 
+ /// The records whose file has the bytes and the permissions it had already: [`give_back`] would change nothing there.
+ /// Only this question is asked by several threads, by the files' ids; no object is read for it.
+-fn are_given_back(workdir: &Path, undo: &[Undo], written: &HashMap<&[u8], (WrittenAs, u32)>) -> Vec<bool> {
++fn are_given_back(workdir: &Path, undo: &[Undo], written: &HashMap<&[u8], WrittenAs>) -> Vec<bool> {
+     let asked: Vec<Option<GivenBack>> = undo
+         .iter()
+         .map(|record| {
+             let written_one = record.on_disk && record.work.is_some_and(|(_, mode)| mode != SYMLINK);
+             let (id, add_crs) = bytes_from(record).filter(|_| written_one)?;
+             // (its bytes are known)
+-            let (known, bits) = match written.get(record.path.as_bytes()) {
+-                Some((WrittenAs::TheBlob, bits)) => {
+-                    (!add_crs && record.work.is_some_and(|(work, _)| work == id), *bits)
+-                }
+-                Some((WrittenAs::WithCrs, bits)) => (add_crs, *bits),
+-                None => (false, 0),
++            let known = match written.get(record.path.as_bytes()) {
++                Some(WrittenAs::TheBlob) => !add_crs && record.work.is_some_and(|(work, _)| work == id),
++                Some(WrittenAs::WithCrs) => add_crs,
++                None => false,
+             };
+-            let settled = known && (record.permissions == 0 || record.permissions == bits);
+-            Some(GivenBack { path: record.path.clone(), permissions: record.permissions, id, add_crs, known, settled })
++            Some(GivenBack { path: record.path.clone(), permissions: record.permissions, id, add_crs, known })
+         })
+         .collect();
+     let workdir = workdir.to_path_buf();
+     let is_there = move |(): &mut (), asked: &Option<GivenBack>| {
+-        let Some(GivenBack { path, permissions, id, add_crs, known, settled }) = asked else { return false };
+-        // (what somebody else puts there in the instant after the write shows as changed: the index has the times of
+-        // the file that was written)
+-        if *settled {
+-            return true;
+-        }
++        let Some(GivenBack { path, permissions, id, add_crs, known }) = asked else { return false };
+         let look = Look::at(&workdir, path);
+         let full = workdir.join(path);
+         // (what cannot be told here is told by `give_back`)
+@@ -1813,7 +1775,6 @@ fn undo(
+         let index = Entry::at(&txn.index, &record.path);
+         items.push(Item { path: record.path.clone(), on_disk: record.on_disk, head: None, index, look });
+     }
+-    step("undo:looked")?;
+     let settings = Settings::read(&txn.repo);
+     let mut others: Vec<&str> = Vec::new();
+     {
+@@ -1836,12 +1797,10 @@ fn undo(
+         .filter(|(record, item)| record.on_disk && record.work.is_none() && item.look.is_file_or_link())
+         .map(|(record, _)| record.path.as_str())
+         .collect();
+-    // (what the look found as a file or a link has nothing in the way: it was seen below folders)
+     let writes: Vec<&str> = undo
+         .iter()
+-        .zip(&items)
+-        .filter(|(record, item)| record.on_disk && record.work.is_some() && !item.look.is_file_or_link())
+-        .map(|(record, _)| record.path.as_str())
++        .filter(|record| record.on_disk && record.work.is_some())
++        .map(|record| record.path.as_str())
+         .collect();
+     let mut in_the_way = Refused::default();
+     let chosen: HashSet<&str> = undo.iter().map(|record| record.path.as_str()).collect();
+@@ -1867,14 +1826,6 @@ fn undo(
+     let storing = Storing::new(&reading, progress);
+     step("undo:read")?;
+     let now = stage_working(git, &mut txn, UNDO, (&items, &HashSet::new()), &storing, cancel)?;
+-    // `changed_since` below sees another change time. This is for a disk that does not tell one apart (some network disks
+-    // give the modification time as the change time), where a save that put the time back would not show. It costs
+-    // nothing: staging has just read each file. Where it made another object than the one the discard left, the content
+-    // decides (line ends and `ident` make another one too).
+-    let others = not_as_left_any_more(git, &txn, (undo, &items), &now, settings, cancel)?;
+-    if !others.is_empty() {
+-        return Err(newer(named(&others)));
+-    }
+     let others = changed_since(&workdir, seen_on_disk(&items), cancel)?;
+     if !others.is_empty() {
+         return Err(newer(named(&others.iter().map(String::as_str).collect::<Vec<_>>())));
+@@ -1907,7 +1858,7 @@ fn undo(
+     {
+         let written = Written::new(git, &txn.repo, &txn.index, &Cancel::new());
+         let written_as = applied.written.iter().zip(&applied.written_as);
+-        let written_as: HashMap<&[u8], (WrittenAs, u32)> =
++        let written_as: HashMap<&[u8], WrittenAs> =
+             written_as.filter_map(|(path, how)| Some((path.as_slice(), (*how)?))).collect();
+         let there = are_given_back(&workdir, undo, &written_as);
+         for ((record, item), there) in undo.iter().zip(&items).zip(there).filter(|((record, _), _)| record.on_disk) {
+@@ -1993,27 +1944,6 @@ fn undo(
+     Ok(notices)
+ }
+ 
+-#[cfg(test)]
+-mod young_tests {
+-    use super::*;
+-
+-    /// Where the change time cannot tell of a later write, the look takes the content.
+-    #[test]
+-    fn a_file_without_a_sure_change_time_is_read() {
+-        let folder = crate::index_tests::common::Sandbox::new("young");
+-        let dir = folder.init("row");
+-        std::fs::write(dir.join("f"), "f\n").unwrap();
+-        let begun = SystemTime::now();
+-        let old = begun.checked_sub(3 * RACY_MARGIN).unwrap();
+-        // (no change time; one of 0; one long ago, in the ticks of either system)
+-        for (stamp, read) in [(None, true), (Some((0, 0)), true), (Some((1, 0)), false)] {
+-            let seen = Seen { kind: Kind::File, len: 2, modified: Some(old), stamp };
+-            let look = Look { seen, permissions: 0, digest: None }.with_digest_when_young(&dir, "f", begun).unwrap();
+-            assert_eq!(look.digest.is_some(), read, "{stamp:?}");
+-        }
+-    }
+-}
+-
+ /// What the writer says of the bytes it wrote, beside what is in the file: the two must not drift apart.
+ #[cfg(test)]
+ mod written_as_tests {
+@@ -2101,7 +2031,7 @@ mod written_as_tests {
+                 wrong.push(format!("{row}: the file was not among the written ones"));
+                 continue;
+             }
+-            let said = applied.written_as[0].map(|(how, _)| how);
++            let said = applied.written_as[0];
+             if said != *wanted {
+                 wrong.push(format!("{row}: the writer says {said:?}, wanted {wanted:?}"));
+             }
+diff --git a/crates/sgd_core/src/native_write/worktree_writer.rs b/crates/sgd_core/src/native_write/worktree_writer.rs
+index e13c5db32..1f2e6fa97 100644
+--- a/crates/sgd_core/src/native_write/worktree_writer.rs
++++ b/crates/sgd_core/src/native_write/worktree_writer.rs
+@@ -124,25 +124,6 @@ pub(super) fn see_with_metadata(path: &Path) -> (Seen, Option<std::fs::Metadata>
+     }
+ }
+ 
+-/// [`see_with_metadata`], with the change time on Windows too, from the one handle the look opens for the attributes.
+-/// What is a link, or comes from elsewhere (a cloud folder), is looked at by its name.
+-pub(super) fn see_with_change_time(path: &Path) -> (Seen, Option<std::fs::Metadata>) {
+-    #[cfg(windows)]
+-    {
+-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+-        let mut options = std::fs::OpenOptions::new();
+-        // (FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+-        let opened = options.access_mode(READ_ATTRIBUTES).share_mode(7).custom_flags(0x0220_0000).open(path);
+-        if let Ok(file) = opened
+-            && let Ok(meta) = file.metadata()
+-            && meta.file_attributes() & crate::plain_file::ELSEWHERE == 0
+-        {
+-            return (seen_open(&file, &meta, path), Some(meta));
+-        }
+-    }
+-    see_with_metadata(path)
+-}
+-
+ // --------------------------------------------------------------------------------- one open: look, replace, delete
+ 
+ /// A digest of a file's bytes, or of a link's target, read in pieces.
+@@ -756,16 +737,6 @@ fn written_as(content: &[u8], is_the_blobs_own: bool, blob: &[u8], plan: Plan) -
+         .then_some(WrittenAs::WithCrs)
+ }
+ 
+-#[cfg(unix)]
+-fn permission_bits(meta: &std::fs::Metadata) -> u32 {
+-    std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777
+-}
+-
+-#[cfg(not(unix))]
+-fn permission_bits(_meta: &std::fs::Metadata) -> u32 {
+-    0
+-}
+-
+ /// What a finished move reports.
+ #[derive(Debug, Default)]
+ pub struct Applied {
+@@ -776,9 +747,8 @@ pub struct Applied {
+     /// reads them again, and a file written with converted line ends gets size 0, which Git's index does not show (test
+     /// `the_files_a_switch_wrote_keep_their_size_in_the_index_like_git_does`).
+     pub written: Vec<Vec<u8>>,
+-    /// One for each path of `written`, in its order: what its bytes are, where that is known without reading it, and
+-    /// the permission bits the new file had (0 where the system has none).
+-    pub written_as: Vec<Option<(WrittenAs, u32)>>,
++    /// One for each path of `written`, in its order: what its bytes are, where that is known without reading it.
++    pub written_as: Vec<Option<WrittenAs>>,
+     /// The files, links and submodule folders this move created itself, in no particular order: a path is here only when
+     /// the writer's own create (`create_new`, `create_dir`, or the rename of its temporary link) made it. A path whose
+     /// create found a file somebody else had made in between is not, so a take-back that removes these removes only what
+@@ -1386,7 +1356,7 @@ enum Outcome {
+     /// Written (or already right): the index entry to put in.
+     Wrote(IndexEntry),
+     /// [`Outcome::Wrote`], and what its bytes are. Said only of a file that is written whole and closed without an error.
+-    WroteAs(IndexEntry, WrittenAs, u32),
++    WroteAs(IndexEntry, WrittenAs),
+     /// Written, but the target changed after the proof or the stat is not to be trusted: the entry is the target's with a
+     /// stat that never matches, so the file shows as changed.
+     WroteUntrusted(IndexEntry),
+@@ -2361,7 +2331,7 @@ impl<'a> Worker<'a> {
+             Ok(meta) if meta.len() == content.len() as u64 => {
+                 let entry = entry_from(&job.path, mode, id, Some(&stat_of(&meta)));
+                 match written_as(&content, matches!(content, Cow::Borrowed(_)), blob.data(), plan) {
+-                    Some(how) => Outcome::WroteAs(entry, how, permission_bits(&meta)),
++                    Some(how) => Outcome::WroteAs(entry, how),
+                     None => Outcome::Wrote(entry),
+                 }
+             }
+@@ -3444,8 +3414,8 @@ fn apply_counting(
+                 }
+                 entries.push(entry);
+             }
+-            Some(Outcome::WroteAs(entry, how, bits)) => {
+-                written_as.push(Some((how, bits)));
++            Some(Outcome::WroteAs(entry, how)) => {
++                written_as.push(Some(how));
+                 written.push(entry.path.clone());
+                 entries.push(entry);
+             }
+diff --git a/crates/sgd_core/src/plain_file.rs b/crates/sgd_core/src/plain_file.rs
+index fc3e21de8..66cd77a65 100644
+--- a/crates/sgd_core/src/plain_file.rs
++++ b/crates/sgd_core/src/plain_file.rs
+@@ -82,7 +82,7 @@ pub(crate) fn read_itself(path: &Path, most: u64) -> Result<Option<(Vec<u8>, Met
+ /// folder: a reparse point, OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS. Opened as a reparse point it could be read without
+ /// that.
+ #[cfg(windows)]
+-pub(crate) const ELSEWHERE: u32 = 0x400 | 0x1000 | 0x4_0000 | 0x40_0000;
++const ELSEWHERE: u32 = 0x400 | 0x1000 | 0x4_0000 | 0x40_0000;
+ 
+ /// Whether [`open`] found a folder, a pipe, a socket or a device.
+ pub(crate) fn is_other_kind(error: &Error) -> bool {

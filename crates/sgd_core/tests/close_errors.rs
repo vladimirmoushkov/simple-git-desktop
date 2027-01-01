@@ -180,9 +180,10 @@ fn what_a_loop_leaves_out_is_said() {
     assert_eq!(had, ["one", "one (1 before it)", "open:a.txt", "two"]);
     for (name, same) in [
         (".git/objects/tmp_object_git2_abc67f6ce2d9a5cb", ".git/objects/tmp_object_git2_#"),
+        (".git/objects/5d/tmp_obj_git2_abc67f6ce2d9a5cb", ".git/objects/#/tmp_obj_git2_#"),
         (
-            ".sgd-25e2841883f/.git/objects/pack/pack_git2_2dd4adc6895aidx.lock",
-            ".sgd-#/.git/objects/pack/pack_git2_#idx.lock",
+            ".sgd-25e2841883f/.git/objects/pack/tmp_pack_git2_2dd4adc6895aidx.lock",
+            ".sgd-#/.git/objects/pack/tmp_pack_git2_#idx.lock",
         ),
         (".git/index.sgd-2386601-0.lock", ".git/index.sgd-#-#.lock"),
         (".git/modules/.s25e284-a/config.lock", ".git/modules/.s#/config.lock"),
@@ -501,6 +502,9 @@ fn does_one_write_with_a_failing_file() {
     }
     let place = Place::of(name, Path::new(parts[2]));
     common::git_executable();
+    // (one thread, also where the disk is slow enough for more: the runs are compared file by file, and several threads end their
+    // files in any order)
+    sgd_core::native_write::worktree_writer::set_workers(Some(1));
     let (answer, closed, failed) = watching(&place.root, Call::Close, fails, || place.call(name));
     let line = |text: String| text.replace('\n', " / ");
     println!("ANSWER|{}", line(answer.clone()));
@@ -565,7 +569,7 @@ fn with_each_file_failing(name: &str) -> Vec<String> {
         let is_told = answer.contains("No space left");
         // libgit2 writes an object a second time, by another way, when the first did not work. Then it must be whole.
         let is_untold = UNTOLD.iter().any(|(part, _)| file.contains(part));
-        let is_no_matter = file.contains("/objects/tmp_object") || is_untold;
+        let is_no_matter = file.contains("/tmp_obj_git2_") || file.contains("/objects/tmp_object") || is_untold;
         let mut wrong = first.is_wrong(&before, &after);
         let mut end = String::new();
         if let Some(again) = stands::lines_of(&output, "AGAIN|").pop() {

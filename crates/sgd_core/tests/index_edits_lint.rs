@@ -9,12 +9,16 @@ use std::path::{Path, PathBuf};
 const JUDGED: &[(&str, &str, &str)] = &[
     ("native_rows.rs", "repo.index", "read again, not changed"),
     ("native_worktree_remove.rs", "repo.index", "goes with its worktree: the writer leaves its entries alone"),
+    ("native_write/abort.rs", "repo.read_index", COMPARED),
     ("native_write/commit.rs", "repo.read_index", TREE),
+    ("native_write/pick.rs", "repo.read_index", COMPARED),
     ("native_write/pick.rs", "self.repo.read_index", TREE),
     ("network_clone_files.rs", "repo.index", "the sizes and times of files that a new clone has written again"),
     ("network_native.rs", "repository.checkout_head", "the first checkout of a clone, into an empty folder"),
 ];
 
+const COMPARED: &str =
+    "compared with HEAD, not written; what it remembers of its trees is forgotten first where it is wrong";
 const TREE: &str = "written as a tree, not changed";
 
 /// The places in `text`: line and what stands before the parenthesis.
@@ -104,4 +108,17 @@ mod tests {
 ";
     let found: Vec<_> = places(text).into_iter().map(|(line, what)| format!("{line} {what}")).collect();
     assert_eq!(found, ["2 repo.index", "3 repo.index", "4 self.repo.read_index", "5 repo.checkout_tree"]);
+}
+
+/// `Index::add_written` doesn't ask what is in the object. It is called where `Stored` says that the store has written it.
+#[test]
+fn an_entry_goes_in_without_a_question_in_one_place() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&source, &mut files);
+    let calls = files.iter().flat_map(|file| {
+        let count = std::fs::read_to_string(file).unwrap().matches(".add_written(").count();
+        std::iter::repeat_n(file.strip_prefix(&source).unwrap().to_string_lossy().replace('\\', "/"), count)
+    });
+    assert_eq!(calls.collect::<Vec<_>>(), ["native_write/index_txn.rs"]);
 }

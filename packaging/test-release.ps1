@@ -414,6 +414,9 @@ try {
     }
     $cell = 'speed commit files=1000 staged=10'
     $why = 'the hooks are asked first'
+    Refuses 'a cell counts for the longest line that it matches, and for no other' 'benchmark cell missing: speed commit files=1000' $cell "$cell`t0.90", $fast
+    $passes = Get-Preflight $cell "$cell`t0.90", "speed commit files=1000 staged=1`t0.90", $fast
+    Check 'a cell for each of two lines that begin alike passes' ($passes.Code -eq 0) $passes.Text
     $passes = Get-Preflight "accepted 1.30 $cell | $why" $slow, $fast
     Check 'an accepted cell passes, and a note has its ratio, its limit and the reason' ($passes.Code -eq 0 -and
         $passes.Text -match "(?m)^\s*slower than Git, accepted: $cell, ratio 1\.25, at most 1\.30: $why\r?$") $passes.Text

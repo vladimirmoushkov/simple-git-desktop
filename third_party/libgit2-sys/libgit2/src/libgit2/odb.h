@@ -55,6 +55,8 @@ struct git_odb {
 	unsigned int do_fsync :1;
 	unsigned int promisor :1; /* Simple Git Desktop: README.md, patch 57 */
 	git_pack_outside *outside; /* Simple Git Desktop: README.md, patch 60 */
+	git_odb_new_pack_cb new_pack; /* Simple Git Desktop: README.md, patch 164 */
+	void *new_pack_payload;
 };
 
 typedef enum {
@@ -146,6 +148,19 @@ int git_odb_backend_pack__read_nth_copy(git_rawobj *out, git_odb_backend *backen
 
 /* freshen an entry in the object database */
 int git_odb__freshen(git_odb *db, const git_oid *id);
+
+/*
+ * Simple Git Desktop: README.md, patch 159. git_odb_write, which also tells whether
+ * it has written the object. If not, a file of that name was there and was made
+ * young; nobody has looked into it.
+ */
+int git_odb__write_told(
+	int *is_written,
+	git_oid *oid,
+	git_odb *db,
+	const void *data,
+	size_t len,
+	git_object_t type);
 
 /* fully free the object; internal method, DO NOT EXPORT */
 void git_odb_object__free(void *object);

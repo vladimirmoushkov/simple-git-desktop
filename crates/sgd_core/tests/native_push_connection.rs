@@ -31,11 +31,17 @@ mod at_its_end;
 #[cfg(not(windows))]
 #[path = "native_push_connection/closes.rs"]
 mod closes;
+#[path = "native_push_connection/cut_off.rs"]
+mod cut_off;
+#[path = "native_push_connection/kinds.rs"]
+mod kinds;
 #[path = "native_push_connection/last_part.rs"]
 mod last_part;
 #[cfg(not(windows))]
 #[path = "native_push_connection/once_more.rs"]
 mod once_more;
+#[path = "native_push_connection/one_connection.rs"]
+mod one_connection;
 #[path = "native_push_connection/refused.rs"]
 mod refused;
 #[path = "native_push_connection/sign_in.rs"]
@@ -237,7 +243,11 @@ fn a_push_without_an_answer_is_unsure_and_is_not_sent_again() {
                 let unsure = push_unsure(&error).unwrap_or_else(|| panic!("{error:#}"));
                 assert!(matches!(unsure.end, PushEnd::Interrupted(_)), "{unsure:?}");
             }
-            assert_eq!(place.posts(), 1, "{:?}", place.served());
+            // (WinHTTP's client asks with the small request whether a sign-in was wanted, as there was none, and once more when that one
+            // gets no answer either, as here: `cut_off`)
+            let small = place.story().split(", ").filter(|one| one.starts_with("ask")).count();
+            assert!(small == 0 || (cfg!(windows) && small <= 2), "{:?}", place.served());
+            assert_eq!(place.posts() - small, 1, "{:?}", place.served());
         }
     }
 }

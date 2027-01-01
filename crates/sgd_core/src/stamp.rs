@@ -176,9 +176,14 @@ fn content_digest(path: &Path, metadata: &Metadata) -> Option<u64> {
 }
 
 /// For the caches outside this crate: a text that is another one when the file at `path` in `checkout` was written. None when
-/// there is none. A link is told by its own words and time, whatever it leads to; behind a link to a full path there is nothing.
+/// there is none. A link is told by its own words and time, whatever it leads to; behind a link to a full path there is nothing. A
+/// path that is not below the checkout is not looked at.
 #[doc(hidden)]
 pub fn file_state(checkout: &Path, path: &Path) -> Option<String> {
+    let is_plain = |part| matches!(part, std::path::Component::Normal(_));
+    if !path.strip_prefix(checkout).ok()?.components().all(is_plain) {
+        return None;
+    }
     let found = crate::inside::look_inside(checkout, path);
     if found.is_link {
         let (goal, own) = (std::fs::read_link(path).ok()?, std::fs::symlink_metadata(path).ok()?);

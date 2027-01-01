@@ -181,6 +181,41 @@ pub struct IndexEntry {
     pub path: Vec<u8>,
 }
 
+/// `entry` as libgit2 has it, with the name in `path`, which has to outlive it.
+fn raw_entry(entry: &IndexEntry, path: &CString) -> raw::git_index_entry {
+    // libgit2 encodes the length of the path in the lower bits of the
+    // `flags` entry, so mask those out and recalculate here to ensure we
+    // don't corrupt anything.
+    let mut flags = entry.flags & !raw::GIT_INDEX_ENTRY_NAMEMASK;
+
+    if entry.path.len() < raw::GIT_INDEX_ENTRY_NAMEMASK as usize {
+        flags |= entry.path.len() as u16;
+    } else {
+        flags |= raw::GIT_INDEX_ENTRY_NAMEMASK;
+    }
+
+    raw::git_index_entry {
+        dev: entry.dev,
+        ino: entry.ino,
+        mode: entry.mode,
+        uid: entry.uid,
+        gid: entry.gid,
+        file_size: entry.file_size,
+        id: unsafe { *entry.id.raw() },
+        flags,
+        flags_extended: entry.flags_extended,
+        path: path.as_ptr(),
+        mtime: raw::git_index_time {
+            seconds: entry.mtime.seconds(),
+            nanoseconds: entry.mtime.nanoseconds(),
+        },
+        ctime: raw::git_index_time {
+            seconds: entry.ctime.seconds(),
+            nanoseconds: entry.ctime.nanoseconds(),
+        },
+    }
+}
+
 impl Index {
     /// Creates a new in-memory index.
     ///
@@ -290,43 +325,49 @@ impl Index {
     /// given 'source_entry', it will be replaced. Otherwise, the 'source_entry'
     /// will be added.
     pub fn add(&mut self, entry: &IndexEntry) -> Result<(), Error> {
+        self.add_by(entry, raw::git_index_add)
+    }
+
+    /// [`Index::add`] without its question whether the object is there. The caller has just written the object itself: see
+    /// [`Odb::write_told`](crate::Odb::write_told). Everything else is asked and done as there. Added by Simple Git Desktop.
+    pub fn add_written(&mut self, entry: &IndexEntry) -> Result<(), Error> {
+        self.add_by(entry, raw::git_index__add_written)
+    }
+
+    fn add_by(
+        &mut self,
+        entry: &IndexEntry,
+        add: unsafe extern "C" fn(*mut raw::git_index, *const raw::git_index_entry) -> libc::c_int,
+    ) -> Result<(), Error> {
         let path = CString::new(&entry.path[..])?;
+        let raw = raw_entry(entry, &path);
+        crate::call::c_try(unsafe { add(self.raw, &raw) }).map(|_| ())
+    }
 
-        // libgit2 encodes the length of the path in the lower bits of the
-        // `flags` entry, so mask those out and recalculate here to ensure we
-        // don't corrupt anything.
-        let mut flags = entry.flags & !raw::GIT_INDEX_ENTRY_NAMEMASK;
-
-        if entry.path.len() < raw::GIT_INDEX_ENTRY_NAMEMASK as usize {
-            flags |= entry.path.len() as u16;
-        } else {
-            flags |= raw::GIT_INDEX_ENTRY_NAMEMASK;
-        }
-
-        let raw = raw::git_index_entry {
-            dev: entry.dev,
-            ino: entry.ino,
-            mode: entry.mode,
-            uid: entry.uid,
-            gid: entry.gid,
-            file_size: entry.file_size,
-            id: unsafe { *entry.id.raw() },
-            flags,
-            flags_extended: entry.flags_extended,
-            path: path.as_ptr(),
-            mtime: raw::git_index_time {
-                seconds: entry.mtime.seconds(),
-                nanoseconds: entry.mtime.nanoseconds(),
-            },
-            ctime: raw::git_index_time {
-                seconds: entry.ctime.seconds(),
-                nanoseconds: entry.ctime.nanoseconds(),
-            },
+    /// Takes the entries of the paths `gone` out, in all stages, and then enters `come` as [`Index::add`] does, in one pass.
+    /// Both lists are in the order of this index (by the path, then by the stage), with nothing in them twice. A path of `gone`
+    /// need not be in the index.
+    ///
+    /// False: single edits have to do it, as they would push other entries out (a file against a folder) or a name is there twice
+    /// for this index. Then, and after an error, the index is as it was.
+    ///
+    /// Simple Git Desktop: see `third_party/libgit2-sys/README.md`, section 156.
+    pub fn edit(&mut self, gone: &[&[u8]], come: &[IndexEntry]) -> Result<bool, Error> {
+        let gone = gone.iter().map(|path| CString::new(*path)).collect::<Result<Vec<_>, _>>()?;
+        let paths = come.iter().map(|entry| CString::new(&entry.path[..])).collect::<Result<Vec<_>, _>>()?;
+        let entries: Vec<_> = come.iter().zip(&paths).map(|(entry, path)| raw_entry(entry, path)).collect();
+        let gone: Vec<_> = gone.iter().map(|path| path.as_ptr()).collect();
+        let come: Vec<*const raw::git_index_entry> = entries.iter().map(|entry| entry as *const _).collect();
+        let left = unsafe {
+            try_call!(raw::git_index__edit(
+                self.raw,
+                gone.as_ptr(),
+                gone.len() as size_t,
+                come.as_ptr(),
+                come.len() as size_t
+            ))
         };
-        unsafe {
-            try_call!(raw::git_index_add(self.raw, &raw));
-        }
-        Ok(())
+        Ok(left == 0)
     }
 
     /// Add or update an index entry from a buffer in memory
@@ -563,14 +604,28 @@ impl Index {
     /// [`git_index_stage_t`] for the values.
     ///
     /// [`git_index_stage_t`]: https://libgit2.org/docs/reference/main/index/git_index_stage_t.html
+    ///
+    /// Simple Git Desktop: the name is looked up as it is first, without the rules for a name that is added.
     pub fn get_path(&self, path: &Path, stage: i32) -> Option<IndexEntry> {
-        let path = path_to_repo_path(path).unwrap();
-        let ptr = unsafe { call!(raw::git_index_get_bypath(self.raw, path, stage as c_int)) };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(unsafe { Binding::from_raw(*ptr) })
-        }
+        let found = |name: &CStr| {
+            let ptr = unsafe { call!(raw::git_index_get_bypath(self.raw, name.as_ptr(), stage as c_int)) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { Binding::from_raw(*ptr) })
+            }
+        };
+        #[cfg(unix)]
+        let name = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+        #[cfg(windows)]
+        let name = path.to_str()?.as_bytes();
+        // (no entry has a zero byte in its name)
+        let name = CString::new(name).ok()?;
+        // (a path of Windows, with `\` between its parts, is asked for with `/`)
+        found(&name).or_else(|| match path_to_repo_path(path) {
+            Ok(other) if other != name => found(&other),
+            _ => None,
+        })
     }
 
     /// Does this index have conflicts?

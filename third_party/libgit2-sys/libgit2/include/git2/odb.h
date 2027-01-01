@@ -539,6 +539,29 @@ GIT_EXTERN(int) git_odb_write_pack(
 GIT_EXTERN(void) git_odb_set_promisor(git_odb *odb, int promisor);
 
 /**
+ * Called for a new pack that is complete, before its index gets its name: that
+ * is what others see a pack by.
+ *
+ * @param path the name that the pack and its index get, without the ending
+ * @param payload the one given to `git_odb_set_new_pack`
+ * @return 0, or an error with its message: nothing of the pack stays then
+ */
+typedef int GIT_CALLBACK(git_odb_new_pack_cb)(const char *path, void *payload);
+
+/**
+ * Say who is called for the packs that are written from now on
+ * (`git_odb_write_pack`).
+ *
+ * @param odb object database that the packs are written to
+ * @param callback the function; NULL for none
+ * @param payload what it is given
+ */
+GIT_EXTERN(void) git_odb_set_new_pack(
+	git_odb *odb,
+	git_odb_new_pack_cb callback,
+	void *payload);
+
+/**
  * What the objects of new packs name that is not in their pack: when all of
  * it is complete, so are the packs.
  */

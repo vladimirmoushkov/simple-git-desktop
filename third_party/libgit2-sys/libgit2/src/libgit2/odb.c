@@ -1576,10 +1576,26 @@ cleanup:
 int git_odb_write(
 	git_oid *oid, git_odb *db, const void *data, size_t len, git_object_t type)
 {
+	int is_written;
+
+	return git_odb__write_told(&is_written, oid, db, data, len, type);
+}
+
+/* Simple Git Desktop: README.md, patch 159 */
+int git_odb__write_told(
+	int *is_written,
+	git_oid *oid,
+	git_odb *db,
+	const void *data,
+	size_t len,
+	git_object_t type)
+{
 	git_object_id_options id_opts = GIT_OBJECT_ID_OPTIONS_INIT;
 	git_odb_stream *stream;
 	size_t i;
 	int error;
+
+	*is_written = 0;
 
 	id_opts.object_type = type;
 	id_opts.oid_type = db->options.oid_type;
@@ -1614,6 +1630,8 @@ int git_odb_write(
 	}
 	git_mutex_unlock(&db->lock);
 
+	*is_written = !error;
+
 	if (!error || error == GIT_PASSTHROUGH)
 		return 0;
 
@@ -1626,6 +1644,8 @@ int git_odb_write(
 
 	if ((error = stream->write(stream, data, len)) == 0)
 		error = stream->finalize_write(stream, oid);
+
+	*is_written = !error;
 
 	git_odb_stream_free(stream);
 	return error;

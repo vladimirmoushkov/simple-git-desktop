@@ -880,6 +880,7 @@ fn run_in_session(
     questions: Option<&Questions>,
     cancel: &Cancel,
 ) -> Result<std::io::Result<Ran>> {
+    super::held_files::let_go();
     os::prepare_session(&mut command);
     command
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })

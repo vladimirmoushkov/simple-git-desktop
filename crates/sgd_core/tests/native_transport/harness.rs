@@ -373,8 +373,40 @@ pub fn ssh_backend(name: &str, extra: &[&str]) -> Server {
 /// DER form).
 pub fn certificate(folder: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = init().root.clone();
-    let (cert, key) = make_certificate(&root, folder);
+    let (cert, key) = make_certificate(&root, folder, "serverAuth");
     let der = root.join(folder).join("leaf.der");
+    fs::write(&der, der_of(&cert)).unwrap();
+    (cert, key, der)
+}
+
+/// A certificate for 127.0.0.1 that is made for signing in (`clientAuth`), not for a server: (certificate, key).
+#[allow(dead_code)]
+pub fn certificate_for_clients(folder: &str) -> (PathBuf, PathBuf) {
+    make_certificate(&init().root.clone(), folder, "clientAuth")
+}
+
+/// Like [`certificate`], for these names (`DNS:other.example`) instead, and one that has expired when `is_old`.
+#[allow(dead_code)]
+pub fn certificate_as(folder: &str, names: &str, is_old: bool) -> (PathBuf, PathBuf, PathBuf) {
+    let (_, key, der) = certificate(folder);
+    let dir = init().root.join(folder);
+    let extensions =
+        format!("basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName={names}\n");
+    let settings = "[ca]\ndefault_ca=one\n[one]\ndatabase=index\nnew_certs_dir=.\nserial=serial\ndefault_md=sha256\npolicy=any\n\
+                    [any]\ncommonName=supplied\n[of_a_server]\n";
+    fs::write(dir.join("again.cnf"), format!("{settings}{extensions}")).unwrap();
+    fs::write(dir.join("index"), "").unwrap();
+    fs::write(dir.join("serial"), format!("{}\n", if is_old { "5101" } else { "5102" })).unwrap();
+    let mut command = Command::new(find_program(&["openssl.exe", "openssl"]).unwrap());
+    command.args(["ca", "-config", "again.cnf", "-batch", "-notext", "-extensions", "of_a_server"]);
+    command.args(["-cert", "ca.pem", "-keyfile", "ca.key", "-in", "server.csr", "-out", "again.pem"]);
+    match is_old {
+        true => command.args(["-startdate", "200101000000Z", "-enddate", "210101000000Z"]),
+        false => command.args(["-days", "2"]),
+    };
+    let made = command.current_dir(&dir).output().expect("run openssl");
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let cert = dir.join("again.pem");
     fs::write(&der, der_of(&cert)).unwrap();
     (cert, key, der)
 }
@@ -553,9 +585,9 @@ pub fn init() -> &'static Init {
             .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
 
         let keys = make_keys(&root, &ssh_keygen);
-        let (cert, key) = make_certificate(&root, "tls");
+        let (cert, key) = make_certificate(&root, "tls", "serverAuth");
         // A second certificate, which no server uses: the "wrong pin" of the TLS tests.
-        make_certificate(&root, "tls-other");
+        make_certificate(&root, "tls-other", "serverAuth");
         let ca_der = root.join("tls").join("ca.der");
         let other_ca_der = root.join("tls-other").join("ca.der");
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport");
@@ -753,9 +785,9 @@ fn make_keys(root: &Path, ssh_keygen: &Path) -> Keys {
 }
 
 /// A test CA and a server certificate for localhost signed by it (made with the OpenSSL command line of the harness).
-/// The tests pin the CA (`ca.der`), never the server certificate: webpki (rustls) refuses a certificate that is a CA
+/// `usage` is what the certificate is made for. The tests pin the CA (`ca.der`), never the server certificate: webpki (rustls) refuses a certificate that is a CA
 /// as an end-entity certificate (`CaUsedAsEndEntity`), which is what `openssl req -x509` makes by default.
-fn make_certificate(root: &Path, folder: &str) -> (PathBuf, PathBuf) {
+fn make_certificate(root: &Path, folder: &str, usage: &str) -> (PathBuf, PathBuf) {
     let openssl = find_program(&["openssl.exe", "openssl"]).expect("openssl is needed to make a test certificate");
     let dir = root.join(folder);
     fs::create_dir_all(&dir).unwrap();
@@ -772,7 +804,9 @@ fn make_certificate(root: &Path, folder: &str) -> (PathBuf, PathBuf) {
     let os = |text: &'static str| std::ffi::OsStr::new(text);
     fs::write(
         dir.join("server.ext"),
-        "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n",
+        format!(
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage={usage}\n"
+        ),
     )
     .unwrap();
     fs::write(

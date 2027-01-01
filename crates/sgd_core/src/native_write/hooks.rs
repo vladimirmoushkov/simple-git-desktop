@@ -1120,6 +1120,7 @@ fn spawn_and_wait(
     cancel: &Cancel,
     name: &str,
 ) -> Result<std::result::Result<(i32, String), std::io::Error>> {
+    super::held_files::let_go();
     os::prepare(&mut command);
     let (mut reader, writer) = std::io::pipe().map_err(|e| git_error(format!("fatal: {e}"), 128))?;
     command

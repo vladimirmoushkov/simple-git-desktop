@@ -698,6 +698,97 @@ fn what_cannot_be_read_stops_a_long_push() {
     case.push(&git).unwrap();
 }
 
+/// The hook that uploads runs before the push finds out that it can't read something, as with Git: its work is done, and its word
+/// counts first.
+#[test]
+fn a_hook_that_uploads_runs_before_what_cannot_be_read_is_told() {
+    let case = case("lfs_push_damaged_hook");
+    let git = engine();
+    if !sgd_core::native_write::hooks::shell_available(&git) {
+        println!("SKIPPED: no sh");
+        return;
+    }
+    let record = case.sandbox.path(&["record.txt"]);
+    let shown = record.to_string_lossy().replace('\\', "/");
+    case.commit("folder/n.txt", "n\n");
+    let before = case.there();
+    let tree = run(&case.seed, &["rev-parse", "main:folder"]).trim().to_string();
+    let object = case.seed.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+    std::fs::rename(&object, case.sandbox.path(&["whole"])).unwrap();
+    std::fs::write(&object, b"no object").unwrap();
+    let hook = case.seed.join(".git").join("hooks").join("pre-push");
+    for (exit, says) in [(0, "the files of the commits to push could not be read"), (3, "pre-push")] {
+        // (it ends before it comes to git-lfs, which reads the folder too)
+        install(&hook, &format!("#!/bin/sh\ncat >> '{shown}'\nexit {exit}\ngit lfs pre-push \"$@\"\n"));
+        let line = {
+            let theirs = common::command().args(["push", "origin", "main"]).current_dir(&case.seed).output().unwrap();
+            assert!(!theirs.status.success(), "{exit}: Git pushed what it can't read");
+            let line = std::fs::read_to_string(&record).unwrap();
+            std::fs::remove_file(&record).unwrap();
+            line
+        };
+        assert!(line.starts_with("refs/heads/main ") && line.lines().count() == 1, "{exit}: {line}");
+        let error = case.push(&git).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&record).unwrap_or_default(), line, "{exit}: {error:#}");
+        std::fs::remove_file(&record).unwrap();
+        assert!(format!("{error:#}").contains(says), "{exit}: {error:#}");
+        assert_eq!(sgd_core::native_write::hooks::hook_failed(&error).is_some(), exit != 0, "{exit}: {error:#}");
+        assert_eq!(case.there(), before);
+    }
+}
+
+/// In a partial clone files of the history are missing. The look reads what the push sends, and nothing is asked for them.
+#[test]
+fn a_push_from_a_partial_clone_brings_nothing_here() {
+    let case = case("lfs_push_partial");
+    let git = engine();
+    case.commit("a.txt", "another\n");
+    run(&case.seed, &["push", "--quiet", "origin", "main"]);
+    run(&case.remote, &["config", "uploadpack.allowFilter", "true"]);
+    run(&case.remote, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let path = case.remote.to_string_lossy().replace('\\', "/");
+    let address = format!("file://{}{path}", if path.starts_with('/') { "" } else { "/" });
+    for filter in ["blob:none", "tree:0"] {
+        let clone = case.sandbox.path(&[&filter.replace(':', "-")]);
+        run(
+            &case.sandbox.root,
+            &["clone", "--quiet", &format!("--filter={filter}"), &address, clone.to_str().unwrap()],
+        );
+        let missing = || run(&clone, &["rev-list", "--objects", "--all", "--missing=print"]).matches('?').count();
+        let lacks = missing();
+        assert!(lacks > 0, "{filter}: the premise, a file is not here");
+        let location = git.open(&clone).unwrap();
+        // (its size is that of a pointer, so it is read)
+        case.sandbox.write(&clone, "near.txt", &format!("{filter}\n{}", pointer("a").replace("size", "length")));
+        case.sandbox.commit(&clone, "new");
+        git.push(&location, "main", None, None).unwrap();
+        assert_eq!(case.there(), run(&clone, &["rev-parse", "main"]).trim(), "{filter}");
+        assert_eq!(missing(), lacks, "{filter}: something was brought");
+        // a pointer is found as anywhere
+        case.sandbox.write(&clone, "big.bin", &pointer("b"));
+        case.sandbox.commit(&clone, "large");
+        let error = format!("{:#}", git.push(&location, "main", None, None).unwrap_err());
+        assert!(names_files(&error, "1 file (big.bin)"), "{filter}: {error}");
+        assert_eq!(missing(), lacks, "{filter}: something was brought");
+        run(&clone, &["reset", "--quiet", "--hard", "origin/main"]);
+    }
+    // a new commit with a file that is not here: Git would bring it first
+    let clone = case.sandbox.path(&["blob-none"]);
+    run(&clone, &["fetch", "--quiet"]);
+    run(&clone, &["reset", "--quiet", "--hard", "origin/main"]);
+    let first = run(&clone, &["rev-list", "--max-parents=0", "main"]).trim().to_string();
+    let missing = || run(&clone, &["rev-list", "--objects", "--all", "--missing=print"]).matches('?').count();
+    let lacks = missing();
+    let old = run(&clone, &["commit-tree", "-p", "main", "-m", "as at first", &format!("{first}^{{tree}}")]);
+    run(&clone, &["update-ref", "refs/heads/main", old.trim()]);
+    let before = case.there();
+    let error = format!("{:#}", git.push(&git.open(&clone).unwrap(), "main", None, None).unwrap_err());
+    let blob = run(&clone, &["rev-parse", &format!("{first}:a.txt")]);
+    let said = format!("The push was stopped: object {} is missing. The remote was not changed.", blob.trim());
+    assert!(error.starts_with(&said), "{error}");
+    assert_eq!((case.there(), missing()), (before, lacks), "{error}");
+}
+
 /// `git remote add` refuses a remote `origin/stream` beside `origin`, but a configuration can have both. What only the one
 /// has is new to the other, though its branch is `refs/remotes/origin/stream/main`. git-lfs says so too.
 #[test]

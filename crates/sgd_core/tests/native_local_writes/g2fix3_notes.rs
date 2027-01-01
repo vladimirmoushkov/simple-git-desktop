@@ -379,3 +379,322 @@ fn generated_assume_unchanged_and_skip_worktree_files_are_judged_like_git_does()
         assert_eq!(git, ours, "{what}: Git {git}, ours {ours}");
     }
 }
+
+/// A file of the person's lies where the index has a folder. Git names that file where the branch brings one there, and what was in
+/// the folder where it doesn't. In the same words, and nothing is changed.
+#[test]
+fn a_file_in_the_place_of_a_folder_is_named_as_git_does() {
+    let mut names = vec!["f/x.txt", "f/y.txt"];
+    // (on Windows Git doesn't see a file above two folders that are missing)
+    if !cfg!(windows) {
+        names.push("f/deep/z.txt");
+    }
+    for branch in ["brings the file", "has no folder", "changes the folder", "leaves the folder"] {
+        for person in ["new\n", "mine\n"] {
+            let what = format!("the branch {branch}, the file is {person:?}");
+            let sb = Sandbox::new("file_for_folder");
+            let pair = Pair::new(&sb);
+            pair.both(|d| {
+                names.iter().for_each(|name| write(d, name, "x\n"));
+                commit_all(d, T0 + 700, "a folder");
+                git_ok(d, &["switch", "-q", "-c", "next"]);
+                match branch {
+                    "brings the file" => {
+                        std::fs::remove_dir_all(d.join("f")).unwrap();
+                        write(d, "f", "new\n");
+                    }
+                    "has no folder" => std::fs::remove_dir_all(d.join("f")).unwrap(),
+                    "changes the folder" => write(d, "f/x.txt", "changed\n"),
+                    _ => {}
+                }
+                write(d, "a.txt", "changed\n");
+                commit_all(d, T0 + 701, "next");
+                git_ok(d, &["switch", "-q", "main"]);
+                std::fs::remove_dir_all(d.join("f")).unwrap();
+                write(d, "f", person);
+            });
+            let git = git_try(&pair.git, &["switch", "-q", "next"]);
+            let ours = switch_branch_with_notices(&native(), &pair.location(), "next", &Cancel::new());
+            assert_eq!(git.ok(), ours.is_ok(), "{what}: {} / {ours:?}", git.text());
+            if let Err(ours) = ours {
+                assert_eq!(ours.to_string().trim(), git.stderr.trim(), "{what}");
+            }
+            assert_same(&what, &pair);
+            assert_eq!(read(&pair.native, "f"), person, "{what}");
+        }
+    }
+}
+
+/// Only for the probe: what Git and the app do where two folders are missing below a file of the person's. Nothing is asked of it
+/// but that nobody writes over the person's file.
+#[test]
+fn a_file_in_the_place_of_two_folders_is_shown() {
+    for branch in ["brings the file", "has no folder", "changes the folder", "leaves the folder"] {
+        for person in ["new\n", "mine\n"] {
+            let what = format!("the branch {branch}, the file is {person:?}");
+            let sb = Sandbox::new("file_for_two_folders");
+            let pair = Pair::new(&sb);
+            pair.both(|d| {
+                write(d, "f/deep/z.txt", "x\n");
+                commit_all(d, T0 + 700, "a folder");
+                git_ok(d, &["switch", "-q", "-c", "next"]);
+                match branch {
+                    "brings the file" => {
+                        std::fs::remove_dir_all(d.join("f")).unwrap();
+                        write(d, "f", "new\n");
+                    }
+                    "has no folder" => std::fs::remove_dir_all(d.join("f")).unwrap(),
+                    "changes the folder" => write(d, "f/deep/z.txt", "changed\n"),
+                    _ => {}
+                }
+                write(d, "a.txt", "changed\n");
+                commit_all(d, T0 + 701, "next");
+                git_ok(d, &["switch", "-q", "main"]);
+                std::fs::remove_dir_all(d.join("f")).unwrap();
+                write(d, "f", person);
+            });
+            let git = git_try(&pair.git, &["switch", "-q", "next"]);
+            let ours = switch_branch_with_notices(&native(), &pair.location(), "next", &Cancel::new());
+            let after = |d: &std::path::Path| std::fs::read_to_string(d.join("f")).map_err(|error| error.kind());
+            let (git_has, ours_has) = (after(&pair.git), after(&pair.native));
+            println!("EVIDENCE|two folders, {what}|Git {} {git_has:?}|ours {ours:?} {ours_has:?}", git.text());
+            assert_eq!(ours_has.as_deref().ok(), Some(person), "{what}");
+        }
+    }
+}
+
+/// What the branch `links` of [`branch_of_links`] has as links.
+const LINKS: [&str; 4] = ["new", "was-another-link", "was-a-file", "was-a-folder"];
+
+/// The branch `links` has a link where there is nothing, another link, a file and, `with_a_folder`, a folder. False: this account
+/// can't make links.
+fn branch_of_links(repo: &Path, with_a_folder: bool) -> bool {
+    if !can_make_links(repo) {
+        return false;
+    }
+    git_ok(repo, &["config", "core.symlinks", "true"]);
+    write(repo, "was-a-file", "a file\n");
+    write(repo, "was-a-folder/x.txt", "x\n");
+    git_ok(repo, &["add", "was-a-file", "was-a-folder"]);
+    stage_blob(repo, "120000", "was-another-link", "was-a-file");
+    git_dated_ok(repo, T0 + 700, &["commit", "-q", "-m", "before"]);
+    git_ok(repo, &["reset", "-q", "--hard"]);
+    git_ok(repo, &["switch", "-q", "-c", "links"]);
+    git_ok(repo, &["rm", "-q", "-r", "--cached", "was-a-file", "was-a-folder"]);
+    for link in LINKS.into_iter().filter(|link| with_a_folder || *link != "was-a-folder") {
+        stage_blob(repo, "120000", link, "a.txt");
+    }
+    git_dated_ok(repo, T0 + 701, &["commit", "-q", "-m", "links"]);
+    git_ok(repo, &["switch", "-q", "-f", "main"]);
+    true
+}
+
+fn temporary_names(repo: &Path) -> Vec<String> {
+    let names = std::fs::read_dir(repo).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned());
+    names.filter(|name| name.contains(".sgd-write-")).collect()
+}
+
+/// A link to a folder, which Windows removes in another way than a file: whether it is written or given up, no temporary name of it
+/// stays, and what the old one and the new one lead to is as it was.
+#[test]
+fn a_link_to_a_folder_leaves_no_temporary_name() {
+    const NAMES: [&str; 2] = ["new", "was-a-link"];
+    for name in NAMES {
+        for meanwhile in ["nothing", "a file before the look", "a file at the free name"] {
+            let what = format!("{name}, {meanwhile}");
+            let sb = Sandbox::new("link_to_a_folder");
+            let pair = Pair::new(&sb);
+            let repo = &pair.native;
+            if !can_make_links(repo) {
+                evidence(
+                    "a_link_to_a_folder_leaves_no_temporary_name",
+                    "not run: this account cannot make symbolic links",
+                );
+                return;
+            }
+            git_ok(repo, &["config", "core.symlinks", "true"]);
+            for folder in ["folder", "other"] {
+                write(repo, &format!("{folder}/inside.txt"), "inside\n");
+            }
+            commit_all(repo, T0 + 700, "folders");
+            stage_blob(repo, "120000", "was-a-link", "other");
+            git_dated_ok(repo, T0 + 701, &["commit", "-q", "-m", "a link"]);
+            git_ok(repo, &["reset", "-q", "--hard"]);
+            git_ok(repo, &["switch", "-q", "-c", "links"]);
+            NAMES.iter().for_each(|link| stage_blob(repo, "120000", link, "folder"));
+            git_dated_ok(repo, T0 + 702, &["commit", "-q", "-m", "links"]);
+            git_ok(repo, &["switch", "-q", "-f", "main"]);
+            assert!(repo.join("was-a-link/inside.txt").is_file(), "{what}: the premise, a link to a folder");
+            let (theirs, place) = (repo.join(name), format!("worktree:place:{name}"));
+            set_failpoint(Some(Box::new(move |at: &str| {
+                let is_now = match meanwhile {
+                    "a file before the look" => at == "worktree:writes",
+                    "a file at the free name" => at == place,
+                    _ => false,
+                };
+                if is_now {
+                    let _ = std::fs::remove_file(&theirs).or_else(|_| std::fs::remove_dir(&theirs));
+                    std::fs::write(&theirs, "theirs\n").unwrap();
+                }
+                None
+            })));
+            let done = switch_branch_with_notices(&native(), &pair.location(), "links", &Cancel::new());
+            set_failpoint(None);
+            let notices = done.unwrap();
+            assert_eq!(temporary_names(repo), Vec::<String>::new(), "{what}");
+            assert_eq!(notices.len(), usize::from(meanwhile != "nothing"), "{what}: {notices:?}");
+            for link in NAMES {
+                if link == name && meanwhile != "nothing" {
+                    assert_eq!(read(repo, link), "theirs\n", "{what}: the other program's file");
+                } else {
+                    assert_eq!(std::fs::read_link(repo.join(link)).unwrap(), Path::new("folder"), "{what}: {link}");
+                    assert!(repo.join(link).join("inside.txt").is_file(), "{what}: {link} leads to the folder");
+                }
+            }
+            for folder in ["folder", "other"] {
+                assert_eq!(read(repo, &format!("{folder}/inside.txt")), "inside\n", "{what}");
+            }
+        }
+    }
+}
+
+const KILLED: &str = "SGD_TEST_LINKS_KILLED";
+
+/// The part of the next test that dies: the switch to `links`, in a process of its own.
+#[test]
+fn killed_switch_to_links_child() {
+    let Ok(what) = std::env::var(KILLED) else { return };
+    let (step, folder) = what.split_once('|').unwrap();
+    let step = step.to_string();
+    set_failpoint(Some(Box::new(move |name| {
+        if name == step {
+            std::process::abort();
+        }
+        None
+    })));
+    let done = switch_branch_with_notices(&native(), &location(Path::new(folder)), "links", &Cancel::new());
+    println!("ANSWER|{:?}", done.map_err(|error| error.to_string()));
+}
+
+/// The switch to `links`, killed at `step`.
+fn kill_the_switch_to_links(repo: &Path, step: &str) {
+    let died = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "g2fix3_notes::killed_switch_to_links_child"])
+        .env(KILLED, format!("{step}|{}", repo.to_str().unwrap()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!died.success(), "{step}: the child lived");
+}
+
+/// The app is killed when a link is there under its temporary name only. The next switch takes that one away, and all links are
+/// there. (`native_kill` does it at every step, but not on Windows.)
+#[test]
+fn a_switch_killed_before_a_link_has_its_name_is_made_again() {
+    let names: Vec<&str> = LINKS.into_iter().filter(|name| *name != "was-a-folder").collect();
+    for name in &names {
+        let sb = Sandbox::new(&format!("link_killed_{name}"));
+        let pair = Pair::new(&sb);
+        let repo = &pair.native;
+        if !branch_of_links(repo, false) {
+            evidence(
+                "a_switch_killed_before_a_link_has_its_name_is_made_again",
+                "not run: this account cannot make symbolic links",
+            );
+            return;
+        }
+        kill_the_switch_to_links(repo, &format!("worktree:place:{name}"));
+        assert_eq!(temporary_names(repo).len(), 1, "{name}: the premise, a link under its temporary name");
+        assert!(std::fs::symlink_metadata(repo.join(name)).is_err(), "{name}: the premise, the old one is gone");
+        switch_branch_with_notices(&native(), &pair.location(), "links", &Cancel::new()).unwrap();
+        assert_eq!(temporary_names(repo), Vec::<String>::new(), "{name}");
+        for link in &names {
+            assert_eq!(std::fs::read_link(repo.join(link)).unwrap(), Path::new("a.txt"), "{name}: {link}");
+        }
+        assert_eq!(git_ok(repo, &["status", "--porcelain"]), "", "{name}");
+        assert!(lock_files(repo).iter().all(|name| !name.ends_with(".lock")), "{name}: {:?}", lock_files(repo));
+    }
+}
+
+/// The app is killed when a folder has become a link already. The next switch is refused and names what is there, as Git refuses
+/// it in that state; the link away, both go.
+#[test]
+fn a_folder_that_became_a_link_before_the_kill_is_named_as_git_does() {
+    let sb = Sandbox::new("link_killed_folder");
+    let pair = Pair::new(&sb);
+    if !branch_of_links(&pair.native, true) {
+        evidence(
+            "a_folder_that_became_a_link_before_the_kill_is_named_as_git_does",
+            "not run: this account cannot make symbolic links",
+        );
+        return;
+    }
+    // (Git's own index and files in the state that the kill leaves)
+    assert!(branch_of_links(&pair.git, true));
+    std::fs::remove_dir_all(pair.git.join("was-a-folder")).unwrap();
+    kill_the_switch_to_links(&pair.native, "worktree:index");
+    let link = pair.native.join("was-a-folder");
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("a.txt"), "the premise, the link is there");
+    copy_link(&link, &pair.git.join("was-a-folder"));
+    let switch = || switch_branch_with_notices(&native(), &pair.location(), "links", &Cancel::new());
+    let refused = switch().unwrap_err().to_string();
+    assert!(refused.contains("was-a-folder/x.txt") && refused.contains("nothing was changed"), "{refused}");
+    let git = git_try(&pair.git, &["switch", "-q", "links"]);
+    assert!(!git.ok() && git.text().contains("was-a-folder"), "{}", git.text());
+    for repo in [&pair.git, &pair.native] {
+        let link = repo.join("was-a-folder");
+        std::fs::remove_file(&link).or_else(|_| std::fs::remove_dir(&link)).unwrap();
+    }
+    git_ok(&pair.git, &["switch", "-q", "links"]);
+    switch().unwrap();
+    for name in LINKS {
+        assert_eq!(std::fs::read_link(pair.native.join(name)).unwrap(), Path::new("a.txt"), "{name}");
+    }
+    assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]), git_ok(&pair.git, &["status", "--porcelain"]));
+}
+
+fn copy_link(from: &Path, to: &Path) {
+    let target = std::fs::read_link(from).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, to).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target, to).unwrap();
+}
+
+/// A file that another program makes at the name of a link, after the old file went and before the link is there, stays and is
+/// named; everything else is written.
+#[test]
+fn a_file_made_where_a_link_goes_stays() {
+    for name in LINKS {
+        let sb = Sandbox::new(&format!("link_taken_{name}"));
+        let pair = Pair::new(&sb);
+        let repo = &pair.native;
+        if !branch_of_links(repo, true) {
+            evidence("a_file_made_where_a_link_goes_stays", "not run: this account cannot make symbolic links");
+            return;
+        }
+        let (theirs, step) = (repo.join(name), format!("worktree:place:{name}"));
+        let is_reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let reached = is_reached.clone();
+        set_failpoint(Some(Box::new(move |at: &str| {
+            if at == step {
+                assert!(std::fs::symlink_metadata(&theirs).is_err(), "the old one is still there");
+                std::fs::write(&theirs, "theirs\n").unwrap();
+                reached.set(true);
+            }
+            None
+        })));
+        let done = switch_branch_with_notices(&native(), &pair.location(), "links", &Cancel::new());
+        set_failpoint(None);
+        let notices = done.unwrap().join("\n");
+        assert!(is_reached.get(), "{name}: the step was not reached");
+        assert!(notices.contains(&format!("{name} was made by another program")), "{name}: {notices}");
+        assert!(!std::fs::symlink_metadata(repo.join(name)).unwrap().is_symlink());
+        assert_eq!(read(repo, name), "theirs\n", "{name}: the other program's file");
+        for other in LINKS.into_iter().filter(|other| *other != name) {
+            assert_eq!(std::fs::read_link(repo.join(other)).unwrap(), Path::new("a.txt"), "{name}: {other}");
+        }
+        assert_eq!(temporary_names(repo), Vec::<String>::new(), "{name}");
+    }
+}

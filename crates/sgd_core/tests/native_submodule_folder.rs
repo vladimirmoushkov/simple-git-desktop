@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use support::*;
 
 const REFUSED: &str = "not to be a symbolic link";
+/// What is said of an index with a path that starts at the root of the disk.
+const NOT_READ: &str = "a file in it has an invalid name";
 
 #[test]
 fn where_capitals_do_not_count() {
@@ -111,17 +113,29 @@ fn declare(dir: &Path, name: &str, path: &str, url: &str, commit: &str) {
     let before = std::fs::read_to_string(&modules).unwrap_or_default();
     std::fs::write(&modules, format!("{before}[submodule \"{name}\"]\n\tpath = {path}\n\turl = {url}\n")).unwrap();
     git_ok(dir, &["add", ".gitmodules"]);
-    // (written past Git, which takes no path that starts at the root)
-    let mut index = git2::Index::open(&git_dir(dir).join("index")).unwrap();
+    // (written past Git, and one that starts at the root past libgit2 too: another of its length is added, and put right in the file)
+    let file = git_dir(dir).join("index");
+    let added = path.strip_prefix('/').map_or(path.to_string(), |rest| format!("x{rest}"));
+    let mut index = git2::Index::open(&file).unwrap();
     let zero = git2::IndexTime::new(0, 0);
     let id = git2::Oid::from_str(commit).unwrap();
     let mode = 0o160000;
     #[rustfmt::skip]
     index.add(&git2::IndexEntry {
         ctime: zero, mtime: zero, dev: 0, ino: 0, mode, uid: 0, gid: 0, file_size: 0, id, flags: 0, flags_extended: 0,
-        path: path.as_bytes().to_vec(),
+        path: added.as_bytes().to_vec(),
     }).unwrap();
     index.write().unwrap();
+    if added != path {
+        use sha1::Digest;
+        let mut bytes = std::fs::read(&file).unwrap();
+        let at = bytes.windows(added.len()).position(|found| found == added.as_bytes()).unwrap();
+        bytes[at] = b'/';
+        let end = bytes.len() - 20;
+        let sum = sha1::Sha1::digest(&bytes[..end]);
+        bytes[end..].copy_from_slice(&sum);
+        std::fs::write(&file, bytes).unwrap();
+    }
 }
 
 fn made(name: &str, place: Place) -> Made {
@@ -205,14 +219,17 @@ fn a_submodule_reached_through_a_link_is_refused_and_nothing_is_changed() {
                 let answer = call(&native(), &location(&made.dir), &made.path);
                 assert_unchanged(&other, &made.other, &what);
                 assert_unchanged(&dir, &made.dir, &what);
-                let is_a_path_of_the_index = !Path::new(&made.path).is_absolute();
+                if Path::new(&made.path).is_absolute() {
+                    // (the index is not read. What refuses the path itself has a row in `submodule_folder.rs`)
+                    let error = answer.expect_err(&what).to_string();
+                    assert!(error.contains(NOT_READ), "{what}: {error}");
+                    continue;
+                }
                 if is_registered || what.starts_with("initialize") {
                     let error = answer.expect_err(&what).to_string();
-                    let words = if is_a_path_of_the_index { REFUSED } else { "submodule path" };
-                    let is_no_match = !is_a_path_of_the_index && error.contains("did not match");
-                    assert!(is_no_match || (error.contains(words) && error.contains(&made.path)), "{what}: {error}");
+                    assert!(error.contains(REFUSED) && error.contains(&made.path), "{what}: {error}");
                 }
-                if is_registered && is_a_path_of_the_index && cfg!(unix) {
+                if is_registered && cfg!(unix) {
                     let said = git_try(&made.dir, &[&["submodule"], git_args].concat());
                     assert!(said.code != 0 && said.stderr.contains(REFUSED), "{what}: {}", said.stderr);
                     assert_unchanged(&other, &made.other, &format!("{what}, Git"));
@@ -370,6 +387,12 @@ fn the_lists_show_a_submodule_behind_a_link_as_one_that_is_not_checked_out() {
         register(&made.dir, "s");
         let git = native();
         let at = location(&made.dir);
+        if Path::new(&made.path).is_absolute() {
+            // (the index is not read, so nothing is known)
+            assert!(git.list_submodule_checkouts(&at).is_none(), "{place:?}");
+            assert!(git.list_submodules(&at).is_none(), "{place:?}");
+            continue;
+        }
         assert!(git.list_submodule_checkouts(&at).unwrap().is_empty(), "{place:?}");
         let listed = git.list_submodules(&at).unwrap();
         assert_eq!(listed.len(), 1, "{place:?}");

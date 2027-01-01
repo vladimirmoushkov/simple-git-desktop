@@ -4,6 +4,9 @@
 //! - what `core.fsync` asks for is flushed, in the way `core.fsyncMethod` says, as Git does; without them Git's own
 //!   default for the system counts (`FSYNC_COMPONENTS_PLATFORM_DEFAULT`): packs with their indexes everywhere, on Windows
 //!   loose objects too;
+//! - how is Git's default too, except on Windows: Git flushes each loose object there by itself (2.56.1 counts 1,043 full
+//!   flushes for a stash of 1,000 files in 40 folders). Here those of one write are written out one by one, and one full
+//!   flush follows before anything names them ([`Method::Batch`]);
 //! - more than that is flushed where a power cut would leave something Git cannot read, or lose work: see [`wanted`] and
 //!   [`Own`].
 //!
@@ -46,7 +49,8 @@ struct Rules {
     references: bool,
 }
 
-/// What Git does where nothing is set, on each system (`native_flush_rules`).
+/// What counts where nothing is set, on each system: what Git does (`native_flush_rules`), but for the method on Windows, which
+/// is `fsync` with Git.
 const DEFAULT: Rules = Rules {
     asked: Asked { loose_object: cfg!(windows), pack: true, index: false, reference: false },
     method: if cfg!(windows) {
@@ -450,6 +454,22 @@ pub(crate) fn file(file: &std::fs::File, what: Own) -> std::io::Result<()> {
         return if NOTHING.get() { Ok(()) } else { by_handle(file, FILE) };
     }
     now(file)
+}
+
+/// A new pack or the index of one, as libgit2 flushes its own, before it gets its name.
+pub(crate) fn pack(file: &std::fs::File) -> std::io::Result<()> {
+    match wanted(PACK_FILE) & !FOLDER {
+        0 => Ok(()),
+        how => by_handle(file, how),
+    }
+}
+
+/// The folder in which both have got their names. (Windows has no such flush.)
+pub(crate) fn pack_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    if cfg!(windows) || NOTHING.get() {
+        return Ok(());
+    }
+    by_handle(&std::fs::File::open(folder)?, as_asked(RULES.get()))
 }
 
 fn now(file: &std::fs::File) -> std::io::Result<()> {

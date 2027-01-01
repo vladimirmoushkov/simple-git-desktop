@@ -43,12 +43,18 @@ pub mod guards;
 pub mod half_made;
 pub mod hooks;
 pub mod identity;
+mod index_apart;
 pub(crate) mod index_tree;
 pub mod index_txn;
 pub mod init;
 pub mod integrate;
 pub mod interrupted_merge;
 pub(crate) mod kept_modules;
+pub(crate) mod kept_packs;
+pub(crate) mod kept_trees;
+mod known_objects;
+#[cfg(test)]
+mod known_objects_tests;
 mod large_file;
 pub mod leading_link;
 pub(crate) mod left_name;
@@ -62,6 +68,7 @@ pub mod marks;
 pub mod merge_compute;
 pub mod merge_state;
 pub(crate) mod new_branch;
+pub(crate) mod object_pack;
 pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
@@ -78,7 +85,9 @@ pub mod staging;
 pub(crate) mod stand;
 pub(crate) mod state_files;
 pub mod stopped_switch;
+pub(crate) mod stored;
 pub(crate) mod submodules_left;
+mod takeover;
 pub(crate) mod template;
 pub(crate) mod tree_paths;
 pub mod worktree_guard;
@@ -189,6 +198,30 @@ impl Objects {
     /// was written before (`tests/native_shared_objects.rs`).
     pub(crate) fn open(&self) -> std::result::Result<git2::Odb<'static>, git2::Error> {
         self.format.as_ref().map_err(|why| git2::Error::from_str(why))?.open_objects(&self.folder)
+    }
+
+    /// Where the object `id` is when it is a file of its own in this folder.
+    fn file_of(&self, id: git2::Oid) -> std::path::PathBuf {
+        let name = id.to_string();
+        self.folder.join(&name[..2]).join(&name[2..])
+    }
+
+    pub(crate) fn has_file(&self, id: git2::Oid) -> bool {
+        std::fs::symlink_metadata(self.file_of(id)).is_ok_and(|object| object.is_file() && object.len() > 0)
+    }
+
+    /// Gives the object `id` a new time, which keeps it from a clean-up, where it is a file of its own in this folder. False
+    /// where it is none, or the time can't be set: writing it looks everywhere, and makes one.
+    ///
+    /// A write in libgit2 does that itself. On Windows it opens the file to write into it, for which it takes the mark
+    /// "read-only" off each object and puts it back.
+    pub(crate) fn make_young(&self, id: git2::Oid) -> bool {
+        let mut options = std::fs::File::options();
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0x100); // FILE_WRITE_ATTRIBUTES
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(options.read(true), libc::O_NONBLOCK); // (a pipe is no object)
+        options.open(self.file_of(id)).and_then(|object| object.set_modified(std::time::SystemTime::now())).is_ok()
     }
 }
 
@@ -337,9 +370,9 @@ pub(crate) fn refused_index(error: &git2::Error) -> Option<&'static str> {
     Some(match error.message().strip_prefix("invalid data in index - ")? {
         "calculated checksum does not match expected" => WRONG_CHECKSUM,
         "invalid entry" => {
-            "the index is damaged, or a file in it has a name that can stand for Git's own folder, such as `git~1` or `.git `. \
-             If `git status` fails too, or lists what is not so, delete the file `index` in the repository's Git folder and run \
-             `git reset`: your files stay as they are, but what was staged is lost"
+            "the index is damaged, or a file in it has an invalid name, or one that can stand for Git's own folder, such as `git~1` \
+             or `.git `. If `git status` fails too, or lists what is not so, delete the file `index` in the repository's Git folder \
+             and run `git reset`: your files stay as they are, but what was staged is lost"
         }
         // (libgit2 says it for version 4 only, where a path is written as what differs from the one before)
         "unreasonable path length" => {
@@ -560,6 +593,10 @@ pub(crate) fn failpoint_armed() -> bool {
 
 /// The step `name` is about to run: an injected failure, or a death.
 pub(crate) fn failpoint(name: &str) -> std::io::Result<()> {
+    // (what has the name of a file in it is a step of that file)
+    if name.bytes().filter(|byte| *byte == b':').count() == 1 {
+        marks::mark(name);
+    }
     let answer = FAILPOINT.with(|slot| slot.borrow_mut().as_mut().and_then(|hook| hook(name)));
     match answer {
         None => Ok(()),

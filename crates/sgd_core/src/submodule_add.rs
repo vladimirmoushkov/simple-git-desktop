@@ -23,6 +23,7 @@ use crate::errors::git_error;
 use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_write::config_text::Written;
+use crate::native_write::fatal;
 use crate::native_write::hooks::{HookSet, index_changed};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::sharing;
@@ -40,13 +41,6 @@ use std::path::Path;
 
 const OP: &str = "add a submodule";
 const GITLINK: u32 = 0o160000;
-
-fn fatal(error: &git2::Error) -> anyhow::Error {
-    if let Some(refusal) = crate::errors::match_limit("do this", error) {
-        return refusal;
-    }
-    git_error(format!("fatal: {}", error.message()), 128)
-}
 
 /// Refuses while the sections of the other submodules would not be in the `.gitmodules` that is written and staged: the file
 /// is not on the disk, and the index or the last commit has it. And while it is in conflict, which staging it would record

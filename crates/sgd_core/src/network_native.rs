@@ -761,6 +761,11 @@ the two.\n\n"
         } else {
             None
         };
+        // (until the references name what arrives. In a clone nobody can find it before it is complete and moved to its place)
+        let _kept = (!self.all_tags.get())
+            .then(|| crate::native_write::kept_packs::of_a_fetch(&self.repo))
+            .transpose()
+            .map_err(|error| git_error(format!("fatal: {}", config_value::said(&error)), 128))?;
         let arrived = self
             .repo
             .odb()
@@ -1654,6 +1659,46 @@ the two.\n\n"
             } else {
                 &mut anonymous
             };
+            // (what goes out is listed: only this repository is read)
+            let is_listing = std::cell::Cell::new(false);
+            // Git's pre-push hook: arguments the remote's name and address; a line per reference on its input. It runs before the
+            // objects are listed, as in Git, unless it uploads no large files: then the look for them comes first, which wants the list.
+            let is_hook_done = std::cell::Cell::new(false);
+            let run_hook = |updates: &[git2::PushUpdate<'_>]| -> Result<(), git2::Error> {
+                let mut input = String::new();
+                // (a reference that is up to date gets no line; the hook runs all the same)
+                for update in updates.iter().filter(|update| update.src() != update.dst()) {
+                    let local = update.src_refname().unwrap_or("");
+                    input.push_str(&format!(
+                        "{local} {} {} {}\n",
+                        update.dst(),
+                        update.dst_refname().unwrap_or(""),
+                        update.src()
+                    ));
+                }
+                let arguments = [remote_name.to_string(), told_url.clone()];
+                let ran = hooks.borrow_mut().run(
+                    "pre-push",
+                    &arguments,
+                    Some(input.as_bytes()),
+                    &[],
+                    Strength::Aborts,
+                    self.cancel,
+                );
+                if let Err(error) = ran {
+                    let cancelled = crate::cancel::is_cancelled(&error);
+                    *rejection.borrow_mut() = Some(error);
+                    return Err(git2::Error::from_str(if cancelled {
+                        "cancelled"
+                    } else {
+                        "the pre-push hook failed"
+                    }));
+                }
+                // the server accepted the request that asked for the push
+                link.confirm_sent();
+                is_hook_done.set(true);
+                Ok(())
+            };
             let mut callbacks = link.callbacks();
             // A request to stop is no answer to what the remote says: that a push it has finished was cancelled would be
             // wrong. Cancel ends the waiting between the messages instead (`network_wait`).
@@ -1717,8 +1762,18 @@ the two.\n\n"
                         return Err(git2::Error::from_str("the submodules would have to be pushed"));
                     }
                 }
+                if crate::lfs::hook::missing(self.git, &self.repo, &hooks.borrow()).is_none() {
+                    run_hook(updates)?;
+                }
+                self.report(Progress::phase("Counting objects", true));
+                is_listing.set(true);
+                Ok(())
+            });
+            callbacks.push_listed(|updates, objects| {
+                is_listing.set(false);
+                self.cancel.check().map_err(|_| git2::Error::from_str("cancelled"))?;
                 // Git LFS: pointers go out only when something uploads their content
-                if crate::lfs::hook::missing(self.git, &self.repo, &hooks.borrow()).is_some() {
+                if !is_hook_done.get() {
                     let values: Vec<(Oid, Oid)> = updates.iter().map(|update| (update.src(), update.dst())).collect();
                     let moved = || updates.iter().filter(|update| !update.dst().is_zero());
                     let error = moved().map(|update| self.commit_of(update.dst())).next().and_then(|tip| {
@@ -1731,7 +1786,7 @@ the two.\n\n"
                             key: link.signed_in_with(),
                             reference: moved().find_map(|update| update.dst_refname().ok()),
                         };
-                        notes.uploads.look(self.git, &self.repo, &self.config, &pushes, self.cancel).err()
+                        notes.uploads.look(self.git, &self.repo, &self.config, &pushes, objects, self.cancel).err()
                     });
                     if let Some(error) = error {
                         let cancelled = crate::cancel::is_cancelled(&error);
@@ -1739,42 +1794,11 @@ the two.\n\n"
                         let why = if cancelled { "cancelled" } else { "Git LFS content would not be uploaded" };
                         return Err(git2::Error::from_str(why));
                     }
-                }
-                // Git's pre-push hook: arguments the remote's name and address; a line per reference on its input.
-                let mut input = String::new();
-                // (a reference that is up to date gets no line; the hook runs all the same)
-                for update in updates.iter().filter(|update| update.src() != update.dst()) {
-                    let local = update.src_refname().unwrap_or("");
-                    input.push_str(&format!(
-                        "{local} {} {} {}\n",
-                        update.dst(),
-                        update.dst_refname().unwrap_or(""),
-                        update.src()
-                    ));
-                }
-                let arguments = [remote_name.to_string(), told_url.clone()];
-                let ran = hooks.borrow_mut().run(
-                    "pre-push",
-                    &arguments,
-                    Some(input.as_bytes()),
-                    &[],
-                    Strength::Aborts,
-                    self.cancel,
-                );
-                if let Err(error) = ran {
-                    let cancelled = crate::cancel::is_cancelled(&error);
-                    *rejection.borrow_mut() = Some(error);
-                    return Err(git2::Error::from_str(if cancelled {
-                        "cancelled"
-                    } else {
-                        "the pre-push hook failed"
-                    }));
+                    run_hook(updates)?;
                 }
                 crate::network_push_check::listed(
                     updates.iter().filter_map(|to| Some((to.dst_refname().ok()?.to_string(), to.src()))).collect(),
                 );
-                // the server accepted the request that asked for the push
-                link.confirm_sent();
                 // A pack does nothing before its last bytes are there, so from its first bytes on (below) the push may have
                 // reached the remote. A deletion needs no pack, and a folder's references may be written without a report.
                 if local_target.is_some() || updates.iter().any(|update| update.dst().is_zero()) {
@@ -1874,10 +1898,15 @@ the two.\n\n"
                         1,
                     ));
                 }
+                if is_listing.get() && !self.cancel.is_cancelled() {
+                    let changed: Vec<(Oid, Oid)> = updated.borrow().iter().map(|&(_, old, new)| (old, new)).collect();
+                    return Err(self.why_not_listed(remote_name, &changed, &error, &link.display_url));
+                }
                 let status = push_status(&error);
+                let is_asked_late = error.message() == ASKED_WITH_THE_PACK;
                 let failure = link.map_error(error);
                 // (408 when all of the push went out on a used connection: `git_http_client_may_be_unasked` in libgit2)
-                if let Some(why) = status.and_then(push_refused_by_status)
+                if let Some(why) = status.and_then(|status| push_refused_by_status(status, is_asked_late))
                     && link.is_push_given()
                     && !(status == Some(408) && link.is_pack_sent())
                 {
@@ -2182,6 +2211,15 @@ the two.\n\n"
         Ok(tags)
     }
 
+    /// What to say when the objects that go out could not be listed: one of them can't be read here, and nothing was asked of the
+    /// remote. The look at the commits names what it is, where it is one of them or a folder.
+    fn why_not_listed(&self, remote: &str, changed: &[(Oid, Oid)], error: &git2::Error, url: &str) -> anyhow::Error {
+        match crate::lfs::outgoing::pointers(&self.repo, remote, changed, false, self.cancel) {
+            Err(why) => why,
+            Ok(_) => push_refused(&format!("The push was stopped: {}.", error.message()), url),
+        }
+    }
+
     /// (An old value this repository does not have cannot be an ancestor: Git rejects that push as well.)
     fn is_fast_forward(&self, old: Oid, new: Oid) -> Result<bool> {
         // (a test cancels here, behind the last other look at the token)
@@ -2224,13 +2262,17 @@ fn push_refused(why: &str, url: &str) -> anyhow::Error {
     git_error(format!("{why} The remote was not changed.\nerror: failed to push some refs to '{url}'"), 1)
 }
 
+/// libgit2 says this of a large push that the server asks for a sign-in after all: the small request before it had settled that, and
+/// the push is out and not kept.
+const ASKED_WITH_THE_PACK: &str = "unexpected authentication failure";
+
 /// The HTTP status that was the answer to a push, when that wasn't a success.
 fn push_status(error: &git2::Error) -> Option<u16> {
     if error.class() != git2::ErrorClass::Http {
         return None;
     }
     match error.message() {
-        "unexpected authentication failure" => Some(401),
+        ASKED_WITH_THE_PACK => Some(401),
         "proxy authentication required again" => Some(407),
         _ => http_status(error),
     }
@@ -2238,7 +2280,13 @@ fn push_status(error: &git2::Error) -> Option<u16> {
 
 /// What to say when that status refuses the push: whoever answers 4xx has not taken it. Any other leaves it open: a gateway says
 /// 502 or 504 when the server behind it has the push and did not report in time.
-fn push_refused_by_status(status: u16) -> Option<String> {
+fn push_refused_by_status(status: u16, is_asked_late: bool) -> Option<String> {
+    if is_asked_late {
+        return Some(format!(
+            "The server refused the push: it asked for a sign-in when the pack came, and a push of this size isn't kept, so it \
+             can't go again (HTTP {status}). If it is smaller than 16 MiB, set http.postBuffer to more than its size."
+        ));
+    }
     let who = if status == 407 { "proxy" } else { "server" };
     let why = match status {
         401 => ": it asked for a sign-in, or did not accept the one it got",
@@ -2726,7 +2774,8 @@ impl Git {
             let config = repository.config().map_err(failed)?;
             crate::native_write::sharing::read(&repository, &config, "clone a repository")?;
             if repository.head().is_ok() {
-                // the engine's own writer, where it is asked for or libgit2 would lose files; `None`: libgit2 writes them
+                let _ = crate::native_write::failpoint("clone:checkout");
+                // the engine's own writer; `None`: libgit2 writes them (a name only it takes, or it was asked for)
                 if let Some(lines) = crate::network_clone_files::first_checkout(self, &repository, progress)? {
                     let mut notes = std::mem::take(&mut clone_notes);
                     notes.extend(lines);

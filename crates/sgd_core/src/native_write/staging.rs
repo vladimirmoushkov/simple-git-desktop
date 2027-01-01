@@ -49,9 +49,12 @@
 use super::guards::IndexView;
 use super::hooks::{HookSet, Strength};
 use super::index_txn::{IndexTxn, stat_entry};
+use super::known_objects::Known;
 use super::leading_link::leading_link;
+use super::object_pack::{self, ObjectPack};
 use super::resolved_folder;
 use super::sparse::Rules as SparseRules;
+use super::stored::Stored;
 use super::tree_paths::TreePaths;
 use crate::IgnoreAnswer;
 use crate::errors::{Decline, busy_error, git_error, unsupported_error};
@@ -86,9 +89,14 @@ const INTENT_TO_ADD: u16 = 0x2000;
 const SKIP_WORKTREE: u16 = 0x4000;
 const STAGE_MASK: u16 = 0x3000;
 
+/// So many threads read many files and store their objects, at most.
+///
+/// On Windows it is one: threads that make files in the object folder wait for each other there. With four of them, staging
+/// 1,000 and 10,000 files took 2.0 to 4.3 times as long as `git add` and discarding them 1.2 to 1.3 times as long as Git, with
+/// two staging took 0.9 to 1.7 times as long; with one it is 0.7 to 0.8 and 0.5 to 0.6, and a stash is faster too
+/// (`staging_speed`, `discard_speed` and `native_stash_push_speed`, on computers without a virus scanner).
+pub(super) const STORING_AT_ONCE: usize = if cfg!(windows) { 1 } else { 4 };
 /// How often a long loop looks at the cancellation token.
-/// Threads that store the objects of a bulk stage.
-const WORKERS: usize = 4;
 const CANCEL_EVERY: usize = 64;
 
 // ------------------------------------------------------------------------------------------------ small helpers
@@ -321,11 +329,13 @@ pub(crate) struct Storing<'a> {
     pub takes_extended: bool,
     /// Contents were stored.
     pub is_used: std::cell::Cell<bool>,
+    /// Many new contents go into one pack ([`ObjectPack`]).
+    pub packs: bool,
 }
 
 impl<'a> Storing<'a> {
     pub(crate) fn new(reading: &'a Reading, progress: Option<&'a dyn Fn(Progress)>) -> Storing<'a> {
-        Storing { reading, progress, takes_extended: true, is_used: false.into() }
+        Storing { reading, progress, takes_extended: true, is_used: false.into(), packs: false }
     }
 
     /// The store, when one of `ways` leads there. What is not followed in its settings is refused here.
@@ -378,6 +388,12 @@ impl ConversionNames {
         self.converter.clone().map_err(|reason| undecided(operation, &reason))
     }
 
+    /// Whether the attributes give `path` to Git LFS.
+    pub(crate) fn is_large(&self, operation: &str, path: &str, index: &dyn IndexBlobs) -> Result<bool> {
+        let resolved = self.resolved(operation, path, index)?;
+        Ok(matches!(resolved.get("filter"), Setting::Value(value) if value == settings::FILTER))
+    }
+
     /// What Git does to the content of `path` on its way into the index; a `filter` or a `working-tree-encoding`
     /// that applies is refused by name.
     pub(crate) fn plan(&self, operation: &str, path: &str, index: &dyn IndexBlobs) -> Result<Plan> {
@@ -412,6 +428,26 @@ impl ConversionNames {
                 ),
             )
         })
+    }
+
+    /// Stores the file of `workdir` at `path`, for which `index` has no entry, as `git add` does: the object, and what the file
+    /// was just before it was read. None: it is no file, or something is wrong, which this does not tell.
+    ///
+    /// For a file that is thrown away: `core.safecrlf` is not asked (`core_safecrlf_does_not_stop_an_abort`).
+    pub(crate) fn stored(
+        &self,
+        repo: &Repository,
+        index: &Index,
+        workdir: &Path,
+        path: &str,
+        cancel: &Cancel,
+    ) -> Option<(git2::Oid, Box<std::fs::Metadata>)> {
+        let plan = self.plan(STAGE, path, &IndexView::new(repo, index)).ok()?;
+        let (odb, converter) = (repo.odb().ok()?, self.converter(STAGE).ok()?.without_safecrlf());
+        match store_file(&odb, &Store::FILES, workdir, path, plan, None, false, &converter, cancel).ok()? {
+            Added::Stored(blob, meta) => Some((blob.id(), meta)),
+            Added::LeftToLibgit2 => None,
+        }
     }
 }
 
@@ -1266,14 +1302,91 @@ fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str, inner: &Reposit
 /// its size.
 const READ_LIMIT: u64 = 256 * 1024 * 1024;
 
-/// Fewer files than this are read on the calling thread.
-const PARALLEL_FROM: usize = 64;
+/// Another thread stores files when there are so many for each.
+const FILES_FOR_A_THREAD: usize = 10;
+
+/// So many threads for so many files, and never more than `at_once`.
+pub(super) fn threads_for(files: usize, at_once: usize) -> usize {
+    match files / FILES_FOR_A_THREAD {
+        0 | 1 => 1,
+        threads => std::thread::available_parallelism().map_or(2, |n| n.get().max(2)).min(at_once).min(threads),
+    }
+}
+
+/// The threads that still read files.
+#[derive(Default)]
+struct Readers {
+    count: std::sync::Mutex<usize>,
+    changed: std::sync::Condvar,
+}
+
+struct Reader<'a>(&'a Readers);
+
+impl Readers {
+    /// Before the thread takes its first file, and until it finds none.
+    fn begin(&self) -> Reader<'_> {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Reader(self)
+    }
+
+    /// For a thread that found no file any more: until nobody has one. (Who begins after that finds none either.)
+    fn wait(&self) {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let _none = self.changed.wait_while(count, |count| *count > 0).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// (also after a panic, so that nobody waits for ever)
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        *self.0.count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+/// Does `work` on this thread with its `own` store, or on several, each with a store of its own of the same `objects`. Those flush
+/// and share what they write as this thread does.
+pub(super) fn with_stores(
+    objects: &super::Objects,
+    own: &git2::Odb<'_>,
+    threads: usize,
+    work: impl Fn(&git2::Odb<'_>) + Sync,
+) -> Result<()> {
+    if threads == 1 {
+        work(own);
+        return Ok(());
+    }
+    let opened: Vec<git2::Odb<'_>> =
+        (0..threads).map(|_| objects.open().map_err(|e| super::fatal(&e))).collect::<Result<_>>()?;
+    let flushes = super::flush::here();
+    let sharing = super::sharing::here();
+    std::thread::scope(|scope| {
+        let (work, sharing) = (&work, &sharing);
+        for odb in opened {
+            scope.spawn(move || {
+                flushes.follow();
+                sharing.follow();
+                work(&odb);
+            });
+        }
+    });
+    Ok(())
+}
 
 /// What a worker made of one file: its object is stored, or the file is left to libgit2's `add_path` (a link, a
 /// file that vanished, an assume-unchanged file: `stage` does nothing with that one).
 enum Added {
-    Stored(git2::Oid, Box<std::fs::Metadata>),
+    Stored(Stored, Box<std::fs::Metadata>),
     LeftToLibgit2,
+}
+
+impl Added {
+    fn id(&self) -> Option<git2::Oid> {
+        match self {
+            Added::Stored(blob, _) => Some(blob.id()),
+            Added::LeftToLibgit2 => None,
+        }
+    }
 }
 
 /// What the converter asks about the index's copy of a file: the content of the entry that `git add` would replace
@@ -1414,11 +1527,35 @@ fn cannot_add(path: &str) -> anyhow::Error {
     git_error(format!("error: {path}: {reason}\nfatal: updating files failed"), 128)
 }
 
+/// How the contents of a write are stored.
+struct Store<'a> {
+    /// What is known of those that are there already.
+    known: Option<Known>,
+    /// Where the new ones go, if not into files of their own.
+    pack: Option<ObjectPack<'a>>,
+}
+
+impl Store<'_> {
+    const FILES: Store<'static> = Store { known: None, pack: None };
+
+    /// Stores the blob `content`. One that is there already is made young instead (its file or its pack), so that a `git prune`
+    /// or `git gc` before the index names it leaves it (test `an_old_object_that_is_staged_is_young_again`).
+    fn take(&self, odb: &git2::Odb<'_>, content: &[u8]) -> Result<Stored> {
+        let blob = match &self.pack {
+            Some(pack) => pack.add(odb, content)?,
+            None => Stored::write(odb, content).map_err(|e| super::fatal(&e))?,
+        };
+        self.known.as_ref().inspect(|known| known.learn(odb, blob, content));
+        Ok(blob)
+    }
+}
+
 /// Reads `path`, converts it as Git does and stores the blob (unless it is there). A file that Git does not convert
 /// is streamed into the object store without being held.
 #[allow(clippy::too_many_arguments)]
 fn store_file(
     odb: &git2::Odb<'_>,
+    store: &Store<'_>,
     workdir: &Path,
     path: &str,
     plan: Plan,
@@ -1451,30 +1588,29 @@ fn store_file(
             ));
         }
         let id = stream_blob(odb, &full, meta.len(), cancel)?;
-        return Ok(Added::Stored(id, Box::new(meta)));
+        return Ok(Added::Stored(id.into(), Box::new(meta)));
     }
     let bytes = match crate::plain_file::read(&full) {
         Ok(bytes) => bytes,
         Err(error) if crate::plain_file::is_other_kind(&error) => return Err(cannot_add(path)),
         Err(_) => return Ok(Added::LeftToLibgit2),
     };
-    let id = store_content(odb, path, plan, bytes, existing, converter)?;
+    let id = store_content(odb, store, path, plan, bytes, existing, converter)?;
     Ok(Added::Stored(id, Box::new(meta)))
 }
 
-/// Converts `bytes`, the content of `path`, and stores the blob. One that is there already is made young instead (its file or
-/// its pack), so that a `git prune` or `git gc` before the index names it leaves it
-/// (test `an_old_object_that_is_staged_is_young_again`).
+/// Converts `bytes`, the content of `path`, and stores the blob.
 fn store_content(
     odb: &git2::Odb<'_>,
+    store: &Store<'_>,
     path: &str,
     plan: Plan,
     bytes: Vec<u8>,
     existing: Option<&IndexEntry>,
     converter: &Converter,
-) -> Result<git2::Oid> {
+) -> Result<Stored> {
     let content = converter.to_git(plan, path, bytes, &mut index_copy(odb, existing)).map_err(stopped_error)?;
-    odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))
+    store.take(odb, &content)
 }
 
 /// What Git LFS makes of `file`, as far as the line ends of it go: the answer to `core.safecrlf` before anything is stored.
@@ -1594,6 +1730,8 @@ fn add_files(
 ) -> Result<()> {
     let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
     let started = std::time::Instant::now();
+    let pack = (storing.packs && paths.len() >= object_pack::AT_LEAST).then(|| ObjectPack::new(&txn.repo, cancel));
+    let store = Store { known: txn.known_objects(), pack: pack.transpose()? };
     // The safecrlf check is made beforehand for the files Git would look at, so the workers only convert.
     let converter = converter.without_safecrlf();
     let jobs: Vec<(Option<IndexEntry>, bool)> = paths
@@ -1636,17 +1774,17 @@ fn add_files(
                 ));
             }
             let odb = txn.repo.odb().map_err(|e| super::fatal(&e))?;
-            let id = store_content(&odb, &paths[at], plan, blob, jobs[at].0.as_ref(), &converter)?;
+            let existing = jobs[at].0.as_ref();
+            let id = store_content(&odb, &store, &paths[at], plan, blob, existing, &converter)?;
             *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(Added::Stored(id, Box::new(meta))));
         }
     }
-    let workers = if paths.len() < PARALLEL_FROM {
-        1
-    } else {
-        std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS)
-    };
+    let at_once = if store.pack.is_some() { object_pack::AT_ONCE } else { STORING_AT_ONCE };
+    let workers = threads_for(paths.len(), at_once);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = |odb: &git2::Odb<'_>| {
+    let (readers, has_failed) = (Readers::default(), std::sync::atomic::AtomicBool::new(false));
+    let read = |odb: &git2::Odb<'_>| {
+        let _reader = readers.begin();
         loop {
             let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if at >= paths.len() {
@@ -1657,37 +1795,52 @@ fn add_files(
             }
             let (Way::AsGit(plan) | Way::Large(plan)) = plans[at];
             let outcome = cancel.check().map_err(anyhow::Error::from).and_then(|()| {
-                store_file(odb, workdir, &paths[at], plan, jobs[at].0.as_ref(), jobs[at].1, &converter, cancel)
+                let (existing, is_left) = (jobs[at].0.as_ref(), jobs[at].1);
+                store_file(odb, &store, workdir, &paths[at], plan, existing, is_left, &converter, cancel)
             });
             let failed = outcome.is_err();
             *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
             if failed {
                 // the first error in the order of the paths decides: later files need not be read
+                has_failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 next.store(paths.len(), std::sync::atomic::Ordering::Relaxed);
             }
         }
     };
-    if workers == 1 {
-        work(&txn.repo.odb().map_err(|e| super::fatal(&e))?);
-    } else {
-        let objects = super::Objects::of(&txn.repo);
-        let opened: Vec<git2::Odb<'_>> =
-            (0..workers).map(|_| objects.open().map_err(|e| super::fatal(&e))).collect::<Result<_>>()?;
-        let flushes = super::flush::here();
-        let sharing = super::sharing::here();
-        std::thread::scope(|scope| {
-            let (work, sharing) = (&work, &sharing);
-            for odb in opened {
-                scope.spawn(move || {
-                    flushes.follow();
-                    sharing.follow();
-                    work(&odb);
-                });
+    let ids = || {
+        let id = |slot: &std::sync::Mutex<Option<Result<Added>>>| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().find_map(Added::id)
+        };
+        results.iter().filter_map(id).collect()
+    };
+    let work = |odb: &git2::Odb<'_>| {
+        read(odb);
+        if let Some(pack) = &store.pack {
+            readers.wait();
+            // (nothing is written when one of them could not be read)
+            if !has_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                pack.settle(odb, ids);
             }
-        });
-    }
+        }
+    };
+    let odb = txn.repo.odb().map_err(|e| super::fatal(&e))?;
+    with_stores(&super::Objects::of(&txn.repo), &odb, workers, work)?;
     if trace {
         eprintln!("stage: objects stored by {workers} workers at {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let is_packing = store.pack.is_some();
+    let mut packs = None;
+    if let Some(pack) = store.pack {
+        let failed = results.iter().find_map(|slot| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).take_if(|outcome| outcome.is_err()).and_then(Result::err)
+        });
+        failed.map_or(Ok(()), Err)?;
+        packs = pack.finish(&odb)?;
+    }
+    drop(odb);
+    let are_files = is_packing && packs.is_none();
+    if is_packing {
+        txn.keep_packs(packs);
     }
     for (position, (path, slot)) in paths.iter().zip(&results).enumerate() {
         if position % CANCEL_EVERY == 0 {
@@ -1696,6 +1849,7 @@ fn add_files(
         match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
             Some(Err(error)) => return Err(error),
             Some(Ok(Added::Stored(id, meta))) => {
+                let id = if are_files { id.in_a_file() } else { id };
                 txn.stage_stored(path, id, &meta).map_err(|e| super::fatal(&e))?;
             }
             Some(Ok(Added::LeftToLibgit2)) | None => {
@@ -1887,6 +2041,7 @@ pub fn stage(
         return Err(behind_a_link(&workdir, &paths)?.unwrap_or(beyond));
     }
     let mut txn = IndexTxn::begin_index_only(&repo, STAGE)?;
+    txn.know_objects();
     phase("lock taken");
     let paths = as_they_count(&txn, &workdir, None, paths);
     refuse_inside_submodule(&txn.index, &paths)?;
@@ -1926,7 +2081,7 @@ pub fn stage(
     refuse_irreversible(&txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
     phase("safecrlf checked");
     let reading = Reading::new(cancel);
-    let storing = Storing::new(&reading, progress);
+    let storing = Storing { packs: true, ..Storing::new(&reading, progress) };
     let large = storing.open(STAGE, &txn.repo, &plans)?;
     if !plan.gone_in_conflict.is_empty() {
         let mut files = plan.gone_in_conflict.clone();
@@ -1982,9 +2137,11 @@ pub fn stage(
     phase("deletions done");
     let changed = touched.iter().filter(|(name, before)| recorded(&txn.index, name) != *before);
     let changed: Vec<String> = changed.map(|(name, _)| name.to_string()).collect();
+    let know_them = txn.stored_objects();
     if !plan.entered.is_empty() || !txn.only_bits_cleared(true).map_err(|e| super::fatal(&e))? {
         finish(txn, git, STAGE, &mut hooks)?;
     }
+    know_them();
     phase("index written");
     // What Git says at the end, in its order.
     let mut said: Vec<String> = Vec::new();
@@ -2127,6 +2284,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
         }
     }
     phase(&format!("paths planned (HEAD's trees {:.0} of it)", in_trees.as_secs_f64() * 1000.0));
+    super::path_rules::refuse_as_git(&txn.repo, restore.iter().map(|(name, ..)| name.as_str()))?;
     let left_alone = (!left_alone.is_empty())
         .then(|| git_error(super::sparse::left_alone(&left_alone, sparse_advice(&txn.repo)), 1));
     if tree.is_some() {

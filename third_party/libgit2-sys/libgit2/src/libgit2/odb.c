@@ -1576,10 +1576,26 @@ cleanup:
 int git_odb_write(
 	git_oid *oid, git_odb *db, const void *data, size_t len, git_object_t type)
 {
+	int is_written;
+
+	return git_odb__write_told(&is_written, oid, db, data, len, type);
+}
+
+/* Simple Git Desktop: README.md, patch 159 */
+int git_odb__write_told(
+	int *is_written,
+	git_oid *oid,
+	git_odb *db,
+	const void *data,
+	size_t len,
+	git_object_t type)
+{
 	git_object_id_options id_opts = GIT_OBJECT_ID_OPTIONS_INIT;
 	git_odb_stream *stream;
 	size_t i;
 	int error;
+
+	*is_written = 0;
 
 	id_opts.object_type = type;
 	id_opts.oid_type = db->options.oid_type;
@@ -1614,6 +1630,8 @@ int git_odb_write(
 	}
 	git_mutex_unlock(&db->lock);
 
+	*is_written = !error;
+
 	if (!error || error == GIT_PASSTHROUGH)
 		return 0;
 
@@ -1626,6 +1644,8 @@ int git_odb_write(
 
 	if ((error = stream->write(stream, data, len)) == 0)
 		error = stream->finalize_write(stream, oid);
+
+	*is_written = !error;
 
 	git_odb_stream_free(stream);
 	return error;
@@ -1914,6 +1934,15 @@ void git_odb_set_promisor(git_odb *odb, int promisor)
 void git_odb_set_pack_outside(git_odb *odb, git_pack_outside *outside)
 {
 	odb->outside = outside;
+}
+
+void git_odb_set_new_pack(
+	git_odb *odb,
+	git_odb_new_pack_cb callback,
+	void *payload)
+{
+	odb->new_pack = callback;
+	odb->new_pack_payload = payload;
 }
 
 int git_odb_write_multi_pack_index(git_odb *db)

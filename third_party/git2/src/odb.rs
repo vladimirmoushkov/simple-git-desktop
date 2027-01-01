@@ -1,5 +1,6 @@
 use std::io;
 use std::marker;
+use std::path::Path;
 use std::ptr;
 use std::slice;
 
@@ -8,7 +9,7 @@ use std::ffi::{CStr, CString};
 use libc::{c_char, c_int, c_uint, c_void, size_t};
 
 use crate::panic;
-use crate::util::Binding;
+use crate::util::{bytes2path, Binding};
 use crate::ObjectFormat;
 use crate::{
     raw, Error, IndexerProgress, Mempack, Object, ObjectType, OdbLookupFlags, Oid, Progress,
@@ -127,15 +128,22 @@ impl<'repo> Odb<'repo> {
     ) -> Result<io::Result<Option<Oid>>, Error> {
         struct Content<'a> {
             read: &'a mut dyn FnMut(&mut [u8]) -> io::Result<usize>,
+            /// Up to the size, and one more, which shows a content that is longer.
+            left: u64,
             failed: Option<io::Error>,
         }
         extern "C" fn read_cb(buffer: *mut c_char, len: size_t, payload: *mut c_void) -> c_int {
             panic::wrap(|| unsafe {
                 let content = &mut *(payload as *mut Content<'_>);
+                // (the buffer is new for each content, and most of it stays untouched for a small one)
+                let len = content.left.min(len as u64) as usize;
                 let buffer = slice::from_raw_parts_mut(buffer as *mut u8, len);
                 buffer.fill(0);
                 match (content.read)(buffer) {
-                    Ok(count) => count as c_int,
+                    Ok(count) => {
+                        content.left -= count.min(len) as u64;
+                        count as c_int
+                    }
                     Err(error) => {
                         content.failed = Some(error);
                         -1
@@ -144,7 +152,7 @@ impl<'repo> Odb<'repo> {
             })
             .unwrap_or(-1)
         }
-        let mut content = Content { read, failed: None };
+        let mut content = Content { read, left: size.saturating_add(1), failed: None };
         let mut out = crate::util::zeroed_raw_oid();
         let mut found = 0;
         let done = crate::call::c_try(unsafe {
@@ -259,6 +267,24 @@ impl<'repo> Odb<'repo> {
         }
     }
 
+    /// [`Odb::write`], which also says whether it has written the object. `false`: a file of that name was there, or a pack has
+    /// the name, and it was made young. Nobody has looked into it then. Added by Simple Git Desktop.
+    pub fn write_told(&self, kind: ObjectType, data: &[u8]) -> Result<(Oid, bool), Error> {
+        let mut out = crate::util::zeroed_raw_oid();
+        let mut is_written = 0;
+        unsafe {
+            try_call!(raw::git_odb__write_told(
+                &mut is_written,
+                &mut out,
+                self.raw,
+                data.as_ptr() as *const c_void,
+                data.len(),
+                kind.raw()
+            ));
+            Ok((Oid::from_raw(&mut out), is_written != 0))
+        }
+    }
+
     /// Whether the packs written from now on, also by a fetch through this database's repository, come from a remote
     /// that has the objects missing here (a partial clone). Each gets a `.promisor` file (added by Simple Git Desktop).
     pub fn set_promisor(&self, promisor: bool) {
@@ -274,6 +300,35 @@ impl<'repo> Odb<'repo> {
             raw::git_odb_set_pack_outside(self.raw, raw);
         }
         Ok(PackOutside { raw, odb: Some(self) })
+    }
+
+    /// Calls `tell` for each pack that is complete, before its index is there for others to see it by, with the name that both
+    /// get, without its ending; until the value is dropped. After an error nothing of the pack stays. A fetch through this
+    /// database's repository writes one, too. An [`OdbPackwriter`] that was made meanwhile must not outlive the value (added by
+    /// Simple Git Desktop).
+    pub fn before_new_packs(
+        self,
+        tell: impl FnMut(&Path) -> Result<(), Error> + 'static,
+    ) -> NewPacks<'repo> {
+        extern "C" fn told(path: *const c_char, payload: *mut c_void) -> c_int {
+            let said = panic::wrap(|| unsafe {
+                // SAFETY: the payload is the `tell` of the value below, which takes it back before it goes. What writes a pack
+                // has it for as long as it lives: that of a fetch ends within the fetch, and an `OdbPackwriter` must not
+                // outlive the value.
+                let tell = &mut *(payload as *mut TellPack);
+                match tell(bytes2path(CStr::from_ptr(path).to_bytes())) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        error.raw_set_git_error();
+                        -1
+                    }
+                }
+            });
+            said.unwrap_or(-1)
+        }
+        let tell: *mut TellPack = Box::into_raw(Box::new(Box::new(tell)));
+        unsafe { raw::git_odb_set_new_pack(self.raw, Some(told), tell as *mut c_void) };
+        NewPacks { odb: self, tell }
     }
 
     /// Create stream for writing a pack file to the ODB
@@ -460,6 +515,23 @@ impl<'a> OdbObject<'a> {
     /// Get the object id.
     pub fn id(&self) -> Oid {
         unsafe { Oid::from_raw(raw::git_odb_object_id(self.raw)) }
+    }
+}
+
+type TellPack = Box<dyn FnMut(&Path) -> Result<(), Error>>;
+
+/// While it lives somebody is told of each new pack (`Odb::before_new_packs`; added by Simple Git Desktop).
+pub struct NewPacks<'repo> {
+    odb: Odb<'repo>,
+    tell: *mut TellPack,
+}
+
+impl Drop for NewPacks<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            raw::git_odb_set_new_pack(self.odb.raw, None, ptr::null_mut());
+            drop(Box::from_raw(self.tell));
+        }
     }
 }
 

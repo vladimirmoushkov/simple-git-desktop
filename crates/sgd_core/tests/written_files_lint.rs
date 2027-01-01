@@ -23,6 +23,11 @@ const HARMLESS: &[(&str, &str, &str)] = &[
     ("native_write/half_made.rs", "remove_half_made", "an empty lock file; nothing is ever written into it"),
     ("native_write/index_txn.rs", "create_new", OPENER),
     ("native_write/lock_file.rs", "create_exclusive", OPENER),
+    (
+        "native_write/object_pack.rs",
+        "new",
+        "`Temporary` holds the open file; `end` flushes it and closes it with its error",
+    ),
     ("native_write/sharing.rs", "open_log", OPENER),
     ("network_refs.rs", "add_log_line", LOG),
     ("network_stage.rs", "create", MARKER),

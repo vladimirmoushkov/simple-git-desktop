@@ -25,7 +25,8 @@ pub fn stopped_switch_text(stopped: &StoppedSwitch) -> String {
         ),
         None => format!(
             "A switch, pull or merge stopped halfway, and it isn't known which one. Files it wrote show as changes: \
-             {files}. Run it again, or discard the changes of these files."
+             {files}. If it was a switch, switch to that branch again. Otherwise move these files out of the repository's \
+             folder, then discard their changes."
         ),
     }
 }

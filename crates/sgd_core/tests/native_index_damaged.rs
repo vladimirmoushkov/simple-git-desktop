@@ -4,7 +4,13 @@
 mod common;
 
 use common::{Sandbox, run};
+use sgd_core::Cancel;
 use std::path::Path;
+
+/// (a submodule is served from a folder)
+fn begin() {
+    common::begin_with("[protocol \"file\"]\n\tallow = always\n");
+}
 
 /// The exit code of Git and all it said.
 fn git(repo: &Path, arguments: &[&str]) -> (Option<i32>, String) {
@@ -16,6 +22,7 @@ fn git(repo: &Path, arguments: &[&str]) -> (Option<i32>, String) {
 
 #[test]
 fn a_damaged_index_is_refused_with_what_helps() {
+    begin();
     let sandbox = Sandbox::new("index_damaged");
     for (format, sum) in [("sha1", 20), ("sha256", 32)] {
         type Damage = Box<dyn Fn(&mut Vec<u8>)>;
@@ -92,6 +99,7 @@ fn a_damaged_index_is_refused_with_what_helps() {
 /// A large index, whose checksum is computed on a second thread, is refused in the words of a small one, whatever is damaged.
 #[test]
 fn a_large_damaged_index_is_refused_in_the_words_of_a_small_one() {
+    begin();
     const LARGE: usize = 15_000;
     let sandbox = Sandbox::new("index_damaged_large");
     for format in ["sha1", "sha256"] {
@@ -131,6 +139,48 @@ fn a_large_damaged_index_is_refused_in_the_words_of_a_small_one() {
     }
 }
 
+/// What is done with submodules says the same, and changes nothing either.
+#[test]
+fn an_action_on_a_submodule_says_what_helps() {
+    begin();
+    let sandbox = Sandbox::new("index_damaged_submodule");
+    let served = sandbox.init("served");
+    sandbox.write(&served, "a", "a");
+    sandbox.commit(&served, "one");
+    type Action = fn(&sgd_core::Git, &sgd_core::RepositoryLocation, &str) -> anyhow::Result<()>;
+    let actions: [(&str, Action); 6] = [
+        ("initialize", |git, at, _| git.initialize_submodules(at, &["lib".into()], None, &Cancel::new()).map(drop)),
+        ("recorded", |git, at, _| git.check_out_recorded_submodules(at, &[], None, &Cancel::new()).map(drop)),
+        ("latest", |git, at, _| git.check_out_latest_submodule(at, "lib", None, &Cancel::new()).map(drop)),
+        ("address", |git, at, _| git.sync_submodule_url(at, "lib")),
+        ("add", |git, at, from| git.add_submodule(at, from, "more", None, None, &Cancel::new()).map(drop)),
+        ("remove", |git, at, _| git.remove_submodule(at, "lib", &Default::default()).map(drop)),
+    ];
+    for (kind, says) in [("damaged", "`git update-index --force-write-index`"), ("split", "is a split index")] {
+        let top = sandbox.init(&format!("top-{kind}"));
+        let address = served.to_str().unwrap().replace('\\', "/");
+        run(&top, &["submodule", "--quiet", "add", &address, "lib"]);
+        sandbox.commit(&top, "with lib");
+        let engine = common::native([]);
+        let location = engine.open(&top).unwrap();
+        let index = top.join(".git/index");
+        if kind == "split" {
+            run(&top, &["update-index", "--split-index"]);
+        } else {
+            let mut bytes = std::fs::read(&index).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            std::fs::write(&index, bytes).unwrap();
+        }
+        let before = std::fs::read(&index).unwrap();
+        for (what, action) in actions {
+            let error = action(&engine, &location, &address).expect_err(what).to_string();
+            assert!(error.contains(says), "{kind}, {what}: {error}");
+            assert_eq!(std::fs::read(&index).unwrap(), before, "{kind}, {what}");
+            assert!(!top.join("more").exists(), "{kind}, {what}");
+        }
+    }
+}
+
 /// Every file below `folder` with its text, but for Git's own.
 fn files(folder: &Path, below: &str, found: &mut Vec<(String, String)>) {
     for entry in std::fs::read_dir(folder.join(below)).unwrap().flatten() {
@@ -150,6 +200,7 @@ fn files(folder: &Path, below: &str, found: &mut Vec<(String, String)>) {
 /// changes, the sparse checkout and the ignored files outside it stay.
 #[test]
 fn an_index_of_a_kind_that_is_not_read_is_refused_with_what_helps() {
+    begin();
     let sandbox = Sandbox::new("index_of_a_kind");
     type Commands = &'static [&'static [&'static str]];
     // (the name, what the refusal says, what is typed before something is staged, and after it)

@@ -18,6 +18,7 @@ use crate::config_value::{self, Choose as _, Unusable};
 use crate::errors::git_error;
 use crate::model::RepositoryLocation;
 use crate::native_write::config::{ConfigScope, set_config};
+use crate::native_write::fatal;
 use crate::native_write::hooks::HookSet;
 use crate::other_repository::{self, NotOpened};
 use crate::paths::full_path;
@@ -206,13 +207,6 @@ struct Link {
     path: String,
     raw_path: Vec<u8>,
     recorded: Oid,
-}
-
-fn fatal(error: &git2::Error) -> anyhow::Error {
-    if let Some(refusal) = crate::errors::match_limit("do this", error) {
-        return refusal;
-    }
-    git_error(format!("fatal: {}", error.message()), 128)
 }
 
 /// How a refusal names the repository of a submodule.

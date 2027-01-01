@@ -14,11 +14,12 @@
 mod common;
 
 use common::Sandbox;
-use sgd_core::Cancel;
+use sgd_core::{Cancel, CredentialStore, StoredCredential};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,7 +571,225 @@ fn a_windows_or_kerberos_sign_in_alone_is_refused_by_name() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
-/// Basic beside the others is what is used, in whichever order they come, and the question is for a name and a password.
+const DIGEST: &str = "Digest realm=\"x, Basic y\", qop=\"auth\", algorithm=MD5, nonce=\"1234\"";
+
+/// A comma in quotes, one between parameters, and a parameter with blanks around its "=". (No kind that Git has stands in the quotes:
+/// Git would take it for an offer.)
+const IN_ONE_LINE: &str = "Unknown realm=\"a, b\", odd = \"c\", Basic realm=\"x\"";
+
+/// One saved sign-in for the server of the address, and whether anybody tried to change it.
+#[derive(Debug)]
+struct Kept {
+    service: String,
+    changed: AtomicBool,
+}
+
+impl CredentialStore for Kept {
+    fn find(&self, service: &str) -> Result<Option<StoredCredential>, String> {
+        let kept = || StoredCredential { username: "ann".to_string(), secret: "saved".to_string() };
+        Ok((service == self.service).then(kept))
+    }
+
+    fn names(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
+        let name = || (self.service.clone(), "ann".to_string());
+        Ok(self.service.starts_with(prefix).then(name).into_iter().collect())
+    }
+
+    fn read(&self, service: &str, username: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(self.find(service)?.filter(|kept| kept.username == username))
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn save(&self, _: &str, _: &StoredCredential) -> Result<(), String> {
+        self.changed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn erase(&self, _: &str, _: &str) -> Result<(), String> {
+        self.changed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The same for Digest, which Git has: a question for a password would lead nowhere, as none is sent that way. For the list and for
+/// the request after it, for a fetch, a clone and a push. A saved sign-in is not sent and stays: it is used as soon as the server
+/// takes Basic.
+#[test]
+fn a_digest_sign_in_alone_is_refused_by_name() {
+    let sandbox = Sandbox::new("digest_only");
+    let pair = Pair::new(&sandbox);
+    let mut failed = Vec::new();
+    let sent = |one: &Asked| one.authorization.clone().or(one.proxy_authorization.clone());
+    for proxy in [false, true] {
+        for challenges in [&[DIGEST][..], &[DIGEST, "Unknown realm=\"x\""], &["Unknown realm=\"x\"", DIGEST]] {
+            for (sign_in, is_late) in [("", false), ("ann:typed@", false), ("", true)] {
+                let what = format!("{challenges:?}, proxy: {proxy}, sign-in {sign_in:?}, at the second: {is_late}");
+                let takes_basic = Arc::new(AtomicBool::new(false));
+                let (then, digest) = (takes_basic.clone(), wants_basic(proxy, challenges));
+                let basic = wants_basic(proxy, &["Basic realm=\"x\""]);
+                let server = Acting::start(&pair.root, false, move |asked| {
+                    if then.load(Ordering::SeqCst) {
+                        basic(asked)
+                    } else if is_late && asked.line.starts_with("GET ") {
+                        Act::Serve
+                    } else {
+                        digest(asked)
+                    }
+                });
+                pair.point_to(server.port, sign_in, proxy);
+                if !sign_in.is_empty() {
+                    let _ = pair.git(&["fetch", "--quiet", "origin"]);
+                    let kinds: Vec<_> = server.take().iter().filter_map(sent).collect();
+                    assert!(!kinds.is_empty() && kinds.iter().all(|kind| kind == "Digest"), "Git, {what}: {kinds:?}");
+                }
+                let service = format!("http://127.0.0.1:{}", server.port);
+                let store = Arc::new(Kept { service, changed: AtomicBool::new(false) });
+                let git = common::native(Vec::new());
+                git.set_credential_store(store.clone());
+                let address = common::run(&pair.ours, &["remote", "get-url", "origin"]);
+                let clone = || {
+                    let to = sandbox.path(&["clone"]);
+                    let _ = std::fs::remove_dir_all(&to);
+                    let plain = format!("http://127.0.0.1:{}/a.git", server.port);
+                    let cloned = git.clone_repository(&plain, &to, &Cancel::new(), None);
+                    assert!(cloned.is_ok() == to.exists(), "{what}: {cloned:?}");
+                    cloned.map(|_| ())
+                };
+                let all: [(&str, &dyn Fn() -> anyhow::Result<()>); 3] =
+                    [("fetch", &|| pair.fetch(&git)), ("push", &|| pair.push(&git)), ("clone", &clone)];
+                // (a clone reads no setting of the repository, so it has no proxy here)
+                let all = &all[..if proxy { 2 } else { 3 }];
+                for (name, run) in all {
+                    let error = run().expect_err(&format!("{name}, {what}"));
+                    let asked = server.take();
+                    assert!(!asked.is_empty(), "{name}, {what}: nothing was asked");
+                    assert!(
+                        asked.iter().all(|one| sent(one).is_none()),
+                        "{name}, {what}: a sign-in was sent: {asked:?}"
+                    );
+                    assert!(
+                        is_late == asked.iter().any(|one| one.line.starts_with("POST ")),
+                        "{name}, {what}: {asked:?}"
+                    );
+                    let said = format!("{error:#}");
+                    let named = said.contains("sign-in with Digest") && said.contains("The proxy") == proxy;
+                    let is_open = sgd_core::needs_sign_in(&error).is_some() || sgd_core::push_unsure(&error).is_some();
+                    if is_open || !named || said.contains("typed") || said.contains("saved") {
+                        failed.push(format!("{name}, {what}: {said}"));
+                    }
+                }
+                if proxy && !is_late {
+                    // (an https address: the proxy is asked for a tunnel)
+                    common::run(&pair.ours, &["remote", "set-url", "origin", "https://git.example.test/a.git"]);
+                    let said = format!("{:#}", pair.fetch(&git).unwrap_err());
+                    let asked = server.take();
+                    assert!(
+                        asked.iter().all(|one| one.line.starts_with("CONNECT ") && sent(one).is_none()),
+                        "{asked:?}"
+                    );
+                    if asked.is_empty() || !said.contains("The proxy asks for a sign-in with Digest") {
+                        failed.push(format!("a tunnel, {what}: {said}"));
+                    }
+                    common::run(&pair.ours, &["remote", "set-url", "origin", address.trim()]);
+                }
+                takes_basic.store(true, Ordering::SeqCst);
+                if !(proxy && sign_in.is_empty()) {
+                    for (name, run) in all {
+                        run().unwrap_or_else(|error| panic!("{name} with Basic, {what}: {error:#}"));
+                    }
+                    assert!(server.take().iter().filter_map(sent).any(|kind| kind == "Basic"), "{what}");
+                }
+                assert!(!store.changed.load(Ordering::SeqCst), "{what}: the saved sign-in was touched");
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// What a line of a server offers. Only the name at the beginning of a kind counts: nothing in quotes, no parameter, and no name that
+/// only begins like one. What can't be read is no kind. Of more than 64 kinds the first 64 count, in one line or in many, and the
+/// answer is still a question for a sign-in.
+#[test]
+fn a_line_offers_what_it_names_and_nothing_else() {
+    let many = |count: usize| format!("{}Basic realm=\"x\"", "Unknown realm=\"x\", ".repeat(count));
+    let commas = format!("Digest realm=\"x\"{}Basic realm=\"x\"", ",".repeat(20_000));
+    let (digest, basic, nothing) = ("Digest", "Basic", "");
+    let lines = [
+        ("Digest realm=\"x, Basic realm=y, z\"", digest),
+        ("Digest realm=\"x, Basic \\\", Basic y\"", digest),
+        ("Digest realm=\"x\\\\\", Basic realm=\"y\"", basic),
+        ("Digest realm=\"x, Basic realm=y", digest),
+        ("Digest realm=\"x, Basic realm=\"y\"", digest),
+        ("Digest realm=\"x\\", digest),
+        ("Digest realm=\"x\", Basic realm=\"y", basic),
+        ("Digest realm=\"x\", ,, \t,Basic realm=\"y\"", basic),
+        (", ,Basic realm=\"x\"", basic),
+        (", ,", nothing),
+        ("\"Basic realm=x", nothing),
+        ("Negotiate abc==, Basic realm=\"x\"", basic),
+        ("Negotiate abc==,Digest realm = \"x\" , nonce\t= \"y\",Basic", basic),
+        ("Digest realm=\"x\", Basic=\"y\"", digest),
+        ("Digest realm=\"x\", Basic = y, charset = Basic", digest),
+        ("Digest realm=\"x\", BasicX realm=\"y\"", digest),
+        ("Digest realm=\"x\", Basic-X", digest),
+        ("BasicX realm=\"x\"", nothing),
+        ("DigestX realm=\"x\"", nothing),
+        ("digest realm=\"x\", basic realm=\"y\"", basic),
+        (&many(63), basic),
+        (&many(64), nothing),
+        (&format!("Basic realm=\"x\", {}", many(200)), basic),
+        (&format!("Digest realm=\"x\", {}", many(200)), digest),
+        (&commas, basic),
+    ];
+    // (a line for each)
+    let lines = lines.map(|(line, offers)| (vec![line], offers));
+    let unknown = |count: usize| vec!["Unknown realm=\"x\""; count];
+    let lines = lines.into_iter().chain([
+        ([unknown(63), vec!["Basic realm=\"x\""]].concat(), basic),
+        ([unknown(64), vec!["Basic realm=\"x\""]].concat(), nothing),
+        ([vec!["Basic realm=\"x\""], unknown(200)].concat(), basic),
+        ([vec!["Digest realm=\"x\""], unknown(200), vec!["Basic realm=\"x\""]].concat(), digest),
+    ]);
+    let lines: Vec<(Vec<&str>, &str)> = lines.collect();
+    let sandbox = Sandbox::new("lines");
+    let pair = Pair::new(&sandbox);
+    let mut failed = Vec::new();
+    for proxy in [false, true] {
+        for (line, offers) in &lines {
+            let what = format!("{:.60}, {} lines, proxy: {proxy}", line[0], line.len());
+            let text = refusal(proxy, line);
+            let server = Acting::start(&pair.root, false, move |asked| {
+                let sent = if proxy { &asked.proxy_authorization } else { &asked.authorization };
+                if sent.is_some() { Act::Serve } else { Act::Say(text.clone()) }
+            });
+            pair.point_to(server.port, "ann:typed@", proxy);
+            let done = pair.fetch(&common::native(Vec::new()));
+            let kinds: Vec<_> =
+                server.take().into_iter().filter_map(|one| one.authorization.or(one.proxy_authorization)).collect();
+            let said = done.as_ref().err().map(|error| format!("{error:#}")).unwrap_or_default();
+            // (what no kind is known of: the refusal itself is not lost)
+            let is_told = match &done {
+                Err(error) if !proxy => sgd_core::needs_sign_in(error).is_some(),
+                _ => said.contains("the proxy asks for a kind of sign-in") && said.contains("HTTP 407"),
+            };
+            let is_right = match *offers {
+                "Basic" => done.is_ok() && !kinds.is_empty() && kinds.iter().all(|kind| kind == "Basic"),
+                "Digest" => kinds.is_empty() && said.contains("sign-in with Digest"),
+                _ => kinds.is_empty() && is_told && !said.contains("Digest"),
+            };
+            if !is_right {
+                failed.push(format!("{what}: {kinds:?}, {said}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Basic beside the others is what is used, in whichever order they come, each in a line of its own or all in one, and the
+/// question is for a name and a password.
 #[test]
 fn basic_beside_a_windows_sign_in_is_used() {
     let sandbox = Sandbox::new("windows_beside");
@@ -582,10 +801,22 @@ fn basic_beside_a_windows_sign_in_is_used() {
             &["Negotiate", "NTLM", "Basic realm=\"x\""],
             &["NTLM", "Basic realm=\"x\""],
             &["Negotiate", "Basic realm=\"x\""],
+            &[DIGEST, "Basic realm=\"x\""],
+            &["Basic realm=\"x\"", DIGEST],
+            &["Digest realm=\"x, Basic y\", nonce=\"1234\", Basic realm=\"x\""],
+            &["Basic realm=\"x\", Digest realm=\"x\", nonce=\"1234\""],
+            &["Negotiate, Basic realm=\"x\""],
+            &["NTLM , Negotiate,Basic realm=\"x\""],
+            &[IN_ONE_LINE],
         ] {
             let what = format!("{challenges:?}, proxy: {proxy}");
             let server = Acting::start(&pair.root, false, wants_basic(proxy, challenges));
             pair.point_to(server.port, "ann:typed@", proxy);
+            // (Git has the other kinds, too, and takes the strongest, which this server does not)
+            if challenges == [IN_ONE_LINE] {
+                pair.git(&["fetch", "--quiet", "origin"]).unwrap_or_else(|said| panic!("Git, {what}: {said}"));
+                server.take();
+            }
             let git = common::native(Vec::new());
             if let Err(error) = pair.fetch(&git).and_then(|()| pair.push(&git)) {
                 failed.push(format!("{what}: {error:#}"));
@@ -596,6 +827,10 @@ fn basic_beside_a_windows_sign_in_is_used() {
 
             pair.point_to(server.port, "", proxy);
             let error = pair.fetch(&git).unwrap_err();
+            // (the address is what the dialog warns by: a password over http can be read, where Git's Digest sends none)
+            assert!(
+                proxy || sgd_core::needs_sign_in(&error).is_some_and(|needed| needed.url.starts_with("http://127."))
+            );
             let needed = sgd_core::needs_sign_in(&error).map(|needed| (needed.reason, needed.password_allowed));
             let expected = (!proxy).then_some((sgd_core::SignInReason::NothingStored, true));
             if needed != expected {

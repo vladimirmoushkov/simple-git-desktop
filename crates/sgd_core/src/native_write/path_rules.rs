@@ -156,6 +156,56 @@ fn windows_cannot_hold(part: &str) -> Option<&'static str> {
     reserved.then_some("a reserved device name")
 }
 
+/// Whether `name` is not the name of one file below a folder: it has an empty part or one that is `.` or `..`; on Windows also with a
+/// drive, or where `\\` is what separates the parts. Asked for every entry of an index that is read and for what HEAD has beside it,
+/// whatever the settings say; what may be written is [`refuse_path_with`]'s to say.
+pub(crate) fn is_invalid_name(name: &[u8], windows: bool) -> bool {
+    let is_no_name = |rest: &[u8]| {
+        // (the part that begins here; nearly all begin with neither)
+        matches!(rest.first(), None | Some(b'/'))
+            || rest[0] == b'.' && matches!(rest.split(|byte| *byte == b'/').next(), Some(b"." | b".."))
+    };
+    is_no_name(name)
+        || memchr::memchr_iter(b'/', name).any(|at| is_no_name(&name[at + 1..]))
+        || windows && is_invalid_on_windows(name)
+}
+
+/// [`is_invalid_name`] for a file that is only shown. One `of_a_commit` is looked for in its tree alone, where nothing depends on the
+/// system.
+pub(crate) fn is_invalid_to_show(name: &str, of_a_commit: bool) -> bool {
+    is_invalid_name(name.as_bytes(), cfg!(windows) && !of_a_commit)
+}
+
+fn is_invalid_on_windows(name: &[u8]) -> bool {
+    name[0].is_ascii_alphabetic() && name.get(1) == Some(&b':')
+        || name[0] == b'\\'
+        || memchr::memchr(b'\\', name).is_some()
+            && name.split(|byte| matches!(byte, b'/' | b'\\')).any(|part| part == b"..")
+}
+
+/// Whether Git refuses `path` on every system while `core.protectNTFS` is on (found by asking Git 2.56.1). [`refuse_path_with`]
+/// refuses more: Git writes some of those.
+fn git_refuses(path: &str) -> bool {
+    path.contains('\\')
+        && path.split('/').filter(|part| part.contains('\\')).any(|part| {
+            let from = if part.starts_with('\\') { 2 } else { 0 };
+            part.split('\\').skip(from).any(|piece| ntfs_same(piece, ".git") || ntfs_same(piece, "git~1"))
+        })
+}
+
+/// Stops at the first of `names` that Git refuses, in its words.
+pub(crate) fn refuse_as_git<'a>(
+    repo: &git2::Repository,
+    mut names: impl Iterator<Item = &'a str>,
+) -> anyhow::Result<()> {
+    let Some(name) = names.find(|name| git_refuses(name)) else { return Ok(()) };
+    let config = config_value::as_they_are(repo).map_err(|error| super::fatal(&error))?;
+    if !Protect::from_config(&config, System::here()).ntfs {
+        return Ok(());
+    }
+    Err(crate::errors::git_error(format!("error: invalid path '{name}'"), 128))
+}
+
 /// Whether `system` cannot hold a part of `path` as a file or folder of that name. The one answer for every name that comes
 /// from a server: files, references, and the folders of submodules.
 pub(crate) fn cannot_be_held(path: &str, system: System) -> bool {
@@ -266,6 +316,30 @@ mod tests {
                 assert!(!refused(good, system), "{good:?} on {system:?}");
             }
         }
+    }
+
+    #[test]
+    fn an_invalid_name_is_not_that_of_one_file_below_a_folder() {
+        for windows in [false, true] {
+            for bad in ["", "x/", "a//b", ".", "..", "./x", "a/.", "a/..", "a/./b", "a/../b", "a/b/"] {
+                assert!(is_invalid_name(bad.as_bytes(), windows), "{bad:?}, Windows {windows}");
+            }
+            for good in [
+                "a", "a/b", ".a", "..a", "...", "a.", "a..", ".../x", "a/.b", "a/..b/c", ".git/x", "a b/ c", "ab:c",
+                "1:x", "a\\b",
+            ] {
+                assert!(!is_invalid_name(good.as_bytes(), windows), "{good:?}, Windows {windows}");
+            }
+            for there_only in ["C:", "a\\.."] {
+                assert_eq!(
+                    is_invalid_name(there_only.as_bytes(), windows),
+                    windows,
+                    "{there_only:?}, Windows {windows}"
+                );
+            }
+        }
+        assert_eq!((is_invalid_to_show("C:", false), is_invalid_to_show("C:", true)), (cfg!(windows), false));
+        assert!(is_invalid_to_show("a/..", true));
     }
 
     #[test]

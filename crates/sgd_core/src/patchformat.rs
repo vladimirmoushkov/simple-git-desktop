@@ -53,7 +53,7 @@ pub(crate) fn quote_c_style(name: &str) -> String {
 /// What follows the extended header lines of a file pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Body {
-    /// `--- a/..` and `+++ b/..` lines; the hunks follow (added by `rebuild`).
+    /// `--- a/..` and `+++ b/..` lines; the hunks follow (added by `patch_text`).
     Hunks,
     /// `Binary files a/.. and b/.. differ`.
     Binary,
@@ -130,69 +130,50 @@ pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
     text
 }
 
-struct Hunk<'a> {
-    range: &'a [u8],
-    old_start: i64,
-    old_count: i64,
-}
-
-/// `@@ -a[,b] +c[,d] @@[ context]` (the context may be any bytes; only the ranges are read).
-fn parse_hunk(line: &[u8]) -> Option<Hunk<'_>> {
-    let close = line.get(3..)?.windows(3).position(|window| window == b" @@")?;
-    let range = &line[..3 + close + 3];
-    let ranges_text = std::str::from_utf8(&line[3..3 + close]).ok()?;
-    let ranges: Vec<&str> = ranges_text.split(' ').collect();
-    if ranges.len() != 2 || !ranges[0].starts_with('-') || !ranges[1].starts_with('+') {
-        return None;
-    }
-    let old: Vec<&str> = ranges[0][1..].split(',').collect();
-    let old_start: i64 = old[0].parse().ok()?;
-    if old.len() > 2 {
-        return None;
-    }
-    let old_count: i64 = if old.len() == 2 { old[1].parse().ok()? } else { 1 };
-    Some(Hunk { range, old_start, old_count })
-}
-
-/// Replaces libgit2's header with `header` and every hunk header's function context with Git's, computed from the old
-/// side. The content is bytes: whatever the two sides hold is carried through as it is. None when the text does not
-/// have the expected shape (C#: `GitPatchFormat.Rebuild`).
-pub(crate) fn rebuild(libgit2_patch: &[u8], header: &str, old_content: &[u8]) -> Option<Vec<u8>> {
-    let first = if libgit2_patch.starts_with(b"@@ ") {
-        0
-    } else {
-        libgit2_patch.windows(4).position(|window| window == b"\n@@ ")? + 1
-    };
+/// Git's text of one pair: `header`, then every hunk of `patch` with libgit2's ranges, Git's function context (computed
+/// from the old side) and the lines as libgit2 holds them. The content is bytes: whatever the two sides hold is carried
+/// through as it is. None when a hunk header does not have the expected shape.
+///
+/// Written once from the patch's own lines: libgit2's print of the whole patch, only to be copied again with other hunk
+/// headers, took a third of a second for a large file.
+pub(crate) fn patch_text(
+    patch: &git2::Patch<'_>,
+    header: &str,
+    old_content: &[u8],
+) -> Result<Option<Vec<u8>>, git2::Error> {
     let mut names = NamesAbove::new(old_content);
-    let mut result = Vec::with_capacity(libgit2_patch.len() + 64);
+    let (context, added, removed) = patch.line_stats()?;
+    // (each line has its mark in front of the content that `size` counts)
+    let mut result = Vec::with_capacity(header.len() + patch.size(true, true, false) + context + added + removed);
     result.extend_from_slice(header.as_bytes());
-    let mut position = first;
-    while position < libgit2_patch.len() {
-        let end = libgit2_patch[position..].iter().position(|byte| *byte == b'\n').map(|i| position + i);
-        let line_end = end.unwrap_or(libgit2_patch.len());
-        let line = &libgit2_patch[position..line_end];
-        if line.starts_with(b"@@ ") {
-            let hunk = parse_hunk(line)?;
-            // (without a line of the old file the hunk stands behind the line it names)
-            let name = names.above(hunk.old_start + i64::from(hunk.old_count == 0));
-            result.extend_from_slice(hunk.range);
-            if !name.is_empty() {
-                result.push(b' ');
-                result.extend_from_slice(name);
-            }
-            result.push(b'\n');
-        } else {
-            result.extend_from_slice(line);
-            if end.is_some() {
-                result.push(b'\n');
-            }
+    for at in 0..patch.num_hunks() {
+        let (hunk, lines) = patch.hunk(at)?;
+        let line = hunk.header();
+        let Some(range) = hunk_range(line) else { return Ok(None) };
+        // (without a line of the old file the hunk stands behind the line it names)
+        let name = names.above(i64::from(hunk.old_start()) + i64::from(hunk.old_lines() == 0));
+        result.extend_from_slice(range);
+        if !name.is_empty() {
+            result.push(b' ');
+            result.extend_from_slice(name);
         }
-        match end {
-            None => break,
-            Some(end) => position = end + 1,
+        result.push(b'\n');
+        for index in 0..lines {
+            let line = patch.line_in_hunk(at, index)?;
+            // (a note about a missing line feed brings its own mark)
+            if let mark @ (' ' | '+' | '-') = line.origin() {
+                result.push(mark as u8);
+            }
+            result.extend_from_slice(line.content());
         }
     }
-    Some(result)
+    Ok(Some(result))
+}
+
+/// `@@ -a[,b] +c[,d] @@`, without the function context libgit2 puts behind it.
+fn hunk_range(header: &[u8]) -> Option<&[u8]> {
+    let close = header.get(3..)?.windows(3).position(|window| window == b" @@")?;
+    header.starts_with(b"@@ ").then(|| &header[..3 + close + 3])
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -466,14 +447,32 @@ pub(crate) fn abbreviate(common_directory: &Path, packs: &[PathBuf], id: Oid, mi
 mod tests {
     use super::*;
 
+    fn built(old: &[u8], new: &[u8], context: u32) -> String {
+        let mut options = git2::DiffOptions::new();
+        options.context_lines(context).interhunk_lines(0);
+        let patch = git2::Patch::from_buffers(old, None, new, None, Some(&mut options)).unwrap();
+        String::from_utf8(patch_text(&patch, "H\n", old).unwrap().expect("a patch")).unwrap()
+    }
+
+    #[test]
+    fn the_lines_of_every_hunk_are_taken_over_as_they_are() {
+        // two hunks, a line that holds "@@ " inside, and a last line without a line feed on each side
+        assert_eq!(
+            built(b"a @@ x\n2\n3\n4\nc", b"b\n2\n3\n4\n @@ ", 0),
+            "H\n@@ -1 +1 @@\n-a @@ x\n+b\n@@ -5 +5 @@ a @@ x\n-c\n\\ No newline at end of file\n+ @@ \n\\ No newline at end of file\n"
+        );
+        // lines that end in CR LF, and the note on the old side only
+        assert_eq!(
+            built(b"a\r", b"a\r\nb\r\n", 3),
+            "H\n@@ -1 +1,2 @@\n-a\r\n\\ No newline at end of file\n+a\r\n+b\r\n"
+        );
+    }
+
     /// As `git diff -U0` shows it: a hunk that only adds lines stands behind the line it names.
     #[test]
     fn a_hunk_without_context_shows_the_line_before_it() {
-        let patch = b"diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n\
-            @@ -1,0 +2 @@\n+new\n@@ -3,0 +5 @@\n+new\n@@ -5 +8 @@\n-three\n+new\n";
-        let rebuilt = rebuild(patch, "h\n", b"one\n .\ntwo\n .\nthree\n").unwrap();
-        let text = String::from_utf8(rebuilt).unwrap();
+        let text = built(b"one\n .\ntwo\n .\nthree\n", b"one\nnew\n .\ntwo\nnew\n .\nnew\n", 0);
         let hunks: Vec<&str> = text.lines().filter(|line| line.starts_with("@@")).collect();
-        assert_eq!(hunks, ["@@ -1,0 +2 @@ one", "@@ -3,0 +5 @@ two", "@@ -5 +8 @@ two"]);
+        assert_eq!(hunks, ["@@ -1,0 +2 @@ one", "@@ -3,0 +5 @@ two", "@@ -5 +7 @@ two"]);
     }
 }

@@ -374,10 +374,16 @@ int git_filebuf_open_withsize(git_filebuf *file, const char *path, int flags, mo
 	if (flags & GIT_FILEBUF_TEMPORARY) {
 		git_str tmp_path = GIT_STR_INIT;
 
+		/* Simple Git Desktop: README.md, patch 155 */
+		file->in_place = !!(flags & GIT_FILEBUF_IN_PLACE);
+		file->movable = !!(flags & GIT_FILEBUF_MOVABLE);
+
 		/* Open the file as temporary for locking */
-		file->fd = git_futils_mktmp(&tmp_path, path, mode);
+		file->fd = git_futils_mktmp_movable(&tmp_path, path, mode, &file->movable);
 
 		if (file->fd < 0) {
+			if (file->in_place && errno == ENOENT)
+				error = GIT_ENOTFOUND;
 			git_str_dispose(&tmp_path);
 			goto cleanup;
 		}
@@ -449,7 +455,7 @@ int git_filebuf_commit_at(git_filebuf *file, const char *path)
 	git__free(file->path_original);
 	file->path_original = git__strdup(path);
 	GIT_ERROR_CHECK_ALLOC(file->path_original);
-	file->plain_rename = false;
+	file->plain_rename = file->in_place;
 
 	return git_filebuf_commit(file);
 }
@@ -471,11 +477,22 @@ int git_filebuf_commit(git_filebuf *file)
 		goto on_error;
 	}
 
+#ifdef GIT_WIN32
+	/*
+	 * Simple Git Desktop: README.md, patch 155. Only what is flushed gets its last
+	 * name before it is closed: no error of the closing can cut it off then.
+	 */
+	if (file->movable && (file->fsync_how & P_FSYNC_HOW_FILE) &&
+	    !p_rename_open(file->fd, file->path_original))
+		file->did_rename = true;
+#endif
+
 	/* Simple Git Desktop: README.md, patch 127 (after the flush: when that fails, git_filebuf_cleanup closes the file) */
 	file->fd_is_open = false;
 
 	if (p_close(file->fd) < 0) {
-		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'", file->path_lock);
+		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'",
+			file->did_rename ? file->path_original : file->path_lock);
 		goto on_error;
 	}
 
@@ -483,7 +500,7 @@ int git_filebuf_commit(git_filebuf *file)
 
 #ifdef GIT_WIN32
 	/* (p_rename is one rename here) */
-	if (p_rename(file->path_lock, file->path_original) < 0) {
+	if (!file->did_rename && p_rename(file->path_lock, file->path_original) < 0) {
 #else
 	/* Simple Git Desktop: README.md, patch 28 */
 	if ((file->plain_rename ?

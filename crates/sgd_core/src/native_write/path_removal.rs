@@ -10,6 +10,7 @@
 //!   `apply` takes at each of its deletes.
 //!   Outside Windows the folders on the way are held open and every delete is made by name below the last of them
 //!   (`held_walk`): the look compares what each folder is, and a folder that is exchanged after it leads nowhere else.
+//!   Several threads do that (`together`), each with these looks before each of its deletes.
 //! - A **link** (a symbolic link, a junction) is removed as a link: the target is not opened.
 //!   A **folder** is emptied entry by entry, each entry looked at without following links, so nothing inside a folder
 //!   is reached through a link; a folder goes only when everything in it did.
@@ -35,10 +36,14 @@ use crate::links::is_link;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(unix)]
 mod held_walk;
+#[cfg(unix)]
+mod together;
+#[cfg(all(test, unix))]
+mod together_tests;
 
 /// The names of the folders looked at in one call, to tell a part that is spelled exactly from one that only means it.
 type Listings = HashMap<PathBuf, HashSet<OsString>>;
@@ -87,7 +92,7 @@ pub fn remove_untracked_in(workdir: &Path, paths: &[PathBuf], identity: Option<&
     }
     let workdir = super::resolved_folder(workdir);
     let root = std::fs::canonicalize(&workdir);
-    let anchor = Rc::new(Anchor {
+    let anchor = Arc::new(Anchor {
         path: workdir.clone(),
         identity: super::lock_owner::file_identity(&workdir),
         pinned: pinned_walk_holds(&workdir),
@@ -103,6 +108,13 @@ pub fn remove_untracked_in(workdir: &Path, paths: &[PathBuf], identity: Option<&
                 .collect(),
         };
     }
+    #[cfg(unix)]
+    if let Ok(root) = &root
+        && !super::failpoint_armed()
+        && let Some(names) = names_of_the_folder(paths)
+    {
+        return remove_names(&workdir, root, &anchor, paths, names);
+    }
     let mut out = Removal::default();
     let mut listings = Listings::new();
     for given in paths {
@@ -117,10 +129,116 @@ pub fn remove_untracked_in(workdir: &Path, paths: &[PathBuf], identity: Option<&
         match attempt {
             Ok(Ok(())) => out.removed.push(path),
             Ok(Err(notes)) => out.notices.extend(notes),
-            Err(_) => out.notices.push(format!("{path} was not removed completely (the removal failed unexpectedly)")),
+            Err(_) => out.notices.push(unexpected(&path)),
         }
     }
     out
+}
+
+/// Tests: `hook` is called with each entry by the thread that is about to handle it, in the removals this thread asks for.
+#[cfg(all(test, unix))]
+pub(crate) fn before_each_entry(hook: Option<held_walk::Before>) {
+    held_walk::BEFORE.set(hook);
+}
+
+fn unexpected(path: &str) -> String {
+    format!("{path} was not removed completely (the removal failed unexpectedly)")
+}
+
+/// The paths as names in the working folder itself, when all of them are that and each is given once. (Of two paths where one is
+/// in the other, or the same, the second is asked for when the first is gone.)
+#[cfg(unix)]
+fn names_of_the_folder(paths: &[PathBuf]) -> Option<Vec<std::ffi::CString>> {
+    let mut seen = HashSet::new();
+    let is_name = |path: &Path| path.components().count() == 1 && path.file_name() == Some(path.as_os_str());
+    paths
+        .iter()
+        .map(|path| (is_name(path) && seen.insert(path)).then(|| held_walk::c_name(path.as_os_str()).ok()).flatten())
+        .collect()
+}
+
+/// [`remove_one`] for all the `names` of the working folder together, so that several threads can work: each is checked as
+/// there before the first is deleted, and looked for at the end.
+#[cfg(unix)]
+fn remove_names(
+    workdir: &Path,
+    root: &Path,
+    anchor: &Arc<Anchor>,
+    paths: &[PathBuf],
+    names: Vec<std::ffi::CString>,
+) -> Removal {
+    let mut listings = Listings::new();
+    let failed = |rel: &str| Err(vec![unexpected(rel)]);
+    let shown: Vec<String> = paths.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+    let checks: Vec<Result<Option<Folder>, Vec<String>>> = paths
+        .iter()
+        .zip(&shown)
+        .map(|(path, rel)| {
+            let check = || checked(workdir, root, anchor, path, rel, &mut listings);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or_else(|_| failed(rel).map(|()| None))
+        })
+        .collect();
+    let mut there = Vec::new();
+    let mut parent = None;
+    for (check, name) in checks.iter().zip(names) {
+        if let Ok(Some(folder)) = check {
+            parent = Some(folder);
+            there.push(name);
+        }
+    }
+    let answers = match parent {
+        Some(parent) => delete_below(workdir, parent, &[], "", there),
+        None => Vec::new(),
+    };
+    let mut answers = answers.into_iter();
+    let mut out = Removal::default();
+    for ((path, rel), check) in paths.iter().zip(shown).zip(checks) {
+        let done = match check {
+            Ok(None) => Ok(()),
+            Err(notes) => Err(notes),
+            Ok(Some(parent)) => match answers.next().flatten() {
+                Some((gone, notes)) => looked_for(&parent, path.as_os_str(), &rel, gone, notes),
+                None => failed(&rel),
+            },
+        };
+        match done {
+            Ok(()) => out.removed.push(rel),
+            Err(notes) => out.notices.extend(notes),
+        }
+    }
+    out
+}
+
+/// Deletes the `names` in `parent`, the folder `folders` below the working folder (`rel` in the notices).
+#[cfg(unix)]
+fn delete_below(
+    workdir: &Path,
+    parent: &Folder,
+    folders: &[&OsStr],
+    rel: &str,
+    names: Vec<std::ffi::CString>,
+) -> Vec<Option<(bool, Notes)>> {
+    let way = match held_walk::Way::to(&parent.anchor.path, folders) {
+        Ok(way) => way,
+        Err(error) => {
+            let told = |name: &std::ffi::CString| {
+                let name = name.to_string_lossy();
+                let rel = if rel.is_empty() { name.into_owned() } else { format!("{rel}/{name}") };
+                let mut notes = Notes::new();
+                notes.add(format!("{rel} was left as it is ({})", reason(&error)));
+                Some((false, notes))
+            };
+            return names.iter().map(told).collect();
+        }
+    };
+    // (what is held open now is the folder that was looked at above)
+    let changed = || {
+        (!parent.unchanged()).then(|| match shown(workdir, &parent.path) {
+            _ if folders.is_empty() => "the working folder".to_string(),
+            folder => format!("the folder {folder} or one above it"),
+        })
+    };
+    together::delete(way, rel, names, &changed)
 }
 
 /// The sentences of one path, capped.
@@ -142,6 +260,18 @@ impl Notes {
         }
     }
 
+    #[cfg(unix)]
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// What was told of the entries of a folder, one after the other.
+    #[cfg(unix)]
+    fn append(&mut self, more: Notes) {
+        more.lines.into_iter().for_each(|line| self.add(line));
+        self.more += more.more;
+    }
+
     fn finish(mut self) -> Vec<String> {
         if self.more > 0 {
             self.lines.push(format!("and {} more that could not be removed", self.more));
@@ -154,7 +284,7 @@ impl Notes {
 struct Folder {
     path: PathBuf,
     canonical: PathBuf,
-    anchor: Rc<Anchor>,
+    anchor: Arc<Anchor>,
 }
 
 /// The working folder as it was when the removal began: its file id tells it from another plain folder that was
@@ -191,11 +321,45 @@ impl Folder {
 fn remove_one(
     workdir: &Path,
     root: &Path,
-    anchor: &Rc<Anchor>,
+    anchor: &Arc<Anchor>,
     path: &Path,
     rel: &str,
     listings: &mut Listings,
 ) -> Result<(), Vec<String>> {
+    let Some(parent) = checked(workdir, root, anchor, path, rel, listings)? else { return Ok(()) };
+    let name = path.file_name().expect("a path has a part");
+    #[cfg(windows)]
+    let (gone, notes) = {
+        let mut notes = Notes::new();
+        (delete_entry(root, &parent, name, rel, &mut notes), notes)
+    };
+    #[cfg(unix)]
+    let (gone, notes) = {
+        let folders: Vec<&OsStr> = path.parent().map_or(Vec::new(), |folder| folder.iter().collect());
+        let above = rel.rsplit_once('/').map_or("", |(above, _)| above);
+        match held_walk::c_name(name) {
+            Ok(name) => delete_below(workdir, &parent, &folders, above, vec![name]).pop().flatten(),
+            Err(error) => {
+                let mut notes = Notes::new();
+                notes.add(format!("{rel} was left as it is ({})", reason(&error)));
+                Some((false, notes))
+            }
+        }
+        .ok_or_else(|| vec![unexpected(rel)])?
+    };
+    looked_for(&parent, name, rel, gone, notes)
+}
+
+/// What is asked before `path` is deleted: whether it is a name inside the working folder that may go, and the folder that has
+/// it. `Ok(None)`: a folder on the way is not there, so the path is not either.
+fn checked(
+    workdir: &Path,
+    root: &Path,
+    anchor: &Arc<Anchor>,
+    path: &Path,
+    rel: &str,
+    listings: &mut Listings,
+) -> Result<Option<Folder>, Vec<String>> {
     let alone = |text: String| vec![text];
     if !super::path_rules::only_plain_components(rel) {
         return Err(alone(format!("{rel} was left as it is (it is not a name inside the working folder)")));
@@ -214,31 +378,15 @@ fn remove_one(
         return Err(alone(format!("{rel} was left as it is ({error})")));
     }
     let (name, folders) = parts.split_last().expect("a path has a part");
-    let Some(parent) = verified_folder(workdir, root, anchor, folders, rel, listings)? else { return Ok(()) };
+    let Some(parent) = verified_folder(workdir, root, anchor, folders, rel, listings)? else { return Ok(None) };
     if let Err(note) = spelled_exactly(listings, &parent.path, name, rel) {
         return Err(alone(note));
     }
-    let mut notes = Notes::new();
-    #[cfg(windows)]
-    let gone = delete_entry(root, &parent, name, rel, &mut notes);
-    #[cfg(unix)]
-    let gone = match held_walk::Way::to(&anchor.path, folders) {
-        // (what is held open now is the folder that was looked at above)
-        Ok(mut way) if parent.unchanged() => way.delete_entry(name, rel, &mut notes),
-        Ok(_) => {
-            let above = match shown(workdir, &parent.path) {
-                _ if folders.is_empty() => "the working folder".to_string(),
-                folder => format!("the folder {folder} or one above it"),
-            };
-            notes.add(format!("{rel} was left as it is ({above} changed while it was being removed)"));
-            false
-        }
-        Err(error) => {
-            notes.add(format!("{rel} was left as it is ({})", reason(&error)));
-            false
-        }
-    };
-    // the last look: gone is what a look finds, not what a delete said
+    Ok(Some(parent))
+}
+
+/// The last look at `name` in `parent`: gone is what a look finds, not what a delete said.
+fn looked_for(parent: &Folder, name: &OsStr, rel: &str, gone: bool, notes: Notes) -> Result<(), Vec<String>> {
     let missing = matches!(std::fs::symlink_metadata(wide(&parent.path.join(name))),
         Err(error) if crate::not_there::is_absent(&error));
     if gone && missing && parent.unchanged() {
@@ -256,7 +404,7 @@ fn remove_one(
 fn verified_folder(
     workdir: &Path,
     root: &Path,
-    anchor: &Rc<Anchor>,
+    anchor: &Arc<Anchor>,
     folders: &[&OsStr],
     rel: &str,
     listings: &mut Listings,
@@ -302,7 +450,7 @@ fn verified_folder(
     if !canonical.starts_with(root) || before.as_deref() != Some(root) {
         return Err(vec![format!("{rel} was left as it is (a folder above it leads out of the working folder)")]);
     }
-    Ok(Some(Folder { path: current, canonical, anchor: Rc::clone(anchor) }))
+    Ok(Some(Folder { path: current, canonical, anchor: Arc::clone(anchor) }))
 }
 
 /// Removes `name` inside `parent`; whether it is gone. What stays is told in `notes`.
@@ -385,7 +533,7 @@ fn relative_deletes() -> bool {
 /// once per removal, from a handle of the folder). The pin's claim (a folder held open without delete sharing cannot be
 /// renamed or removed, nor any folder above it) is NTFS behaviour; it is not proven on ReFS, FAT, shares served by other
 /// systems or file system drivers in user mode, which get the per-entry checks instead.
-fn pinned_walk_holds(workdir: &Path) -> bool {
+pub(super) fn pinned_walk_holds(workdir: &Path) -> bool {
     #[cfg(test)]
     if let Some(name) = FILE_SYSTEM.with(|name| name.borrow().clone()) {
         return cfg!(windows) && name == "NTFS";
@@ -448,7 +596,7 @@ fn delete_folder_checked(root: &Path, parent: &Folder, path: &Path, rel: &str, n
         notes.add(format!("{rel} was left as it is (it leads out of the folder that holds it)"));
         return false;
     }
-    let folder = Folder { path: wide(path), canonical, anchor: Rc::clone(&parent.anchor) };
+    let folder = Folder { path: wide(path), canonical, anchor: Arc::clone(&parent.anchor) };
     let entries = match std::fs::read_dir(&folder.path) {
         Ok(entries) => entries,
         Err(error) => {
@@ -593,7 +741,7 @@ fn pin_folder(path: &Path, rel: &str, notes: &mut Notes) -> Pin {
 /// Empties the pinned folder `pin` (at `path`), then removes it.
 #[cfg(windows)]
 fn empty_pinned(
-    anchor: &Rc<Anchor>,
+    anchor: &Arc<Anchor>,
     pin: std::fs::File,
     path: &Path,
     rel: &str,
@@ -642,7 +790,7 @@ fn empty_pinned(
     if loose >= PARALLEL_ENTRIES && !super::failpoint_armed() {
         let at: Vec<usize> = (0..listed.len()).filter(|&i| listed[i].1 != Kind::Folder).collect();
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let answers = super::worktree_writer::parallel_chunked(
+        let answers = super::worktree_writer::parallel_removal(
             &at,
             &stop,
             || (),
@@ -715,7 +863,7 @@ fn empty_pinned(
 /// as one, or a link to a folder, which goes as the link (never what it leads to). Whether it is gone; if not, `lines` says
 /// why when it is neither.
 #[cfg(windows)]
-fn remove_what_it_became(anchor: &Rc<Anchor>, path: &Path, rel: &str, lines: Vec<String>, notes: &mut Notes) -> bool {
+fn remove_what_it_became(anchor: &Arc<Anchor>, path: &Path, rel: &str, lines: Vec<String>, notes: &mut Notes) -> bool {
     match std::fs::symlink_metadata(wide(path)) {
         Ok(meta) if is_link(&meta) => return remove_kind(path, Kind::Link, rel, notes),
         Ok(meta) if meta.is_dir() => {}
@@ -757,10 +905,60 @@ fn remove_entry(
 /// done, for whatever reason: the caller then deletes by the full path.
 #[cfg(windows)]
 fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfoEx, SetFileInformationByHandle};
+    const EX_DELETE_POSIX_IGNORE_READONLY: u32 = 0x1 | 0x2 | 0x10;
+    let Ok(file) = open_below(folder, name, 0, kind == Kind::File) else { return false };
+    let flags = EX_DELETE_POSIX_IGNORE_READONLY;
+    // SAFETY: a handle that was just opened with delete access; the flags are a FILE_DISPOSITION_INFO_EX, alive for the call.
+    unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfoEx, (&raw const flags).cast(), 4) != 0
+    }
+}
+
+/// Opens `path` to hold it (see [`pin_folder`]) when it is a folder, and no link to one.
+#[cfg(windows)]
+pub(super) fn hold_folder(path: &Path) -> Option<std::fs::File> {
+    match pin_folder(path, "", &mut Notes::new()) {
+        Pin::Held(folder) => Some(folder),
+        _ => None,
+    }
+}
+
+/// Where the open `folder` really is: its path without any link, as the file system has it.
+#[cfg(windows)]
+pub(super) fn real_path(folder: &std::fs::File) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut path = vec![0u16; 1024];
+    loop {
+        // SAFETY: the folder's open handle, and a buffer of the length that is given.
+        let needed =
+            unsafe { GetFinalPathNameByHandleW(folder.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0) }
+                as usize;
+        match needed {
+            0 => return None,
+            _ if needed < path.len() => return Some(std::ffi::OsString::from_wide(&path[..needed])),
+            // (it says how much it needs; no path of Windows is longer than this)
+            _ if needed > 40_000 => return None,
+            _ => path.resize(needed + 1, 0),
+        }
+    }
+}
+
+/// Opens what has the plain name `name` in the open `folder`, with delete access and `access`: a link as the link, and
+/// with `only_a_file` no folder. Others may do with it what they like meanwhile.
+#[cfg(windows)]
+pub(super) fn open_below(
+    folder: &std::fs::File,
+    name: &OsStr,
+    access: u32,
+    only_a_file: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     // the same declarations as the writer's (`open_for_delete_only`): one extern function, one signature
     #[repr(C)]
     struct UnicodeString {
@@ -792,7 +990,7 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
             share: u32,
             options: u32,
         ) -> i32;
-        fn NtClose(handle: *mut c_void) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
     }
     const DELETE: u32 = 0x0001_0000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -800,9 +998,8 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
     const SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const NON_DIRECTORY_FILE: u32 = 0x40;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const EX_DELETE_POSIX_IGNORE_READONLY: u32 = 0x1 | 0x2 | 0x10;
     let mut wide: Vec<u16> = name.encode_wide().collect();
-    let Ok(bytes) = u16::try_from(wide.len() * 2) else { return false };
+    let bytes = u16::try_from(wide.len() * 2).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let mut unicode = UnicodeString { length: bytes, maximum: bytes, buffer: wide.as_mut_ptr() };
     let mut attributes = ObjectAttributes {
         length: std::mem::size_of::<ObjectAttributes>() as u32,
@@ -812,22 +1009,19 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
         descriptor: std::ptr::null_mut(),
         quality: std::ptr::null_mut(),
     };
-    let options =
-        OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT | if kind == Kind::File { NON_DIRECTORY_FILE } else { 0 };
+    let options = OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT | if only_a_file { NON_DIRECTORY_FILE } else { 0 };
+    let access = DELETE | SYNCHRONIZE | access;
     let mut status = IoStatus { status: 0, information: 0 };
     let mut handle: *mut c_void = std::ptr::null_mut();
-    // SAFETY: every pointer is to a live local or to the held folder's open handle; a returned handle is closed below.
-    let opened = unsafe { NtOpenFile(&mut handle, DELETE | SYNCHRONIZE, &mut attributes, &mut status, 7, options) };
-    if opened < 0 {
-        return false;
+    // SAFETY: every pointer is to a live local or to the folder's open handle.
+    let answer = unsafe { NtOpenFile(&mut handle, access, &mut attributes, &mut status, 7, options) };
+    if answer < 0 {
+        // SAFETY: a number that the call above gave.
+        let error = unsafe { RtlNtStatusToDosError(answer) };
+        return Err(std::io::Error::from_raw_os_error(error as i32));
     }
-    let flags = EX_DELETE_POSIX_IGNORE_READONLY;
-    // SAFETY: `handle` was just opened with delete access; the flags are a FILE_DISPOSITION_INFO_EX, alive for the call.
-    let deleted =
-        unsafe { SetFileInformationByHandle(handle, FileDispositionInfoEx, (&raw const flags).cast(), 4) } != 0;
-    // SAFETY: `handle` was returned by `NtOpenFile` above and is closed once.
-    unsafe { NtClose(handle) };
-    deleted
+    // SAFETY: `NtOpenFile` returned the handle, and nobody else has it.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
 /// A file or a link inside a pinned folder, by the kind its listing gave.

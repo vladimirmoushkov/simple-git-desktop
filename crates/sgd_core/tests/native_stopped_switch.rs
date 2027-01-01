@@ -92,6 +92,14 @@ impl Case {
         self.engine().stash(&self.at(), Some("again"), true, &Cancel::new()).map(|made| made.created)
     }
 
+    /// "Discard changes" and "Delete file" for everything in the list.
+    fn discard_all(&self) -> anyhow::Result<()> {
+        let (git, at) = (self.engine(), self.at());
+        let changes = git.status(&at)?.changes;
+        let seen = git.discard_preview(&at, &changes, sgd_core::DiscardList::Unstaged)?;
+        git.discard(&at, &seen, &sgd_core::Keep::AsStash("kept".to_string()), None, &Cancel::new()).map(drop)
+    }
+
     fn stopped(&self) -> Option<sgd_core::StoppedSwitch> {
         self.engine().stopped_switch(&self.at(), &Cancel::new()).unwrap()
     }
@@ -239,7 +247,8 @@ fn an_edited_file_alone_still_keeps_a_stash_away() {
     assert!(case.all() == before);
 }
 
-/// After a kill nobody knows whether `a.txt` was written before it was edited: the edit stays, and the text says what to do.
+/// After a kill nobody knows whether `a.txt` was written before it was edited: the edit stays, and the text says what to do. What it
+/// says can be done then: no discard, no commit and no stash.
 #[test]
 fn an_edit_after_a_kill_is_refused_with_what_to_do_and_kept() {
     let case = Case::new("stopped_killed");
@@ -248,9 +257,13 @@ fn an_edit_after_a_kill_is_refused_with_what_to_do_and_kept() {
     case.write("a.txt", "mine\n");
     let before = case.all();
     let said = case.switch("side").unwrap_err().to_string();
-    assert!(said.contains("stopped halfway") && said.contains("Keep a copy") && said.contains("a.txt"), "{said}");
+    assert!(
+        said.contains("stopped halfway") && said.contains("Move your versions out") && said.contains("a.txt"),
+        "{said}"
+    );
+    assert!(!["discard", "commit", "stash"].iter().any(|word| said.contains(word)), "{said}");
     assert!(case.all() == before);
-    case.git(&["checkout", "-q", "--", "a.txt"]);
+    std::fs::rename(case.folder.join("a.txt"), case.folder.parent().unwrap().join("moved")).unwrap();
     case.switch("side").unwrap();
     assert_eq!(case.status(), "");
 }
@@ -267,6 +280,165 @@ fn a_record_that_names_no_branch_is_told_without_a_guess() {
     case.switch("side").unwrap();
     assert_eq!(case.status(), "");
     assert_eq!(case.stopped(), None);
+    // (and the other way that it names)
+    let case = Case::new("stopped_old_record_moved");
+    case.stop_switch("worktree:index");
+    case.change_record(|line| !["to ", "gone ", "wrote "].iter().any(|word| line.starts_with(word)));
+    assert!(case.discard_all().unwrap_err().to_string().contains("move these files out"));
+    for path in case.stopped().unwrap().files {
+        std::fs::rename(case.folder.join(&path), case.folder.parent().unwrap().join(path.replace('/', "-"))).unwrap();
+    }
+    assert_eq!(case.stopped(), None);
+    case.discard_all().unwrap();
+    assert_eq!(case.status(), "");
+}
+
+const KILLED: &str = "SGD_TEST_STOPPED_KILLED";
+
+/// The part of the next tests that dies: the switch to `side`, in a process of its own.
+#[test]
+fn killed_switch_child() {
+    let Ok(what) = std::env::var(KILLED) else { return };
+    let (step, folder) = what.split_once('|').unwrap();
+    let step = step.to_string();
+    set_failpoint(Some(Box::new(move |name| {
+        if name == step {
+            std::process::abort();
+        }
+        None
+    })));
+    let git = Git::native(Vec::<(String, String)>::new());
+    let _ = git.switch_noticing(&git.open(Path::new(folder)).unwrap(), "side", None, &Cancel::new());
+}
+
+impl Case {
+    /// [`Case::new`] with the folder `f` on main, which is a file on `side`, after a switch that was killed when it had written all.
+    fn killed_with_a_folder(name: &str) -> Case {
+        let case = Case::new(name);
+        case.write("f/x.txt", "in a folder\n");
+        case.commit("a folder");
+        case.git(&["switch", "-q", "side"]);
+        case.git(&["merge", "-q", "-s", "ours", "main"]);
+        case.write("f", "now a file\n");
+        case.commit("a file");
+        case.git(&["switch", "-q", "main"]);
+        let died = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "killed_switch_child"])
+            .env(KILLED, format!("worktree:index|{}", case.folder.to_str().unwrap()))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!died.success(), "{name}: the child lived");
+        assert_eq!(case.read("f"), "now a file\n", "{name}: the premise");
+        case
+    }
+
+    fn end(&self, way: &str, cancel: &Cancel) -> anyhow::Result<Vec<String>> {
+        match way {
+            "finish" => self.engine().switch_noticing(&self.at(), "side", None, cancel),
+            _ => self.engine().leave_stopped_switch(&self.at(), cancel),
+        }
+    }
+
+    /// The stopped switch has ended in this way, and nothing is left of it.
+    fn has_ended(&self, way: &str, what: &str) {
+        let (branch, place, text) = match way {
+            "finish" => ("refs/heads/side", "f", "now a file\n"),
+            _ => ("refs/heads/main", "f/x.txt", "in a folder\n"),
+        };
+        assert_eq!(self.git(&["symbolic-ref", "HEAD"]).trim(), branch, "{what}");
+        assert_eq!((self.status(), self.read(place)), (String::new(), text.to_string()), "{what}");
+        assert_eq!(self.stopped(), None, "{what}");
+    }
+}
+
+/// A folder became a file before the kill. The next switch goes through, as it does where the switch wrote any other file; so does
+/// the way back; also after a try that was cancelled, or refused.
+#[test]
+fn a_folder_that_became_a_file_before_the_kill_stops_neither_way() {
+    for way in ["finish", "back"] {
+        for before in ["nothing", "a cancelled try", "a refused try"] {
+            let what = format!("{way}, after {before}");
+            let case = Case::killed_with_a_folder("stopped_folder");
+            match before {
+                "a cancelled try" => {
+                    let cancel = Cancel::new();
+                    cancel.cancel();
+                    case.end(way, &cancel).unwrap_err();
+                }
+                "a refused try" => {
+                    case.write("f", "edited\n");
+                    case.end(way, &Cancel::new()).unwrap_err();
+                    case.write("f", "now a file\n");
+                }
+                _ => {}
+            }
+            let notices = case.end(way, &Cancel::new()).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            assert_eq!(notices, Vec::<String>::new(), "{what}");
+            case.has_ended(way, &what);
+        }
+    }
+}
+
+/// What the person changed after the kill is refused by its name, and nothing is changed. What the refusal says can be done: moved
+/// out of the folder, both ways go through.
+#[test]
+fn what_was_changed_after_a_kill_can_be_moved_away() {
+    for way in ["finish", "back"] {
+        for path in ["a.txt", "added.txt", "gone.txt", "f"] {
+            let what = format!("{way}, {path}");
+            let case = Case::killed_with_a_folder("stopped_moved");
+            case.write(path, "edited after the kill\n");
+            let halfway = case.all();
+            let moved = case.folder.parent().unwrap().join("moved");
+            // (on the way back only a file in the place of a folder is in the way; the others stay as they are)
+            if way == "finish" || path == "f" {
+                let said = case.end(way, &Cancel::new()).unwrap_err().to_string();
+                let named: Vec<&str> = said.lines().filter_map(|line| line.strip_prefix('\t')).collect();
+                assert_eq!(named, [path], "{what}: {said}");
+                assert!(!["discard", "commit", "stash"].iter().any(|word| said.contains(word)), "{what}: {said}");
+                assert!(case.all() == halfway, "{what}");
+            }
+            std::fs::rename(case.folder.join(path), &moved).unwrap();
+            case.end(way, &Cancel::new()).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            case.has_ended(way, &what);
+            assert_eq!(std::fs::read_to_string(&moved).unwrap(), "edited after the kill\n", "{what}");
+        }
+    }
+}
+
+/// Between the proof and the removals somebody puts a folder there again, with a file of his own in it, or a link to one: it stays
+/// and is named.
+#[test]
+fn a_folder_that_is_put_there_again_meanwhile_stays() {
+    for kind in ["a folder", "a link"] {
+        if kind == "a link" && cfg!(windows) {
+            continue;
+        }
+        let case = Case::killed_with_a_folder("stopped_folder_again");
+        let place = case.folder.join("f");
+        set_failpoint(Some(Box::new(move |name| {
+            if name == "worktree:removals" {
+                std::fs::remove_file(&place).unwrap();
+                let folder =
+                    if kind == "a folder" { place.clone() } else { place.with_file_name(".git").join("theirs") };
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(folder.join("x.txt"), "theirs\n").unwrap();
+                #[cfg(unix)]
+                if kind == "a link" {
+                    std::os::unix::fs::symlink(&folder, &place).unwrap();
+                }
+            }
+            None
+        })));
+        let notices = case.switch("side");
+        set_failpoint(None);
+        let notices = notices.unwrap();
+        let said = if kind == "a folder" { "f/x.txt changed while" } else { "f/x.txt was left as it is (f is a link" };
+        assert!(notices.iter().any(|notice| notice.starts_with(said)), "{kind}: {notices:?}");
+        assert_eq!(case.read("f/x.txt"), "theirs\n", "{kind}: {notices:?}");
+    }
 }
 
 /// The person discarded the files instead: the record alone stops nothing.

@@ -25,9 +25,39 @@ int git_futils_mkpath2file(const char *file_path, const mode_t mode)
 
 int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
 {
+	bool movable = false;
+
+	return git_futils_mktmp_movable(path_out, filename, mode, &movable);
+}
+
+/* Simple Git Desktop: README.md, patch 155 */
+static int make_new(const char *path, mode_t mode, bool *movable)
+{
 	const int open_flags = O_RDWR | O_CREAT | O_EXCL | O_BINARY | O_CLOEXEC;
-	unsigned int tries = 32;
+
+#ifdef GIT_WIN32
 	int fd;
+
+	if (*movable) {
+		if ((fd = p_creat_movable(path, mode)) >= 0 ||
+		    errno == EEXIST || errno == ENOENT)
+			return fd;
+
+		*movable = false;
+	}
+#else
+	*movable = false;
+#endif
+
+	/* Note that we open with O_CREAT | O_EXCL */
+	return p_open(path, open_flags, mode);
+}
+
+int git_futils_mktmp_movable(
+	git_str *path_out, const char *filename, mode_t mode, bool *movable)
+{
+	unsigned int tries = 32;
+	int fd, reason = 0;
 
 	while (tries--) {
 		uint64_t rand = git_rand_next();
@@ -39,8 +69,7 @@ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
 		if (git_str_oom(path_out))
 			return -1;
 
-		/* Note that we open with O_CREAT | O_EXCL */
-		if ((fd = p_open(path_out->ptr, open_flags, mode)) >= 0) {
+		if ((fd = make_new(path_out->ptr, mode, movable)) >= 0) {
 			/* Simple Git Desktop: README.md, patch 41 */
 			if (p_made(fd, path_out->ptr) < 0) {
 				git_error_set(GIT_ERROR_OS,
@@ -53,11 +82,18 @@ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
 
 			return fd;
 		}
+
+		/* Simple Git Desktop: README.md, patch 155. Another name helps when this one is taken */
+		reason = errno;
+
+		if (reason != EEXIST && reason != EINTR)
+			break;
 	}
 
 	git_error_set(GIT_ERROR_OS,
 		"failed to create temporary file '%s'", path_out->ptr);
 	git_str_dispose(path_out);
+	errno = reason;
 	return -1;
 }
 

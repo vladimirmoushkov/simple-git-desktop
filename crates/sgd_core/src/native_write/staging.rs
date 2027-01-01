@@ -52,6 +52,7 @@ use super::index_txn::{IndexTxn, stat_entry};
 use super::leading_link::leading_link;
 use super::resolved_folder;
 use super::sparse::Rules as SparseRules;
+use super::stored::Stored;
 use super::tree_paths::TreePaths;
 use crate::IgnoreAnswer;
 use crate::errors::{Decline, busy_error, git_error, unsupported_error};
@@ -86,9 +87,14 @@ const INTENT_TO_ADD: u16 = 0x2000;
 const SKIP_WORKTREE: u16 = 0x4000;
 const STAGE_MASK: u16 = 0x3000;
 
+/// So many threads read many files and store their objects, at most.
+///
+/// On Windows it is one: threads that make files in the object folder wait for each other there. With four of them, staging
+/// 1,000 and 10,000 files took 2.0 to 4.3 times as long as `git add` and discarding them 1.2 to 1.3 times as long as Git, with
+/// two staging took 0.9 to 1.7 times as long; with one it is 0.7 to 0.8 and 0.5 to 0.6, and a stash is faster too
+/// (`staging_speed`, `discard_speed` and `native_stash_push_speed`, on computers without a virus scanner).
+pub(super) const STORING_AT_ONCE: usize = if cfg!(windows) { 1 } else { 4 };
 /// How often a long loop looks at the cancellation token.
-/// Threads that store the objects of a bulk stage.
-const WORKERS: usize = 4;
 const CANCEL_EVERY: usize = 64;
 
 // ------------------------------------------------------------------------------------------------ small helpers
@@ -378,6 +384,12 @@ impl ConversionNames {
         self.converter.clone().map_err(|reason| undecided(operation, &reason))
     }
 
+    /// Whether the attributes give `path` to Git LFS.
+    pub(crate) fn is_large(&self, operation: &str, path: &str, index: &dyn IndexBlobs) -> Result<bool> {
+        let resolved = self.resolved(operation, path, index)?;
+        Ok(matches!(resolved.get("filter"), Setting::Value(value) if value == settings::FILTER))
+    }
+
     /// What Git does to the content of `path` on its way into the index; a `filter` or a `working-tree-encoding`
     /// that applies is refused by name.
     pub(crate) fn plan(&self, operation: &str, path: &str, index: &dyn IndexBlobs) -> Result<Plan> {
@@ -412,6 +424,26 @@ impl ConversionNames {
                 ),
             )
         })
+    }
+
+    /// Stores the file of `workdir` at `path`, for which `index` has no entry, as `git add` does: the object, and what the file
+    /// was just before it was read. None: it is no file, or something is wrong, which this does not tell.
+    ///
+    /// For a file that is thrown away: `core.safecrlf` is not asked (`core_safecrlf_does_not_stop_an_abort`).
+    pub(crate) fn stored(
+        &self,
+        repo: &Repository,
+        index: &Index,
+        workdir: &Path,
+        path: &str,
+        cancel: &Cancel,
+    ) -> Option<(git2::Oid, Box<std::fs::Metadata>)> {
+        let plan = self.plan(STAGE, path, &IndexView::new(repo, index)).ok()?;
+        let (odb, converter) = (repo.odb().ok()?, self.converter(STAGE).ok()?.without_safecrlf());
+        match store_file(&odb, workdir, path, plan, None, false, &converter, cancel).ok()? {
+            Added::Stored(blob, meta) => Some((blob.id(), meta)),
+            Added::LeftToLibgit2 => None,
+        }
     }
 }
 
@@ -1272,7 +1304,7 @@ const PARALLEL_FROM: usize = 64;
 /// What a worker made of one file: its object is stored, or the file is left to libgit2's `add_path` (a link, a
 /// file that vanished, an assume-unchanged file: `stage` does nothing with that one).
 enum Added {
-    Stored(git2::Oid, Box<std::fs::Metadata>),
+    Stored(Stored, Box<std::fs::Metadata>),
     LeftToLibgit2,
 }
 
@@ -1451,7 +1483,7 @@ fn store_file(
             ));
         }
         let id = stream_blob(odb, &full, meta.len(), cancel)?;
-        return Ok(Added::Stored(id, Box::new(meta)));
+        return Ok(Added::Stored(id.into(), Box::new(meta)));
     }
     let bytes = match crate::plain_file::read(&full) {
         Ok(bytes) => bytes,
@@ -1472,9 +1504,9 @@ fn store_content(
     bytes: Vec<u8>,
     existing: Option<&IndexEntry>,
     converter: &Converter,
-) -> Result<git2::Oid> {
+) -> Result<Stored> {
     let content = converter.to_git(plan, path, bytes, &mut index_copy(odb, existing)).map_err(stopped_error)?;
-    odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))
+    Stored::write(odb, &content).map_err(|e| super::fatal(&e))
 }
 
 /// What Git LFS makes of `file`, as far as the line ends of it go: the answer to `core.safecrlf` before anything is stored.
@@ -1643,7 +1675,7 @@ fn add_files(
     let workers = if paths.len() < PARALLEL_FROM {
         1
     } else {
-        std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS)
+        std::thread::available_parallelism().map_or(2, |n| n.get().max(2)).min(STORING_AT_ONCE)
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = |odb: &git2::Odb<'_>| {
@@ -2127,6 +2159,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
         }
     }
     phase(&format!("paths planned (HEAD's trees {:.0} of it)", in_trees.as_secs_f64() * 1000.0));
+    super::path_rules::refuse_as_git(&txn.repo, restore.iter().map(|(name, ..)| name.as_str()))?;
     let left_alone = (!left_alone.is_empty())
         .then(|| git_error(super::sparse::left_alone(&left_alone, sparse_advice(&txn.repo)), 1));
     if tree.is_some() {

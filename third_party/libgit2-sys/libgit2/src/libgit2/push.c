@@ -502,8 +502,25 @@ static int do_push(git_push *push)
 		error = 0;
 	}
 
-	if ((error = queue_objects(push)) < 0 ||
-	    (error = transport->push(transport, push)) < 0)
+	if ((error = queue_objects(push)) < 0)
+		goto on_error;
+
+	/* Simple Git Desktop: README.md, patch 150 */
+	if (callbacks && callbacks->push_listed) {
+		git_error_clear();
+
+		error = callbacks->push_listed(
+			(const git_push_update **)push->updates.contents, push->updates.length,
+			(const git_remote_head **)push->remote->refs.contents, push->remote->refs.length,
+			push->pb, callbacks->payload);
+
+		if (error < 0) {
+			git_error_set_after_callback_function(error, "push_listed");
+			goto on_error;
+		}
+	}
+
+	if ((error = transport->push(transport, push)) < 0)
 		goto on_error;
 
 on_error:

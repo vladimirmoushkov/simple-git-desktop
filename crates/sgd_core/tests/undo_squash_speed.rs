@@ -1,5 +1,5 @@
-//! How long undoing the last commit and squashing the last three commits take, in repositories of 1,000 and 10,000
-//! files.
+//! How long undoing the last commit (of 10 and of 1,000 changed files) and squashing the last three commits (of 10 files
+//! each) take, in repositories of 1,000 and 10,000 files.
 //!
 //! - undo: `git reset -q --mixed HEAD^` against `Git::undo_commit_with_placement` (which also reads the message it
 //!   returns and writes ORIG_HEAD). Nothing is staged, so both leave the commit's changes unstaged; with something
@@ -34,10 +34,10 @@ fn time(pair: usize) -> i64 {
     T0 + 10_000 + 10 * pair as i64
 }
 
-/// Commits a change of `CHANGED` files in both copies.
-fn commit(twins: &Twins, version: usize, at: i64) {
+/// Commits a change of `changed` files in both copies.
+fn commit(twins: &Twins, changed: usize, version: usize, at: i64) {
     twins.both(|dir| {
-        change(dir, 0..CHANGED, version);
+        change(dir, 0..changed, version);
         git_ok(dir, &["add", "-A"]);
         git_dated_ok(dir, at, &["commit", "-q", "-m", &format!("version {version}")]);
     });
@@ -45,12 +45,13 @@ fn commit(twins: &Twins, version: usize, at: i64) {
 
 struct Undo {
     twins: Twins,
+    changed: usize,
     engine: Option<(Git, RepositoryLocation, String)>,
 }
 
 impl Case for Undo {
     fn prepare(&mut self, pair: usize) {
-        commit(&self.twins, pair + 1, time(pair));
+        commit(&self.twins, self.changed, pair + 1, time(pair));
         let head = head_id(&self.twins.ours);
         assert_eq!(head, head_id(&self.twins.git));
         self.engine = Some((native_dated(time(pair) + 1), location(&self.twins.ours), head));
@@ -89,7 +90,7 @@ const MESSAGE: &str = "squashed\n";
 impl Case for Squash {
     fn prepare(&mut self, pair: usize) {
         for n in 0..SQUASHED {
-            commit(&self.twins, pair * SQUASHED + n + 1, time(pair) + n as i64);
+            commit(&self.twins, CHANGED, pair * SQUASHED + n + 1, time(pair) + n as i64);
         }
         let head = head_id(&self.twins.ours);
         assert_eq!(head, head_id(&self.twins.git));
@@ -126,9 +127,9 @@ impl Case for Squash {
 #[ignore = "a measurement, not a check: run it with --ignored"]
 fn undoing_against_git() {
     let mut ratios = Vec::new();
-    for (files, _) in sizes(&[(1_000, CHANGED), (10_000, CHANGED)]) {
-        let mut case = Undo { twins: Twins::repository("cell_undo", files, 100), engine: None };
-        ratios.push(measure("undo", &format!("files={files} changed={CHANGED}"), &mut case));
+    for (files, changed) in sizes(&[(1_000, CHANGED), (10_000, CHANGED), (10_000, 1_000)]) {
+        let mut case = Undo { twins: Twins::repository("cell_undo", files, 100), changed, engine: None };
+        ratios.push(measure("undo", &format!("files={files} changed={changed}"), &mut case));
     }
     verdict(&ratios);
 }

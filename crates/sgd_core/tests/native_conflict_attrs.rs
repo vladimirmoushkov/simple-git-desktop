@@ -281,6 +281,30 @@ fn core_safecrlf_does_not_stop_a_take_over_a_marker_file_as_git_does_not() {
     }
 }
 
+/// The attributes say whose files Git LFS has, as with `git add`. A text that only looks like a pointer is a text: its side is
+/// taken, whether or not somebody worked on the file.
+#[test]
+fn a_side_of_a_text_like_a_pointer_is_taken_as_a_text() {
+    let like = |digit: &str| {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 12345\n", digit.repeat(64))
+    };
+    for is_edited in [false, true] {
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(
+                &format!("like a pointer, edited {is_edited}"),
+                &|d: &Path| {
+                    conflicted(d, &|d| write(d, "like.txt", &like("2")), &|d| write(d, "like.txt", &like("1")));
+                    if is_edited {
+                        write(d, "like.txt", "mine\n");
+                    }
+                },
+                "like.txt",
+                side,
+            );
+        }
+    }
+}
+
 /// P3: an "ours" copy with a control character looks binary to Git, so its CRLF does not keep the staged copy as it is.
 #[test]
 fn an_ours_copy_that_looks_binary_does_not_keep_its_crlf() {

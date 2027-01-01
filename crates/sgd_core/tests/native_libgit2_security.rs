@@ -356,7 +356,12 @@ fn an_index_is_refused_exactly_when_one_of_its_paths_is() {
 fn a_dot_git_beside_or_below_a_name_that_was_looked_at_is_refused() {
     let (folder, repo) = protected("index-paths-named", true, true);
     let mut index = index_file(&repo);
-    let cases: [(&[&str], bool); 12] = [
+    let cases: [(&[&str], bool); 17] = [
+        (&["a/b", "a//b"], false),
+        (&["a/b", "a/"], false),
+        (&["a//b"], false),
+        (&[""], false),
+        (&["", "a"], false),
         (&["a/.gi", "a/.git"], false),
         (&["a/.gi", "a/.gitx"], true),
         (&["a/.g", "a/.git/config"], false),

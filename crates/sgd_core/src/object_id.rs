@@ -55,6 +55,12 @@ thread_local! {
     static CONFIGURATIONS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The id in `bytes` that whoever cut them out took for one, by the repository's format: as long as an id of either format.
+pub(crate) fn of_cut_out(bytes: &[u8]) -> Option<Oid> {
+    let format = [Format::Sha1, Format::Sha256].into_iter().find(|format| format.raw_len() == bytes.len())?;
+    format.id_of(bytes).ok()
+}
+
 /// Whether `text` begins with the digits of an id, of either format: the shorter one's digits are enough.
 pub(crate) fn begins_with_an_id(text: &[u8]) -> bool {
     text.get(..Format::Sha1.hex_len()).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
@@ -374,6 +380,7 @@ pub(crate) type IdTail = [u8; Format::Sha256.raw_len() - Format::Sha1.raw_len()]
 pub(crate) const MAX_RAW_LEN: usize = Format::Sha256.raw_len();
 
 /// [`Format::file_digest`]'s answer, as a slice of the format's raw length.
+#[derive(PartialEq, Eq)]
 pub(crate) struct FileDigest {
     bytes: [u8; MAX_RAW_LEN],
     len: usize,

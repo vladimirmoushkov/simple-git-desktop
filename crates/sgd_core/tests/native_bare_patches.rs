@@ -198,7 +198,7 @@ fn compared(what: &str, at: &Path, gits: &Path, steps: &[Step]) -> (usize, Vec<S
                         // (only the words after `@@` are not the driver's)
                         for lines in [&mut shown, &mut by_git] {
                             let heads = lines.iter_mut().filter(|line| line.kind == PatchLineKind::Hunk);
-                            heads.for_each(|line| line.text.truncate(line.text.rfind("@@").unwrap() + 2));
+                            heads.for_each(|line| line.text = line.text[..line.text.rfind("@@").unwrap() + 2].into());
                         }
                     }
                 }

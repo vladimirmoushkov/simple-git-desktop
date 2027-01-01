@@ -169,7 +169,7 @@ fn diff_options(path: &str, config: &git2::Config) -> DiffOptions {
 // The file-pair routes (no-Git migration, spec section 6 steps 2-4). Every route gathers the two sides of one file
 // (blobs, or a working file converted as Git converts it on its way in), and `render_pair` prints them as Git does:
 // the header (`patchformat::pair_header`), libgit2's hunks for the content (`Patch::from_buffers`) with Git's function
-// context (`patchformat::rebuild`). Every guard that fails answers None, and a text the guards cannot vouch for is never
+// context (`patchformat::patch_text`). Every guard that fails answers None, and a text the guards cannot vouch for is never
 // returned (an empty answer would be a wrong diff, not "not handled"): `Some("")` only where Git itself prints nothing.
 
 /// Whether Git takes a content as binary (gitattributes(5), an unspecified `diff`): a NUL byte in the first 8000 bytes.
@@ -303,7 +303,7 @@ fn is_file_mode(mode: u32) -> bool {
 
 /// The content of the blob `id` for a side: all of it up to `limit` bytes, and above that its first bytes and its size
 /// (the side is then "large": shown only where it is binary). The reason when it is not a blob or cannot be read.
-fn blob_for(repo: &Repository, id: Oid, limit: u64, what: &str) -> Route<(Vec<u8>, u64)> {
+fn blob_for(repo: &Repository, id: Oid, limit: u64, what: &str, shown: bool) -> Route<(Vec<u8>, u64)> {
     let failed = |error: git2::Error| Stop::Failed(format!("the object of {what} could not be read ({error})"));
     let odb = repo.odb().map_err(failed)?;
     let (size, kind) = odb.read_header(id).map_err(failed)?;
@@ -311,6 +311,13 @@ fn blob_for(repo: &Repository, id: Oid, limit: u64, what: &str) -> Route<(Vec<u8
         return unsupported(format!("{what} is not a file"));
     }
     let size = size as u64;
+    if size <= limit && shown {
+        let object = odb.read_unchecked(id).map_err(failed)?;
+        if object.kind() != git2::ObjectType::Blob {
+            return unsupported(format!("{what} is not a file"));
+        }
+        return Ok((object.data().to_vec(), size));
+    }
     if size <= limit {
         let blob = repo.find_blob(id).map_err(failed)?;
         return Ok((blob.content().to_vec(), size));
@@ -332,6 +339,37 @@ fn blob_for(repo: &Repository, id: Oid, limit: u64, what: &str) -> Route<(Vec<u8
         prefix = object.data()[..PREFIX_BYTES.min(object.data().len())].to_vec();
     }
     Ok((prefix, size))
+}
+
+/// From this size on, the old side of a working file's comparison is read on a thread of its own, beside the file.
+const BESIDE_FROM: usize = 4 * 1024 * 1024;
+
+fn is_read_beside(repo: &Repository, id: Oid) -> bool {
+    // (what cannot be asked is the reading's to report)
+    repo.odb().and_then(|odb| odb.read_header(id)).is_ok_and(|(size, _)| size >= BESIDE_FROM)
+}
+
+/// The old side `id` of a file, read on a thread of its own with its own handle (a repository is not shared between
+/// threads), while `new_side` is made on this one. Both have ended when this returns. The caller reports the old side's
+/// error first, as when one is read after the other.
+fn both_sides(
+    git_directory: &Path,
+    (id, mode): (Oid, u32),
+    limit: u64,
+    path: &str,
+    shown: bool,
+    new_side: impl FnOnce() -> Route<Option<Side>>,
+) -> (Route<Side>, Route<Option<Side>>) {
+    std::thread::scope(|scope| {
+        let old = scope.spawn(move || {
+            let repo = Repository::open(git_directory)
+                .map_err(|error| Stop::Failed(format!("the object of {path} could not be read ({error})")))?;
+            let (bytes, size) = blob_for(&repo, id, limit, path, shown)?;
+            Ok(Side { mode, id, bytes, size })
+        });
+        let new = new_side();
+        (old.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), new)
+    })
 }
 
 /// libgit2's "no such path" answer of a tree lookup: the path is not in the tree. Any other error (a tree object that
@@ -362,6 +400,7 @@ fn tree_side(
     path: &str,
     limit: u64,
     gitlinks: bool,
+    shown: bool,
 ) -> Route<Option<Side>> {
     let Some(tree) = tree else { return Ok(None) };
     let entry = match tree.get_path(Path::new(path)) {
@@ -381,7 +420,7 @@ fn tree_side(
     if !is_file_mode(mode) || entry.kind() != Some(git2::ObjectType::Blob) {
         return unsupported(format!("{path} is a folder or has a mode other than a file or a link"));
     }
-    let (bytes, size) = blob_for(repo, entry.id(), limit, path)?;
+    let (bytes, size) = blob_for(repo, entry.id(), limit, path, shown)?;
     Ok(Some(Side { mode, id: entry.id(), bytes, size }))
 }
 
@@ -397,7 +436,14 @@ fn has_file(tree: Option<&git2::Tree>, path: &str) -> Route<bool> {
 }
 
 /// The index entry as a side (the stage-0 entry only). Ok(None): no entry.
-fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64, gitlinks: bool) -> Route<Option<Side>> {
+fn index_side(
+    repo: &Repository,
+    index: &IndexFile,
+    path: &str,
+    limit: u64,
+    gitlinks: bool,
+    shown: bool,
+) -> Route<Option<Side>> {
     if has_unmerged_entry(index, path) {
         return unsupported("the file has a merge conflict that is not resolved");
     }
@@ -416,7 +462,7 @@ fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64, gitl
         return unsupported(format!("{path} has a mode other than a file or a link"));
     }
     let id = index.oid(entry).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
-    let (bytes, size) = blob_for(repo, id, limit, path)?;
+    let (bytes, size) = blob_for(repo, id, limit, path, shown)?;
     Ok(Some(Side { mode: entry.mode, id, bytes, size }))
 }
 
@@ -528,7 +574,9 @@ fn render_pair(
     }
     let mut options = request_diff_options(request, &prepared.config);
     let hunk_path = Some(Path::new(path));
-    let mut patch = git2::Patch::from_buffers(old_bytes, hunk_path, new_bytes, hunk_path, Some(&mut options))
+    // (libgit2 would hash both contents to name them in its header, which is not used; libgit2-sys patch 141)
+    options.skip_buffer_ids(true);
+    let patch = git2::Patch::from_buffers(old_bytes, hunk_path, new_bytes, hunk_path, Some(&mut options))
         .map_err(|error| Stop::Unsupported(format!("libgit2 could not compare the two sides ({error})")))?;
     if patch.num_hunks() == 0 {
         // Different objects without a hunk: a change in white space that `ignore_whitespace` skips. Git prints nothing
@@ -542,10 +590,9 @@ fn render_pair(
             ),
         };
     }
-    let content =
-        patch.to_buf().map_err(|error| Stop::Unsupported(format!("libgit2 could not print the patch ({error})")))?;
-    format::rebuild(&content, &format::pair_header(&pair(format::Body::Hunks)), old_bytes)
-        .or_stop("libgit2's hunks have a shape the patch text cannot be rebuilt from")
+    format::patch_text(&patch, &format::pair_header(&pair(format::Body::Hunks)), old_bytes)
+        .map_err(|error| Stop::Unsupported(format!("libgit2 could not give the lines of the patch ({error})")))?
+        .or_stop("libgit2's hunks have a shape the patch text cannot be built from")
 }
 
 /// A request that names another old path: Git's rename detection (`-M`) pairs the deleted old path with the created new
@@ -651,6 +698,8 @@ struct Prepared<'a> {
     index_path: PathBuf,
     index_before: Option<crate::index::IndexStamp>,
     export: bool,
+    /// [`Purpose::shown`].
+    shown: bool,
     /// `core.bigFileThreshold`: Git prints a side larger than this as binary.
     big_file_threshold: Option<u64>,
     /// The attributes of the request's checkout (its working folder, its index, the common folder's `info/attributes`).
@@ -931,6 +980,7 @@ fn prepare<'a>(
         index_path,
         index_before,
         export: purpose.export,
+        shown: purpose.shown,
         drivers: std::cell::OnceCell::new(),
         big_file_threshold,
         attributes,
@@ -1100,12 +1150,22 @@ pub(crate) fn try_small_working_patch(
         return pointer_patch(git, location, &prepared, request);
     }
     let entry_mode = entry.mode;
-    let old = index_side(repo, &prepared.index, &request.path, prepared.limit, false)?
-        .or_stop("the file is not in the index")?;
-    let working = read_working_of(&prepared, request)?;
-    let new = prepared.working_side(&request.path, working, |executable| {
-        working_mode(&prepared.config, Some(entry_mode), executable)
-    })?;
+    let id = prepared.index.oid(entry).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+    let new_side = || {
+        let working = read_working_of(&prepared, request)?;
+        prepared.working_side(&request.path, working, |executable| {
+            working_mode(&prepared.config, Some(entry_mode), executable)
+        })
+    };
+    let beside = is_file_mode(entry_mode) && !has_unmerged_entry(&prepared.index, &request.path);
+    let (old, new) = if beside && is_read_beside(repo, id) {
+        both_sides(repo.path(), (id, entry_mode), prepared.limit, &request.path, prepared.shown, new_side)
+    } else {
+        let old = index_side(repo, &prepared.index, &request.path, prepared.limit, false, prepared.shown)?
+            .or_stop("the file is not in the index")?;
+        (Ok(old), new_side())
+    };
+    let (old, new) = (old?, new?);
     prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, Some(&old), new.as_ref())
 }
@@ -1119,7 +1179,7 @@ fn pointer_patch(
     prepared: &Prepared<'_>,
     request: &DiffRequest,
 ) -> Route<Vec<u8>> {
-    let old = index_side(prepared.repo(), &prepared.index, &request.path, prepared.limit, true)?
+    let old = index_side(prepared.repo(), &prepared.index, &request.path, prepared.limit, true, prepared.shown)?
         .or_stop("the file is not in the index")?;
     let rule = prepared.submodule_rule(location, &request.path)?;
     let folder = request.directory.join(&request.path);
@@ -1253,8 +1313,8 @@ pub(crate) fn try_small_commit_patch(
         },
     };
     if let Some(old_path) = request.old_path.as_deref().filter(|old| *old != request.path) {
-        let old = tree_side(repo, before.as_ref(), old_path, prepared.limit, true)?;
-        let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true)?;
+        let old = tree_side(repo, before.as_ref(), old_path, prepared.limit, true, prepared.shown)?;
+        let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true, prepared.shown)?;
         // (the history of a file names what it was copied from: then the old file is still there)
         let copied = has_file(Some(&after), old_path)?;
         let old = old.or_stop("the old name is not in the parent commit")?;
@@ -1262,8 +1322,8 @@ pub(crate) fn try_small_commit_patch(
         let others_absent = !has_file(before.as_ref(), &request.path)?;
         return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent, copied);
     }
-    let old = tree_side(repo, before.as_ref(), &request.path, prepared.limit, true)?;
-    let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true)?;
+    let old = tree_side(repo, before.as_ref(), &request.path, prepared.limit, true, prepared.shown)?;
+    let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true, prepared.shown)?;
     render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
 }
 
@@ -1302,19 +1362,19 @@ pub(crate) fn try_staged_patch(
     let repo = prepared.repo();
     let head = head_tree(repo)?;
     if let Some(old_path) = request.old_path.as_deref().filter(|old| *old != request.path) {
-        let old = tree_side(repo, head.as_ref(), old_path, prepared.limit, true)?;
-        let new = index_side(repo, &prepared.index, &request.path, prepared.limit, true)?;
+        let old = tree_side(repo, head.as_ref(), old_path, prepared.limit, true, prepared.shown)?;
+        let new = index_side(repo, &prepared.index, &request.path, prepared.limit, true, prepared.shown)?;
         // The old path must be gone from the index and the new one not in HEAD: a rename, not a copy or an overwrite.
-        let new_in_head = tree_side(repo, head.as_ref(), &request.path, prepared.limit, true)?;
-        let old_in_index = index_side(repo, &prepared.index, old_path, prepared.limit, true)?;
+        let new_in_head = tree_side(repo, head.as_ref(), &request.path, prepared.limit, true, prepared.shown)?;
+        let old_in_index = index_side(repo, &prepared.index, old_path, prepared.limit, true, prepared.shown)?;
         prepared.index_unchanged()?;
         let old = old.or_stop("the old name is not in HEAD")?;
         let new = new.or_stop("the new name is not in the index")?;
         let others_absent = new_in_head.is_none() && old_in_index.is_none();
         return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent, false);
     }
-    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit, true)?;
-    let new = index_side(repo, &prepared.index, &request.path, prepared.limit, true)?;
+    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit, true, prepared.shown)?;
+    let new = index_side(repo, &prepared.index, &request.path, prepared.limit, true, prepared.shown)?;
     prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
 }
@@ -1337,7 +1397,7 @@ pub(crate) fn try_conflict_patch(
     let prepared = prepare(git, location, request, purpose, false)?;
     let repo = prepared.repo();
     let head = head_tree(repo)?;
-    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit, false)?;
+    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit, false, prepared.shown)?;
     let start = prepared.index.entries.partition_point(|entry| entry.path.as_bytes() < request.path.as_bytes());
     let staged_mode = prepared.index.entries[start..]
         .iter()
@@ -1401,15 +1461,25 @@ pub(crate) fn try_patch(git: &Git, location: &RepositoryLocation, request: &Diff
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Purpose {
     pub export: bool,
+    /// The patch is only looked at: nothing that goes into the repository or into a file of the checkout comes from it. Its
+    /// contents are then read without the look whether each is that of its name (libgit2-sys patch 139), as `git diff`
+    /// reads them.
+    pub shown: bool,
 }
 
 impl Purpose {
     pub(crate) fn display() -> Purpose {
-        Purpose { export: false }
+        Purpose { export: false, shown: true }
     }
 
+    /// The patch a write is cut from (staging lines).
     pub(crate) fn export() -> Purpose {
-        Purpose { export: true }
+        Purpose { export: true, shown: false }
+    }
+
+    /// The patch that goes to a file the person names.
+    pub(crate) fn export_to_show() -> Purpose {
+        Purpose { export: true, shown: true }
     }
 }
 
@@ -1425,7 +1495,19 @@ fn route(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpos
 
 /// The text `git diff` writes for `request`, the user's configuration kept.
 pub(crate) fn try_export_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<Vec<u8>> {
-    let purpose = Purpose::export();
+    export_as(git, location, request, Purpose::export())
+}
+
+/// [`try_export_patch`] for a patch that is only looked at ([`Purpose::shown`]).
+pub(crate) fn try_export_patch_to_show(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+) -> Route<Vec<u8>> {
+    export_as(git, location, request, Purpose::export_to_show())
+}
+
+fn export_as(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: Purpose) -> Route<Vec<u8>> {
     let text = with_retries(|| route(git, location, request, &purpose))?;
     let suppress = {
         let lease = git

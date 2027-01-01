@@ -180,3 +180,27 @@ mod tests {
         std::fs::remove_dir(&top).unwrap();
     }
 }
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+
+    /// An index with such a path is not read, so that no operation gets here with one. It is refused here all the same.
+    #[test]
+    fn a_path_that_starts_at_the_root_of_the_disk_is_refused() {
+        let top = std::env::temp_dir().join(format!("sgd-submodule-folder-{}", crate::revisions::unique_name()));
+        let (work, far) = (top.join("work"), top.join("far"));
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::create_dir(&far).unwrap();
+        let path = far.to_str().unwrap().replace('\\', "/");
+        let words = format!("fatal: refusing to use the submodule path '{path}'");
+        assert_eq!(SubmoduleFolder::of(&work, &path).unwrap_err().to_string(), words);
+        let sub = SubmoduleFolder::of(&work, "sub").unwrap();
+        assert_eq!(sub.inside(&path).unwrap_err().to_string(), words);
+        assert_eq!(SubmoduleFolder::look(&work, &path).unwrap(), Stands::Nothing);
+        assert!(SubmoduleFolder::to_read(&work, &path).is_none());
+        // (the folder is there)
+        assert_eq!(SubmoduleFolder::look(&top, "far").unwrap(), Stands::Folder);
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+}

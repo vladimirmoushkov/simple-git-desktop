@@ -9,6 +9,7 @@ use std::io::{Error, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 
 /// So many levels are held open from the working folder down, however deep the folders are. Of the levels below them only
 /// the one that is being emptied is open, and for a look the way to it is opened again step by step.
@@ -21,23 +22,38 @@ struct Id {
     inode: u64,
 }
 
+#[derive(Clone)]
 struct Level {
     name: CString,
     id: Id,
-    open: Option<OwnedFd>,
+    open: Option<Arc<OwnedFd>>,
     /// The bytes of the whole path down to it.
     length: usize,
 }
 
-/// The way from the working folder to the folder that is being emptied, the last one of `levels`.
+/// The way from the working folder to the folder that is being emptied, the last one of `levels`. A copy has the same folders
+/// open, not ones that were opened again by their names.
+#[derive(Clone)]
 pub(super) struct Way {
     top: CString,
     top_id: Id,
-    held: OwnedFd,
+    held: Arc<OwnedFd>,
     levels: Vec<Level>,
+    #[cfg(test)]
+    before: Option<Before>,
 }
 
-fn c_name(name: &OsStr) -> Result<CString> {
+#[cfg(test)]
+pub(super) type Before = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: called with each entry by the thread that is about to delete it, in the removals that this thread asks for. (The
+    /// hook of a failpoint is only called on the thread that has set it.)
+    pub(super) static BEFORE: std::cell::RefCell<Option<Before>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn c_name(name: &OsStr) -> Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| Error::from(std::io::ErrorKind::InvalidInput))
 }
 
@@ -148,7 +164,7 @@ fn folders_are_refused() -> bool {
 }
 
 /// What became of an entry.
-enum Step {
+pub(super) enum Step {
     /// Whether it is gone.
     Done(bool),
     /// It is a folder, and the last one of the way now.
@@ -172,7 +188,14 @@ impl Way {
     pub(super) fn to(top: &Path, below: &[&OsStr]) -> Result<Way> {
         let top = c_name(top.as_os_str())?;
         let (held, top_id) = open(libc::AT_FDCWD, &top)?;
-        let mut way = Way { top, top_id, held, levels: Vec::new() };
+        let mut way = Way {
+            top,
+            top_id,
+            held: Arc::new(held),
+            levels: Vec::new(),
+            #[cfg(test)]
+            before: BEFORE.with_borrow(Option::clone),
+        };
         for part in below {
             let name = c_name(part)?;
             let (opened, id) = open(way.here().map_err(|_| Error::other("a folder above it changed"))?, &name)?;
@@ -188,7 +211,7 @@ impl Way {
             above.open = None;
         }
         let length = self.length_of(&name);
-        self.levels.push(Level { name, id, open: Some(opened), length });
+        self.levels.push(Level { name, id, open: Some(Arc::new(opened)), length });
     }
 
     /// The bytes of the whole path of `name` in the last folder of the way.
@@ -201,12 +224,12 @@ impl Way {
         if self.levels.last().is_some_and(|level| level.open.is_none()) {
             let opened = self.walk(true)?;
             if let Some(level) = self.levels.last_mut() {
-                level.open = opened;
+                level.open = opened.map(Arc::new);
             }
         }
         match self.levels.last() {
             None => Ok(self.held.as_raw_fd()),
-            Some(level) => level.open.as_ref().map(AsRawFd::as_raw_fd).ok_or(Changed(self.levels.len())),
+            Some(level) => level.open.as_ref().map(|open| open.as_raw_fd()).ok_or(Changed(self.levels.len())),
         }
     }
 
@@ -259,26 +282,29 @@ impl Way {
         format!("{rel} was left as it is ({above} changed while it was being removed)")
     }
 
+    /// Whether the folders below the last one of the way are too deep to be held open with everything above them.
+    pub(super) fn is_deep(&self) -> bool {
+        self.levels.len() >= HELD
+    }
+
+    /// Goes back from the last folder of the way, which stays as it is.
+    pub(super) fn step_back(&mut self) {
+        self.levels.pop();
+    }
+
     /// Deletes `name` in the last folder of the way, and everything below it; whether it is gone. What stays is told in `notes`.
     /// (A loop: the depth of the folders takes no room on the stack.)
-    pub(super) fn delete_entry(&mut self, name: &OsStr, rel: &str, notes: &mut Notes) -> bool {
-        let name = match c_name(name) {
-            Ok(name) => name,
-            Err(error) => {
-                notes.add(format!("{rel} was left as it is ({})", super::reason(&error)));
-                return false;
-            }
-        };
+    pub(super) fn delete_all(&mut self, name: &CStr, no_folder: bool, rel: &str, notes: &mut Notes) -> bool {
         // one text for all, which gets the names on the way down and loses them on the way up
         let mut rel = rel.to_string();
         let mut open: Vec<Emptying> = Vec::new();
-        let mut step = self.delete(&name, false, &rel, notes);
+        let mut step = self.delete(name, no_folder, &rel, notes);
         loop {
             match step {
                 Step::Entered => match self.names(&rel, notes) {
-                    Some(names) => open.push(Emptying { names, all_gone: true, rel: rel.len() }),
+                    Some(names) => open.push(Emptying { names: names.into_iter(), all_gone: true, rel: rel.len() }),
                     None => {
-                        self.levels.pop();
+                        self.step_back();
                         step = Step::Done(false);
                         continue;
                     }
@@ -306,7 +332,9 @@ impl Way {
     }
 
     /// Deletes a file or a link, or enters a folder. `no_folder`: a listing said so.
-    fn delete(&mut self, name: &CStr, no_folder: bool, rel: &str, notes: &mut Notes) -> Step {
+    pub(super) fn delete(&mut self, name: &CStr, no_folder: bool, rel: &str, notes: &mut Notes) -> Step {
+        #[cfg(test)]
+        self.before.iter().for_each(|before| before(rel));
         if crate::native_write::failpoint_armed()
             && let Err(error) = crate::native_write::failpoint(&format!("remove-untracked:entry:{rel}"))
         {
@@ -364,7 +392,7 @@ impl Way {
     }
 
     /// Goes back up from the last folder of the way and deletes it, when it was emptied and is still the one that was.
-    fn leave(&mut self, emptied: bool, rel: &str, notes: &mut Notes) -> bool {
+    pub(super) fn leave(&mut self, emptied: bool, rel: &str, notes: &mut Notes) -> bool {
         let still = if emptied { self.walk(false).map(|_| ()) } else { Ok(()) };
         let depth = self.levels.len();
         let told = still.err().map(|changed| match changed.0 {
@@ -390,7 +418,7 @@ impl Way {
     }
 
     /// What is in the last folder of the way; None, and a notice, when that can't be told.
-    fn names(&mut self, rel: &str, notes: &mut Notes) -> Option<std::vec::IntoIter<(CString, bool)>> {
+    pub(super) fn names(&mut self, rel: &str, notes: &mut Notes) -> Option<Vec<(CString, bool)>> {
         let here = match self.here() {
             Ok(here) => here,
             Err(changed) => {
@@ -399,7 +427,7 @@ impl Way {
             }
         };
         match list(here) {
-            Ok(names) => Some(names.into_iter()),
+            Ok(names) => Some(names),
             Err(error) => {
                 notes.add(format!("{rel} could not be emptied ({}) and was left as it is", super::reason(&error)));
                 None

@@ -222,9 +222,29 @@ fn known(file: &File) -> Option<(Identity, u64)> {
 
 #[cfg(windows)]
 pub(super) fn there(path: &Path) -> Option<(Identity, u64)> {
+    known(&open_attributes(path)?)
+}
+
+/// For its attributes only (FILE_READ_ATTRIBUTES). A link is not followed (FILE_FLAG_OPEN_REPARSE_POINT).
+#[cfg(windows)]
+fn open_attributes(path: &Path) -> Option<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    // (for its attributes only, FILE_READ_ATTRIBUTES; a link is not followed, FILE_FLAG_OPEN_REPARSE_POINT)
-    known(&File::options().access_mode(0x80).custom_flags(0x0020_0000).open(path).ok()?)
+    File::options().access_mode(0x80).custom_flags(0x0020_0000).open(path).ok()
+}
+
+/// What [`super::store::seen`] says of a plain file, which is opened once for it. None: no file, or a link or another reparse
+/// point, for whose content the name has to be followed.
+#[cfg(windows)]
+pub(super) fn plain_file_there(path: &Path) -> Option<super::store::Seen> {
+    use std::os::windows::fs::MetadataExt;
+    let file = open_attributes(path)?;
+    let meta = file.metadata().ok()?;
+    // (FILE_ATTRIBUTE_REPARSE_POINT)
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return None;
+    }
+    let changed = crate::native_lfs::change_stamp_of(&file)?;
+    Some((known(&file)?.0, (meta.len(), meta.modified().ok()?, changed)))
 }
 
 /// Removes the parts of ours that nobody continued for a week and nobody holds.

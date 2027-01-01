@@ -354,7 +354,7 @@ pub fn undo_commit_agreed(
                 let parents = parent.tree().map_err(|e| super::fatal(&e))?;
                 let changes = commit
                     .tree()
-                    .and_then(|tree| checkout_guards::differences(&txn.repo, Some(&tree), &parents))
+                    .and_then(|tree| checkout_guards::differences(&txn.repo, Some(tree.id()), parents.id()))
                     .map_err(|e| super::fatal(&e))?;
                 if changes.iter().all(|(path, ..)| crate::paths::from_bytes(path).is_some()) {
                     let changes = changes.iter().map(|(path, old, new)| (path.as_slice(), *old, *new));

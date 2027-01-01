@@ -662,6 +662,11 @@ fn remove(git_dir: &Path, bytes: &[u8]) -> Result<bool> {
     }
 }
 
+/// Whether there is a note of a merge: [`before_write`] may change this checkout then.
+pub(crate) fn is_noted(git_dir: &Path) -> bool {
+    std::fs::symlink_metadata(super::resolved_folder(git_dir).join(NOTE)).is_ok()
+}
+
 /// Called by every write that changes the index, the files or HEAD of this checkout, before its first change. An error
 /// when an interrupted merge is there: it is in progress again then, or the person has to decide.
 pub(crate) fn before_write(repo: &Repository, operation: &str) -> Result<()> {

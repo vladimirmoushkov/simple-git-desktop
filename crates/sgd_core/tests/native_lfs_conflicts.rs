@@ -285,6 +285,56 @@ fn a_merge_with_a_conflict_in_a_large_file_is_aborted() {
     }
 }
 
+/// A content that was changed in its old size and time after the person was asked is no content the person agreed to lose.
+#[test]
+fn a_large_file_in_conflict_that_was_changed_since_it_was_shown_stays() {
+    for taken_over in [false, true] {
+        let pair = stopped("lfs_conflict_seen", How::Merge);
+        let file = pair.ours.seed.join("a.bin");
+        std::fs::write(&file, big(99, 12_000)).unwrap();
+        let seen = pair.git.merge_to_abort(&pair.at).unwrap();
+        assert_eq!(seen.lost, ["a.bin"]);
+        let to = file.clone();
+        let change = move || {
+            let time = std::fs::metadata(&to).unwrap().modified().unwrap();
+            std::fs::write(&to, big(98, 12_000)).unwrap();
+            std::fs::File::options().write(true).open(&to).unwrap().set_modified(time).unwrap();
+        };
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+        if taken_over {
+            let hit = hits.clone();
+            sgd_core::native_write::set_failpoint(Some(Box::new(move |step: &str| {
+                if step == "abort:between" {
+                    hit.set(hit.get() + 1);
+                    change();
+                }
+                None
+            })));
+        } else {
+            change();
+        }
+        let done = pair.git.abort_merge_as_seen(&pair.at, &seen, None, &Cancel::new());
+        sgd_core::native_write::set_failpoint(None);
+        assert_eq!(hits.get(), usize::from(taken_over), "the step was not met");
+        let error = done.expect_err("refused").to_string();
+        assert!(error.starts_with("error: the merge in progress is not as it was when it was shown"), "{error}");
+        assert!(std::fs::read(&file).unwrap() == big(98, 12_000), "taken over {taken_over}");
+        assert!(pair.ours.seed.join(".git/MERGE_HEAD").is_file() && !pair.ours.seed.join(".git/index.lock").exists());
+    }
+}
+
+/// The same resolution, in a file that the index trusts by its times: its pointer is in Git, its content only in the file.
+#[test]
+fn a_content_that_only_the_file_has_is_stored_when_its_times_are_trusted() {
+    let pair = stopped("lfs_conflict_trusted", How::Merge);
+    pair.ours.sandbox.write_bytes(&pair.ours.seed, "a.bin", &big(99, 12_000));
+    let index = std::fs::File::options().write(true).open(pair.ours.seed.join(".git/index")).unwrap();
+    index.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    pair.git.abort_merge(&pair.at, &["a.bin".to_string()], None, &Cancel::new()).unwrap();
+    assert_eq!(std::fs::read(pair.ours.seed.join("a.bin")).unwrap(), big(21, 7_000));
+    assert!(has_stored(&pair.ours.seed, &big(99, 12_000)));
+}
+
 #[test]
 fn a_pick_with_a_conflict_in_a_large_file_is_aborted_and_skipped() {
     for skip in [false, true] {

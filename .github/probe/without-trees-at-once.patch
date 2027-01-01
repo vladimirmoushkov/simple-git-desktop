@@ -1,0 +1,177 @@
+diff --git b/crates/sgd_core/src/native_write/abort.rs a/crates/sgd_core/src/native_write/abort.rs
+index 32854c8a1..d4d61f750 100644
+--- b/crates/sgd_core/src/native_write/abort.rs
++++ a/crates/sgd_core/src/native_write/abort.rs
+@@ -385,7 +385,7 @@ pub(super) fn go_back(
+     let compared = |txn: &mut IndexTxn| -> Comparison {
+         let target = txn.repo.find_commit(how.target)?.tree_id();
+         if let Some(left) = how.left {
+-            read_folders_ahead(&txn.repo, &[target, left], &unmerged, txn.index.len(), how.cancel);
++            read_folders_ahead(&txn.repo, &[target, left], &unmerged, txn.index.len());
+         }
+         txn.apart_from(target)
+     };
+@@ -617,16 +617,14 @@ fn left_by_merge<'r, 'p>(
+     (!missing).then_some(tree)
+ }
+ 
+-/// Reads what `trees` have in the folders of the files in conflict, where that can be very many names (a tree each on its own
+-/// thread, [`kept_trees::read_ahead`]), or where the folders are many ([`kept_trees::read_many_ahead`]). `files`: how many the
+-/// index has.
+-fn read_folders_ahead(repo: &Repository, trees: &[Oid], unmerged: &[Unmerged], files: usize, cancel: &Cancel) {
++/// Reads what `trees` have in the folders of the files in conflict, where that can be very many names: a tree each on its own
++/// thread ([`kept_trees::read_ahead`]). `files`: how many the index has.
++fn read_folders_ahead(repo: &Repository, trees: &[Oid], unmerged: &[Unmerged], files: usize) {
+     let mut folders: Vec<&str> =
+         unmerged.iter().map(|one| one.path.rsplit_once('/').map_or("", |(folder, _)| folder)).collect();
+     folders.sort_unstable();
+     folders.dedup();
+-    let are_many = folders.len() >= MANY_FOLDERS;
+-    if !are_many && (files < MANY_FILES || folders.len() > FEW_FOLDERS) {
++    if files < MANY_FILES || folders.len() > FEW_FOLDERS {
+         return;
+     }
+     let mut found: Vec<Oid> = Vec::new();
+@@ -641,19 +639,13 @@ fn read_folders_ahead(repo: &Repository, trees: &[Oid], unmerged: &[Unmerged], f
+             found.extend(below.filter_map(|folder| version_in(&mut paths, folder)).map(|(id, _)| id));
+         }
+     }
+-    if are_many {
+-        kept_trees::read_many_ahead(repo, found, || cancel.is_cancelled());
+-    } else {
+-        kept_trees::read_ahead(repo, &found);
+-    }
++    kept_trees::read_ahead(repo, &found);
+ }
+ 
+ /// Fewer names make no tree that is worth a thread.
+ const MANY_FILES: usize = 20_000;
+ /// Of more folders none is asked about: hardly one of them is that great.
+ const FEW_FOLDERS: usize = 4;
+-/// Fewer folders are not worth a second thread, whatever is in them.
+-const MANY_FOLDERS: usize = 16;
+ 
+ fn on_a_side(unmerged: &[Unmerged]) -> impl Iterator<Item = &[u8]> {
+     unmerged.iter().filter(|one| one.is_on_a_side).map(|one| one.path.as_bytes())
+diff --git b/crates/sgd_core/src/native_write/kept_trees.rs a/crates/sgd_core/src/native_write/kept_trees.rs
+index c04970339..b5019f24c 100644
+--- b/crates/sgd_core/src/native_write/kept_trees.rs
++++ a/crates/sgd_core/src/native_write/kept_trees.rs
+@@ -5,11 +5,11 @@ use crate::object_id::Format;
+ use git2::{Error, ObjectType, Odb, Oid, Repository, Tree};
+ use std::cell::{OnceCell, RefCell};
+ use std::cmp::Ordering;
+-use std::collections::{BTreeMap, HashMap, HashSet};
++use std::collections::{BTreeMap, HashMap};
+ use std::marker::PhantomData;
+ use std::path::{Path, PathBuf};
+ use std::rc::Rc;
+-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
++use std::sync::atomic::AtomicBool;
+ 
+ pub(super) const GITLINK: u32 = 0o160000;
+ pub(super) const FOLDER: u32 = 0o040000;
+@@ -56,14 +56,8 @@ impl Drop for Keeping {
+ 
+ impl Kept {
+     fn take(&mut self, id: Oid, tree: &Rc<TreeText>) {
+-        if tree.data.len() > GREAT {
+-            self.hold(id, tree);
+-        }
+-    }
+-
+-    fn hold(&mut self, id: Oid, tree: &Rc<TreeText>) {
+         let size = tree.data.len();
+-        if self.size + size <= MOST && !self.trees.contains_key(&id) {
++        if size > GREAT && self.size + size <= MOST && !self.trees.contains_key(&id) {
+             self.size += size;
+             self.trees.insert(id, Rc::clone(tree));
+         }
+@@ -110,41 +104,6 @@ pub(crate) fn read_ahead(repo: &Repository, trees: &[Oid]) {
+     });
+ }
+ 
+-/// Reads trees of any size for an operation that keeps them and needs them all: the calling thread begins, and others help when
+-/// the rest pays for them. As with [`read_ahead`] nothing is said of one that cannot be read. What is not kept any more (`MOST`),
+-/// or was not read because `is_cancelled` says so, is read when it is asked for.
+-pub(crate) fn read_many_ahead(repo: &Repository, mut trees: Vec<Oid>, is_cancelled: impl Fn() -> bool + Sync) {
+-    let room = KEPT.with_borrow(|kept| {
+-        let kept = kept.as_ref().filter(|kept| kept.objects == repo.commondir())?;
+-        let mut known = HashSet::new();
+-        trees.retain(|id| !kept.trees.contains_key(id) && known.insert(*id));
+-        Some(MOST - kept.size)
+-    });
+-    let Some(room) = room else { return };
+-    let objects = super::Objects::of(repo);
+-    let (stop, bytes) = (AtomicBool::new(false), AtomicUsize::new(0));
+-    let read = |odb: &mut Option<Odb<'_>>, id: &Oid| -> Option<Vec<u8>> {
+-        if is_cancelled() || bytes.load(Relaxed) > room {
+-            stop.store(true, Relaxed);
+-            return None;
+-        }
+-        let object = odb.as_ref()?.read(*id).ok()?;
+-        let tree = (object.kind() == ObjectType::Tree).then(|| object.data().to_vec())?;
+-        bytes.fetch_add(tree.len(), Relaxed);
+-        Some(tree)
+-    };
+-    let own = || objects.open().ok();
+-    let read = super::worktree_writer::parallel_lent(0, &trees, &stop, Some(repo.odb().ok()), own, read, &|| {}, 1);
+-    KEPT.with_borrow_mut(|kept| {
+-        let Some(kept) = kept else { return };
+-        for (id, data) in trees.iter().zip(read) {
+-            if let Some(data) = data.flatten() {
+-                kept.hold(*id, &Rc::new(TreeText::new(data, Format::of_id(*id))));
+-            }
+-        }
+-    });
+-}
+-
+ /// The store of a repository, for its trees.
+ pub(crate) struct Trees<'r> {
+     odb: Odb<'r>,
+@@ -574,45 +533,6 @@ mod tests {
+         std::fs::remove_dir_all(&folder).unwrap();
+     }
+ 
+-    /// However many threads read them: they are there without their objects, small as they are, what is no tree or is missing is
+-    /// an error where it is asked for, and who cancels has nothing read.
+-    #[test]
+-    fn many_trees_are_read_ahead() {
+-        for threads in [1, 3] {
+-            let (folder, repo) = repository("many", Format::Sha1);
+-            let file = repo.blob(b"text").unwrap();
+-            let written = |n: usize| {
+-                let names = (0..n).flat_map(|n| entry("100644", &format!("f{n:04}"), file));
+-                repo.odb().unwrap().write(ObjectType::Tree, &names.collect::<Vec<u8>>()).unwrap()
+-            };
+-            let trees: Vec<Oid> = (1..=40).chain([500]).map(written).collect();
+-            let gone = Oid::hash_object(ObjectType::Tree, b"gone").unwrap();
+-            let asked = [&trees[..], &[file, gone], &trees[..5]].concat();
+-            let kept = || KEPT.with_borrow(|kept| kept.as_ref().map(|kept| kept.trees.len()));
+-            super::super::worktree_writer::set_workers(Some(threads));
+-            read_many_ahead(&repo, asked.clone(), || false);
+-            assert_eq!(kept(), None, "no operation keeps them");
+-            let _keeping = keep(&repo);
+-            read_many_ahead(&repo, asked.clone(), || true);
+-            assert_eq!(kept(), Some(0), "cancelled");
+-            read_many_ahead(&repo, asked, || false);
+-            super::super::worktree_writer::set_workers(None);
+-            assert_eq!(kept(), Some(trees.len()), "{threads} threads");
+-            for id in &trees {
+-                let name = id.to_string();
+-                std::fs::remove_file(folder.join(".git/objects").join(&name[..2]).join(&name[2..])).unwrap();
+-            }
+-            let new = Repository::open(&folder).unwrap();
+-            let names = |id: Oid| Some(Trees::of(&new).unwrap().read(id).ok()??.entries()?.count());
+-            let found: Vec<Option<usize>> = trees.iter().map(|id| names(*id)).collect();
+-            assert_eq!(found, (1..=40).chain([500]).map(Some).collect::<Vec<_>>());
+-            assert!(Trees::of(&new).unwrap().read(file).unwrap().is_none(), "a file is no tree");
+-            assert!(Trees::of(&new).unwrap().read(gone).is_err());
+-            drop((repo, new));
+-            std::fs::remove_dir_all(&folder).unwrap();
+-        }
+-    }
+-
+     /// Names that are parts of each other, files and folders, in every order and with the modes of an early Git: each has the
+     /// answer of libgit2, and what that refuses is refused.
+     #[test]

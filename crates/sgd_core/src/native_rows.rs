@@ -13,6 +13,7 @@ use crate::cache_tree::{Node, Nodes};
 use crate::errors::{Decline, OrDecline};
 use crate::index::{IndexEntry, IndexFile};
 use crate::native_incremental::Scope;
+use crate::native_write::path_rules::is_invalid_name;
 
 /// A path that differs between HEAD's tree and the index.
 #[derive(Debug, Clone, Copy)]
@@ -68,7 +69,8 @@ pub(crate) struct Known {
     pub staged: BTreeMap<String, Staged>,
     pub gone: Vec<String>,
     /// What the look at the file alone tells: another executable bit (modified), a link in the place of a plain file or a plain
-    /// file in the place of a link (another type), a file that is there under another name only (deleted). Nobody reads these.
+    /// file in the place of a link (another type), a file that is there under another name only (deleted). Nobody reads these. And
+    /// the submodules with another commit than the recorded one.
     pub changed: HashMap<String, Status>,
     /// Tracked files that are there, although no folder lists their names: the disk takes another spelling of the letters for
     /// the same (`Tracked::meet_by_name`). libgit2 calls them deleted.
@@ -235,9 +237,22 @@ pub(crate) fn staged(
         let Some(path) = new.path_bytes().or(old.path_bytes()).and_then(|path| std::str::from_utf8(path).ok()) else {
             return Ok(None);
         };
+        if delta.status() == Delta::Deleted {
+            refuse_invalid(path)?;
+        }
         found.insert(path.to_string(), Staged { how: delta.status(), old: old.id(), new: new.id(), old_mode: None });
     }
     Ok(Some(found))
+}
+
+/// Refuses an invalid name of HEAD before it is a row. (Asked for what the index lacks. The index has no such name: who reads it
+/// refuses it.)
+pub(crate) fn refuse_invalid(name_of_head: &str) -> Result<(), Decline> {
+    if is_invalid_name(name_of_head.as_bytes(), cfg!(windows)) {
+        let name = name_of_head.escape_debug();
+        return Err(Decline::new(format!("the last commit has a file with an invalid name, '{name}'")));
+    }
+    Ok(())
 }
 
 /// [`staged`] from the entries that were read already, with the answers of libgit2's comparison (`native_walk_tests`), which
@@ -359,7 +374,9 @@ pub(crate) fn compared(
                 new: crate::object_id::zero_beside(old),
                 old_mode: Some(item.filemode() as u32),
             };
-            found.push(([&folder.path, name].concat(), staged));
+            let path = [&folder.path, name].concat();
+            refuse_invalid(&path)?;
+            found.push((path, staged));
             continue;
         }
         let entry = &entries[at];

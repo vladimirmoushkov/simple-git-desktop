@@ -17,6 +17,15 @@
 extern unsigned long git_win32__createfile_sharemode;
 extern int git_win32__retries;
 
+/*
+ * Simple Git Desktop: README.md, patch 155. For tests: they take MADE or RENAMED
+ * away, and DONE says that a file was renamed while it was open.
+ */
+#define GIT_WIN32_MOVABLE_MADE    (1 << 0)
+#define GIT_WIN32_MOVABLE_RENAMED (1 << 1)
+#define GIT_WIN32_MOVABLE_DONE    (1 << 2)
+extern volatile long git_win32__movable;
+
 typedef SOCKET GIT_SOCKET;
 
 #define p_lseek(f,n,w) _lseeki64(f, n, w)
@@ -34,6 +43,10 @@ extern int p_link(const char *old, const char *new);
 extern int p_unlink(const char *path);
 extern int p_mkdir(const char *path, mode_t mode);
 extern int p_fsync(int fd);
+
+/* Simple Git Desktop: README.md, patch 155 */
+extern int p_creat_movable(const char *path, mode_t mode);
+extern int p_rename_open(int fd, const char *to);
 extern char *p_realpath(const char *orig_path, char *buffer);
 
 extern int p_recv(GIT_SOCKET socket, void *buffer, size_t length, int flags);

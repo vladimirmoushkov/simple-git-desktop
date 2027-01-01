@@ -351,7 +351,8 @@ int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
 
 	pb->oid_type = repo->oid_type;
 
-	hash_algorithm = git_oid_algorithm(pb->oid_type);
+	/* (README.md, patch 153) */
+	hash_algorithm = git_oid__checksum_algorithm(pb->oid_type);
 	GIT_ASSERT(hash_algorithm);
 
 	if (init_locks(pb) < 0) {
@@ -1808,8 +1809,12 @@ static int report_delta_progress(
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: `back` objects lie before `list` that can be bases for
+ * those in it; another thread may be looking for theirs (README.md, patch 154).
+ */
 static int find_deltas(git_packbuilder *pb, git_pobject **list,
-	size_t *list_size, size_t window, size_t depth, bool is_alone)
+	size_t *list_size, size_t back, size_t window, size_t depth, bool is_alone)
 {
 	git_pobject *po;
 	git_zstream zstream = GIT_ZSTREAM_INIT;
@@ -1825,6 +1830,10 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
 
 	if ((error = init_deflate(&zstream, pb)) < 0)
 		goto on_error;
+
+	/* (what is read of them, nobody changes; `mend_depths` counts how deep they lie) */
+	for (idx = count = back, i = 0; i < back; i++)
+		array[i].object = *(list - back + i);
 
 	for (;;) {
 		struct unpacked *n = array + idx;
@@ -1993,15 +2002,96 @@ on_error:
  */
 #define PIECE_LEAST 256
 #define PIECES_MOST 64
+#define SHARES 16 /* a piece that has clearly more than one of them of the work is cut again */
+#define WORK_LEAST (1024 * 1024)
 
 struct searchers {
 	git_packbuilder *pb;
 	git_pobject **list;
-	size_t ends[PIECES_MOST];
+	size_t ends[PIECES_MOST + SHARES];
 	size_t nr_pieces, next, window, depth, at_work;
 	int error;
 	git_error *why;
 };
+
+/*
+ * How many bytes are to be compared for an object: none for one that goes out
+ * whole from the pack that all those before it in the window are in, too (see
+ * try_delta). `same` counts those; it begins with 0 for the first of the list.
+ */
+static size_t work_of(struct searchers *all, size_t i, size_t *same)
+{
+	git_pobject *po = all->list[i];
+
+	*same = (i && po->pack && po->pack == all->list[i - 1]->pack) ? *same + 1 : 0;
+
+	return po->pack && !po->remade && *same >= min(i, all->window - 1) ? 0 : po->size;
+}
+
+/* Of the last search that had enough for it: all that was to be compared, and the most that one piece had. For tests. */
+git_atomic_ssize git_packbuilder__compared, git_packbuilder__compared_in_one;
+
+/*
+ * README.md, patch 149: what has to be compared can lie close together in the
+ * list, and one thread would then have most of the work. A piece with much of
+ * it is cut again, only where a name begins, and there where the first object
+ * has least to compare. Each piece reads the window before it, too, so none is
+ * made that has not twice as many to compare (patch 154).
+ */
+static void cut_by_work(struct searchers *all, size_t len)
+{
+	size_t by_number[PIECES_MOST], pieces = all->nr_pieces, same = 0, nth, i;
+	uint64_t work = 0, most = 0, share;
+
+	for (i = 0; i < len; i++)
+		work += work_of(all, i, &same);
+
+	/* (nothing can become a delta that isn't one) */
+	if (!work)
+		all->nr_pieces = 0;
+
+	if (work < WORK_LEAST)
+		return;
+
+	git_atomic_ssize_set(&git_packbuilder__compared, (ssize_t)work);
+	share = work / SHARES;
+	memcpy(by_number, all->ends, pieces * sizeof(*by_number));
+	all->nr_pieces = 0;
+
+	for (nth = 0, i = 0, same = 0; nth < pieces; nth++) {
+		size_t cut = 0, least = 0, compared = 0, compared_before = 0;
+		uint64_t before = 0;
+
+		for (work = 0; i < by_number[nth]; i++) {
+			git_pobject *po = all->list[i];
+			size_t own = work_of(all, i, &same);
+
+			if (work >= share && compared >= 2 * all->window && (!cut || own < least) &&
+			    (!po->hash || po->hash != all->list[i - 1]->hash)) {
+				cut = i;
+				least = own;
+				before = work;
+				compared_before = compared;
+			}
+
+			work += own;
+			compared += own > 0;
+
+			if (cut && work >= share + share / 2) {
+				all->ends[all->nr_pieces++] = cut;
+				most = max(most, before);
+				work -= before;
+				compared -= compared_before;
+				cut = 0;
+			}
+		}
+
+		all->ends[all->nr_pieces++] = by_number[nth];
+		most = max(most, work);
+	}
+
+	git_atomic_ssize_set(&git_packbuilder__compared_in_one, (ssize_t)most);
+}
 
 static void cut_into_pieces(struct searchers *all, size_t len)
 {
@@ -2019,13 +2109,15 @@ static void cut_into_pieces(struct searchers *all, size_t len)
 	}
 
 	all->ends[all->nr_pieces++] = len;
+
+	cut_by_work(all, len);
 }
 
 static int search_piece(struct searchers *all, size_t nth, bool is_alone)
 {
 	size_t from = nth ? all->ends[nth - 1] : 0, len = all->ends[nth] - from;
 
-	return find_deltas(all->pb, all->list + from, &len, all->window, all->depth, is_alone);
+	return find_deltas(all->pb, all->list + from, &len, min(from, all->window - 1), all->window, all->depth, is_alone);
 }
 
 #ifdef GIT_THREADS
@@ -2123,6 +2215,89 @@ static int search_with_threads(struct searchers *all, size_t nr_threads)
 
 #endif
 
+/* `po` becomes a delta of `base`, or goes out whole when that is no gain. It is made when the pack is written. */
+static int change_base(git_packbuilder *pb, git_pobject *po, git_pobject *base)
+{
+	git_odb_object *src = NULL, *trg = NULL;
+	git_interrupt interrupt;
+	void *delta = NULL;
+	size_t size = 0;
+	int error;
+
+	if (po->delta_data) {
+		git__free(po->delta_data);
+		po->delta_data = NULL;
+		pb->delta_cache_size -= po->z_delta_size;
+	}
+
+	po->delta = NULL;
+	po->delta_size = po->z_delta_size = 0;
+
+	/* (as in find_deltas: a cancel ends the work on a large object) */
+	git_interrupt__begin(&interrupt, ask_for_cancel, pb);
+
+	if ((error = read_for_pack(&src, pb->odb, &base->id)) == 0 &&
+	    (error = read_for_pack(&trg, pb->odb, &po->id)) == 0)
+		error = git_delta(&delta, &size, git_odb_object_data(src), git_odb_object_size(src),
+			git_odb_object_data(trg), git_odb_object_size(trg), po->size / 2 - 20);
+
+	git_interrupt__end(&interrupt);
+
+	if (!error && delta) {
+		po->delta = base;
+		po->delta_size = size;
+	} else if (error == GIT_EBUFS) {
+		git_error_clear();
+		error = 0;
+	}
+
+	git__free(delta);
+	git_odb_object_free(src);
+	git_odb_object_free(trg);
+	return error;
+}
+
+/*
+ * README.md, patch 154: each piece took the bases before it for whole, but they
+ * can be deltas themselves. What lies too deep gets a base half as deep, one of
+ * those that its own is made from. A base is always earlier in the list.
+ */
+static int mend_depths(struct searchers *all, size_t len)
+{
+	git_packbuilder *pb = all->pb;
+	size_t *depths, i;
+	int error = 0;
+
+	if (all->nr_pieces < 2)
+		return 0;
+
+	depths = git__calloc(pb->nr_objects, sizeof(*depths));
+	GIT_ERROR_CHECK_ALLOC(depths);
+
+#define DEPTH_OF(po) depths[(po) - pb->object_list]
+
+	for (i = 0; i < len && !error; i++) {
+		git_pobject *po = all->list[i], *base = po->delta;
+
+		if (base && DEPTH_OF(base) >= all->depth) {
+			if ((error = git_server_wait__check(0, 0)) < 0)
+				break;
+
+			while (DEPTH_OF(base) > all->depth / 2)
+				base = base->delta;
+
+			error = change_base(pb, po, base);
+		}
+
+		DEPTH_OF(po) = po->delta ? DEPTH_OF(po->delta) + 1 : 0;
+	}
+
+#undef DEPTH_OF
+
+	git__free(depths);
+	return error;
+}
+
 static int ll_find_deltas(git_packbuilder *pb, git_pobject **list,
 			  size_t list_size, size_t window, size_t depth)
 {
@@ -2142,15 +2317,13 @@ static int ll_find_deltas(git_packbuilder *pb, git_pobject **list,
 
 #ifdef GIT_THREADS
 	if (threads > 1)
-		return search_with_threads(&all, threads);
+		error = search_with_threads(&all, threads);
 #endif
 
-	GIT_UNUSED(threads);
-
-	while (!error && all.next < all.nr_pieces)
+	while (threads < 2 && !error && all.next < all.nr_pieces)
 		error = search_piece(&all, all.next++, true);
 
-	return error;
+	return error ? error : mend_depths(&all, list_size);
 }
 
 /* Simple Git Desktop: from here to git_packbuilder__prepare, what can be copied (README.md, patch 31) */
@@ -2597,6 +2770,13 @@ int git_packbuilder_write(
 	if (!git_repository__configmap_lookup(&t, pb->repo, GIT_CONFIGMAP_FSYNCOBJECTFILES) && t)
 		git_indexer__set_fsync(indexer, 1);
 
+	/*
+	 * Simple Git Desktop: whoever calls this has written the pack: what
+	 * comes is from `pb` (README.md, patch 153)
+	 */
+	if ((error = git_indexer__set_own_pack(indexer)) < 0)
+		goto cleanup;
+
 	/* Simple Git Desktop: as for a fetch */
 	git_indexer__use_settings(indexer, pb->odb);
 	git_indexer__set_outside(indexer, pb->odb->outside);
@@ -2727,6 +2907,24 @@ int git_packbuilder_insert_recur(git_packbuilder *pb, const git_oid *id, const c
 cleanup:
 	git_object_free(obj);
 	return error;
+}
+
+int git_packbuilder_foreach_object(git_packbuilder *pb, git_packbuilder_object_cb cb, void *payload)
+{
+	size_t i;
+	int error;
+
+	GIT_ASSERT_ARG(pb);
+	GIT_ASSERT_ARG(cb);
+
+	for (i = 0; i < pb->nr_objects; i++) {
+		git_pobject *po = pb->object_list + i;
+
+		if ((error = cb(&po->id, po->type, po->size, payload)) != 0)
+			return error;
+	}
+
+	return 0;
 }
 
 size_t git_packbuilder_object_count(git_packbuilder *pb)

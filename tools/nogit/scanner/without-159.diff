@@ -1,0 +1,573 @@
+diff --git a/crates/sgd_core/src/native_conflict_side.rs b/crates/sgd_core/src/native_conflict_side.rs
+index b3f398a51..fe8e1a2bc 100644
+--- a/crates/sgd_core/src/native_conflict_side.rs
++++ b/crates/sgd_core/src/native_conflict_side.rs
+@@ -186,7 +186,7 @@ pub(crate) fn take(
+                     kept = Some(bytes.clone());
+                     cleaner.blob_before_checkout(path, bytes)?
+                 };
+-                txn.stage_stored(path, id.into(), &meta).map_err(|e| native_write::fatal(&e))?;
++                txn.stage_stored(path, id, &meta).map_err(|e| native_write::fatal(&e))?;
+             } else {
+                 txn.index.add_path(Path::new(path)).map_err(|e| native_write::fatal(&e))?;
+             }
+@@ -275,7 +275,7 @@ pub(crate) fn take(
+                         let bytes = crate::plain_file::read(&workdir.join(path)).map_err(|e| e.to_string())?;
+                         cleaner.blob(path, bytes).map_err(|e| format!("{e:#}"))?
+                     };
+-                    txn.stage_stored(path, id.into(), &meta).map_err(|e| e.message().to_string())?;
++                    txn.stage_stored(path, id, &meta).map_err(|e| e.message().to_string())?;
+                 }
+                 _ => txn.stage(path).map_err(|e| e.message().to_string())?,
+             }
+diff --git a/crates/sgd_core/src/native_write/index_txn.rs b/crates/sgd_core/src/native_write/index_txn.rs
+index 5cf3a8e68..5470d4fc0 100644
+--- a/crates/sgd_core/src/native_write/index_txn.rs
++++ b/crates/sgd_core/src/native_write/index_txn.rs
+@@ -29,7 +29,6 @@
+ use super::capitals::Capitals;
+ use super::index_apart::Apart;
+ use super::marks::{self, mark};
+-use super::stored::Stored;
+ use super::worktree_writer::{self, Applied, MadeList, Stopped, Token};
+ use crate::errors::unsupported_error;
+ use crate::file_mode;
+@@ -732,11 +731,7 @@ impl IndexTxn {
+     /// spelling and the symbolic-link rules of `stage`, but libgit2 does not look at the file again: its per-file
+     /// attribute and ignore lookups cost about 4 ms each on Windows, ten times the time of reading and hashing it.
+     /// A conflicted path is resolved by it.
+-    ///
+-    /// An object that this process has just written ([`Stored`]) is not opened for the question whether it is there and a blob:
+-    /// its name is looked for. When that is gone the index asks as always, and refuses it (test
+-    /// `an_object_that_vanishes_before_the_index_names_it_stops_the_staging`).
+-    pub(crate) fn stage_stored(&mut self, relative: &str, blob: Stored, stat: &std::fs::Metadata) -> Result<(), Error> {
++    pub fn stage_stored(&mut self, relative: &str, id: git2::Oid, stat: &std::fs::Metadata) -> Result<(), Error> {
+         let (existing, name) = self.meant(relative)?;
+         if let Some(entry) = &existing
+             && entry.flags & ASSUME_VALID != 0
+@@ -752,15 +747,11 @@ impl IndexTxn {
+             }
+         }
+         let from_stat = if file_is_executable(stat) { MODE_EXEC } else { MODE_FILE };
+-        let mut entry = stat_entry(stat, blob.id());
++        let mut entry = stat_entry(stat, id);
+         entry.mode = file_mode::staged(self.settings, existing.as_ref().map(|e| e.mode), from_stat);
+         entry.path = name.into_bytes();
+         self.fresh.insert(entry.path.clone());
+-        if blob.is_written() && self.repo.odb()?.exists(blob.id()) {
+-            self.index.add_written(&entry)?;
+-        } else {
+-            self.index.add(&entry).map_err(|error| not_usable(relative, blob.id(), error))?;
+-        }
++        self.index.add(&entry)?;
+         self.capitals.get_mut().entered(before, &self.index, &entry.path);
+         Ok(())
+     }
+@@ -1621,18 +1612,6 @@ pub(super) fn file_is_executable(stat: &std::fs::Metadata) -> bool {
+     }
+ }
+ 
+-/// Why the file at `path` was not taken into the index, when it is because of the object `id`, which was there for its content.
+-fn not_usable(path: &str, id: git2::Oid, error: Error) -> Error {
+-    if error.class() == git2::ErrorClass::Index || error.code() == git2::ErrorCode::NotFound {
+-        return error; // (it is about the name, which is in it, or the object is gone again)
+-    }
+-    let text = format!(
+-        "the repository has an object for the content of '{path}' that can't be used ({id}): {}",
+-        error.message()
+-    );
+-    Error::new(error.code(), error.class(), text)
+-}
+-
+ /// An index entry with the stat fields libgit2 itself would take from `stat` (the id, mode and path are the caller's).
+ pub(crate) fn stat_entry(stat: &std::fs::Metadata, id: Oid) -> IndexEntry {
+     let time = |t: std::io::Result<std::time::SystemTime>| {
+diff --git a/crates/sgd_core/src/native_write/lfs_conflict.rs b/crates/sgd_core/src/native_write/lfs_conflict.rs
+index 393a6036a..73948ab3c 100644
+--- a/crates/sgd_core/src/native_write/lfs_conflict.rs
++++ b/crates/sgd_core/src/native_write/lfs_conflict.rs
+@@ -140,7 +140,7 @@ pub(super) fn enter(
+     reading: &Reading,
+ ) -> Result<(), String> {
+     let id = taken_over(&txn.repo, file, path, known, reading).map_err(|error| super::path_removal::reason(&error))?;
+-    txn.stage_stored(path, id.into(), meta).map_err(|error| error.message().to_string())
++    txn.stage_stored(path, id, meta).map_err(|error| error.message().to_string())
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/sgd_core/src/native_write/mod.rs b/crates/sgd_core/src/native_write/mod.rs
+index 421d8e9aa..f8a96a7cf 100644
+--- a/crates/sgd_core/src/native_write/mod.rs
++++ b/crates/sgd_core/src/native_write/mod.rs
+@@ -80,7 +80,6 @@ pub mod staging;
+ pub(crate) mod stand;
+ pub(crate) mod state_files;
+ pub mod stopped_switch;
+-pub(crate) mod stored;
+ pub(crate) mod submodules_left;
+ mod takeover;
+ pub(crate) mod template;
+diff --git a/crates/sgd_core/src/native_write/staging.rs b/crates/sgd_core/src/native_write/staging.rs
+index 784ecc099..18b8ddb3a 100644
+--- a/crates/sgd_core/src/native_write/staging.rs
++++ b/crates/sgd_core/src/native_write/staging.rs
+@@ -52,7 +52,6 @@ use super::index_txn::{IndexTxn, stat_entry};
+ use super::leading_link::leading_link;
+ use super::resolved_folder;
+ use super::sparse::Rules as SparseRules;
+-use super::stored::Stored;
+ use super::tree_paths::TreePaths;
+ use crate::IgnoreAnswer;
+ use crate::errors::{Decline, busy_error, git_error, unsupported_error};
+@@ -441,7 +440,7 @@ impl ConversionNames {
+         let plan = self.plan(STAGE, path, &IndexView::new(repo, index)).ok()?;
+         let (odb, converter) = (repo.odb().ok()?, self.converter(STAGE).ok()?.without_safecrlf());
+         match store_file(&odb, workdir, path, plan, None, false, &converter, cancel).ok()? {
+-            Added::Stored(blob, meta) => Some((blob.id(), meta)),
++            Added::Stored(id, meta) => Some((id, meta)),
+             Added::LeftToLibgit2 => None,
+         }
+     }
+@@ -1304,7 +1303,7 @@ const PARALLEL_FROM: usize = 64;
+ /// What a worker made of one file: its object is stored, or the file is left to libgit2's `add_path` (a link, a
+ /// file that vanished, an assume-unchanged file: `stage` does nothing with that one).
+ enum Added {
+-    Stored(Stored, Box<std::fs::Metadata>),
++    Stored(git2::Oid, Box<std::fs::Metadata>),
+     LeftToLibgit2,
+ }
+ 
+@@ -1483,7 +1482,7 @@ fn store_file(
+             ));
+         }
+         let id = stream_blob(odb, &full, meta.len(), cancel)?;
+-        return Ok(Added::Stored(id.into(), Box::new(meta)));
++        return Ok(Added::Stored(id, Box::new(meta)));
+     }
+     let bytes = match crate::plain_file::read(&full) {
+         Ok(bytes) => bytes,
+@@ -1504,9 +1503,9 @@ fn store_content(
+     bytes: Vec<u8>,
+     existing: Option<&IndexEntry>,
+     converter: &Converter,
+-) -> Result<Stored> {
++) -> Result<git2::Oid> {
+     let content = converter.to_git(plan, path, bytes, &mut index_copy(odb, existing)).map_err(stopped_error)?;
+-    Stored::write(odb, &content).map_err(|e| super::fatal(&e))
++    odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))
+ }
+ 
+ /// What Git LFS makes of `file`, as far as the line ends of it go: the answer to `core.safecrlf` before anything is stored.
+diff --git a/crates/sgd_core/src/native_write/stored.rs b/crates/sgd_core/src/native_write/stored.rs
+deleted file mode 100644
+index 3e699c646..000000000
+--- a/crates/sgd_core/src/native_write/stored.rs
++++ /dev/null
+@@ -1,187 +0,0 @@
+-//! A blob for the index: which one, and whether this process has written it itself.
+-//!
+-//! The index asks for every entry whether its object is there and a blob, and opens and reads the object for that. Right after
+-//! the writing this is the dearest question of a staging: on Windows a virus scanner looks at each new file, and whoever opens
+-//! it waits for that. So what was just written is entered without it.
+-//!
+-//! What was "there already" is not known to be good: a file of that name was there, and nobody has looked into it. After a crash
+-//! it can be empty or full of zeros. An entry for it would name a content that is nowhere but in the working folder, and
+-//! nobody would be told. So that one is asked for, as before. Only the store knows which of the two it was, in the moment of the
+-//! writing, and only [`Stored::write`] takes its word for it.
+-
+-use git2::{Error, ObjectType, Odb, Oid};
+-
+-/// The id of a blob. That it is there without a question can be said only by [`Stored::write`].
+-#[derive(Clone, Copy, Debug)]
+-pub struct Stored {
+-    id: Oid,
+-    is_written: bool,
+-}
+-
+-impl Stored {
+-    /// Stores `content` as a blob. One that is there already is made young (its file or its pack).
+-    pub(crate) fn write(odb: &Odb<'_>, content: &[u8]) -> Result<Stored, Error> {
+-        odb.write_told(ObjectType::Blob, content).map(|(id, is_written)| Stored { id, is_written })
+-    }
+-
+-    pub(super) fn id(self) -> Oid {
+-        self.id
+-    }
+-
+-    pub(super) fn is_written(self) -> bool {
+-        self.is_written
+-    }
+-}
+-
+-/// Of this one nothing is known: the index asks for it.
+-impl From<Oid> for Stored {
+-    fn from(id: Oid) -> Stored {
+-        Stored { id, is_written: false }
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-    use crate::native_write::index_txn::IndexTxn;
+-    use git2::Repository;
+-    use std::path::{Path, PathBuf};
+-
+-    struct Work(PathBuf);
+-
+-    impl Work {
+-        fn new() -> Work {
+-            let folder = std::env::temp_dir().join(format!("sgd-stored-{}", crate::revisions::unique_name()));
+-            Repository::init(&folder).unwrap();
+-            Work(folder)
+-        }
+-    }
+-
+-    impl Drop for Work {
+-        fn drop(&mut self) {
+-            let _ = std::fs::remove_dir_all(&self.0);
+-        }
+-    }
+-
+-    /// Only the store says that it has written: a file that was there, whatever is in it, was not.
+-    #[test]
+-    fn what_was_there_is_not_taken_for_written() {
+-        let work = Work::new();
+-        let repo = Repository::open(&work.0).unwrap();
+-        let write = |content: &str| Stored::write(&repo.odb().unwrap(), content.as_bytes()).unwrap();
+-        let first = write("one");
+-        assert!(first.is_written());
+-        assert_eq!(first.id(), git2::Oid::hash_object(ObjectType::Blob, b"one").unwrap());
+-        assert!(!write("one").is_written());
+-        assert!(!Stored::from(first.id()).is_written());
+-
+-        let damaged = git2::Oid::hash_object(ObjectType::Blob, b"two").unwrap().to_string();
+-        let file = work.0.join(".git/objects").join(&damaged[..2]).join(&damaged[2..]);
+-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+-        std::fs::write(&file, "").unwrap();
+-        assert!(!write("two").is_written());
+-        assert_eq!(std::fs::read(&file).unwrap(), b"", "the store left it as it was");
+-        std::fs::remove_file(&file).unwrap();
+-        assert!(write("two").is_written());
+-
+-        // (one that is in a pack)
+-        let odb = repo.odb().unwrap();
+-        let mut pack = odb.packwriter().unwrap();
+-        let mut builder = repo.packbuilder().unwrap();
+-        builder.insert_object(write("three").id(), None).unwrap();
+-        builder.foreach(|part| std::io::Write::write_all(&mut pack, part).is_ok()).unwrap();
+-        pack.commit().unwrap();
+-        let three = write("three").id().to_string();
+-        std::fs::remove_file(work.0.join(".git/objects").join(&three[..2]).join(&three[2..])).unwrap();
+-        // (a store that was opened before doesn't look for new packs when it writes)
+-        let opened = Repository::open(&work.0).unwrap();
+-        assert!(!Stored::write(&opened.odb().unwrap(), b"three").unwrap().is_written());
+-    }
+-
+-    const NAMES: &[&str] = &[
+-        "plain",
+-        "a/plain",
+-        ".git",
+-        ".GIT",
+-        "a/.git",
+-        ".git/config",
+-        "a/.Git/b",
+-        "git~1",
+-        "GIT~1",
+-        "a/GIT~1",
+-        "GIT~1/b",
+-        "GIT~2",
+-        ".gitx",
+-        ".gitignore",
+-        "a/..",
+-        "a/../b",
+-        "a/.",
+-        "a/./b",
+-    ];
+-
+-    /// The object is the only thing that is not asked for: which names the index refuses, by which setting and in which words is the
+-    /// same for an object that was just written, one that was there, and libgit2's own `Index::add`.
+-    #[test]
+-    fn the_index_refuses_the_same_names_for_what_was_just_written() {
+-        let stat = |work: &Path| std::fs::symlink_metadata(work.join(".git/HEAD")).unwrap();
+-        for setting in ["core.protectNTFS", "core.protectHFS"] {
+-            for value in [None, Some(true), Some(false)] {
+-                let work = Work::new();
+-                let mut config = Repository::open(&work.0).unwrap().config().unwrap();
+-                config.set_bool("core.ignorecase", false).unwrap();
+-                if let Some(value) = value {
+-                    config.set_bool(setting, value).unwrap();
+-                }
+-                let mut refused = 0;
+-                for name in NAMES {
+-                    let what = format!("{setting}={value:?} {name}");
+-                    let mut txn = IndexTxn::begin(&work.0, "test").unwrap();
+-                    let odb = txn.repo.odb().unwrap();
+-                    let written = Stored::write(&odb, what.as_bytes()).unwrap();
+-                    let there = Stored::write(&odb, what.as_bytes()).unwrap();
+-                    drop(odb);
+-                    assert!(written.is_written() && !there.is_written(), "{what}");
+-                    let mut said = Vec::new();
+-                    for blob in [written, there] {
+-                        let done =
+-                            txn.stage_stored(name, blob, &stat(&work.0)).map_err(|error| error.message().to_string());
+-                        let entry = txn.index.iter().next(); // (the index is empty but for it)
+-                        assert_eq!(
+-                            entry.as_ref().map(|entry| entry.id),
+-                            done.as_ref().ok().map(|()| blob.id()),
+-                            "{what}"
+-                        );
+-                        if let Some(entry) = entry {
+-                            txn.index.remove(Path::new(name), 0).unwrap();
+-                            said.push(txn.index.add(&entry).map_err(|error| error.message().to_string()));
+-                            txn.index.remove(Path::new(name), 0).unwrap();
+-                        }
+-                        said.push(done);
+-                    }
+-                    assert!(said.iter().all(|one| *one == said[0]), "{what}: {said:?}");
+-                    if let Err(words) = &said[0] {
+-                        assert_eq!(*words, format!("invalid path: '{name}'"), "{what}");
+-                        refused += 1;
+-                    }
+-                }
+-                // (`GIT~1` and the like only as long as nobody has switched it off)
+-                let expected = if (setting, value) == ("core.protectNTFS", Some(false)) { 9 } else { 13 };
+-                assert_eq!(refused, expected, "{setting}={value:?}");
+-            }
+-        }
+-    }
+-
+-    /// An object that is gone again is not entered: nobody opens it, but its name is looked for.
+-    #[test]
+-    fn what_was_written_and_is_gone_is_refused_as_always() {
+-        let work = Work::new();
+-        let mut txn = IndexTxn::begin(&work.0, "test").unwrap();
+-        let blob = Stored::write(&txn.repo.odb().unwrap(), b"gone").unwrap();
+-        let id = blob.id().to_string();
+-        std::fs::remove_file(work.0.join(".git/objects").join(&id[..2]).join(&id[2..])).unwrap();
+-        let stat = std::fs::symlink_metadata(work.0.join(".git/HEAD")).unwrap();
+-        let mut refused = |blob: Stored| txn.stage_stored("a", blob, &stat).unwrap_err().message().to_string();
+-        assert_eq!(refused(blob), refused(blob.id().into()));
+-        assert!(txn.index.is_empty());
+-    }
+-}
+diff --git a/third_party/git2/src/index.rs b/third_party/git2/src/index.rs
+index b3f2bf652..186911725 100644
+--- a/third_party/git2/src/index.rs
++++ b/third_party/git2/src/index.rs
+@@ -290,20 +290,6 @@ impl Index {
+     /// given 'source_entry', it will be replaced. Otherwise, the 'source_entry'
+     /// will be added.
+     pub fn add(&mut self, entry: &IndexEntry) -> Result<(), Error> {
+-        self.add_by(entry, raw::git_index_add)
+-    }
+-
+-    /// [`Index::add`] without its question whether the object is there. The caller has just written the object itself: see
+-    /// [`Odb::write_told`](crate::Odb::write_told). Everything else is asked and done as there. Added by Simple Git Desktop.
+-    pub fn add_written(&mut self, entry: &IndexEntry) -> Result<(), Error> {
+-        self.add_by(entry, raw::git_index__add_written)
+-    }
+-
+-    fn add_by(
+-        &mut self,
+-        entry: &IndexEntry,
+-        add: unsafe extern "C" fn(*mut raw::git_index, *const raw::git_index_entry) -> libc::c_int,
+-    ) -> Result<(), Error> {
+         let path = CString::new(&entry.path[..])?;
+ 
+         // libgit2 encodes the length of the path in the lower bits of the
+@@ -337,7 +323,10 @@ impl Index {
+                 nanoseconds: entry.ctime.nanoseconds(),
+             },
+         };
+-        crate::call::c_try(unsafe { add(self.raw, &raw) }).map(|_| ())
++        unsafe {
++            try_call!(raw::git_index_add(self.raw, &raw));
++        }
++        Ok(())
+     }
+ 
+     /// Add or update an index entry from a buffer in memory
+diff --git a/third_party/git2/src/odb.rs b/third_party/git2/src/odb.rs
+index f11e44c18..92375332c 100644
+--- a/third_party/git2/src/odb.rs
++++ b/third_party/git2/src/odb.rs
+@@ -266,24 +266,6 @@ impl<'repo> Odb<'repo> {
+         }
+     }
+ 
+-    /// [`Odb::write`], which also says whether it has written the object. `false`: a file of that name was there, or a pack has
+-    /// the name, and it was made young. Nobody has looked into it then. Added by Simple Git Desktop.
+-    pub fn write_told(&self, kind: ObjectType, data: &[u8]) -> Result<(Oid, bool), Error> {
+-        let mut out = crate::util::zeroed_raw_oid();
+-        let mut is_written = 0;
+-        unsafe {
+-            try_call!(raw::git_odb__write_told(
+-                &mut is_written,
+-                &mut out,
+-                self.raw,
+-                data.as_ptr() as *const c_void,
+-                data.len(),
+-                kind.raw()
+-            ));
+-            Ok((Oid::from_raw(&mut out), is_written != 0))
+-        }
+-    }
+-
+     /// Whether the packs written from now on, also by a fetch through this database's repository, come from a remote
+     /// that has the objects missing here (a partial clone). Each gets a `.promisor` file (added by Simple Git Desktop).
+     pub fn set_promisor(&self, promisor: bool) {
+diff --git a/third_party/libgit2-sys/lib.rs b/third_party/libgit2-sys/lib.rs
+index 49ea92b22..9a0a780de 100644
+--- a/third_party/libgit2-sys/lib.rs
++++ b/third_party/libgit2-sys/lib.rs
+@@ -3819,16 +3819,6 @@ extern "C" {
+         payload: *mut c_void,
+         written: *mut size_t,
+     ) -> c_int;
+-    // Simple Git Desktop: defined in index.c and odb.c; see README.md, section 159.
+-    pub fn git_index__add_written(index: *mut git_index, entry: *const git_index_entry) -> c_int;
+-    pub fn git_odb__write_told(
+-        is_written: *mut c_int,
+-        out: *mut git_oid,
+-        odb: *mut git_odb,
+-        data: *const c_void,
+-        len: size_t,
+-        otype: git_object_t,
+-    ) -> c_int;
+     // Simple Git Desktop: defined in index.c; see README.md, section 70.
+     pub fn git_index__read_buffer(index: *mut git_index, buffer: *const c_char, len: size_t) -> c_int;
+     pub fn git_index__set_path(index: *mut git_index, path: *const c_char, moved: c_int) -> c_int;
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/index.c b/third_party/libgit2-sys/libgit2/src/libgit2/index.c
+index 20d2baf31..280259ee7 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/index.c
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/index.c
+@@ -2172,8 +2172,7 @@ int git_index__fill(git_index *index, const git_vector *source_entries)
+ }
+ 
+ 
+-static int index_add(
+-	git_index *index, const git_index_entry *source_entry, bool trust_id)
++int git_index_add(git_index *index, const git_index_entry *source_entry)
+ {
+ 	git_index_entry *entry = NULL;
+ 	int ret;
+@@ -2187,24 +2186,13 @@ static int index_add(
+ 	}
+ 
+ 	if ((ret = index_entry_dup(&entry, index, source_entry)) < 0 ||
+-		(ret = index_insert(index, &entry, 1, true, true, trust_id)) < 0)
++		(ret = index_insert(index, &entry, 1, true, true, false)) < 0)
+ 		return ret;
+ 
+ 	git_tree_cache_invalidate_path(index->tree, entry->path);
+ 	return 0;
+ }
+ 
+-int git_index_add(git_index *index, const git_index_entry *source_entry)
+-{
+-	return index_add(index, source_entry, false);
+-}
+-
+-/* Simple Git Desktop: README.md, patch 159 */
+-int git_index__add_written(git_index *index, const git_index_entry *source_entry)
+-{
+-	return index_add(index, source_entry, true);
+-}
+-
+ int git_index_remove(git_index *index, const char *path, int stage)
+ {
+ 	int error;
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/index.h b/third_party/libgit2-sys/libgit2/src/libgit2/index.h
+index 8f0e5afb5..b3086065d 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/index.h
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/index.h
+@@ -159,13 +159,6 @@ GIT_INLINE(unsigned char *) git_index__checksum(git_index *index)
+ /* If the path is conflicted, move it from the index to reuc. */
+ int git_index__conflict_to_reuc(git_index *index, const char *path);
+ 
+-/*
+- * Simple Git Desktop: README.md, patch 159. git_index_add without its question
+- * whether the object is there: for a blob that the caller has just written
+- * (git_odb__write_told).
+- */
+-extern int git_index__add_written(git_index *index, const git_index_entry *source_entry);
+-
+ /* Copy the current entries vector *and* increment the index refcount.
+  * Call `git_index__release_snapshot` when done.
+  */
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/odb.c b/third_party/libgit2-sys/libgit2/src/libgit2/odb.c
+index db7406e3c..76a0bb54b 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/odb.c
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/odb.c
+@@ -1575,28 +1575,12 @@ cleanup:
+ 
+ int git_odb_write(
+ 	git_oid *oid, git_odb *db, const void *data, size_t len, git_object_t type)
+-{
+-	int is_written;
+-
+-	return git_odb__write_told(&is_written, oid, db, data, len, type);
+-}
+-
+-/* Simple Git Desktop: README.md, patch 159 */
+-int git_odb__write_told(
+-	int *is_written,
+-	git_oid *oid,
+-	git_odb *db,
+-	const void *data,
+-	size_t len,
+-	git_object_t type)
+ {
+ 	git_object_id_options id_opts = GIT_OBJECT_ID_OPTIONS_INIT;
+ 	git_odb_stream *stream;
+ 	size_t i;
+ 	int error;
+ 
+-	*is_written = 0;
+-
+ 	id_opts.object_type = type;
+ 	id_opts.oid_type = db->options.oid_type;
+ 
+@@ -1630,8 +1614,6 @@ int git_odb__write_told(
+ 	}
+ 	git_mutex_unlock(&db->lock);
+ 
+-	*is_written = !error;
+-
+ 	if (!error || error == GIT_PASSTHROUGH)
+ 		return 0;
+ 
+@@ -1645,8 +1627,6 @@ int git_odb__write_told(
+ 	if ((error = stream->write(stream, data, len)) == 0)
+ 		error = stream->finalize_write(stream, oid);
+ 
+-	*is_written = !error;
+-
+ 	git_odb_stream_free(stream);
+ 	return error;
+ }
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/odb.h b/third_party/libgit2-sys/libgit2/src/libgit2/odb.h
+index 9701a7b68..4ec54d286 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/odb.h
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/odb.h
+@@ -147,19 +147,6 @@ int git_odb_backend_pack__read_nth_copy(git_rawobj *out, git_odb_backend *backen
+ /* freshen an entry in the object database */
+ int git_odb__freshen(git_odb *db, const git_oid *id);
+ 
+-/*
+- * Simple Git Desktop: README.md, patch 159. git_odb_write, which also tells whether
+- * it has written the object. If not, a file of that name was there and was made
+- * young; nobody has looked into it.
+- */
+-int git_odb__write_told(
+-	int *is_written,
+-	git_oid *oid,
+-	git_odb *db,
+-	const void *data,
+-	size_t len,
+-	git_object_t type);
+-
+ /* fully free the object; internal method, DO NOT EXPORT */
+ void git_odb_object__free(void *object);
+ 

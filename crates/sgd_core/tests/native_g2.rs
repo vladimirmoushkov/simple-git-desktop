@@ -233,6 +233,173 @@ fn a_second_certificate_in_one_operation_is_refused_and_gets_no_credentials() {
     assert!(!seen.is_empty() && seen.iter().all(|line| line.ends_with("auth=none")), "credentials were sent: {seen:?}");
 }
 
+/// The first request is answered under the accepted certificate, and the connection is closed. The next connection shows another
+/// certificate: nothing of the next request goes there, neither the address nor a header. The operation ends: it isn't begun again
+/// as one that has accepted nothing. The next operation does that, and the person sees the other certificate, before
+/// anything is sent. Once it is accepted, the first connection is used.
+#[test]
+fn each_connection_shows_its_certificate_before_anything_is_sent() {
+    gated!();
+    let scratch = Scratch::new("g2_each_connection");
+    let (a, b) = (harness::certificate("g2-each-a"), harness::certificate("g2-each-b"));
+    let server = tls_server("tls-each", &[&a, &b]);
+    let address = format!("https://localhost:{}", server.port);
+    let git = engine();
+    git.set_credential_store(FakeStore::with(&address, USER, PASSWORD));
+    git.trust_certificate("localhost", server.port, &std::fs::read(&a.2).unwrap());
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", &format!("{address}/a.git")]);
+    run_git(&work, &["config", "http.extraHeader", "X-Sgd-Secret: for-the-accepted-server-only"]);
+    let location = git.open(&work).unwrap();
+    let fetch = || no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+
+    let error = fetch();
+    let first = connections(&server);
+    println!("EVIDENCE|another certificate at the second connection|{first:?}");
+    assert_eq!(first.iter().map(|one| (one.0, one.1 > 0)).collect::<Vec<_>>(), [(0, true), (1, false)], "{first:?}");
+    assert!(certificate_changed(&error).is_some(), "not a certificate-changed error: {error:#}");
+
+    for nth in ["the next operation", "one more"] {
+        let before = connections(&server).len();
+        let error = fetch();
+        let came = connections(&server).split_off(before);
+        println!("EVIDENCE|another certificate at the first connection, {nth}|{came:?}");
+        assert!(!came.is_empty() && came.iter().all(|one| *one == (1, 0)), "{nth}: {came:?}");
+        let shown = untrusted_certificate(&error).unwrap_or_else(|| panic!("{nth}: not asked about: {error:#}"));
+        assert_eq!(shown.der, std::fs::read(&b.2).unwrap(), "{nth}");
+        // (the first one begins with the accepted certificate, and once more without; the next one knows)
+        assert!(came.len() == 1 || nth == "the next operation", "{nth}: {came:?}");
+    }
+
+    git.trust_certificate("localhost", server.port, &std::fs::read(&b.2).unwrap());
+    let before = connections(&server).len();
+    let error = fetch();
+    let came = connections(&server).split_off(before);
+    println!("EVIDENCE|the other one is accepted|{came:?}");
+    assert!(!came.is_empty() && came.iter().all(|one| *one == (1, 1)), "{came:?}: {error:#}");
+    assert!(needs_sign_in(&error).is_some(), "{error:#}");
+}
+
+/// For each connection the certificate that was shown, and how many requests came on it.
+fn connections(server: &harness::Server) -> Vec<(usize, usize)> {
+    let mut all = Vec::new();
+    for line in server.log_lines() {
+        match line.split(' ').collect::<Vec<_>>()[..] {
+            ["CONN", _, certificate] => all.push((certificate.strip_prefix("cert=").unwrap().parse().unwrap(), 0)),
+            ["REQ", nth, ..] => all[nth.parse::<usize>().unwrap()].1 += 1,
+            _ => {}
+        }
+    }
+    all
+}
+
+/// A certificate that the person has accepted counts whatever the system says of it: one that has expired since, one for another
+/// name, and one that the system trusts by now (`SGD_TEST_AUTHORITY`: a folder with an authority that this computer trusts). The
+/// request goes on the first connection.
+#[test]
+fn an_accepted_certificate_counts_at_the_first_connection() {
+    gated!();
+    let scratch = Scratch::new("g2_accepted");
+    let here = "DNS:localhost,IP:127.0.0.1";
+    let mut rows = vec![
+        ("by itself", harness::certificate("g2-accepted")),
+        ("expired", harness::certificate_as("g2-accepted-old", here, true)),
+        ("another name", harness::certificate_as("g2-accepted-name", "DNS:other.example", false)),
+    ];
+    if let Some(trusted) = std::env::var_os("SGD_TEST_AUTHORITY").map(PathBuf::from) {
+        let (cert, der) = (trusted.join("cert.pem"), scratch.path("trusted.der"));
+        std::fs::write(&der, harness::der_of(&cert)).unwrap();
+        rows.push(("trusted by the system, too", (cert, trusted.join("key.pem"), der)));
+    }
+    for (what, pair) in &rows {
+        let server = tls_server("tls-accepted", &[pair]);
+        let git = engine();
+        git.set_credential_store(Arc::new(FakeStore::default()));
+        let work = scratch.work(&what.replace([' ', ','], "-"));
+        run_git(&work, &["remote", "add", "origin", &format!("https://localhost:{}/a.git", server.port)]);
+        let location = git.open(&work).unwrap();
+        let fetch = || no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+        let is_trusted = what.starts_with("trusted");
+        let error = fetch();
+        assert_eq!(untrusted_certificate(&error).is_some(), !is_trusted, "{what}, not accepted yet: {error:#}");
+        assert_eq!(!requests(&server).is_empty(), is_trusted, "{what}, not accepted yet: {:?}", requests(&server));
+
+        git.trust_certificate("localhost", server.port, &std::fs::read(&pair.2).unwrap());
+        let before = connections(&server).len();
+        let error = fetch();
+        let came = connections(&server).split_off(before);
+        println!("EVIDENCE|an accepted certificate, {what}|{came:?}");
+        assert!(needs_sign_in(&error).is_some(), "{what}: {error:#}");
+        assert_eq!(came, [(0, 1)], "{what}");
+    }
+}
+
+/// A server with an accepted certificate leads to another one: there is no connection to it, whatever it would show.
+#[test]
+fn an_accepted_certificate_does_not_count_at_another_server() {
+    gated!();
+    let scratch = Scratch::new("g2_accepted_redirect");
+    let pair = harness::certificate("g2-accepted-redirect");
+    let other = tls_server("tls-redirect-target", &[&pair]);
+    let (cert, key) = (pair.0.display().to_string(), pair.1.display().to_string());
+    for host in ["localhost", "127.0.0.1"] {
+        let target = format!("https://{host}:{}{{path}}", other.port);
+        let options = ["--mode", "redirect", "--to", &target, "--cert", &cert, "--key", &key];
+        let first = harness::fixture(&format!("tls-redirect-{host}"), &options);
+        let git = engine();
+        git.set_credential_store(Arc::new(FakeStore::default()));
+        git.trust_certificate("localhost", first.port, &std::fs::read(&pair.2).unwrap());
+        let work = scratch.work(&format!("to-{host}"));
+        run_git(&work, &["remote", "add", "origin", &format!("https://localhost:{}/a.git", first.port)]);
+        let error = no_launch(|| git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None)).unwrap_err();
+        assert!(redirect_refused(&error).is_some(), "{host}: not a redirect error: {error:#}");
+        assert!(!requests(&first).is_empty(), "{host}: the first server was not asked");
+        assert_eq!(connections(&other), [], "{host}");
+    }
+}
+
+/// Behind a proxy it is the same. So it is when a server leads from http to https, the one other address that is followed (from port
+/// 80 to 443, which the proxy has elsewhere): the engine is asked again there.
+#[test]
+fn an_accepted_certificate_counts_behind_a_proxy_and_when_http_leads_to_https() {
+    gated!();
+    let scratch = Scratch::new("g2_accepted_proxy");
+    let (a, b) = (harness::certificate("g2-proxy-a"), harness::certificate("g2-proxy-b"));
+    let target = "https://git.example.test/a.git/info/refs?service=git-upload-pack";
+    let plain = harness::fixture("proxy-http", &["--mode", "redirect", "--to", target]);
+    for scheme in ["https", "http"] {
+        for (what, shown) in [("the accepted one", &a), ("another one", &b)] {
+            let row = format!("{scheme}, {what}");
+            let secure = tls_server("proxy-https", &[shown]);
+            let (http, https) = (format!("80:{}", plain.port), format!("443:{}", secure.port));
+            let proxy = harness::proxy("accepted", &["--map-port", &http, "--map-port", &https]);
+            let git = engine();
+            git.set_credential_store(Arc::new(FakeStore::default()));
+            let work = scratch.work(&row.replace([' ', ','], "-"));
+            run_git(&work, &["remote", "add", "origin", &format!("{scheme}://git.example.test/a.git")]);
+            run_git(&work, &["config", "http.proxy", &format!("http://127.0.0.1:{}", proxy.port)]);
+            let location = git.open(&work).unwrap();
+            let fetch = || no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+            let error = fetch();
+            let asked = untrusted_certificate(&error).unwrap_or_else(|| panic!("{row}: not asked about: {error:#}"));
+            assert!(requests(&secure).is_empty(), "{row}: {:?}", requests(&secure));
+
+            git.trust_certificate(&asked.host, asked.port, &std::fs::read(&a.2).unwrap());
+            let before = connections(&secure).len();
+            let error = fetch();
+            let came = connections(&secure).split_off(before);
+            println!("EVIDENCE|an accepted certificate behind a proxy, {row}|{came:?}");
+            if what == "the accepted one" {
+                assert!(needs_sign_in(&error).is_some(), "{row}: {error:#}");
+                assert_eq!(came, [(0, 1)], "{row}");
+            } else {
+                assert!(untrusted_certificate(&error).is_some(), "{row}: not asked about: {error:#}");
+                assert!(!came.is_empty() && came.iter().all(|one| *one == (0, 0)), "{row}: {came:?}");
+            }
+        }
+    }
+}
+
 // ---- 7: what a push reports ------------------------------------------------------------------------------------------
 
 /// Finding 7. A request to cancel that arrives once the objects are on their way was not ignored: the remote's own

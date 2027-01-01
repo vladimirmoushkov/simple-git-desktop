@@ -32,7 +32,7 @@ impl Git {
     fn patch_as_said(&self, location: &RepositoryLocation, request: &DiffRequest) -> Result<Vec<PatchLine>> {
         let declined = match native_patch::try_patch(self, location, request) {
             Ok(text) => {
-                return Ok(parse_patch(&split_patch_lines(&text, 1024 * 1024)));
+                return Ok(parse_patch(split_patch_lines(text, 1024 * 1024)));
             }
             Err(stop) => self.stopped("the patch of a file", stop)?,
         };
@@ -65,7 +65,7 @@ impl Git {
         if let Some(cancel) = cancel {
             cancel.check()?;
         }
-        let declined = match native_patch::try_export_patch(self, location, request) {
+        let declined = match native_patch::try_export_patch_to_show(self, location, request) {
             Ok(text) => {
                 for chunk in text.chunks(64 * 1024) {
                     if let Some(cancel) = cancel {

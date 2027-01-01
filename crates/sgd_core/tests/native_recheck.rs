@@ -195,9 +195,8 @@ fn a_header_is_not_sent_to_a_server_with_another_certificate_than_the_accepted_o
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
     assert!(certificate_changed(&error).is_some(), "not a certificate-changed error: {error:#}");
     let seen = requests(&server);
-    // WinHTTP shows the engine a certificate only after a first attempt, so nothing is sent on connection 0 either. The
-    // other clients do: that is the server the person trusted. Every later connection shows the other certificate.
-    let trusted = |line: &str| !cfg!(windows) && line.starts_with("REQ 0 ") && line.contains(" auth=none");
+    // (connection 0 is that of the server the person trusted. Every later connection shows the other certificate.)
+    let trusted = |line: &str| line.starts_with("REQ 0 ") && line.contains(" auth=none");
     assert!(
         seen.iter().all(|line| trusted(line) || (!line.contains("secret=yes") && line.ends_with("auth=none"))),
         "something was sent to a server with another certificate: {seen:?}"

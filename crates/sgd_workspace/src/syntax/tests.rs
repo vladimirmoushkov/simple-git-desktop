@@ -681,7 +681,12 @@ fn lexical_rules_keep_utf8_byte_offsets_and_existing_size_limits() {
     let doc = sgd_model::Document::build(
         &[
             PatchLine { text: "@@ -0,0 +1 @@".into(), kind: PatchLineKind::Hunk, old_line: None, new_line: None },
-            PatchLine { text: format!("+{text}"), kind: PatchLineKind::Added, old_line: None, new_line: Some(1) },
+            PatchLine {
+                text: format!("+{text}").into(),
+                kind: PatchLineKind::Added,
+                old_line: None,
+                new_line: Some(1),
+            },
         ],
         sgd_model::MAX_SOURCE_ROWS,
     );

@@ -675,6 +675,157 @@ fn what_the_person_writes_during_the_removal_is_never_deleted() {
     assert!(!wt.exists());
 }
 
+/// The checks have seen every file, and the first one is about to go: what another program does to a committed file now
+/// is not deleted. Its folder can also have become a link to another one, with a file of this name and of the same content in it.
+#[test]
+fn a_committed_file_that_another_program_changes_during_the_deletes_stays() {
+    let relative = "sub/deep/b.txt";
+    let same_time = |path: &Path, change: &dyn Fn()| {
+        let before = std::fs::metadata(path).unwrap().modified().unwrap();
+        change();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(before).unwrap();
+    };
+    for row in ["edited", "edited with its size and time as before", "its folder is a link", "gone", "held open"] {
+        if row == "held open" && !cfg!(windows) {
+            continue;
+        }
+        let s = sides(&format!("rm_during_{}", row.replace(' ', "_")), &["wts/one"]);
+        let wt = s.native_root.join("wts/one");
+        let content = std::fs::read(wt.join(relative)).unwrap();
+        let (outside, moved) = (s._sb.path("outside"), s._sb.path("moved"));
+        std::fs::create_dir_all(&outside).unwrap();
+        same_time(&wt.join(relative), &|| {});
+        std::fs::write(outside.join("b.txt"), &content).unwrap();
+        let time = std::fs::metadata(wt.join(relative)).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(outside.join("b.txt")).unwrap().set_modified(time).unwrap();
+        let other: Vec<u8> = content.iter().map(|byte| byte.to_ascii_uppercase()).collect();
+        assert_ne!(other, content, "fixture: the text has a letter to change");
+        let is_open = std::rc::Rc::new(std::cell::RefCell::new(None::<std::fs::File>));
+        let (file, to, away, new, hold) =
+            (wt.join(relative), outside.clone(), moved.clone(), other.clone(), is_open.clone());
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+            if at == "worktree:removals" {
+                let folder = file.parent().unwrap();
+                match row {
+                    "edited" => std::fs::write(&file, "a longer text that somebody writes\n").unwrap(),
+                    "gone" => std::fs::remove_file(&file).unwrap(),
+                    "its folder is a link" => {
+                        std::fs::rename(folder, &away).unwrap();
+                        link_to_folder(folder, &to);
+                    }
+                    "held open" => *hold.borrow_mut() = Some(without_sharing(&file)),
+                    _ => same_time(&file, &|| std::fs::write(&file, &new).unwrap()),
+                }
+            }
+            None
+        })));
+        let outcome = native_side(&s, "wts/one", 0);
+        sgd_core::native_write::set_failpoint(None);
+        drop(is_open.take());
+        assert_eq!(std::fs::read(outside.join("b.txt")).unwrap(), content, "{row}: {outcome:?}");
+        if row == "gone" {
+            assert_eq!(outcome, Outcome::Done, "{row}");
+            continue;
+        }
+        let Outcome::Partial(told) = &outcome else { panic!("{row}: {outcome:?}") };
+        let (there, expected) = match row {
+            "edited" => (wt.join(relative), b"a longer text that somebody writes\n".to_vec()),
+            "its folder is a link" => (moved.join("b.txt"), content),
+            "held open" => (wt.join(relative), content),
+            _ => (wt.join(relative), other),
+        };
+        assert_eq!(std::fs::read(there).unwrap(), expected, "{row}: {told}");
+        assert!(told.contains("sub/deep"), "{row}: {told}");
+        assert!(!wt.join("a.txt").exists(), "{row}: the other files are gone");
+        assert!(s.native.join(".git/worktrees/one").exists(), "{row}: it stays registered");
+    }
+}
+
+/// A folder whose files are being deleted cannot be exchanged for another one, nor can one above it.
+#[cfg(windows)]
+#[test]
+fn a_folder_cannot_be_moved_while_its_committed_files_are_deleted() {
+    let s = sides("rm_folder_held", &["wts/one"]);
+    let wt = s.native_root.join("wts/one");
+    let refused = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (root, answers, moved) = (wt.clone(), refused.clone(), s._sb.path("moved"));
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == "worktree:folder-held" {
+            // (the worktree's own folder is held for its first file, and so is each one below for its files)
+            let below = std::fs::rename(root.join("sub/deep"), &moved).map_err(|error| error.raw_os_error());
+            if below.is_ok() {
+                std::fs::rename(&moved, root.join("sub/deep")).unwrap();
+            }
+            let itself = std::fs::rename(&root, &moved).map_err(|error| error.raw_os_error());
+            answers.borrow_mut().push((below.is_err(), itself.is_err()));
+        }
+        None
+    })));
+    let outcome = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert_eq!(outcome, Outcome::Done);
+    let answers = refused.borrow();
+    assert!(answers.len() > 1 && answers.iter().all(|(_, itself)| *itself), "{answers:?}");
+    assert!(answers.iter().any(|(below, _)| *below), "{answers:?}");
+}
+
+/// While the folder is opened, a link stands above it, and when it is looked at, the real one is back: what was opened is a
+/// folder outside, with a file of the same name, size and time in it. That file stays, and the committed one goes.
+#[cfg(windows)]
+#[test]
+fn a_folder_that_was_opened_through_a_link_is_not_the_one_whose_files_are_deleted() {
+    let s = sides("rm_opened_through_link", &["wts/one"]);
+    let wt = s.native_root.join("wts/one");
+    let (outside, moved) = (s._sb.path("outside"), s._sb.path("moved"));
+    let content = std::fs::read(wt.join("sub/deep/b.txt")).unwrap();
+    let time = std::fs::metadata(wt.join("sub/deep/b.txt")).unwrap().modified().unwrap();
+    std::fs::create_dir_all(outside.join("deep")).unwrap();
+    std::fs::write(outside.join("deep/b.txt"), &content).unwrap();
+    std::fs::File::options().write(true).open(outside.join("deep/b.txt")).unwrap().set_modified(time).unwrap();
+    let exchanged = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (sub, to, is_exchanged) = (wt.join("sub"), outside.clone(), exchanged.clone());
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == "worktree:removals" {
+            std::fs::rename(&sub, &moved).unwrap();
+            junction(&sub, &to);
+        }
+        // (the first folder that is opened below the link)
+        if at == "worktree:folder-opened" && moved.exists() && std::fs::rename(&to, to.with_extension("free")).is_err()
+        {
+            std::fs::remove_dir(&sub).unwrap();
+            std::fs::rename(&moved, &sub).unwrap();
+            is_exchanged.set(true);
+        } else if to.with_extension("free").exists() {
+            std::fs::rename(to.with_extension("free"), &to).unwrap();
+        }
+        None
+    })));
+    let outcome = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(exchanged.get(), "a folder was opened through the link: {outcome:?}");
+    assert_eq!(std::fs::read(outside.join("deep/b.txt")).unwrap(), content);
+    assert_eq!(outcome, Outcome::Done);
+    assert!(!wt.exists());
+}
+
+#[cfg(unix)]
+fn link_to_folder(link: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_to_folder(link: &Path, target: &Path) {
+    junction(link, target);
+}
+
+/// Open as programs open a file that nobody else may read or delete meanwhile.
+fn without_sharing(path: &Path) -> std::fs::File {
+    let mut options = std::fs::File::options();
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    options.read(true).open(path).unwrap()
+}
+
 /// Git was told not to look at these files, so its status is silent about an edit in them: the removal looks itself.
 #[test]
 fn an_edit_in_a_file_git_does_not_look_at_stops_the_removal() {
@@ -1708,4 +1859,188 @@ fn a_store_that_leads_into_the_folder_does_not_let_it_go() {
             assert_eq!(std::fs::read_to_string(store.join(&name)).unwrap(), "hello\n", "{case}");
         }
     }
+}
+
+/// The last copy of a content whose blob is missing or damaged (a crash can leave an object empty or full of zeros) is the
+/// file. Git does not look, and deletes it.
+#[test]
+fn a_file_whose_blob_is_not_whole_does_not_go() {
+    let blob = |repo: &Path, name: &str| git_ok(repo, &["rev-parse", &format!("HEAD:{name}")]).trim().to_string();
+    let damage = |repo: &Path, name: &str, kind: &str| {
+        let id = blob(repo, name);
+        let file = repo.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let length = std::fs::metadata(&file).unwrap().len() as usize;
+        let mut rights = std::fs::metadata(&file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rights.set_readonly(false);
+        std::fs::set_permissions(&file, rights).unwrap();
+        match kind {
+            "missing" => std::fs::remove_file(&file).unwrap(),
+            "empty" => std::fs::write(&file, "").unwrap(),
+            _ => std::fs::write(&file, vec![0; length]).unwrap(),
+        }
+    };
+    for is_settled in [true, false] {
+        for (kind, names) in [
+            ("missing", &["sub/deep/b.txt"][..]),
+            ("empty", &["sub/deep/b.txt"]),
+            ("zeros", &["sub/deep/b.txt"]),
+            ("missing", &["sub/deep/b.txt", "a.txt"]),
+        ] {
+            let case = format!("{kind} {} settled {is_settled}", names.len());
+            let s = sides(&format!("wtrm_blob_{kind}_{}_{is_settled}", names.len()), &["wt"]);
+            if is_settled {
+                // (an index younger than the files: they are not read again then)
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+                both(&s, |root| {
+                    git_ok(&root.join("wt"), &["update-index", "-q", "--refresh", "--force-write-index"]);
+                });
+            }
+            for repo in [&s.git, &s.native] {
+                names.iter().for_each(|name| damage(repo, name, kind));
+            }
+            let before = dump(&s.native, &s.native_root);
+            assert_eq!(git_side(&s, "wt", 0), Outcome::Done, "{case}");
+            assert!(!s.git_root.join("wt").exists(), "{case}");
+            let outcome = native_side(&s, "wt", 0);
+            let Outcome::Refused(said) = &outcome else { panic!("{case}: {outcome:?}") };
+            assert!(said.contains("nothing was changed"), "{case}: {said}");
+            // (of two the first in the order of the index)
+            if kind == "missing" {
+                assert!(said.contains(&blob(&s.native, names.last().unwrap())), "{case}: {said}");
+            }
+            assert_eq!(dump(&s.native, &s.native_root), before, "{case}");
+            assert_eq!(std::fs::read_to_string(s.native_root.join("wt/sub/deep/b.txt")).unwrap(), "b\n", "{case}");
+        }
+    }
+}
+
+/// In a partial clone the blob of a file outside the sparse checkout may not be there. The file is not there either, so nothing
+/// can be lost with it. One that is there all the same is judged like any other, and by what stands there alone: its times can
+/// be those of its entry (on Windows a file written within one second with the checkout is enough, as the index has no number
+/// of the file there).
+#[test]
+fn a_file_outside_a_sparse_checkout_keeps_a_worktree_only_when_it_is_there() {
+    // (the case; what stands at the file's place; whether its blob is here; whether Git and ours remove the worktree)
+    let cases = [
+        ("away", None, true, true, true),
+        ("partial", None, false, true, true),
+        ("own", Some("own text\n"), true, false, false),
+        ("own_partial", Some("own text\n"), false, false, false),
+        ("own_as_long", Some("o\n"), true, false, false),
+        // (the status counts such a file as not looked at, whatever is in it: see docs/REFUSALS.md)
+        ("same", Some("b\n"), true, true, false),
+        ("same_partial", Some("b\n"), false, true, false),
+    ];
+    let mut wrong = Vec::new();
+    for (case, there, has_blob, git_goes, we_go) in cases {
+        for with_its_second in [false, true] {
+            if with_its_second && there.is_none() {
+                continue;
+            }
+            let case = if with_its_second { format!("{case}_in_its_second") } else { case.to_string() };
+            let s = sides(&format!("wtrm_sparse_{case}"), &["wt"]);
+            both(&s, |root| {
+                let wt = root.join("wt");
+                git_ok(&wt, &["sparse-checkout", "set", "--no-cone", "/*", "!/sub/"]);
+                assert!(!wt.join("sub").exists(), "{case}: the fixture leaves the folder out");
+                if let Some(text) = there {
+                    write(&wt, "sub/deep/b.txt", text);
+                }
+                if with_its_second {
+                    give_the_entry_the_files_second(&wt, "sub/deep/b.txt");
+                }
+                if !has_blob {
+                    let id = git_ok(&root.join("repo"), &["rev-parse", "HEAD:sub/deep/b.txt"]);
+                    let objects = root.join("repo/.git/objects");
+                    let (folder, file) = id.trim().split_at(2);
+                    std::fs::rename(objects.join(folder).join(file), objects.join("away")).unwrap();
+                }
+            });
+            let gits = git_side(&s, "wt", 0);
+            if (gits == Outcome::Done) != git_goes {
+                wrong.push(format!("{case}: Git: {gits:?}"));
+            }
+            let outcome = native_side(&s, "wt", 0);
+            evidence(&format!("outside a sparse checkout, {case}"), format!("{outcome:?}"));
+            let folder = s.native_root.join("wt");
+            let text = std::fs::read_to_string(folder.join("sub/deep/b.txt")).ok();
+            let is_whole = text.as_deref() == there && folder.join("a.txt").exists();
+            if (outcome == Outcome::Done) != we_go || folder.exists() == we_go || (!we_go && !is_whole) {
+                wrong.push(format!("{case}: {outcome:?}; there: {}; whole: {is_whole}", folder.exists()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same after a removal that stopped halfway: the next one goes by the marker and does not ask the status, so the proof
+/// alone keeps what the person has written there since. Without the file it finishes.
+#[test]
+fn a_file_outside_a_sparse_checkout_stays_when_a_stopped_removal_is_finished() {
+    let mut wrong = Vec::new();
+    // (the case; what the person writes; whether the blob of the file is here)
+    let cases = [("own", "own text\n", true), ("own_as_long", "o\n", true), ("same_partial", "b\n", false)];
+    for (case, text, has_blob) in cases {
+        for with_its_second in [false, true] {
+            let case = if with_its_second { format!("{case}_in_its_second") } else { case.to_string() };
+            let s = sides(&format!("wtrm_sparse_stop_{case}"), &["wt"]);
+            let (wt, file) = (s.native_root.join("wt"), s.native_root.join("wt/sub/deep/b.txt"));
+            git_ok(&wt, &["sparse-checkout", "set", "--no-cone", "/*", "!/sub/"]);
+            if !has_blob {
+                let id = git_ok(&s.native, &["rev-parse", "HEAD:sub/deep/b.txt"]);
+                let objects = s.native.join(".git/objects");
+                let (folder, name) = id.trim().split_at(2);
+                std::fs::rename(objects.join(folder).join(name), objects.join("away")).unwrap();
+            }
+            sgd_core::native_write::set_failpoint(Some(Box::new(|at| {
+                (at == "worktree-remove:files-gone").then_some(false)
+            })));
+            let first = native_side(&s, "wt", 0);
+            sgd_core::native_write::set_failpoint(None);
+            assert!(matches!(first, Outcome::Partial(_)), "{case}: {first:?}");
+            assert!(!wt.join("a.txt").exists() && !wt.join("sub").exists(), "{case}: the files are gone");
+
+            write(&wt, "sub/deep/b.txt", text);
+            if with_its_second {
+                give_the_entry_the_files_second(&wt, "sub/deep/b.txt");
+            }
+            let second = native_side(&s, "wt", 0);
+            evidence(&format!("outside a sparse checkout after a stop, {case}"), format!("{second:?}"));
+            // (still there: the marker counted, so this was not the status's answer)
+            let is_marked = s.native.join(".git/worktrees/wt/sgd-removing").exists();
+            if second == Outcome::Done || std::fs::read_to_string(&file).ok().as_deref() != Some(text) || !is_marked {
+                wrong.push(format!("{case}: {second:?}; there: {}; marked: {is_marked}", file.exists()));
+                continue;
+            }
+            std::fs::remove_file(&file).unwrap();
+            let third = native_side(&s, "wt", 0);
+            if third != Outcome::Done || wt.exists() {
+                wrong.push(format!("{case}: without the file: {third:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// As if the file at `path` had been checked out in the second in which it was written: whoever compares it has to read it.
+fn give_the_entry_the_files_second(folder: &Path, path: &str) {
+    let mut index = git2::Repository::open(folder).unwrap().index().unwrap();
+    let mut entry = index.get_path(Path::new(path), 0).unwrap();
+    assert!(entry.flags_extended & 0x4000 != 0, "the file is marked as left out");
+    let meta = std::fs::symlink_metadata(folder.join(path)).unwrap();
+    let seconds = |time: std::io::Result<std::time::SystemTime>| {
+        time.unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i32
+    };
+    // (the time of the index that stands for the change is the creation's on Windows)
+    #[cfg(unix)]
+    let changed = std::os::unix::fs::MetadataExt::ctime(&meta) as i32;
+    #[cfg(not(unix))]
+    let changed = seconds(meta.created());
+    entry.mtime = git2::IndexTime::new(seconds(meta.modified()), 1);
+    entry.ctime = git2::IndexTime::new(changed, 1);
+    entry.file_size = meta.len() as u32;
+    (entry.ino, entry.dev) = (0, 0);
+    index.add(&entry).unwrap();
+    index.write().unwrap();
 }

@@ -24,7 +24,7 @@ fn measure(label: &str, a: impl Fn() -> usize, b: impl Fn() -> usize) {
 }
 
 fn main() {
-    let patch = |kind, text: String, n| PatchLine { text, kind, old_line: n, new_line: n };
+    let patch = |kind, text: String, n| PatchLine { text: text.into(), kind, old_line: n, new_line: n };
     let long = "аб界🍎e\u{301}".repeat(16_384);
     let doc = Document::build(
         &[

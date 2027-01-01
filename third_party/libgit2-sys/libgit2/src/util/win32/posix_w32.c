@@ -43,6 +43,7 @@
 unsigned long git_win32__createfile_sharemode =
  FILE_SHARE_READ | FILE_SHARE_WRITE;
 int git_win32__retries = 10;
+volatile long git_win32__movable = GIT_WIN32_MOVABLE_MADE | GIT_WIN32_MOVABLE_RENAMED;
 
 /*
  * Simple Git Desktop: README.md, patch 126. How long this thread still waits
@@ -615,55 +616,43 @@ int p_open(const char *path, int flags, ...)
 		0);
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 155. A new file with the right to give it
+ * another name while it is open (p_rename_open). It is tried once: whoever is
+ * refused makes the file with p_open, and that says the reason.
+ */
+int p_creat_movable(const char *path, mode_t mode)
+{
+	git_win32_path wpath;
+	struct open_opts opts = {0};
+	int fd;
+
+	if (git_win32_path_from_utf8(wpath, path) < 0)
+		return -1;
+
+	open_opts_from_posix(&opts, O_RDWR | O_CREAT | O_EXCL, mode);
+	opts.access |= DELETE;
+
+	if (!(git_win32__movable & GIT_WIN32_MOVABLE_MADE)) {
+		errno = EACCES;
+		return -1;
+	}
+
+	if ((fd = open_once(wpath, &opts)) == GIT_RETRY) {
+		set_errno();
+		return -1;
+	}
+
+	return fd;
+}
+
 int p_creat(const char *path, mode_t mode)
 {
 	return p_open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
 }
 
-int p_utimes(const char *path, const struct p_timeval times[2])
+static int set_times(HANDLE handle, const struct p_timeval times[2])
 {
-	git_win32_path wpath;
-	int fd, error;
-	DWORD attrs_orig, attrs_new = 0;
-	struct open_opts opts = { 0 };
-
-	if (git_win32_path_from_utf8(wpath, path) < 0)
-		return -1;
-
-	attrs_orig = GetFileAttributesW(wpath);
-
-	if (attrs_orig & FILE_ATTRIBUTE_READONLY) {
-		attrs_new = attrs_orig & ~FILE_ATTRIBUTE_READONLY;
-
-		if (!SetFileAttributesW(wpath, attrs_new)) {
-			git_error_set(GIT_ERROR_OS, "failed to set attributes");
-			return -1;
-		}
-	}
-
-	open_opts_from_posix(&opts, O_RDWR, 0);
-
-	if ((fd = open_once(wpath, &opts)) < 0) {
-		error = -1;
-		goto done;
-	}
-
-	error = p_futimes(fd, times);
-	close(fd);
-
-done:
-	if (attrs_orig != attrs_new) {
-		DWORD os_error = GetLastError();
-		SetFileAttributesW(wpath, attrs_orig);
-		SetLastError(os_error);
-	}
-
-	return error;
-}
-
-int p_futimes(int fd, const struct p_timeval times[2])
-{
-	HANDLE handle;
 	FILETIME atime = { 0 }, mtime = { 0 };
 
 	if (times == NULL) {
@@ -678,13 +667,46 @@ int p_futimes(int fd, const struct p_timeval times[2])
 		git_win32__timeval_to_filetime(&mtime, times[1]);
 	}
 
+	return SetFileTime(handle, NULL, &atime, &mtime) ? 0 : -1;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 163. The right to set the times is all
+ * that is asked for. A file that is read-only gives it, and keeps its mark.
+ */
+int p_utimes(const char *path, const struct p_timeval times[2])
+{
+	git_win32_path wpath;
+	HANDLE handle;
+	int error;
+
+	if (git_win32_path_from_utf8(wpath, path) < 0)
+		return -1;
+
+	handle = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+	if (handle == INVALID_HANDLE_VALUE) {
+		set_errno();
+		return -1;
+	}
+
+	if ((error = set_times(handle, times)) < 0)
+		set_errno();
+
+	CloseHandle(handle);
+	return error;
+}
+
+int p_futimes(int fd, const struct p_timeval times[2])
+{
+	HANDLE handle;
+
 	if ((handle = (HANDLE)_get_osfhandle(fd)) == INVALID_HANDLE_VALUE)
 		return -1;
 
-	if (SetFileTime(handle, NULL, &atime, &mtime) == 0)
-		return -1;
-
-	return 0;
+	return set_times(handle, times);
 }
 
 int p_getcwd(char *buffer_out, size_t size)
@@ -963,6 +985,42 @@ int p_rename(const char *from, const char *to)
 		return -1;
 
 	do_with_retries(rename_once(wfrom, wto), ensure_writable(wto));
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 155. Gives the open file, which
+ * p_creat_movable made, another name on the same drive. It never takes the place
+ * of a file. One try, and no error is told: whoever is refused closes the file and
+ * calls p_rename.
+ */
+int p_rename_open(int fd, const char *to)
+{
+	union {
+		FILE_RENAME_INFO info;
+		char room[sizeof(FILE_RENAME_INFO) + sizeof(git_win32_path)];
+	} place;
+	git_win32_path wto;
+	size_t len;
+
+	if (!(git_win32__movable & GIT_WIN32_MOVABLE_RENAMED) ||
+	    git_win32_path_from_utf8(wto, to) < 0)
+		return -1;
+
+	len = wcslen(wto) * sizeof(wchar_t);
+
+	memset(&place.info, 0, sizeof(place.info));
+	place.info.ReplaceIfExists = FALSE;
+	place.info.FileNameLength = (DWORD)len;
+	memcpy(place.info.FileName, wto, len + sizeof(wchar_t));
+
+	if (!SetFileInformationByHandle((HANDLE)_get_osfhandle(fd), FileRenameInfo,
+			&place, (DWORD)(sizeof(place.info) + len)))
+		return -1;
+
+	if (!(git_win32__movable & GIT_WIN32_MOVABLE_DONE))
+		InterlockedOr(&git_win32__movable, GIT_WIN32_MOVABLE_DONE);
+
+	return 0;
 }
 
 int p_recv(GIT_SOCKET socket, void *buffer, size_t length, int flags)

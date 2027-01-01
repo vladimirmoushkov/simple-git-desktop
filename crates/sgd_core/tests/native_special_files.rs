@@ -381,7 +381,12 @@ fn a_pipe_that_comes_just_before_the_file_is_opened_is_not_waited_for() {
         sandbox.write(&repo, ".gitattributes", "*.none text\n");
         sandbox.write(&repo, ".gitignore", "*.none\n");
         sandbox.commit(&repo, "rules");
-        if what != "switch" {
+        if what == "switch" {
+            // (a time that the index doesn't have, so the file is read whatever second Git wrote the two in)
+            let earlier = std::time::SystemTime::now() - Duration::from_secs(3_600);
+            let file = std::fs::File::options().write(true).open(repo.join("a.txt")).unwrap();
+            file.set_modified(earlier).unwrap();
+        } else {
             same_size(&repo);
         }
         let before = run(&repo, &["ls-files", "--stage"]);

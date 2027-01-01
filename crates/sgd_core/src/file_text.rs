@@ -4,9 +4,9 @@
 use crate::errors::{git_error, unsupported_error};
 use crate::model::RepositoryLocation;
 use crate::native;
+use crate::native_write::tree_paths::TreePaths;
 use crate::{Cancel, Git};
 use anyhow::Result;
-use git2::ObjectType;
 use std::io::Read;
 use std::path::Path;
 
@@ -48,7 +48,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<FileText> {
         cancel.check()?;
-        if path.is_empty() || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        if crate::native_write::path_rules::is_invalid_to_show(path, commit.is_some()) {
             return Err(crate::cancel::invalid_argument("a path inside the repository is needed"));
         }
         if let (None, Some(worktree)) = (commit, &location.worktree_path) {
@@ -73,16 +73,19 @@ impl Git {
             let tree = found
                 .and_then(|commit| commit.tree())
                 .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
-            let Ok(entry) = tree.get_path(Path::new(path)) else { return Ok(FileText::Missing) };
-            if entry.kind() != Some(ObjectType::Blob) {
+            // (by its bytes: `Tree::get_path` has the rules of Windows for a path)
+            let entry = TreePaths::of(repo, tree.id()).and_then(|mut paths| paths.get(path));
+            let Ok(Some((id, mode))) = entry else { return Ok(FileText::Missing) };
+            // (a folder, a submodule)
+            if matches!(mode & 0o170000, 0o040000 | 0o160000) {
                 return Ok(FileText::NotAFile);
             }
             let odb = repo.odb()?;
-            let (size, _) = odb.read_header(entry.id())?;
+            let (size, _) = odb.read_header(id)?;
             if size as u64 > FILE_VIEW_LIMIT {
                 return Ok(FileText::TooLarge);
             }
-            Ok(judged(odb.read(entry.id())?.data().to_vec()))
+            Ok(judged(odb.read(id)?.data().to_vec()))
         })
     }
 }

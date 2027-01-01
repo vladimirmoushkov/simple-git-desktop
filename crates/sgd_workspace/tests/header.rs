@@ -3608,7 +3608,11 @@ fn a_switch_that_cannot_be_finished_does_not_offer_a_stash(cx: &mut TestAppConte
             .map(|dialog| dialog.read_with(cx, |dialog, _| dialog.message.to_string()))
     });
     assert_eq!(asked, None, "{}", header.error_details(cx));
-    assert!(header.error_details(cx).contains("Keep a copy of your version"), "{}", header.error_details(cx));
+    assert!(
+        header.error_details(cx).contains("Move your versions out of the repository's folder"),
+        "{}",
+        header.error_details(cx)
+    );
     assert_eq!(std::fs::read_to_string(main.join("file.txt")).unwrap(), "edited\n");
     assert_eq!(cli(&main, &["stash", "list"]), "");
 }

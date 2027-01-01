@@ -70,6 +70,26 @@ GIT_EXTERN(void) git_server_wait_set_callback(git_server_wait_cb callback);
 #define GIT_SERVER_WAIT_SLICE 50
 
 extern bool git_server_wait__asks(void);
+
+/*
+ * Simple Git Desktop: README.md, patch 157. Which certificate of the server
+ * `host` has the person accepted? Asked on the thread of the operation, which
+ * is for one port. `sha256` has 32 bytes.
+ */
+enum {
+	/* Before the first request: 1 and its SHA-256, or 0 for none. */
+	GIT_SERVER_ACCEPTED_KNOWN = 0,
+	/* The server showed another one than `sha256`, and nothing was sent. 1 when
+	 * the operation may begin again without it, 0 when it has gone by it
+	 * before, and ends. */
+	GIT_SERVER_ACCEPTED_ANOTHER = 1
+};
+
+typedef int (*git_server_accepted_cb)(int what, const char *host, unsigned char *sha256);
+
+GIT_EXTERN(void) git_server_accepted_set_callback(git_server_accepted_cb callback);
+
+extern bool git_server_accepted__ask(int what, const char *host, unsigned char *sha256);
 extern void git_server_wait__tell(int what);
 /* For a question whose answer is a number; `value` when nobody answers. */
 extern int git_server_wait__ask(int what, int value);

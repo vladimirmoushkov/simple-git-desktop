@@ -175,6 +175,7 @@ pub enum git_reflog_entry {}
 pub enum git_describe_result {}
 pub enum git_packbuilder {}
 pub enum git_odb {}
+pub type git_odb_new_pack_cb = Option<extern "C" fn(path: *const c_char, payload: *mut c_void) -> c_int>;
 pub enum git_pack_outside {}
 pub const GIT_PACK_OUTSIDE_TREE: c_uint = 1;
 pub const GIT_PACK_OUTSIDE_COMMIT: c_uint = 2;
@@ -527,6 +528,8 @@ pub struct git_remote_callbacks {
     pub push_transfer_progress: git_push_transfer_progress_cb,
     pub push_update_reference: git_push_update_reference_cb,
     pub push_negotiation: git_push_negotiation,
+    // Simple Git Desktop: README.md, patch 150
+    pub push_listed: git_push_listed_cb,
     pub transport: git_transport_cb,
     pub remote_ready: git_remote_ready_cb,
     pub payload: *mut c_void,
@@ -618,6 +621,17 @@ pub type git_transport_certificate_check_cb =
     Option<extern "C" fn(*mut git_cert, c_int, *const c_char, *mut c_void) -> c_int>;
 pub type git_push_negotiation =
     Option<extern "C" fn(*mut *const git_push_update, size_t, *mut c_void) -> c_int>;
+
+pub type git_push_listed_cb = Option<
+    extern "C" fn(
+        *mut *const git_push_update,
+        size_t,
+        *mut *const git_remote_head,
+        size_t,
+        *mut git_packbuilder,
+        *mut c_void,
+    ) -> c_int,
+>;
 
 pub type git_push_update_reference_cb =
     Option<extern "C" fn(*const c_char, *const c_char, *mut c_void) -> c_int>;
@@ -2297,6 +2311,9 @@ pub type git_stash_cb = Option<
 pub type git_packbuilder_foreach_cb =
     Option<extern "C" fn(*const c_void, size_t, *mut c_void) -> c_int>;
 
+pub type git_packbuilder_object_cb =
+    Option<extern "C" fn(*const git_oid, git_object_t, size_t, *mut c_void) -> c_int>;
+
 pub type git_odb_foreach_cb =
     Option<extern "C" fn(id: *const git_oid, payload: *mut c_void) -> c_int>;
 
@@ -3803,6 +3820,24 @@ extern "C" {
         payload: *mut c_void,
         written: *mut size_t,
     ) -> c_int;
+    // Simple Git Desktop: defined in index.c; see README.md, section 156.
+    pub fn git_index__edit(
+        index: *mut git_index,
+        gone: *const *const c_char,
+        gone_length: size_t,
+        come: *const *const git_index_entry,
+        come_length: size_t,
+    ) -> c_int;
+    // Simple Git Desktop: defined in index.c and odb.c; see README.md, section 159.
+    pub fn git_index__add_written(index: *mut git_index, entry: *const git_index_entry) -> c_int;
+    pub fn git_odb__write_told(
+        is_written: *mut c_int,
+        out: *mut git_oid,
+        odb: *mut git_odb,
+        data: *const c_void,
+        len: size_t,
+        otype: git_object_t,
+    ) -> c_int;
     // Simple Git Desktop: defined in index.c; see README.md, section 70.
     pub fn git_index__read_buffer(index: *mut git_index, buffer: *const c_char, len: size_t) -> c_int;
     pub fn git_index__set_path(index: *mut git_index, path: *const c_char, moved: c_int) -> c_int;
@@ -4789,6 +4824,11 @@ extern "C" {
         cb: git_packbuilder_foreach_cb,
         payload: *mut c_void,
     ) -> c_int;
+    pub fn git_packbuilder_foreach_object(
+        pb: *mut git_packbuilder,
+        cb: git_packbuilder_object_cb,
+        payload: *mut c_void,
+    ) -> c_int;
     pub fn git_packbuilder_object_count(pb: *mut git_packbuilder) -> size_t;
     pub fn git_packbuilder_written(pb: *mut git_packbuilder) -> size_t;
     pub fn git_packbuilder_set_callbacks(
@@ -4893,6 +4933,8 @@ extern "C" {
 
     // (added by Simple Git Desktop: README.md, patch 57)
     pub fn git_odb_set_promisor(odb: *mut git_odb, promisor: c_int);
+    // (added by Simple Git Desktop: README.md, patch 164)
+    pub fn git_odb_set_new_pack(odb: *mut git_odb, callback: git_odb_new_pack_cb, payload: *mut c_void);
     // (these are added by Simple Git Desktop: README.md, patch 60)
     pub fn git_pack_outside_new(out: *mut *mut git_pack_outside, odb: *mut git_odb) -> c_int;
     pub fn git_pack_outside_free(outside: *mut git_pack_outside);

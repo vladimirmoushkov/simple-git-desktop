@@ -6,9 +6,13 @@ mod common;
 
 use common::{Sandbox, command, native, run, run_input};
 use sgd_core::Cancel;
+use sgd_core::native_write::set_failpoint;
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 
 /// A server of its own on 127.0.0.1, for the repositories below a folder. It ends with the value.
 struct Served {
@@ -81,6 +85,29 @@ fn refs(folder: &Path) -> String {
 fn fetch(folder: &Path) -> anyhow::Result<()> {
     let git = native(Vec::new());
     git.fetch(&git.open(folder)?, &Cancel::new(), None).map(|_| ())
+}
+
+/// Fetches, and says how many packs came. Each has its `.keep` file until the references are written, and none has one afterwards.
+fn fetch_kept(folder: &Path) -> (anyhow::Result<()>, usize) {
+    let packs = folder.join(".git/objects/pack");
+    let with = move |ending: &str| -> BTreeSet<String> {
+        let names = std::fs::read_dir(&packs).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.filter_map(|name| name.strip_suffix(ending).map(str::to_string)).collect()
+    };
+    let (before, came) = (with(".pack"), Rc::new(Cell::new(0)));
+    let (look, count) = (with.clone(), came.clone());
+    set_failpoint(Some(Box::new(move |step| {
+        if step == "fetch:references" {
+            let new: BTreeSet<String> = look(".pack").difference(&before).cloned().collect();
+            assert_eq!(look(".keep"), new);
+            count.set(new.len());
+        }
+        None
+    })));
+    let ended = fetch(folder);
+    set_failpoint(None);
+    assert_eq!(with(".keep"), BTreeSet::new());
+    (ended, came.get())
 }
 
 fn git_fetch(folder: &Path) -> std::process::Output {
@@ -209,7 +236,12 @@ fn compare_left_over(bench: &Bench, address: &str, served: Option<&Served>) {
         let by_git = git_fetch(theirs);
         assert!(by_git.status.success() && whole(theirs).status.success(), "{case}, Git: {by_git:?}");
         let before = served.map(Served::lists);
-        if let Err(error) = fetch(ours) {
+        let (ended, came) = fetch_kept(ours);
+        // (libgit2 asks a server for the one branch, and then all is asked for; a folder gives both at once)
+        if served.is_some() && *case == "the commit, all branches" && came != 2 {
+            wrong.push(format!("{case}: {came} packs"));
+        }
+        if let Err(error) = ended {
             wrong.push(format!("{case}: {error:#}"));
             continue;
         }

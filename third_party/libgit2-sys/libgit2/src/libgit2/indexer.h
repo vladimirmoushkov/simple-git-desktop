@@ -13,7 +13,9 @@
 
 extern void git_indexer__set_fsync(git_indexer *idx, int do_fsync);
 extern void git_indexer__set_promisor(git_indexer *idx, int promisor);
+extern int git_indexer__set_own_pack(git_indexer *idx);
 extern void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside);
+extern void git_indexer__set_new_pack(git_indexer *idx, git_odb_new_pack_cb callback, void *payload);
 extern void git_indexer__set_threads(git_indexer *idx, unsigned int threads, size_t keep_most);
 
 /* The same, with what `pack.threads` and `core.deltaBaseCacheLimit` of the repository say (odb_pack.c) */

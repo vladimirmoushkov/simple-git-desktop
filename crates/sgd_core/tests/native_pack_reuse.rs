@@ -662,6 +662,157 @@ fn threads_do_not_change_the_pack() {
     }
 }
 
+unsafe extern "C" {
+    /// Of the last search for deltas: the bytes to compare, and the most that one piece of it had (libgit2 patch 149).
+    static mut git_packbuilder__compared: isize;
+    static mut git_packbuilder__compared_in_one: isize;
+}
+
+/// What has to be compared can lie close together among the objects: here the files of one new commit, beside many in a pack. One
+/// thread had all of it then. The pack stays the same for any number of threads, and versions of one file stay together.
+#[test]
+fn what_is_compared_is_shared_among_the_threads() {
+    let _one = THREADS.lock().unwrap_or_else(|broken| broken.into_inner());
+    let sandbox = Sandbox::new("pack_reuse_shares");
+    let work = many_loose(&sandbox, "work", 2_500);
+    repack(&work, &[]);
+    // (twelve files of each name: only the folder is another one)
+    for file in 0..240 {
+        let content = text(file / 12, 900) + &format!("{file}\n") + &text(file, 40);
+        sandbox.write(&work, &format!("new{}/part-{}.txt", file % 12, file / 12), &content);
+    }
+    sandbox.commit(&work, "larger files");
+    let four_times = |of: &str| {
+        let mut packs = Vec::new();
+        for (nth, threads) in [1, 2, 8, 8].into_iter().enumerate() {
+            run(&work, &["config", "pack.threads", &threads.to_string()]);
+            packs.push(push_with_threads(&sandbox, &work, &format!("{of}-{nth}"), 1_000).0);
+        }
+        assert!(packs.iter().all(|pack| *pack == packs[0]), "{of}");
+        // SAFETY: two counters; nothing is pushed while they are read.
+        let (all, one) = unsafe { (git_packbuilder__compared, git_packbuilder__compared_in_one) };
+        println!("EVIDENCE|shares: {of}: {one} of {all} bytes to compare in one piece, a pack of {}", packs[0].len());
+        (all, one, entries(&sandbox.path(&[&format!("{of}-0")])))
+    };
+    let (all, one, stored) = four_times("many");
+    assert!(all > 3_000_000 && one < all / 4, "{one} of {all}");
+    assert!(stored.values().filter(|entry| entry.base.is_some()).count() > 200);
+
+    // two versions of a file that is like no other, and larger than all of them together
+    let mut lines: Vec<String> =
+        (0..700_000).map(|line: u64| format!("{:x}", line.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
+    for version in 0..2 {
+        lines[350_000] = format!("version {version}");
+        sandbox.write(&work, "large.bin", &lines.join("\n"));
+        sandbox.commit(&work, &format!("a large file, version {version}"));
+    }
+    let versions = [1, 0].map(|back| run(&work, &["rev-parse", &format!("HEAD~{back}:large.bin")]));
+    let (all, one, stored) = four_times("one-large");
+    let large: isize = versions.iter().map(|id| run(&work, &["cat-file", "-s", id]).parse::<isize>().unwrap()).sum();
+    assert_eq!(versions.iter().filter(|id| stored[*id].base.is_some()).count(), 1, "one of them is a delta");
+    assert!(one >= large && one < all - (all - large) / 2, "{one} of {all}, and the large file has {large}");
+}
+
+/// `size` bytes in lines that are like no others.
+fn numbers(seed: u64, size: usize) -> Vec<String> {
+    let mut state = seed;
+    let mut next = |_| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        format!("{state:016x}\n")
+    };
+    (0..size / 17).map(&mut next).collect()
+}
+
+/// `count` files, each with another line changed than the one before it, under the names that `name` gives.
+fn write_alike(sandbox: &Sandbox, work: &Path, count: usize, size: usize, name: impl Fn(usize) -> String) {
+    let mut lines = numbers(1, size);
+    for version in 0..count {
+        let at = version * 7919 % lines.len();
+        lines[at] = format!("version {version}\n");
+        sandbox.write(work, &name(version), &lines.concat());
+    }
+}
+
+/// The sizes of Git's packs of `HEAD`: with the files sorted by their own names, as libgit2 does it, and by their whole paths, as Git
+/// does it by itself. (Both name the base of a delta in full, as libgit2 does. `git push` gives its distance and sends about 1 % less.)
+fn sizes_of_git(sandbox: &Sandbox, work: &Path, threads: usize) -> [u64; 2] {
+    let own_name = |line: &str| match line.split_once(' ') {
+        Some((id, path)) => format!("{id} {}\n", path.rsplit('/').next().unwrap()),
+        None => format!("{line}\n"),
+    };
+    let own_names: String = run(work, &["rev-list", "--objects", "HEAD"]).lines().map(own_name).collect();
+    let lists: [(&str, &str, &[&str]); 2] = [("own", &own_names, &[]), ("whole", "HEAD\n", &["--revs"])];
+    lists.map(|(kind, list, how)| {
+        let to = sandbox.path(&[&format!("git-{kind}-{threads}")]);
+        let name = run_input(work, list, &[&["pack-objects", "-q"], how, &[to.to_str().unwrap()]].concat());
+        std::fs::metadata(sandbox.path(&[&format!("git-{kind}-{threads}-{name}.pack")])).unwrap().len()
+    })
+}
+
+/// The search for deltas is cut into pieces for the threads. What is alike can lie on both sides of a cut, under any names: the pack
+/// is as small as Git's all the same, whatever number of threads either has, and no chain of deltas is longer than it may be.
+///
+/// There are two bars. 5 % over Git's pack of the same list with the same names is for the cuts. 10 % over the pack that Git makes by
+/// itself is for the order, which differs: Git sorts by the whole path.
+#[test]
+fn a_pack_is_no_larger_than_gits_where_files_are_alike() {
+    let _one = THREADS.lock().unwrap_or_else(|broken| broken.into_inner());
+    type Make = fn(&Sandbox, &Path);
+    let histories: [(&str, Make); 6] = [
+        ("few large files alike", |sandbox, work| {
+            write_alike(sandbox, work, 25, 400_000, |nth| format!("large-{nth}.txt"));
+        }),
+        ("versions of a file under other names", |sandbox, work| {
+            write_alike(sandbox, work, 200, 60_000, |nth| format!("large-{nth}.txt"));
+        }),
+        ("nothing alike", |sandbox, work| {
+            for nth in 0..40 {
+                sandbox.write(work, &format!("other-{nth}.txt"), &numbers(nth * 7 + 3, 100_000).concat());
+            }
+        }),
+        ("small files alike in many folders", |sandbox, work| {
+            write_alike(sandbox, work, 1_000, 3_000, |nth| format!("folder-{nth}/part.txt"));
+        }),
+        // The hard one for the second bar: Git's order finds more here. It does so for some hundred files up to about 1,000. With 2,000
+        // ours is the smaller pack, and the row would show nothing.
+        ("the same under many names", |sandbox, work| {
+            write_alike(sandbox, work, 1_000, 3_000, |nth| format!("folder-{nth}/part-{}.txt", nth % 97));
+        }),
+        ("a large file beside small ones", |sandbox, work| {
+            write_alike(sandbox, work, 500, 3_000, |nth| format!("folder-{nth}/part.txt"));
+            sandbox.write(work, "large.bin", &numbers(99, 5_000_000).concat());
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (nth, (what, make)) in histories.into_iter().enumerate() {
+        let sandbox = Sandbox::new(&format!("pack_reuse_alike_{nth}"));
+        let work = sandbox.init("work");
+        make(&sandbox, &work);
+        sandbox.commit(&work, what);
+        let mut first = Vec::new();
+        for threads in [1, 2, 4, 8] {
+            run(&work, &["config", "pack.threads", &threads.to_string()]);
+            let [own_names, whole_paths] = sizes_of_git(&sandbox, &work, threads);
+            let to = format!("to-{threads}");
+            let (ours, _) = push_with_threads(&sandbox, &work, &to, 1_000);
+            let deep = depth(&entries(&sandbox.path(&[&to])));
+            let size = ours.len() as u64;
+            let row = format!(
+                "{what}, {threads} threads: Git {own_names} bytes by own names and {whole_paths} by whole paths, ours {size}, {deep} deep"
+            );
+            println!("EVIDENCE|alike: {row}");
+            if threads == 1 {
+                first = ours.clone();
+            }
+            let is_small = size <= own_names + own_names / 20 && size <= whole_paths + whole_paths / 10;
+            if ours != first || !is_small || deep > 50 {
+                wrong.push(row);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// What a thread can't read ends the push with its words, and a cancel reaches all of them.
 #[test]
 fn threads_end_with_an_error_and_with_a_cancel() {

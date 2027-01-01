@@ -285,6 +285,18 @@ fn a_merge_with_a_conflict_in_a_large_file_is_aborted() {
     }
 }
 
+/// The same resolution, in a file that the index trusts by its times: its pointer is in Git, its content only in the file.
+#[test]
+fn a_content_that_only_the_file_has_is_stored_when_its_times_are_trusted() {
+    let pair = stopped("lfs_conflict_trusted", How::Merge);
+    pair.ours.sandbox.write_bytes(&pair.ours.seed, "a.bin", &big(99, 12_000));
+    let index = std::fs::File::options().write(true).open(pair.ours.seed.join(".git/index")).unwrap();
+    index.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    pair.git.abort_merge(&pair.at, &["a.bin".to_string()], None, &Cancel::new()).unwrap();
+    assert_eq!(std::fs::read(pair.ours.seed.join("a.bin")).unwrap(), big(21, 7_000));
+    assert!(has_stored(&pair.ours.seed, &big(99, 12_000)));
+}
+
 #[test]
 fn a_pick_with_a_conflict_in_a_large_file_is_aborted_and_skipped() {
     for skip in [false, true] {

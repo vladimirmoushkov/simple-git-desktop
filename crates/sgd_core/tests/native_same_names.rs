@@ -12,13 +12,15 @@ use sgd_core::{Cancel, CherryPickOptions};
 use std::path::{Path, PathBuf};
 use support::*;
 
+/// (Names that are one file on the disk have texts of different lengths, or the same text: Git compares times by the second, so of
+/// one length in one second it says "modified" or nothing, as the second ends before the index is written or after.)
 type Case = (&'static str, &'static [(&'static str, &'static str)]);
 const CASES: [Case; 6] = [
     ("two", &[("C.TXT", "five"), ("c.txt", "sixx-longer")]),
     ("three-equal", &[("SAME.txt", "s"), ("Same.txt", "s"), ("same.txt", "s")]),
-    ("folders", &[("E/x", "1"), ("e/y", "22"), ("E/X", "3")]),
+    ("folders", &[("E/x", "1"), ("e/y", "22"), ("E/X", "333")]),
     ("file-folder", &[("A", "one"), ("a/b.txt", "two")]),
-    ("deep", &[("k/l/M.txt", "1"), ("k/l/m.txt", "2"), ("k/L/m.txt", "3")]),
+    ("deep", &[("k/l/M.txt", "1"), ("k/l/m.txt", "22"), ("k/L/m.txt", "333")]),
     ("letters", &[("\u{c9}.txt", "upper"), ("\u{e9}.txt", "in lower case")]),
 ];
 

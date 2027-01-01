@@ -730,7 +730,7 @@ mod tests {
     /// A patch of two hunks: line 2 replaced and a line added after it; line 20 removed.
     fn patch() -> Vec<PatchLine> {
         let line = |kind, text: &str, old: Option<u32>, new: Option<u32>| PatchLine {
-            text: text.to_string(),
+            text: text.to_string().into(),
             kind,
             old_line: old,
             new_line: new,

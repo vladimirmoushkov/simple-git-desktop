@@ -36,9 +36,14 @@ fn openssl(dir: &Path, args: &[&str]) {
     assert!(output.status.success(), "openssl {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// Who signs in where the server asks for it.
+pub const SIGN_IN: (&str, &str) = ("person", "a-word");
+
 impl Server {
-    pub fn start() -> Server {
-        let folder = environment().root.join("https");
+    /// `secure`: https, not http. `asks`: the server wants a sign-in for every request. `distance`: so many milliseconds
+    /// there and back.
+    pub fn start(secure: bool, asks: bool, distance: u32) -> Server {
+        let folder = environment().root.join(format!("https-{secure}-{asks}-{distance}"));
         let root = folder.join("repositories");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -48,26 +53,33 @@ impl Server {
         )
         .unwrap();
         // a CA and a certificate signed by it: a certificate that is itself a CA is refused as a server's
-        openssl(
-            &folder,
-            &[
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "2",
-                "-subj",
-                "/CN=sgd-test-ca",
-                "-addext",
-                "basicConstraints=critical,CA:TRUE",
-                "-keyout",
-                "ca.key",
-                "-out",
-                "ca.pem",
-            ],
-        );
+        // (SGD_TEST_AUTHORITY: a folder with an authority that this computer trusts, as it does a public server's)
+        if let Some(trusted) = std::env::var_os("SGD_TEST_AUTHORITY") {
+            for name in ["ca.key", "ca.pem"] {
+                std::fs::copy(Path::new(&trusted).join(name), folder.join(name)).expect("the authority");
+            }
+        } else {
+            openssl(
+                &folder,
+                &[
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "2",
+                    "-subj",
+                    "/CN=sgd-test-ca",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-keyout",
+                    "ca.key",
+                    "-out",
+                    "ca.pem",
+                ],
+            );
+        }
         openssl(
             &folder,
             &[
@@ -110,7 +122,13 @@ impl Server {
             .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
         let mut command = Command::new(python);
         command.arg("-I").arg(script).arg("--git").arg(common::git_executable()).arg("--root").arg(&root);
-        command.arg("--tls-cert").arg(folder.join("cert.pem")).arg("--tls-key").arg(folder.join("key.pem"));
+        if secure {
+            command.arg("--tls-cert").arg(folder.join("cert.pem")).arg("--tls-key").arg(folder.join("key.pem"));
+        }
+        command.args(["--distance", &distance.to_string()]);
+        if asks {
+            command.args(["--user", SIGN_IN.0, "--password", SIGN_IN.1]);
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = command.spawn().expect("start the HTTPS server");
         let mut line = String::new();

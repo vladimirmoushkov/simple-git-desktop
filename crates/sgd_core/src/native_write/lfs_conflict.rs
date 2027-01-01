@@ -140,7 +140,7 @@ pub(super) fn enter(
     reading: &Reading,
 ) -> Result<(), String> {
     let id = taken_over(&txn.repo, file, path, known, reading).map_err(|error| super::path_removal::reason(&error))?;
-    txn.stage_stored(path, id, meta).map_err(|error| error.message().to_string())
+    txn.stage_stored(path, id.into(), meta).map_err(|error| error.message().to_string())
 }
 
 #[cfg(test)]

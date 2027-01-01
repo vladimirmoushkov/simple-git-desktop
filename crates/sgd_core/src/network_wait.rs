@@ -10,12 +10,15 @@
 //! A push over http tells here, too, what has become of its request (patch 54): nothing is out, it is being sent, all of it is
 //! out. Only from its first byte on can a push that ends badly have changed the remote.
 //!
+//! Before the first request to a server it asks here which certificate the person has accepted there (patch 157, Windows).
+//!
 //! libgit2 asks on the thread that waits, which is the one that started the operation, so what it needs is kept per thread:
 //! an operation that is cancelled stops no other one.
 
 use crate::cancel::Cancel;
+use crate::network_certificates::{Hash, Known};
 use std::cell::RefCell;
-use std::ffi::c_int;
+use std::ffi::{CStr, c_char, c_int, c_uchar};
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,6 +35,9 @@ const PUSH_ALONE: c_int = 9;
 const LEAST_TLS: c_int = 10;
 const NO_TLS: c_int = 11;
 
+const ACCEPTED_KNOWN: c_int = 0;
+const ACCEPTED_ANOTHER: c_int = 1;
+
 /// What the server may have got of the request that carries a push.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PushRequest {
@@ -45,6 +51,7 @@ pub(crate) enum PushRequest {
 
 unsafe extern "C" {
     fn git_server_wait_set_callback(callback: Option<extern "C" fn(c_int, c_int) -> c_int>);
+    fn git_server_accepted_set_callback(callback: Option<extern "C" fn(c_int, *const c_char, *mut c_uchar) -> c_int>);
 }
 
 struct Waiting {
@@ -64,6 +71,8 @@ struct Waiting {
     least_tls: c_int,
     /// The last connection failed because the server and this computer found no version of TLS for both.
     no_tls: bool,
+    /// The certificates that the person has accepted.
+    known: Known,
 }
 
 thread_local! {
@@ -108,6 +117,29 @@ extern "C" fn answer(what: c_int, value: c_int) -> c_int {
         .unwrap_or(if matches!(what, LIMIT | PUSH_KEEP | LEAST_TLS) { value } else { 0 })
 }
 
+/// libgit2 gives a name that ends in a NUL, and room for 32 bytes. (Never a panic into C, as above: then nothing is known.)
+extern "C" fn accepted(what: c_int, host: *const c_char, hash: *mut c_uchar) -> c_int {
+    if host.is_null() || hash.is_null() {
+        return 0;
+    }
+    // SAFETY: see above; both are there until this returns, and nobody else has them.
+    let (host, hash) = unsafe { (CStr::from_ptr(host), &mut *hash.cast::<Hash>()) };
+    let Ok(host) = host.to_str() else { return 0 };
+    let answer = WAITING.try_with(|waiting| {
+        let waiting = waiting.try_borrow().ok()?;
+        let known = &waiting.last()?.known;
+        match what {
+            ACCEPTED_KNOWN => {
+                *hash = known.of(host)?;
+                Some(true)
+            }
+            ACCEPTED_ANOTHER => Some(known.begins_again_without(host, *hash)),
+            _ => None,
+        }
+    });
+    c_int::from(answer.ok().flatten().unwrap_or(false))
+}
+
 /// The answer of the engine, for a test that stands between libgit2 and it.
 #[doc(hidden)]
 pub fn server_wait_answer_for_tests(what: c_int, value: c_int) -> c_int {
@@ -135,9 +167,12 @@ pub(crate) struct Waits {
 pub(crate) fn begin(cancel: &Cancel, work_limit: Option<std::time::Duration>) -> Waits {
     static CALLBACK: Once = Once::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    // SAFETY: a plain function that lives as long as the process; it is set before the first connection of any thread,
+    // SAFETY: two plain functions that live as long as the process; they are set before the first connection of any thread,
     // as every connection begins here.
-    CALLBACK.call_once(|| unsafe { git_server_wait_set_callback(Some(answer)) });
+    CALLBACK.call_once(|| unsafe {
+        git_server_wait_set_callback(Some(answer));
+        git_server_accepted_set_callback(Some(accepted));
+    });
     let work_limit = work_limit.map_or(0, |limit| limit.as_millis().clamp(1, c_int::MAX as u128) as c_int);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     WAITING.with(|waiting| {
@@ -151,6 +186,7 @@ pub(crate) fn begin(cancel: &Cancel, work_limit: Option<std::time::Duration>) ->
             push_alone: false,
             least_tls: 0,
             no_tls: false,
+            known: Known::default(),
         });
     });
     Waits { id, _here: std::marker::PhantomData }
@@ -181,6 +217,16 @@ impl Waits {
     /// The connections of this operation have TLS 1.`minor` or later.
     pub(crate) fn least_tls(&self, minor: u8) {
         self.with(|one| one.least_tls = 10 + c_int::from(minor));
+    }
+
+    /// The certificates that the person has accepted, for the first request to each server.
+    pub(crate) fn knows(&self, known: Known) {
+        self.with(|one| one.known = known);
+    }
+
+    /// The operation goes by this one (DER) from now on.
+    pub(crate) fn holds(&self, host: &str, der: &[u8]) {
+        self.with(|one| one.known.hold(host, der));
     }
 
     /// The last connection failed because the server and this computer found no version of TLS for both.
@@ -269,6 +315,36 @@ mod tests {
             (12, false, true),
             "a connection of its own"
         );
+    }
+
+    /// What libgit2 gets, by its own way of asking.
+    fn asked(what: c_int, host: &CStr, mut hash: Hash) -> Option<Hash> {
+        (accepted(what, host.as_ptr(), hash.as_mut_ptr()) == 1).then_some(hash)
+    }
+
+    #[test]
+    fn the_accepted_certificate_is_asked_for_by_the_operation_that_connects() {
+        use crate::network_certificates::{Accepted, hash_of};
+        let (host, none) = (c"one.test", [0; 32]);
+        assert_eq!(asked(ACCEPTED_KNOWN, host, none), None, "nobody connects");
+        let a = Accepted { host: "one.test".into(), port: 8443, hash: hash_of(b"a") };
+        let known = || Known::new(8443, vec![a.clone()], Default::default());
+        let outer = begin(&Cancel::new(), None);
+        assert_eq!(asked(ACCEPTED_KNOWN, host, none), None, "nothing is accepted");
+        outer.knows(known());
+        assert_eq!(asked(ACCEPTED_KNOWN, host, none), Some(a.hash));
+        assert_eq!(asked(ACCEPTED_KNOWN, c"two.test", none), None);
+        assert_eq!(asked(ACCEPTED_KNOWN, c"\xff", none), None);
+        {
+            let _inner = begin(&Cancel::new(), None);
+            assert_eq!(asked(ACCEPTED_KNOWN, host, none), None, "an operation of its own");
+        }
+        outer.holds("one.test", b"a");
+        assert_eq!(asked(ACCEPTED_ANOTHER, host, a.hash), None, "it has gone by one: no way back");
+        assert_eq!(asked(ACCEPTED_KNOWN, host, none), Some(a.hash));
+        outer.knows(known());
+        assert_eq!(asked(ACCEPTED_ANOTHER, host, a.hash), Some(a.hash), "it had gone by none yet");
+        assert_eq!(asked(ACCEPTED_KNOWN, host, none), None);
     }
 
     #[test]

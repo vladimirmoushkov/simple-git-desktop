@@ -1,0 +1,22 @@
+diff --git a/crates/sgd_core/src/native_write/worktree_guard.rs b/crates/sgd_core/src/native_write/worktree_guard.rs
+index a2bfaf0c4..cbc92123b 100644
+--- a/crates/sgd_core/src/native_write/worktree_guard.rs
++++ b/crates/sgd_core/src/native_write/worktree_guard.rs
+@@ -703,7 +703,7 @@ impl<'a> Disk<'a> {
+             self.listings.insert(folder.to_path_buf(), listed);
+         }
+         // (the disk wasn't asked for this name, whoever wants it: the folder is read after all)
+-        let is_known = |listed: &Listed| !matches!(listed, Listed::Asked(names) if !names.contains_key(part));
++        let is_known = |listed: &Listed| !matches!(listed, Listed::Asked(_) if false);
+         if !self.listings.get(folder).is_some_and(|listed| is_known(listed)) {
+             let listed = self.list_for_all(folder, true);
+             self.listings.insert(folder.to_path_buf(), listed);
+@@ -723,7 +723,7 @@ impl<'a> Disk<'a> {
+                 Err(name)
+             }
+             Listed::Folder(listing) => Ok(Some(Known::Listing(listing))),
+-            Listed::Asked(names) => Ok(Some(Known::Asked(names[part]))),
++            Listed::Asked(names) => Ok(Some(Known::Asked(names.get(part).copied().unwrap_or(false)))),
+         }
+     }
+ 

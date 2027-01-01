@@ -841,6 +841,7 @@ static int pack_backend__writepack(struct git_odb_writepack **out,
 
 	git_indexer__set_promisor(writepack->indexer, odb->promisor);
 	git_indexer__set_outside(writepack->indexer, odb->outside);
+	git_indexer__set_new_pack(writepack->indexer, odb->new_pack, odb->new_pack_payload);
 	git_indexer__use_settings(writepack->indexer, odb);
 
 	writepack->parent.backend = _backend;

@@ -48,7 +48,7 @@ pub fn plain(name: &str) -> String {
         let words = part.split_inclusive(|c: char| !c.is_ascii_alphanumeric());
         words
             .map(|word| {
-                // (`pack_git2_0123456789abidx.lock`: the ending can follow at once)
+                // (`tmp_pack_git2_0123456789abidx.lock`: the ending can follow at once)
                 let digits = word.find(|c: char| !is_hex(c)).unwrap_or(word.len());
                 let is_number = word[..digits].bytes().all(|byte| byte.is_ascii_digit())
                     && !word[digits..].starts_with(|c: char| c.is_ascii_alphanumeric());
@@ -59,7 +59,13 @@ pub fn plain(name: &str) -> String {
             })
             .collect()
     };
-    name.split('/').map(one).collect::<Vec<_>>().join("/")
+    let parts: Vec<&str> = name.split('/').collect();
+    let is_of_objects =
+        |at: usize| at > 0 && parts[at - 1] == "objects" && parts[at].len() == 2 && parts[at].chars().all(is_hex);
+    (0..parts.len())
+        .map(|at| if is_of_objects(at) { "#".to_string() } else { one(parts[at]) })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Gives the files of the checkout `folder` one old time, which its index knows then. `is_young`: the index has that time too, so

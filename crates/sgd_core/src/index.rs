@@ -3,6 +3,7 @@
 //! It never writes and never takes the index lock.
 
 use crate::folded_names::FoldedPaths;
+use crate::native_write::path_rules::is_invalid_name;
 use crate::object_id::{Format, IdHead, IdTail};
 use std::collections::HashMap;
 use std::io::Read;
@@ -453,6 +454,7 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
     let mut id_tails = Vec::with_capacity(if ID > size_of::<IdHead>() { count.min(1 << 22) } else { 0 });
     let mut offset = 12usize;
     let mut previous: Vec<u8> = Vec::new();
+    let mut needs_extension = false;
     for at in 0..count {
         if at % 4096 == 0 && stops() {
             return None;
@@ -489,6 +491,14 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
         }
         let name: String;
         let invalid_text: bool;
+        // (a folder of a sparse index is an entry that ends in a slash, and what a split index replaces has no name: who reads
+        // such an index refuses it by the extension)
+        let is_folder = mode & 0o170000 == 0o040000;
+        // (`from`: the folders before it are those of a name that was looked at)
+        let is_name = |name: &[u8], from: usize| {
+            let end = name.len() - usize::from(is_folder && name.ends_with(b"/"));
+            name.is_empty() || name.get(from..end).is_none_or(|rest| !is_invalid_name(rest, cfg!(windows)))
+        };
         if version == 4 {
             // Prefix compression: varint N = bytes to drop from the previous path, then a NUL-terminated suffix.
             let strip = read_offset_varint(data, &mut offset)? as usize;
@@ -496,15 +506,25 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
                 return None;
             }
             let terminator = data[offset..end].iter().position(|b| *b == 0)?;
-            let mut bytes = previous[..previous.len() - strip].to_vec();
+            let kept = &previous[..previous.len() - strip];
+            let mut bytes = Vec::with_capacity(kept.len() + terminator);
+            bytes.extend_from_slice(kept);
+            // (what Windows asks goes by the whole name)
+            let known = memchr::memrchr(b'/', kept).filter(|_| !cfg!(windows)).map_or(0, |at| at + 1);
             bytes.extend_from_slice(&data[offset..offset + terminator]);
             offset += terminator + 1;
+            if !is_name(&bytes, known) {
+                return None;
+            }
             name = String::from_utf8_lossy(&bytes).into_owned();
             invalid_text = std::str::from_utf8(&bytes).is_err();
             previous = bytes;
         } else {
             let terminator = data[offset..end].iter().position(|b| *b == 0)?;
             let raw = &data[offset..offset + terminator];
+            if !is_name(raw, 0) {
+                return None;
+            }
             name = String::from_utf8_lossy(raw).into_owned();
             invalid_text = std::str::from_utf8(raw).is_err();
             // Entries are padded with 1..8 NULs to a multiple of eight bytes.
@@ -513,6 +533,7 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
                 return None;
             }
         }
+        needs_extension |= is_folder || name.is_empty();
         entries.push(IndexEntry {
             path: name,
             mode,
@@ -539,6 +560,9 @@ fn parse<const ID: usize>(data: &[u8], ids: Format, stops: &dyn Fn() -> bool) ->
         }
         extensions.push(signature);
         offset += 8 + size;
+    }
+    if needs_extension && !extensions.iter().any(|extension| extension == "link" || extension == "sdir") {
+        return None;
     }
     let index = IndexFile {
         version,
@@ -763,6 +787,117 @@ mod side_by_side_tests {
                 let index = read_index(&file, ids).unwrap();
                 assert!(index.is_whole && index.entries.len() == entries, "{ids:?}, {entries}");
                 assert_eq!(CHECKSUM_THREADS.get() - before, threads, "{ids:?}, {entries}");
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    /// An index of `version` 2 or 4 whose checksum is left out (zeros), with these names and modes and one empty extension.
+    /// `shares`: a name of version 4 takes from the one before what it can.
+    fn bytes(names: &[(&str, u32)], version: u32, shares: bool, extension: &[u8]) -> Vec<u8> {
+        let mut out = [b"DIRC".as_slice(), &version.to_be_bytes(), &(names.len() as u32).to_be_bytes()].concat();
+        let mut last = "";
+        for (name, mode) in names {
+            let begun = out.len();
+            out.extend([0; 24]);
+            out.extend(mode.to_be_bytes());
+            out.extend([0; 12]);
+            out.extend([7; 20]);
+            out.extend((name.len() as u16).to_be_bytes());
+            if version == 4 {
+                let kept = last.bytes().zip(name.bytes()).take_while(|(one, other)| shares && one == other).count();
+                out.push((last.len() - kept) as u8);
+                out.extend(&name.as_bytes()[kept..]);
+                out.push(0);
+                last = name;
+            } else {
+                out.extend(name.as_bytes());
+                out.resize(begun + (out.len() - begun) / 8 * 8 + 8, 0);
+            }
+        }
+        if !extension.is_empty() {
+            out.extend(extension);
+            out.extend(0u32.to_be_bytes());
+        }
+        out.extend([0; 20]);
+        out
+    }
+
+    /// Which names an index can have: this reader and libgit2's, which the writes use, have one answer.
+    #[test]
+    fn both_readers_refuse_the_same_names() {
+        const FILE: u32 = 0o100644;
+        const FOLDER: u32 = 0o040000;
+        let folder = std::env::temp_dir().join(format!("sgd-index-names-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("index");
+        // the names | an extension | what this reader says, libgit2's
+        type Row = (&'static [(&'static str, u32)], &'static str, bool, bool);
+        let rows: [Row; 25] = [
+            (&[("a", FILE), ("a/b", FILE)], "", true, true),
+            (&[("...", FILE), ("a./..b", FILE), ("a/.b", FILE)], "", true, true),
+            (&[("a", 0o160000)], "", true, true),
+            (&[("a//b", FILE)], "", false, false),
+            (&[("a/", FILE)], "", false, false),
+            (&[("a/", 0o160000)], "", false, false),
+            (&[("a/./b", FILE)], "", false, false),
+            (&[("a/..", FILE)], "", false, false),
+            (&[("..", FILE)], "", false, false),
+            (&[(".", FILE)], "", false, false),
+            (&[("a/b", FILE), ("a//b", FILE)], "", false, false),
+            (&[("a/b", FILE), ("a/", FILE)], "", false, false),
+            (&[("a/.b", FILE), ("a/.", FILE)], "", false, false),
+            (&[("a/..b", FILE), ("a/..", FILE)], "", false, false),
+            (&[("a/b/c", FILE), ("a/b/c/", FILE)], "", false, false),
+            // a folder of a sparse index and a replaced entry of a split one: the extension says what it is
+            (&[("a/", FOLDER)], "sdir", true, false),
+            (&[("a/b/c", FILE), ("a/b/", FOLDER), ("a/b/c", FILE)], "sdir", true, false),
+            (&[("a/b", FILE), ("a//", FOLDER)], "sdir", false, false),
+            (&[("a/b/", FOLDER), ("a/b//c", FILE)], "sdir", false, false),
+            (&[("", FILE), ("a", FILE)], "link", true, false),
+            (&[("a/", FOLDER)], "", false, false),
+            (&[("", FILE), ("a", FILE)], "", false, false),
+            (&[("/", FOLDER)], "sdir", false, false),
+            (&[("a//", FOLDER)], "sdir", false, false),
+            (&[("", FOLDER)], "", false, false),
+        ];
+        for (names, extension, ours, of_libgit2) in rows {
+            for (version, shares) in [(2, false), (4, false), (4, true)] {
+                let bytes = bytes(names, version, shares, extension.as_bytes());
+                let what = format!("version {version}, {shares}, {extension}: {names:?}");
+                assert_eq!(entries_of(&bytes, Format::Sha1, &|| false).is_some(), ours, "{what}");
+                std::fs::write(&file, &bytes).unwrap();
+                let read = Format::Sha1.open_index(&file);
+                assert_eq!(read.is_ok(), of_libgit2, "{what}");
+                // (the extension is what it names then, or the writes would say that the index is damaged)
+                let refused = read.err().map(|error| error.message().to_string()).unwrap_or_default();
+                assert_eq!(refused.contains("invalid entry"), !ours, "{what}: {refused}");
+                // and nobody adds a name to an index that could not be read again
+                let mut index = Format::Sha1.new_index().unwrap();
+                let added = names.iter().filter(|(_, mode)| *mode != FOLDER).try_for_each(|(name, mode)| {
+                    let (time, id) = (git2::IndexTime::new(0, 0), git2::Oid::from_bytes(&[7; 20])?);
+                    index.add(&git2::IndexEntry {
+                        ctime: time,
+                        mtime: time,
+                        dev: 0,
+                        ino: 0,
+                        mode: *mode,
+                        uid: 0,
+                        gid: 0,
+                        file_size: 0,
+                        id,
+                        flags: 0,
+                        flags_extended: 0,
+                        path: name.as_bytes().to_vec(),
+                    })
+                });
+                let has_folder = names.iter().any(|(_, mode)| *mode == FOLDER);
+                assert!(has_folder || added.is_ok() == of_libgit2, "{what}: {added:?}");
             }
         }
         std::fs::remove_dir_all(&folder).unwrap();

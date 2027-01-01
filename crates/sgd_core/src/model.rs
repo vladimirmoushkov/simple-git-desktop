@@ -269,10 +269,97 @@ pub enum PatchLineKind {
     Context,
 }
 
+/// The text of one line of a patch: a part of one text that the lines of a patch share, so a patch of a million lines
+/// is one buffer and not a million. It reads as a `str`. A line that is kept after its patch is gone is kept as a `String`
+/// (`to_string`): a `PatchText` holds the whole buffer.
+#[derive(Clone)]
+pub struct PatchText {
+    all: std::sync::Arc<String>,
+    start: usize,
+    end: usize,
+}
+
+impl PatchText {
+    /// The part `range` of `all`, which must lie on characters' edges.
+    pub fn part(all: &std::sync::Arc<String>, range: std::ops::Range<usize>) -> PatchText {
+        debug_assert!(all.get(range.clone()).is_some());
+        PatchText { all: std::sync::Arc::clone(all), start: range.start, end: range.end }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.all[self.start..self.end]
+    }
+}
+
+impl std::ops::Deref for PatchText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for PatchText {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<String> for PatchText {
+    fn from(text: String) -> PatchText {
+        let end = text.len();
+        PatchText { all: std::sync::Arc::new(text), start: 0, end }
+    }
+}
+
+impl From<&str> for PatchText {
+    fn from(text: &str) -> PatchText {
+        text.to_string().into()
+    }
+}
+
+impl std::fmt::Debug for PatchText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+
+impl std::fmt::Display for PatchText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+
+impl PartialEq for PatchText {
+    fn eq(&self, other: &PatchText) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for PatchText {}
+
+impl PartialEq<str> for PatchText {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for PatchText {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for PatchText {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other
+    }
+}
+
 /// C#: `PatchLine`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchLine {
-    pub text: String,
+    pub text: PatchText,
     pub kind: PatchLineKind,
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
@@ -458,7 +545,7 @@ pub struct CherryPickState {
     pub head: Option<String>,
     pub branch: Option<String>,
     /// Stands for what is staged and for the files in conflict as they were read: what Skip and Abort throw away.
-    pub work: Option<String>,
+    pub work: Option<crate::native_write::stand::Work>,
     /// Why the details cannot be read ("sequencer/todo cannot be read (...)"): a cherry-pick is in progress, and
     /// nothing else here says anything. Only `read_cherry_pick_for_show` sets it.
     pub unread: Option<String>,

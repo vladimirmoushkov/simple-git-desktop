@@ -1,0 +1,13 @@
+diff --git a/crates/sgd_core/src/native_write/worktree_guard.rs b/crates/sgd_core/src/native_write/worktree_guard.rs
+index a2bfaf0c4..999821b0e 100644
+--- a/crates/sgd_core/src/native_write/worktree_guard.rs
++++ b/crates/sgd_core/src/native_write/worktree_guard.rs
+@@ -657,7 +657,7 @@ impl<'a> Disk<'a> {
+         });
+         let names: HashSet<&str> = names.collect();
+         let price = names.len().saturating_mul(self.asked.price);
+-        let is_crowded = crowd.is_some_and(|files| files > price);
++        let is_crowded = crowd.is_some();
+         if !are_many && !is_crowded {
+             return None;
+         }

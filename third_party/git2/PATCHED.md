@@ -1,6 +1,6 @@
 # git2, patched
 
-This folder is the published crate **git2 0.22.0** with changes in the source files that the list below names (one of them is new), so that text from a server (or a file name in a checkout) that is not
+This folder is the published crate **git2 0.22.0** with changes in the source files that the list below names (two of them are new), so that text from a server (or a file name in a checkout) that is not
 UTF-8 cannot panic, so that the SSH agent can be asked for one key, so that several references can be written at once in a reftable repository, and so that a merge can use Git's histogram diff. git2 turns the bytes a server sends (reference names, push refusal reasons, the host name of a
 certificate) into `&str` with `from_utf8(..).unwrap()` inside callbacks that libgit2 calls from its own threads (the
 Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
@@ -59,6 +59,8 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
   call the functions the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 70).
 - `src/index.rs`: `Index::write_into` (new) writes the index and gives back the bytes of its file; it calls the function that the
   patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 119).
+- `src/index.rs`: `Index::edit` (new) takes out and enters many entries in one pass; it calls the function that the patched
+  libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 156). `Index::add` and it fill libgit2's entry in one function.
 - `src/index.rs`: `Index::views`, `IndexViews` and `IndexEntryView` (new) go over the entries of an index without a copy of
   each path; `IndexEntryView::to_entry_without_path` copies the rest of an entry. They use `git_index_iterator_new` and its
   companions, whose declarations are added to libgit2-sys's `lib.rs`; no C source changes for this.
@@ -97,7 +99,8 @@ callback (patch 84 of `third_party/libgit2-sys`); it doesn't free the database.
 commit once; they call `git_merge_base_search_new`, `_many` and `_free` (patch 112 of `third_party/libgit2-sys`).
 
 `src/odb.rs`: `Odb::freshen_content` (new) reads a content in pieces, says whether the database has it and makes that object
-young; it calls `git_odb_freshen_content` (patch 118 of `third_party/libgit2-sys`).
+young; it calls `git_odb_freshen_content` (patch 118 of `third_party/libgit2-sys`). It offers the reader no more of libgit2's buffer
+(1 MiB, new for each content) than the content can still need, and clears just that.
 
 `src/odb.rs`: a write into an `OdbWriter` that fails gives libgit2's reason (such as a full disk) and no longer "Write error".
 
@@ -127,3 +130,15 @@ made it), whose declaration is added to libgit2-sys's `lib.rs` (section 139 ther
 `src/diff.rs`: `DiffOptions::skip_buffer_ids` (new) asks a diff of buffers not to name them; it sets
 `GIT_DIFF_SKIP_BUFFER_IDS` (patch 141 of `third_party/libgit2-sys`). The bit was `GIT_DIFF_UPDATE_INDEX`, which means
 nothing for buffers and keeps its meaning for all other diffs (`update_index` is a field of its own).
+
+- `src/remote_callbacks.rs`: `RemoteCallbacks::push_listed` (new) is called when the objects of a push are listed, before the first
+  of them goes out (patch 150 of `third_party/libgit2-sys`).
+- `src/push_objects.rs` (new) and its two lines in `src/lib.rs`: `PushObjects` is that list, with the id, the kind and the size of
+  each object, and with the ids that the remote's references are at.
+- `src/odb.rs` and `src/index.rs`: `Odb::write_told` (new) also says whether it has written the object, and `Index::add_written` (new)
+  adds an entry without asking for its object (patch 159 of `third_party/libgit2-sys`). `Index::add` has the same body.
+- `src/index.rs`: `Index::get_path` looks the name up as it is, without the rules for a name that is added. A name that no entry has is
+  not found, whatever it is.
+- `src/odb.rs`: `Odb::before_new_packs` (new) tells of each complete pack before its index gets its name (patch 164 of
+  `third_party/libgit2-sys`), until the returned `NewPacks` is dropped. An `OdbPackwriter` that was made meanwhile must not outlive
+  that value: it calls the same function at its commit.

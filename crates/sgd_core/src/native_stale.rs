@@ -292,7 +292,12 @@ pub(crate) fn staged_paths(
     for delta in diff.deltas() {
         for file in [delta.old_file(), delta.new_file()] {
             match file.path_bytes().map(std::str::from_utf8) {
-                Some(Ok(path)) => drop(ask.insert(path.to_string())),
+                Some(Ok(path)) => {
+                    if delta.status() == git2::Delta::Deleted {
+                        crate::native_rows::refuse_invalid(path)?;
+                    }
+                    ask.insert(path.to_string());
+                }
                 Some(Err(_)) => return Ok(false),
                 None => {}
             }

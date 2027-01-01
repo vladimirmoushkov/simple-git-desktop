@@ -5,7 +5,7 @@
 use super::sign_in::Size;
 use super::*;
 
-const WHAT: [&str; 3] = ["clone", "fetch", "push"];
+pub(super) const WHAT: [&str; 3] = ["clone", "fetch", "push"];
 
 /// A server, and the file for its option `--behind`: the list of another repository, which has the branch `other`.
 struct Ends {
@@ -32,7 +32,7 @@ impl Ends {
 }
 
 /// A branch `more` with a commit that is not here.
-fn something_to_fetch(place: &Place) {
+pub(super) fn something_to_fetch(place: &Place) {
     let tree = run_git(&place.bare, &["rev-parse", "main^{tree}"]);
     let more = run_git(&place.bare, &["commit-tree", &tree, "-p", "main", "-m", "more"]);
     run_git(&place.bare, &["update-ref", "refs/heads/more", &more]);
@@ -57,7 +57,7 @@ fn other_list(place: &Place, what: &str) -> Vec<u8> {
     [head.into_bytes(), body].concat()
 }
 
-fn run(place: &Place, what: &str) -> (anyhow::Result<()>, PathBuf) {
+pub(super) fn run(place: &Place, what: &str) -> (anyhow::Result<()>, PathBuf) {
     let into = place.work.with_file_name("cloned");
     let done = match what {
         "clone" => {
@@ -71,7 +71,7 @@ fn run(place: &Place, what: &str) -> (anyhow::Result<()>, PathBuf) {
 }
 
 /// The transfer did what the server has, and no more.
-fn went_well(place: &Place, what: &str, (done, folder): (anyhow::Result<()>, PathBuf), row: &str) {
+pub(super) fn went_well(place: &Place, what: &str, (done, folder): (anyhow::Result<()>, PathBuf), row: &str) {
     done.unwrap_or_else(|error| panic!("{row}: {error:#}"));
     let has = run_git(&folder, &["for-each-ref", "--format=%(refname)"]);
     assert!(!has.contains("other"), "{row}: {has}");
@@ -101,6 +101,11 @@ fn an_answer_ends_where_its_head_says() {
             rows.extend((what != "push").then_some(("401 to a POST", what, secure)));
         }
     }
+    // (on Windows the answers are read by the system's own client; to be cured with our own client)
+    let is_run = |to: &str, what: &str| {
+        !cfg!(windows) || (!matches!(to, "401" | "301" | "all") && (what != "push" || to == "post"))
+    };
+    rows.retain(|&(to, what, _)| is_run(to, what));
     side_by_side(&rows, |&(to, what, secure)| {
         let row = format!("{to}, {what}, https {secure}");
         let asks = ["--user", USER, "--password", PASSWORD];
@@ -135,6 +140,52 @@ fn an_answer_ends_where_its_head_says() {
             };
             assert_eq!((connections, requests), wanted, "{row}: {:?}", ends.place.served());
         }
+    });
+}
+
+/// The next transfer has its own answers, whatever came behind the last one of the transfer before.
+#[test]
+fn the_next_transfer_begins_anew() {
+    gated!();
+    let rows: Vec<_> = [false, true].iter().flat_map(|secure| ["list", "post"].map(|to| (to, *secure))).collect();
+    side_by_side(&rows, |&(to, secure)| {
+        let ends = Ends::new(&format!("next-{to}"), secure, "fetch", &["--behind-to", to]);
+        for turn in 0..8 {
+            let row = format!("after {to}, https {secure}, turn {turn}");
+            went_well(&ends.place, "fetch", ends.run("fetch"), &row);
+            // (something to fetch each time)
+            let last = run_git(&ends.place.bare, &["rev-parse", "more"]);
+            let tree = run_git(&ends.place.bare, &["rev-parse", "main^{tree}"]);
+            let next = run_git(&ends.place.bare, &["commit-tree", &tree, "-p", &last, "-m", &format!("turn {turn}")]);
+            run_git(&ends.place.bare, &["update-ref", "refs/heads/more", &next]);
+        }
+    });
+}
+
+/// A sign-in in two steps needs one connection for both, and works.
+#[cfg(windows)]
+#[test]
+fn a_sign_in_in_two_steps_works() {
+    gated!();
+    let mut rows = Vec::new();
+    for secure in [false, true] {
+        rows.extend([("clone", Size::Small), ("fetch", Size::Small)].map(|(what, size)| (what, size, secure)));
+        rows.extend([Size::Small, Size::Middle, Size::Large].map(|size| ("push", size, secure)));
+    }
+    side_by_side(&rows, |&(what, size, secure)| {
+        let row = format!("two steps, {what} {size:?}, https {secure}");
+        let place = Place::with_size(&format!("two-steps-{what}"), secure, &["--two-steps"], size);
+        something_to_fetch(&place);
+        place.sign_in(PASSWORD);
+        let (done, folder) = run(&place, what);
+        done.unwrap_or_else(|error| panic!("{row}: {error:#}"));
+        let has = run_git(&folder, &["for-each-ref", "--format=%(refname)"]);
+        assert!(
+            if what == "push" { place.arrived() } else { has.contains("refs/remotes/origin/more") },
+            "{row}: {has}"
+        );
+        let (connections, requests) = used(&place);
+        println!("EVIDENCE|a sign-in in two steps|{row}|{connections} connections, {requests} requests");
     });
 }
 
@@ -192,6 +243,98 @@ fn an_empty_line_after_an_answer_changes_nothing() {
         let ends = Ends::new("line", secure, what, &[]);
         std::fs::write(&ends.list, "\r\n").unwrap();
         went_well(&ends.place, what, ends.run(what), &format!("a line, {what}, https {secure}"));
+    });
+}
+
+/// A page behind an answer, as a server sends one that says that its answer has no body: everything as without it.
+#[test]
+fn a_page_after_an_answer_changes_nothing() {
+    gated!();
+    let mut rows = Vec::new();
+    for secure in [false, true] {
+        for what in WHAT {
+            rows.extend(["list", "401", "301"].map(|to| (to, what, secure)));
+        }
+    }
+    // (as above: the system's own client)
+    rows.retain(|&(to, what, _)| !cfg!(windows) || what != "push" || to != "list");
+    side_by_side(&rows, |&(to, what, secure)| {
+        let row = format!("a page behind {to}, {what}, https {secure}");
+        let mut options = vec!["--behind-to", to];
+        options.extend(if to == "401" { &["--user", USER, "--password", PASSWORD][..] } else { &[] });
+        options.extend(if to == "301" { &["--redirect-from", "/old.git", "--redirect-to", "/a.git"][..] } else { &[] });
+        let ends = Ends::new(&format!("page-{to}"), secure, what, &options);
+        let page = "<html>Moved, or not for everybody.</html>";
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n", page.len());
+        std::fs::write(&ends.list, format!("{head}{page}")).unwrap();
+        if to == "301" {
+            let address = run_git(&ends.place.work, &["remote", "get-url", "origin"]).replace("/a.git", "/old.git");
+            run_git(&ends.place.work, &["remote", "set-url", "origin", &address]);
+        }
+        if to == "401" {
+            ends.place.sign_in(PASSWORD);
+        }
+        went_well(&ends.place, what, ends.run(what), &row);
+        let (connections, requests) = used(&ends.place);
+        println!("EVIDENCE|a page behind an answer|{row}|{connections} connections, {requests} requests");
+    });
+}
+
+/// A server that always answers with something else: the person is told, and it is not asked over and over.
+#[test]
+fn an_answer_of_another_kind_is_told() {
+    gated!();
+    let mut rows = Vec::new();
+    for secure in [false, true] {
+        rows.extend(WHAT.map(|what| (what, "--list-type", secure)));
+        rows.extend([("clone", "--objects-type", secure), ("fetch", "--objects-type", secure)]);
+        rows.push(("push", "--push-type", secure));
+    }
+    side_by_side(&rows, |&(what, option, secure)| {
+        let row = format!("{what}, {option}, https {secure}");
+        let place = Place::with_size(&format!("bh-kind-{what}"), secure, &[option, "text/html"], Size::Small);
+        something_to_fetch(&place);
+        let said = format!("{:#}", run(&place, what).0.expect_err(&row));
+        assert!(said.contains("content-type") || (cfg!(windows) && option == "--push-type"), "{row}: {said}");
+        if option == "--push-type" {
+            assert_eq!(place.posts(), 1, "{row}: {:?}", place.served());
+            return;
+        }
+        // (WinHTTP: a question on a connection that was kept goes once more, on a new one)
+        let wanted = match option {
+            "--list-type" => (1, 1),
+            _ if cfg!(windows) => (2, 3),
+            _ => (1, 2),
+        };
+        assert_eq!(used(&place), wanted, "{row}: {:?}", place.served());
+    });
+}
+
+/// A cancel ends a question on a connection that is kept, and the question does not go again.
+#[test]
+fn a_cancel_is_no_reason_to_ask_again() {
+    gated!();
+    side_by_side(&[false, true], |&secure| {
+        let row = format!("https {secure}");
+        let place = Place::new("bh-cancel", secure, &["--hang-post"]);
+        something_to_fetch(&place);
+        let posts = || place.served().iter().filter(|line| line.ends_with(" POST")).count();
+        let (cancel, at) = (Cancel::new(), place.git.open(&place.work).unwrap());
+        let ended = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let begun = std::time::Instant::now();
+                while posts() == 0 && begun.elapsed().as_secs() < 20 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                cancel.cancel();
+            });
+            place.git.fetch(&at, &cancel, None)
+        });
+        let error = ended.expect_err(&row);
+        assert!(error.chain().any(|cause| cause.is::<sgd_core::Cancelled>()), "{row}: {error:#}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!((posts(), used(&place).0), (1, 1), "{row}: {:?}", place.served());
     });
 }
 

@@ -8,6 +8,7 @@ use sgd_core::native_write::{self, CommitRequest};
 use sgd_core::{Cancel, Change, CherryPickOptions, ConflictSide, Git, Remote, RepositoryLocation, Worktree};
 use std::io::BufRead;
 use std::path::Path;
+use std::time::Instant;
 
 fn id(folder: &str, name: &str) -> anyhow::Result<String> {
     Ok(git2::Repository::open(folder)?.revparse_single(name)?.peel_to_commit()?.id().to_string())
@@ -30,7 +31,8 @@ fn picked(done: sgd_core::CherryPickResult) -> String {
     if done.completed() { noticed(done.notices) } else { format!("stopped {}", done.message) }
 }
 
-fn run(git: &Git, operation: &str, folder: &str) -> anyhow::Result<String> {
+/// `begun`: when the operation began, for the time it took.
+fn run(git: &Git, operation: &str, folder: &str, begun: &mut Instant) -> anyhow::Result<String> {
     let cancel = Cancel::new();
     let at = git.open(Path::new(folder))?;
     let options = CherryPickOptions { record_origin: false, ..Default::default() };
@@ -98,11 +100,27 @@ fn run(git: &Git, operation: &str, folder: &str) -> anyhow::Result<String> {
             return Ok(picked(git.cherry_pick(&at, &commits, &options, None, &cancel)?));
         }
         "pick-continue" => return Ok(picked(git.continue_cherry_pick(&at, None, &cancel)?)),
-        "pick-skip" => return Ok(picked(git.skip_cherry_pick(&at, None, &cancel)?)),
-        "pick-abort" => return Ok(noticed(git.abort_cherry_pick_noticing(&at, None, &cancel)?)),
+        // (as the app does it: what would be lost is shown to a person, whose answer begins the step)
+        "pick-skip" | "pick-abort" => {
+            let seen = git.read_cherry_pick_for_show(&at)?;
+            *begun = Instant::now();
+            if let Some(seen) = &seen {
+                git.lost_with_pick(&at, seen)?;
+            }
+            eprintln!("question {:.1}", begun.elapsed().as_secs_f64() * 1000.0);
+            *begun = Instant::now();
+            return Ok(match (operation, &seen) {
+                ("pick-skip", Some(seen)) => picked(git.skip_cherry_pick_as_seen(&at, seen, None, &cancel)?),
+                ("pick-skip", None) => picked(git.skip_cherry_pick(&at, None, &cancel)?),
+                (_, Some(seen)) => noticed(git.abort_cherry_pick_as_seen(&at, seen, None, &cancel)?),
+                (_, None) => noticed(git.abort_cherry_pick_noticing(&at, None, &cancel)?),
+            });
+        }
         "merge-abort" => {
-            let lost = git.count_lost_with_merge(&at)?;
-            return Ok(noticed(git.abort_merge(&at, &lost, None, &cancel)?));
+            let seen = git.merge_to_abort(&at)?;
+            eprintln!("question {:.1}", begun.elapsed().as_secs_f64() * 1000.0);
+            *begun = Instant::now();
+            return Ok(noticed(git.abort_merge_as_seen(&at, &seen, None, &cancel)?));
         }
         "take-ours" | "take-theirs" => {
             let side = if operation == "take-ours" { ConflictSide::Ours } else { ConflictSide::Theirs };
@@ -135,9 +153,9 @@ fn main() {
     for line in std::io::stdin().lock().lines() {
         let line = line.expect("a line");
         let (operation, folder) = line.split_once(' ').expect("an operation and a folder");
-        let start = std::time::Instant::now();
-        let done = run(&git, operation, folder);
-        let taken = start.elapsed().as_micros();
+        let mut begun = Instant::now();
+        let done = run(&git, operation, folder, &mut begun);
+        let taken = begun.elapsed().as_micros();
         let said = match done {
             Ok(text) => format!("DONE {text}"),
             Err(error) if sgd_core::unsupported(&error).is_some() => format!("REFUSED {error:#}"),

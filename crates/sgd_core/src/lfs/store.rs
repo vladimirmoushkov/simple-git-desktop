@@ -32,6 +32,11 @@ pub(crate) type Seen = (Identity, Stamp);
 
 /// What `path` is like now. None where one of these can't be told: such a file is read each time.
 pub(super) fn seen(path: &Path) -> Option<Seen> {
+    // (on Windows each of these questions opens the file, so a plain file answers them all at once)
+    #[cfg(windows)]
+    if let Some(seen) = part::plain_file_there(path) {
+        return Some(seen);
+    }
     let (identity, _) = part::there(path)?;
     Some((identity, stamp_of(path, &std::fs::metadata(path).ok()?)?))
 }
@@ -234,12 +239,13 @@ impl Reading {
     }
 
     /// The object at `path` was flushed by this operation and has its name since then. The name is still to be flushed
-    /// ([`Reading::settle_folders`]).
-    pub(crate) fn is_placed(&self, path: &Path) {
+    /// ([`Reading::settle_folders`]). The answer: what it is like now.
+    pub(crate) fn is_placed(&self, path: &Path) -> Option<Seen> {
         let known = seen(path);
         let mut settled = self.settled();
         settled.objects.extend(known.map(|known| (path.to_path_buf(), known)));
         settled.folders.insert(path.parent().expect("a folder above").to_path_buf());
+        known
     }
 
     /// Flushes the names of the objects that this operation goes by ([`Store::settle`], [`Reading::is_placed`]), each folder
@@ -597,6 +603,51 @@ mod tests {
         }
         let exact = copy(one_more(&[7u8; 5][..], 5), &mut std::io::sink(), &|| false).unwrap();
         assert_eq!(exact, copy(&[7u8; 5][..], &mut std::io::sink(), &|| false).unwrap());
+    }
+
+    /// A look says what the questions one by one say, and every change of a file is seen: another content of the same length with
+    /// the old time, another file in its place, and what a link leads to.
+    #[test]
+    fn a_look_sees_every_change() {
+        let folder = std::env::temp_dir().join(format!("sgd-lfs-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let [file, other, link] = ["file", "other", "link"].map(|name| folder.join(name));
+        assert_eq!(seen(&file), None);
+        std::fs::write(&file, "one").unwrap();
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        // (a system where a person may make no links has none here)
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_file(&file, &link);
+        let one_by_one = |path: &Path| {
+            let meta = std::fs::metadata(path).ok()?;
+            Some((part::there(path)?.0, stamp_of(path, &meta)?))
+        };
+        let looks = || {
+            let looks = [&file, &link].map(|path| seen(path));
+            assert_eq!(looks, [&file, &link].map(|path| one_by_one(path)));
+            looks
+        };
+        let first = looks();
+        assert!(first[0].is_some() && first == looks(), "nobody has written");
+        let step = || std::thread::sleep(std::time::Duration::from_millis(40));
+        let differs = |known: &[Option<Seen>; 2]| {
+            let now = looks();
+            assert!(now[0] != known[0] && (known[1].is_none() || now[1] != known[1]), "{known:?} {now:?}");
+            now
+        };
+        step();
+        std::fs::write(&file, "two").unwrap();
+        File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        let second = differs(&first);
+        step();
+        std::fs::write(&other, "two").unwrap();
+        File::options().write(true).open(&other).unwrap().set_modified(time).unwrap();
+        std::fs::rename(&other, &file).unwrap();
+        differs(&second);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[cfg(unix)]

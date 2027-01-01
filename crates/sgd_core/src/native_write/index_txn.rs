@@ -27,7 +27,10 @@
 //!   deleted once it is gone again.
 
 use super::capitals::Capitals;
+use super::index_apart::Apart;
 use super::marks::{self, mark};
+use super::proved_trees::Stamp;
+use super::stored::Stored;
 use super::worktree_writer::{self, Applied, MadeList, Stopped, Token};
 use crate::errors::unsupported_error;
 use crate::file_mode;
@@ -372,6 +375,7 @@ impl SeenIndex {
         let file = repo.path().join("index");
         Ok(match read_whole(&file, ids, operation)? {
             Some((bytes, index)) => {
+                mark("index parsed");
                 let trees_proved = super::proved_trees::holds(&file, ids, &bytes);
                 SeenIndex { bytes: Some(bytes), index, trees_proved }
             }
@@ -393,6 +397,11 @@ impl SeenIndex {
             self.trees_proved = true;
         }
         super::index_tree::is_known_as(repo, &self.index, tree)
+    }
+
+    /// What tells the file these entries were read from. None without a file, and where nothing tells it.
+    pub(super) fn stamp(&self, ids: Format) -> Option<Stamp> {
+        Stamp::of(ids, self.bytes.as_ref()?)
     }
 
     /// Whether the index file of `repo` holds these bytes, every one of them. (Its size and its times would not do.)
@@ -729,7 +738,11 @@ impl IndexTxn {
     /// spelling and the symbolic-link rules of `stage`, but libgit2 does not look at the file again: its per-file
     /// attribute and ignore lookups cost about 4 ms each on Windows, ten times the time of reading and hashing it.
     /// A conflicted path is resolved by it.
-    pub fn stage_stored(&mut self, relative: &str, id: git2::Oid, stat: &std::fs::Metadata) -> Result<(), Error> {
+    ///
+    /// An object that this process has just written ([`Stored`]) is not opened for the question whether it is there and a blob:
+    /// its name is looked for. When that is gone the index asks as always, and refuses it (test
+    /// `an_object_that_vanishes_before_the_index_names_it_stops_the_staging`).
+    pub(crate) fn stage_stored(&mut self, relative: &str, blob: Stored, stat: &std::fs::Metadata) -> Result<(), Error> {
         let (existing, name) = self.meant(relative)?;
         if let Some(entry) = &existing
             && entry.flags & ASSUME_VALID != 0
@@ -745,11 +758,15 @@ impl IndexTxn {
             }
         }
         let from_stat = if file_is_executable(stat) { MODE_EXEC } else { MODE_FILE };
-        let mut entry = stat_entry(stat, id);
+        let mut entry = stat_entry(stat, blob.id());
         entry.mode = file_mode::staged(self.settings, existing.as_ref().map(|e| e.mode), from_stat);
         entry.path = name.into_bytes();
         self.fresh.insert(entry.path.clone());
-        self.index.add(&entry)?;
+        if blob.is_written() && self.repo.odb()?.exists(blob.id()) {
+            self.index.add_written(&entry)?;
+        } else {
+            self.index.add(&entry).map_err(|error| not_usable(relative, blob.id(), error))?;
+        }
         self.capitals.get_mut().entered(before, &self.index, &entry.path);
         Ok(())
     }
@@ -1159,6 +1176,16 @@ impl IndexTxn {
         Ok((rewritten, kept))
     }
 
+    /// [`IndexTxn::commit_if_changed`] where nobody has changed an entry, and the trees that the index remembers are those of
+    /// the file: nothing is written.
+    pub(crate) fn leave_unchanged(self) {
+        if self.trees_proved
+            && let Some(bytes) = &self.before
+        {
+            super::proved_trees::remember(&self.target, self.ids, bytes);
+        }
+    }
+
     /// Ends the transaction with nothing written. The repository has the index as it is in its place.
     pub(crate) fn leave(self) -> Result<(), Error> {
         self.end().map(drop)
@@ -1239,6 +1266,17 @@ impl IndexTxn {
         mark("new trees remembered");
         // (only a shortcut failed: the write proves what is there and reports what it cannot read)
         let _: Result<(), Error> = done;
+    }
+
+    /// What tells the index file that was read under the lock. None as with [`SeenIndex::stamp`].
+    pub(super) fn stamp(&self) -> Option<Stamp> {
+        Stamp::of(self.ids, self.before.as_ref()?)
+    }
+
+    /// What the index and `tree` do not have alike ([`super::index_apart::apart`]).
+    pub(super) fn apart_from(&mut self, tree: git2::Oid) -> Result<Vec<Apart>, Error> {
+        self.prove_trees()?;
+        super::index_apart::apart(&self.repo, &self.index, tree)
     }
 
     /// No index is written with trees that do not fit its entries, whoever put them there.
@@ -1592,6 +1630,18 @@ pub(super) fn file_is_executable(stat: &std::fs::Metadata) -> bool {
         let _ = stat;
         false
     }
+}
+
+/// Why the file at `path` was not taken into the index, when it is because of the object `id`, which was there for its content.
+fn not_usable(path: &str, id: git2::Oid, error: Error) -> Error {
+    if error.class() == git2::ErrorClass::Index || error.code() == git2::ErrorCode::NotFound {
+        return error; // (it is about the name, which is in it, or the object is gone again)
+    }
+    let text = format!(
+        "the repository has an object for the content of '{path}' that can't be used ({id}): {}",
+        error.message()
+    );
+    Error::new(error.code(), error.class(), text)
 }
 
 /// An index entry with the stat fields libgit2 itself would take from `stat` (the id, mode and path are the caller's).
@@ -2435,5 +2485,50 @@ mod smudge_tests {
         assert!(txn.index.get_path(Path::new("e/g3.txt"), 0).is_some());
         drop(txn);
         let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// The index of a transaction tells capitals apart, also where `core.ignorecase` is on: an entry `dir/a` leaves `Dir/a` alone,
+    /// and the tree of `Dir` that the index remembers. The tree that is written next has exactly the files of the index. (An index
+    /// that has the setting would put `dir/a` in the place of `Dir/a`.)
+    #[test]
+    fn an_entry_in_other_capitals_leaves_the_other_one_and_its_tree_alone() {
+        let one = |top: &Path, name: &str| restored(top, &[name.to_string()]).remove(0);
+        type Edit = fn(&mut IndexTxn, IndexEntry);
+        let edits: [Edit; 2] = [
+            |txn, entry| txn.add_trusted(&[entry]).unwrap(),
+            |txn, entry| txn.without_repository(|index| index.add(&entry)).unwrap(),
+        ];
+        for edit in edits {
+            let (top, _) = racy_repository("other-capitals", &[]);
+            Repository::open(&top).unwrap().config().unwrap().set_bool("core.ignorecase", true).unwrap();
+            let mut txn = IndexTxn::begin(&top, "test").unwrap();
+            for name in ["Dir/a", "Dir/b", "top"] {
+                edit(&mut txn, one(&top, name));
+            }
+            txn.write_tree().unwrap();
+            let tree_of_dir = |txn: &IndexTxn| {
+                let (bytes, ids) = (txn.index.tree_cache().unwrap(), Format::of(&txn.repo).unwrap());
+                let nodes = super::super::index_tree::whole(&bytes, ids).unwrap();
+                let dir = nodes.root().children().find(|node| node.name() == b"Dir").unwrap();
+                (dir.entries(), dir.id().to_vec())
+            };
+            let before = tree_of_dir(&txn);
+            assert_eq!(before.0, 2);
+            edit(&mut txn, IndexEntry { mode: 0o100755, ..one(&top, "dir/a") });
+            assert_eq!(tree_of_dir(&txn), before);
+            let tree = txn.write_tree().unwrap();
+            let mut files = Vec::new();
+            let walked = txn.repo.find_tree(tree).unwrap().walk(git2::TreeWalkMode::PreOrder, |folder, entry| {
+                if entry.kind() == Some(git2::ObjectType::Blob) {
+                    files.push((format!("{folder}{}", entry.name().unwrap()), entry.filemode()));
+                }
+                git2::TreeWalkResult::Ok
+            });
+            walked.unwrap();
+            let all = [("Dir/a", 0o100644), ("Dir/b", 0o100644), ("dir/a", 0o100755), ("top", 0o100644)];
+            assert_eq!(files, all.map(|(name, mode)| (name.to_string(), mode)));
+            drop(txn);
+            let _ = std::fs::remove_dir_all(&top);
+        }
     }
 }

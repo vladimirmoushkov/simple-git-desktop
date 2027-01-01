@@ -543,6 +543,26 @@ typedef int GIT_CALLBACK(git_push_negotiation)(
 	void *payload);
 
 /**
+ * Simple Git Desktop: callback for what a push sends, called when its objects
+ * are listed and before the first of them goes out.
+ *
+ * @param updates as for git_push_negotiation
+ * @param len number of elements in `updates`
+ * @param heads the references that the remote named
+ * @param heads_len number of elements in `heads`
+ * @param pack has the list of the objects; it must not be changed
+ * @param payload Payload provided by the caller
+ * @return 0 or an error code to stop the push
+ */
+typedef int GIT_CALLBACK(git_push_listed_cb)(
+	const git_push_update **updates,
+	size_t len,
+	const git_remote_head **heads,
+	size_t heads_len,
+	git_packbuilder *pack,
+	void *payload);
+
+/**
  * Callback used to inform of the update status from the remote.
  *
  * Called for each updated reference on push. If `status` is
@@ -673,6 +693,12 @@ struct git_remote_callbacks {
 	 * provides information about what updates will be performed.
 	 */
 	git_push_negotiation push_negotiation;
+
+	/**
+	 * Simple Git Desktop: called once after `push_negotiation`, when
+	 * the objects that go out are listed.
+	 */
+	git_push_listed_cb push_listed;
 
 	/**
 	 * Create the transport to use for this operation. Leave NULL

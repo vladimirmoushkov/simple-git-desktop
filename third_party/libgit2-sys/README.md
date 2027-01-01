@@ -5445,7 +5445,7 @@ libgit2 put a finished lock file in place with a link and then removed the lock'
 link fails, because the file is there or the file system has no links, it renames). A process that ended between the two left the new file and its lock, and every
 later change of that file was refused as locked. Git renames every lock file (`rename_tempfile`), and so does this now: references,
 `HEAD`, `packed-refs`, the configuration, the index. A file that is committed at another name than it was opened for (a loose
-object, a pack's index) keeps `p_rename`, and so does a pack. Windows is unchanged: `p_rename` is one rename there. It is also one
+object before patch 155, a pack's index) keeps `p_rename`, and so does a pack. Windows is unchanged: `p_rename` is one rename there. It is also one
 call less for each new reference (on a network folder 0.29 instead of 0.53 ms).
 
 Test: `cargo test -p sgd_core --test native_replaced_files` (`a_lock_never_stays_beside_the_file_it_became`: Linux on x86-64, the
@@ -36340,6 +36340,2206 @@ index 6c5a7323..fa8e1134 100644
 +	WinHttpSetOption(t->session, 152 /* WINHTTP_OPTION_TCP_KEEPALIVE */, &probes, sizeof(probes));
 +
  	/*
+```
+
+### 149. pack-objects.c (what has to be compared for a pack is shared among the threads)
+
+The search for deltas is cut into pieces of about 256 objects of the list, the same ones for any number of threads (patch 31).
+An object that goes out whole from the pack that its neighbours are in, too, is not compared at all (patch 83), so in a push of
+packed objects most of the list costs nothing, and what has to be compared can lie close together: objects of one kind stand in the
+order of their names. In a real history with 9,700 objects, 375 of them to be made anew, the first of eleven pieces had 5.4 of the
+9.7 MB to compare and the second 2.6 MB; one thread worked on the first while the others had nothing left.
+
+Now a piece that has clearly more than a sixteenth of all bytes to compare is cut again (`cut_by_work`). The bytes to compare are
+the sizes of the objects that `try_delta` does not pass over. Pieces with less stay as they were, and with less than 1 MiB in all
+nothing changes. When there is nothing at all to compare, no thread is started and the list is not gone through.
+
+- **The pack is the same for any number of threads**, and for the same objects from the same packs, as before: only the list decides.
+- **Versions of one file stay together.** It is cut only where another name begins. A piece of very many versions of one file is cut
+  by number alone, as before.
+- **Where it is cut**: from where a sixteenth is reached to where it is one and a half, before the name whose first object has least to
+  be compared. The packs of that history, of the same objects loose, and of those with three versions of a file of 42 MB beside them
+  did not change by a byte. That doesn't hold for every history: what stands behind a cut could not be a delta of what stands before
+  it, and files that are alike can have different names. 25 files of 4 MB alike made a pack of 32 MB instead of 2.5. Patch 154
+  corrects that.
+- **Memory**: each thread holds the objects of one window, as before: a peak of 116 MB instead of 115 in the first push of that
+  history with eight threads.
+
+`git_packbuilder__compared` and `git_packbuilder__compared_in_one` are for the test.
+
+Test: `cargo test -p sgd_core --test native_pack_reuse -- what_is_compared`.
+
+```diff
+diff --git a/libgit2/src/libgit2/pack-objects.c b/libgit2/src/libgit2/pack-objects.c
+index a25f922b..ee769947 100644
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -1995,2 +1995,4 @@ on_error:
+ #define PIECES_MOST 64
++#define SHARES 16 /* a piece that has clearly more than one of them of the work is cut again */
++#define WORK_LEAST (1024 * 1024)
+ 
+@@ -1999,3 +2001,3 @@ struct searchers {
+ 	git_pobject **list;
+-	size_t ends[PIECES_MOST];
++	size_t ends[PIECES_MOST + SHARES];
+ 	size_t nr_pieces, next, window, depth, at_work;
+@@ -2005,2 +2007,77 @@ struct searchers {
+ 
++/*
++ * How many bytes are to be compared for an object: none for one that goes out
++ * whole from the pack that all those before it in the window are in, too (see
++ * try_delta). `same` counts those; it begins with 0 for the first of the list.
++ */
++static size_t work_of(struct searchers *all, size_t i, size_t *same)
++{
++	git_pobject *po = all->list[i];
++
++	*same = (i && po->pack && po->pack == all->list[i - 1]->pack) ? *same + 1 : 0;
++
++	return po->pack && !po->remade && *same >= min(i, all->window - 1) ? 0 : po->size;
++}
++
++/* Of the last search that had enough for it: all that was to be compared, and the most that one piece had. For tests. */
++git_atomic_ssize git_packbuilder__compared, git_packbuilder__compared_in_one;
++
++/*
++ * README.md, patch 149: what has to be compared can lie close together in the
++ * list, and one thread would then have most of the work. A piece with much of
++ * it is cut again, only where a name begins, and there where the first object
++ * loses least when it can't be a delta of one before it.
++ */
++static void cut_by_work(struct searchers *all, size_t len)
++{
++	size_t by_number[PIECES_MOST], pieces = all->nr_pieces, same = 0, nth, i;
++	uint64_t work = 0, most = 0, share;
++
++	for (i = 0; i < len; i++)
++		work += work_of(all, i, &same);
++
++	/* (nothing can become a delta that isn't one) */
++	if (!work)
++		all->nr_pieces = 0;
++
++	if (work < WORK_LEAST)
++		return;
++
++	git_atomic_ssize_set(&git_packbuilder__compared, (ssize_t)work);
++	share = work / SHARES;
++	memcpy(by_number, all->ends, pieces * sizeof(*by_number));
++	all->nr_pieces = 0;
++
++	for (nth = 0, i = 0, same = 0; nth < pieces; nth++) {
++		size_t cut = 0, least = 0;
++		uint64_t before = 0;
++
++		for (work = 0; i < by_number[nth]; i++) {
++			git_pobject *po = all->list[i];
++			size_t own = work_of(all, i, &same);
++
++			if (work >= share && (!cut || own < least) &&
++			    (!po->hash || po->hash != all->list[i - 1]->hash)) {
++				cut = i;
++				least = own;
++				before = work;
++			}
++
++			work += own;
++
++			if (cut && work >= share + share / 2) {
++				all->ends[all->nr_pieces++] = cut;
++				most = max(most, before);
++				work -= before;
++				cut = 0;
++			}
++		}
++
++		all->ends[all->nr_pieces++] = by_number[nth];
++		most = max(most, work);
++	}
++
++	git_atomic_ssize_set(&git_packbuilder__compared_in_one, (ssize_t)most);
++}
++
+ static void cut_into_pieces(struct searchers *all, size_t len)
+@@ -2021,2 +2098,4 @@ static void cut_into_pieces(struct searchers *all, size_t len)
+ 	all->ends[all->nr_pieces++] = len;
++
++	cut_by_work(all, len);
+ }
+```
+
+### 150. push.c, pack-objects.c, include/git2/pack.h, include/git2/remote.h and lib.rs (what a push sends is told before it goes)
+
+Before a push sends anything, the app looks for pointers of Git LFS among the new files: their contents have to be uploaded first.
+It read every folder of every new commit for that, and right after it the list of the objects was made, for which every folder is
+read again. The list has the kind and the size of each object, and nearly every file is too large or too small for a pointer.
+
+- `git_remote_callbacks` has a callback more, `push_listed`. It comes after `push_negotiation`, when the list is made and before the
+  first byte of the pack goes out. It gets the updates once more, the references that the remote named, and the packbuilder. An
+  error ends the push, as with `push_negotiation`.
+- `git_packbuilder_foreach_object` tells the id, the kind and the size of each object in the list. No object is read.
+
+In git2 these are `RemoteCallbacks::push_listed` and `PushObjects` (`third_party/git2/PATCHED.md`). What the app makes of them, and
+when it reads the commits all the same, is in `crates/sgd_core/src/lfs/outgoing.rs` (`none_listed`).
+
+Test: `cargo test -p sgd_core --lib -- lfs::outgoing` and `cargo test -p sgd_core --test native_lfs_upload`.
+
+```diff
+diff --git a/lib.rs b/lib.rs
+index 82f5ac2d..9a0a780d 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -529,2 +529,4 @@ pub struct git_remote_callbacks {
+     pub push_negotiation: git_push_negotiation,
++    // Simple Git Desktop: README.md, patch 150
++    pub push_listed: git_push_listed_cb,
+     pub transport: git_transport_cb,
+@@ -621,2 +623,13 @@ pub type git_push_negotiation =
+ 
++pub type git_push_listed_cb = Option<
++    extern "C" fn(
++        *mut *const git_push_update,
++        size_t,
++        *mut *const git_remote_head,
++        size_t,
++        *mut git_packbuilder,
++        *mut c_void,
++    ) -> c_int,
++>;
++
+ pub type git_push_update_reference_cb =
+@@ -2299,2 +2312,5 @@ pub type git_packbuilder_foreach_cb =
+ 
++pub type git_packbuilder_object_cb =
++    Option<extern "C" fn(*const git_oid, git_object_t, size_t, *mut c_void) -> c_int>;
++
+ pub type git_odb_foreach_cb =
+@@ -4791,2 +4807,7 @@ extern "C" {
+     ) -> c_int;
++    pub fn git_packbuilder_foreach_object(
++        pb: *mut git_packbuilder,
++        cb: git_packbuilder_object_cb,
++        payload: *mut c_void,
++    ) -> c_int;
+     pub fn git_packbuilder_object_count(pb: *mut git_packbuilder) -> size_t;
+diff --git a/libgit2/include/git2/pack.h b/libgit2/include/git2/pack.h
+index b12ace6a..7f70b1d0 100644
+--- a/libgit2/include/git2/pack.h
++++ b/libgit2/include/git2/pack.h
+@@ -219,2 +219,23 @@ GIT_EXTERN(int) git_packbuilder_foreach(git_packbuilder *pb, git_packbuilder_for
+ 
++/**
++ * Simple Git Desktop: an object in the list of a packbuilder, with what the
++ * list knows of it. Anything but 0 ends the listing.
++ */
++typedef int GIT_CALLBACK(git_packbuilder_object_cb)(
++	const git_oid *id,
++	git_object_t type,
++	size_t size,
++	void *payload);
++
++/**
++ * Simple Git Desktop: tell each object in the list of the packbuilder. No
++ * object is read.
++ *
++ * @param pb the packbuilder
++ * @param cb the callback to call with each object
++ * @param payload the payload for the callback
++ * @return 0, or what the callback returned when that wasn't 0
++ */
++GIT_EXTERN(int) git_packbuilder_foreach_object(git_packbuilder *pb, git_packbuilder_object_cb cb, void *payload);
++
+ /**
+diff --git a/libgit2/include/git2/remote.h b/libgit2/include/git2/remote.h
+index eac5134c..6947e073 100644
+--- a/libgit2/include/git2/remote.h
++++ b/libgit2/include/git2/remote.h
+@@ -544,2 +544,22 @@ typedef int GIT_CALLBACK(git_push_negotiation)(
+ 
++/**
++ * Simple Git Desktop: callback for what a push sends, called when its objects
++ * are listed and before the first of them goes out.
++ *
++ * @param updates as for git_push_negotiation
++ * @param len number of elements in `updates`
++ * @param heads the references that the remote named
++ * @param heads_len number of elements in `heads`
++ * @param pack has the list of the objects; it must not be changed
++ * @param payload Payload provided by the caller
++ * @return 0 or an error code to stop the push
++ */
++typedef int GIT_CALLBACK(git_push_listed_cb)(
++	const git_push_update **updates,
++	size_t len,
++	const git_remote_head **heads,
++	size_t heads_len,
++	git_packbuilder *pack,
++	void *payload);
++
+ /**
+@@ -676,2 +696,8 @@ struct git_remote_callbacks {
+ 
++	/**
++	 * Simple Git Desktop: called once after `push_negotiation`, when
++	 * the objects that go out are listed.
++	 */
++	git_push_listed_cb push_listed;
++
+ 	/**
+diff --git a/libgit2/src/libgit2/pack-objects.c b/libgit2/src/libgit2/pack-objects.c
+index ee769947..361539eb 100644
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -2810,2 +2810,20 @@ cleanup:
+ 
++int git_packbuilder_foreach_object(git_packbuilder *pb, git_packbuilder_object_cb cb, void *payload)
++{
++	size_t i;
++	int error;
++
++	GIT_ASSERT_ARG(pb);
++	GIT_ASSERT_ARG(cb);
++
++	for (i = 0; i < pb->nr_objects; i++) {
++		git_pobject *po = pb->object_list + i;
++
++		if ((error = cb(&po->id, po->type, po->size, payload)) != 0)
++			return error;
++	}
++
++	return 0;
++}
++
+ size_t git_packbuilder_object_count(git_packbuilder *pb)
+diff --git a/libgit2/src/libgit2/push.c b/libgit2/src/libgit2/push.c
+index 528092a8..cdf23650 100644
+--- a/libgit2/src/libgit2/push.c
++++ b/libgit2/src/libgit2/push.c
+@@ -504,4 +504,21 @@ static int do_push(git_push *push)
+ 
+-	if ((error = queue_objects(push)) < 0 ||
+-	    (error = transport->push(transport, push)) < 0)
++	if ((error = queue_objects(push)) < 0)
++		goto on_error;
++
++	/* Simple Git Desktop: README.md, patch 150 */
++	if (callbacks && callbacks->push_listed) {
++		git_error_clear();
++
++		error = callbacks->push_listed(
++			(const git_push_update **)push->updates.contents, push->updates.length,
++			(const git_remote_head **)push->remote->refs.contents, push->remote->refs.length,
++			push->pb, callbacks->payload);
++
++		if (error < 0) {
++			git_error_set_after_callback_function(error, "push_listed");
++			goto on_error;
++		}
++	}
++
++	if ((error = transport->push(transport, push)) < 0)
+ 		goto on_error;
+```
+
+### 148. transports/winhttp.c (each request has its own answer)
+
+WinHTTP keeps a connection after an answer and gives it to a later request to the same server; the store of these connections belongs
+to the whole program, not to the session that `WinHttpOpen` makes. Where a kept connection is not at the end of its answer, the next
+request on it fails: with "received unexpected content-type", or WinHTTP gives it up by itself ("The operation has been canceled",
+12017). A new session did not help, as it went on with the same connection. So:
+
+- **A session has connections of its own** (`WINHTTP_OPTION_DISABLE_GLOBAL_POOLING`, 195), and they end with it. When `push_reconnect`
+  begins a new session, it has no connection of the old one: patches 55 and 132 count on that. The connections of an operation still
+  serve all its requests, as with Git, and NTLM and Negotiate have the one connection that they need for their steps.
+- **A question goes once more, on a new connection, when a kept one had another kind of answer** (`ask_again`), by the rules of patch
+  132: only a question, only once, and only when WinHTTP did not make the connection for this request. "Another kind" is a content type
+  that is not the one asked for, or none; or WinHTTP gave the request up by itself. On a new connection the answer is the server's own,
+  and the error is told at once; when the second request fails, too, its error is the result. What is pushed never goes again here.
+- **A cancel is no reason to ask again.** The person's, and a time limit, end the wait in `winhttp_wait` and have results of their own;
+  a request that was closed because its connection had another certificate says so (`another_certificate`).
+
+A Windows that doesn't know option 195 is as before in the first point, and the other two hold there, too.
+
+A server whose answer to the question for objects really has another content type gets that question twice, and Git asks once.
+
+Tests: `native_push_connection/at_its_end.rs` and `native_push_connection/one_connection.rs` (servers that take one connection at a
+time), with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`. On Windows the answers are read by the system's own client; the rows of
+`at_its_end.rs` that aren't run there are to be cured with our own client.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index fa8e1134..fac80de7 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -186,3 +186,3 @@ typedef struct {
+ 		cut_off : 1, /* the push broke off once, and was looked into */
+-		was_closed : 1, /* the last call failed, as a kept connection had ended (patch 132) */
++		was_closed : 1, /* the last call failed, as a kept connection had ended (patches 132 and 148) */
+ 		asked_again : 1; /* ... and the question went once more */
+@@ -559,2 +559,7 @@ static void winhttp_stream_close(winhttp_stream *s)
+  * once more, too: once, and it changes nothing.)
++ *
++ * WinHTTP can also give up a kept connection by itself, and calls that a
++ * cancel (patch 148). One of the person, or of ours, does not come here with
++ * it: winhttp_wait has its own errors for those, and a connection with another
++ * certificate says so.
+  */
+@@ -562,4 +567,7 @@ static int winhttp_ended(winhttp_stream *s, DWORD code)
+ {
+-	s->was_closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
+-		!s->exchange->connecting && !s->exchange->answer_began;
++	bool given_up = (code == ERROR_WINHTTP_OPERATION_CANCELLED && !s->exchange->another_certificate);
++	bool closed = (code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE || code == ERROR_WINHTTP_CONNECTION_ERROR) &&
++		!s->exchange->answer_began;
++
++	s->was_closed = !s->exchange->connecting && (given_up || closed);
+ 
+@@ -1475,3 +1483,3 @@ static int winhttp_connect(
+ 	bool has_ua = true;
+-	BOOL fast_fallback = TRUE;
++	BOOL fast_fallback = TRUE, own_connections = TRUE;
+ 	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
+@@ -1556,2 +1564,9 @@ static int winhttp_connect(
+ 
++	/*
++	 * Simple Git Desktop: the connections of a session are its own, and are
++	 * closed with it (README.md, patch 148). What does not know the option is
++	 * as before.
++	 */
++	WinHttpSetOption(t->session, 195 /* WINHTTP_OPTION_DISABLE_GLOBAL_POOLING */, &own_connections, sizeof(own_connections));
++
+ 	/*
+@@ -1829,5 +1844,5 @@ static int post_redirected(winhttp_subtransport *t, const char *location)
+ /*
+- * Simple Git Desktop: a new session has no connection of the old one. A server
+- * that refuses a push may close its connection without a word, and the push must
+- * not be sent into that.
++ * Simple Git Desktop: a new session has no connection of the old one, as each
++ * has its own (README.md, patch 148). A server that refuses a push may close
++ * its connection without a word, and the push must not be sent into that.
+  */
+@@ -1840,7 +1855,8 @@ static int push_reconnect(winhttp_subtransport *t)
+ /*
+- * Simple Git Desktop: README.md, patch 132. The server had ended the kept
+- * connection a question went on. As http.c does, it goes once more, on a new
+- * one: 0, and winhttp_stream_read sends it, or `error`. A question changes
+- * nothing: the list of references, also that before a push, and the one for
+- * objects. What is pushed is none.
++ * Simple Git Desktop: README.md, patches 132 and 148. The server had ended the
++ * kept connection a question went on, or what came on it is no answer to the
++ * question. As http.c does, it goes once more, on a new one: 0, and
++ * winhttp_stream_read sends it, or `error`. A question changes nothing: the
++ * list of references, also that before a push, and the one for objects. What
++ * is pushed is none.
+  */
+@@ -2311,8 +2327,18 @@ replay:
+ 				git_error_set(GIT_ERROR_OS, "failed to retrieve response content-type");
+-				return -1;
++				error = -1;
++		} else if (wcscmp(expected_content_type, content_type)) {
++			git_error_set(GIT_ERROR_HTTP, "received unexpected content-type");
++			error = -1;
++		} else {
++			error = 0;
+ 		}
+ 
+-		if (wcscmp(expected_content_type, content_type)) {
+-			git_error_set(GIT_ERROR_HTTP, "received unexpected content-type");
+-			return -1;
++		/* Simple Git Desktop: is it the answer to this question? (README.md, patch 148) */
++		if (error < 0) {
++			s->was_closed = !s->exchange->connecting;
++
++			if ((error = ask_again(s, error)) < 0)
++				return error;
++
++			goto replay;
+ 		}
+```
+
+### 152. transports/winhttp.c (a certificate that isn't accepted is told with its reason)
+
+A request over https is tried up to three times: when Windows refuses the certificate of the server, the person's answer is asked for
+(`certificate_check`), and a certificate that is accepted there goes with the next try as one whose name, date and authority do not
+count. Windows can refuse it for another reason, too, in each of the three tries: a certificate that is made for signing in, not for
+a server, is one.
+
+- **After the third refusal `send_request_loop` returned what the check had said last, which is 0 for an accepted certificate.** The
+  caller took that for a request that is on its way and waited for its answer: "failed to receive response: The handle is in the wrong
+  state for the requested operation". Nothing had been sent. Now it is an error with the reason that Windows gives.
+- **`WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE` has a sentence of its own**: "SSL certificate is not meant for a server".
+- **A server that asks for a client's certificate each time** ends the same way: after the third try the error says so, where it was -1
+  without a message.
+
+`a_certificate_that_is_not_accepted_is_told_with_its_reason` in `native_transport.rs` counts what the server gets: no request in any
+of the cases.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index fac80de7..a6af56d5 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -1342,2 +1342,4 @@ static void set_secure_failure(DWORD status)
+ 		git_error_set(GIT_ERROR_HTTP, "SSL certificate was revoked");
++	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE))
++		git_error_set(GIT_ERROR_HTTP, "SSL certificate is not meant for a server");
+ 	else if ((status & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR))
+@@ -1665,4 +1667,4 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ {
+-	int request_failed = 1, error, attempts = 0;
+-	DWORD ignore_flags, send_request_error;
++	int request_failed = 1, error = -1, attempts = 0;
++	DWORD ignore_flags, send_request_error = 0;
+ 
+@@ -1737,3 +1739,13 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 
+-	return error;
++	/*
++	 * Simple Git Desktop: README.md, patch 152. It failed each time, and
++	 * nothing was sent. Of a certificate that is accepted here, `error` is what
++	 * the check has said of it: 0, which upstream returned.
++	 */
++	if (!error) {
++		set_secure_failure(s->exchange->secure_failure);
++		return -1;
++	}
++
++	return winhttp_failure(error, "failed to send request", send_request_error);
+ }
+```
+
+### 153. pack-objects.c, indexer.c, oid.h, index.c (the checksum of our own pack without the search for a collision)
+
+A pack ends with a SHA-1 of all that is before it. The writer makes it over what it writes, and the receiver again over what comes;
+libgit2 makes both with code that also looks for the marks of a collision attack, which takes several times as long as the number
+(patch 63). In a first push to a folder these two were about a fifth of the processor's time.
+
+- **The writer's checksum is made without that search** (`git_oid__checksum_algorithm`, the SHA-1 of patch 63). It only has to be the
+  right number of what was written: it judges nothing that came from others.
+- **The receiver's too, where the pack comes from our own packbuilder in the same call** (`git_packbuilder_write`, which a push to a
+  folder is; whoever calls it has written the pack itself): `git_indexer__set_own_pack` says so before the first byte comes, and is an
+  error after that. The number is still made a second time, over what has arrived, and compared with the one at the end of the pack, at
+  the same place as before: nothing gets a name before that. Where that SHA-1 can't be begun, the push ends with the error.
+- **All else keeps the search**: the names of all objects, in this push too, and the checksum of every pack that comes from another
+  program: a fetch or a clone over a network, and `git_indexer_new` and `git_odb_write_pack` as their callers know them. When a pack of
+  the same name is there already, that one is read with the search, as before.
+
+The number is the same one, and so are the pack and its name. A repository with SHA-256 ids is written and read as before. For the
+index, patch 63's function uses the new one.
+
+A first push into a folder on Linux, 11 rounds by turns with Git, before and after: a pack of 11 MB from a repository that was fetched
+546 ms and 484, Git 559; one whose objects are searched for deltas first 917 ms and 847, Git 996. Over http, where the server is the
+receiver, the difference is within the noise. The packs are the same bytes as before, with one, two and eight threads.
+
+Test: `cargo test -p sgd_core --test native_own_pack`.
+
+```diff
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index c9e82480..280259ee 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -3303,5 +3303,3 @@ static git_hash_algorithm_t checksum_algorithm(const git_index *index)
+ {
+-	return index->oid_type == GIT_OID_SHA1 ?
+-		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
+-		git_oid_algorithm(index->oid_type);
++	return git_oid__checksum_algorithm(index->oid_type);
+ }
+diff --git a/libgit2/src/libgit2/indexer.c b/libgit2/src/libgit2/indexer.c
+index cae52fbf..3afd09c8 100644
+--- a/libgit2/src/libgit2/indexer.c
++++ b/libgit2/src/libgit2/indexer.c
+@@ -503,2 +503,25 @@ out:
+ 
++/*
++ * Simple Git Desktop: the caller has written the pack itself, in this process,
++ * so its checksum is made without the search for a collision attack; that of
++ * every other pack, and the names of all objects, are made with it. To be said
++ * before the first byte comes (README.md, patch 153).
++ */
++int git_indexer__set_own_pack(git_indexer *idx)
++{
++	git_hash_ctx own;
++
++	if (idx->pack->mwf.size > 0) {
++		git_error_set(GIT_ERROR_INDEXER, "the pack has begun already");
++		return -1;
++	}
++
++	if (git_hash_ctx_init(&own, git_oid__checksum_algorithm(idx->oid_type)) < 0)
++		return -1;
++
++	git_hash_ctx_cleanup(&idx->trailer);
++	idx->trailer = own;
++	return 0;
++}
++
+ void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside)
+diff --git a/libgit2/src/libgit2/indexer.h b/libgit2/src/libgit2/indexer.h
+index df13a376..fd166129 100644
+--- a/libgit2/src/libgit2/indexer.h
++++ b/libgit2/src/libgit2/indexer.h
+@@ -15,2 +15,3 @@ extern void git_indexer__set_fsync(git_indexer *idx, int do_fsync);
+ extern void git_indexer__set_promisor(git_indexer *idx, int promisor);
++extern int git_indexer__set_own_pack(git_indexer *idx);
+ extern void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside);
+diff --git a/libgit2/src/libgit2/oid.h b/libgit2/src/libgit2/oid.h
+index ce5c1c68..b8c65e13 100644
+--- a/libgit2/src/libgit2/oid.h
++++ b/libgit2/src/libgit2/oid.h
+@@ -100,2 +100,14 @@ GIT_INLINE(git_hash_algorithm_t) git_oid_algorithm(git_oid_t type)
+ 
++/*
++ * Simple Git Desktop: for a checksum that tells damage of what we wrote
++ * ourselves, and judges nothing that came from others: without the search for a
++ * collision attack. See third_party/libgit2-sys/README.md, patches 63 and 153.
++ */
++GIT_INLINE(git_hash_algorithm_t) git_oid__checksum_algorithm(git_oid_t type)
++{
++	return type == GIT_OID_SHA1 ?
++		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
++		git_oid_algorithm(type);
++}
++
+ /**
+diff --git a/libgit2/src/libgit2/pack-objects.c b/libgit2/src/libgit2/pack-objects.c
+index 361539eb..952ab3df 100644
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -353,3 +353,4 @@ int git_packbuilder_new(git_packbuilder **out, git_repository *repo)
+ 
+-	hash_algorithm = git_oid_algorithm(pb->oid_type);
++	/* (README.md, patch 153) */
++	hash_algorithm = git_oid__checksum_algorithm(pb->oid_type);
+ 	GIT_ASSERT(hash_algorithm);
+@@ -2678,2 +2679,9 @@ int git_packbuilder_write(
+ 
++	/*
++	 * Simple Git Desktop: whoever calls this has written the pack: what
++	 * comes is from `pb` (README.md, patch 153)
++	 */
++	if ((error = git_indexer__set_own_pack(indexer)) < 0)
++		goto cleanup;
++
+ 	/* Simple Git Desktop: as for a fetch */
+```
+
+### 154. pack-objects.c (files that are alike are found on both sides of a cut; corrects 149)
+
+The search for deltas is cut into pieces for the threads (patches 31 and 149), and an object could only become a delta of one in its
+own piece. Files that are alike lie side by side in the list, but often under different names, and patch 149 cut between two names
+wherever enough bytes had come together. So 25 files of 4 MB with nearly the same content made 13 pieces of two, and the pack had 32 MB
+where Git's has 2.5. The pack was sound, but all of it goes over the network.
+
+- **Each piece begins with the window before it.** The objects before the cut are bases for those behind it, as if there were no cut
+  (`back` in `find_deltas`). Only what nobody changes is read of them: name, size, type and pack. They are not searched again, and
+  what is only copied is not read at all.
+- **No chain becomes longer than `pack.depth`.** A piece can't know how deep the bases before it lie. When all are done,
+  `mend_depths` goes through the list once, in its order, in which a base is always before what is made from it. What lies too deep gets
+  another base, half as deep, one of those that its own is made from (`change_base`); if that is no gain, it goes out whole.
+  A cancel ends that, too, in the middle of a large file. What is copied from a pack as a delta isn't counted, as before: with such
+  deltas on top, a chain can be as long as `pack.depth` and the one in the old pack together, which only makes it slower to read.
+- **No piece of few objects.** The cut by bytes had no least number; the one by number has 256, where upstream had twice the window
+  for each thread. Now a piece that is cut by bytes has at least twice the window to compare, too: each one reads up to a window more
+  than its own.
+- **The pack is the same for any number of threads**, as before.
+
+The pack in kB, with 1, 2, 4 and 8 threads (ours is the same each time):
+
+| Files | Git | Patch 149 | Now |
+| --- | --- | --- | --- |
+| 25 of 4 MB, alike | 2,484 each time | 32,225 | 2,484 |
+| 25 of 400 KB, alike | 236 each time | 3,038 | 236 |
+| 200 of 1 MB, alike | 643, 1,226, 2,395, 4,728 | not measured | 642 |
+| 2,000 of 3 KB, alike, in a folder each | 698, 698, 699, 699 | not measured | 258 |
+| the same beside one of 30 MB | 18,190, 18,190, 18,191, 18,191 | not measured | 17,749 |
+| 40 of 1 MB, nothing alike | 23,337 each time | 23,337 | 23,337 |
+| a history of 850 commits, two repositories | 11,091 and 10,936 | 11,091 and 10,935 | the same |
+
+Git's sizes are those of `git pack-objects --revs`. Two differences from `git push` are older than this patch and stay:
+
+- **The base of a delta is named in full** (20 bytes), where `git push` gives its distance in the pack. With such distances
+  (`--delta-base-offset`) Git's packs of the two histories in the last row have 10,966,472 and 10,816,633 bytes in place of 11,090,816
+  and 10,936,272: ours are 1.1 % larger than that.
+- **What is compared is sorted by the files' own names**, where Git takes the last 16 characters of the whole path. For files that are
+  alike, in a folder each, under 97 names in turn, that makes the pack larger or smaller than Git's (3 KB each, one thread): 500 files
+  1.06, 800 1.06, 1,000 1.05, 1,200 1.00, 1,500 0.96, 2,000 0.91 and 3,000 0.84 times its size. With the files' own names alone Git's
+  packs are about as large as ours.
+
+A first push of the second of these histories takes as long as with patch 149.
+
+`a_pack_is_no_larger_than_gits_where_files_are_alike` in `native_pack_reuse.rs` compares the size with Git's for six kinds of files and
+four numbers of threads, and looks at the length of the chains. The pack may be 5 % larger than Git's with the files' own names, and
+10 % larger than the one that Git makes by itself.
+
+```diff
+diff --git a/libgit2/src/libgit2/pack-objects.c b/libgit2/src/libgit2/pack-objects.c
+index 952ab3df..a97a8ea1 100644
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -1811,4 +1811,8 @@ static int report_delta_progress(
+ 
++/*
++ * Simple Git Desktop: `back` objects lie before `list` that can be bases for
++ * those in it; another thread may be looking for theirs (README.md, patch 154).
++ */
+ static int find_deltas(git_packbuilder *pb, git_pobject **list,
+-	size_t *list_size, size_t window, size_t depth, bool is_alone)
++	size_t *list_size, size_t back, size_t window, size_t depth, bool is_alone)
+ {
+@@ -1829,2 +1833,6 @@ static int find_deltas(git_packbuilder *pb, git_pobject **list,
+ 
++	/* (what is read of them, nobody changes; `mend_depths` counts how deep they lie) */
++	for (idx = count = back, i = 0; i < back; i++)
++		array[i].object = *(list - back + i);
++
+ 	for (;;) {
+@@ -2029,3 +2037,4 @@ git_atomic_ssize git_packbuilder__compared, git_packbuilder__compared_in_one;
+  * it is cut again, only where a name begins, and there where the first object
+- * loses least when it can't be a delta of one before it.
++ * has least to compare. Each piece reads the window before it, too, so none is
++ * made that has not twice as many to compare (patch 154).
+  */
+@@ -2052,3 +2061,3 @@ static void cut_by_work(struct searchers *all, size_t len)
+ 	for (nth = 0, i = 0, same = 0; nth < pieces; nth++) {
+-		size_t cut = 0, least = 0;
++		size_t cut = 0, least = 0, compared = 0, compared_before = 0;
+ 		uint64_t before = 0;
+@@ -2059,3 +2068,3 @@ static void cut_by_work(struct searchers *all, size_t len)
+ 
+-			if (work >= share && (!cut || own < least) &&
++			if (work >= share && compared >= 2 * all->window && (!cut || own < least) &&
+ 			    (!po->hash || po->hash != all->list[i - 1]->hash)) {
+@@ -2064,2 +2073,3 @@ static void cut_by_work(struct searchers *all, size_t len)
+ 				before = work;
++				compared_before = compared;
+ 			}
+@@ -2067,2 +2077,3 @@ static void cut_by_work(struct searchers *all, size_t len)
+ 			work += own;
++			compared += own > 0;
+ 
+@@ -2072,2 +2083,3 @@ static void cut_by_work(struct searchers *all, size_t len)
+ 				work -= before;
++				compared -= compared_before;
+ 				cut = 0;
+@@ -2107,3 +2119,3 @@ static int search_piece(struct searchers *all, size_t nth, bool is_alone)
+ 
+-	return find_deltas(all->pb, all->list + from, &len, all->window, all->depth, is_alone);
++	return find_deltas(all->pb, all->list + from, &len, min(from, all->window - 1), all->window, all->depth, is_alone);
+ }
+@@ -2205,2 +2217,85 @@ static int search_with_threads(struct searchers *all, size_t nr_threads)
+ 
++/* `po` becomes a delta of `base`, or goes out whole when that is no gain. It is made when the pack is written. */
++static int change_base(git_packbuilder *pb, git_pobject *po, git_pobject *base)
++{
++	git_odb_object *src = NULL, *trg = NULL;
++	git_interrupt interrupt;
++	void *delta = NULL;
++	size_t size = 0;
++	int error;
++
++	if (po->delta_data) {
++		git__free(po->delta_data);
++		po->delta_data = NULL;
++		pb->delta_cache_size -= po->z_delta_size;
++	}
++
++	po->delta = NULL;
++	po->delta_size = po->z_delta_size = 0;
++
++	/* (as in find_deltas: a cancel ends the work on a large object) */
++	git_interrupt__begin(&interrupt, ask_for_cancel, pb);
++
++	if ((error = read_for_pack(&src, pb->odb, &base->id)) == 0 &&
++	    (error = read_for_pack(&trg, pb->odb, &po->id)) == 0)
++		error = git_delta(&delta, &size, git_odb_object_data(src), git_odb_object_size(src),
++			git_odb_object_data(trg), git_odb_object_size(trg), po->size / 2 - 20);
++
++	git_interrupt__end(&interrupt);
++
++	if (!error && delta) {
++		po->delta = base;
++		po->delta_size = size;
++	} else if (error == GIT_EBUFS) {
++		git_error_clear();
++		error = 0;
++	}
++
++	git__free(delta);
++	git_odb_object_free(src);
++	git_odb_object_free(trg);
++	return error;
++}
++
++/*
++ * README.md, patch 154: each piece took the bases before it for whole, but they
++ * can be deltas themselves. What lies too deep gets a base half as deep, one of
++ * those that its own is made from. A base is always earlier in the list.
++ */
++static int mend_depths(struct searchers *all, size_t len)
++{
++	git_packbuilder *pb = all->pb;
++	size_t *depths, i;
++	int error = 0;
++
++	if (all->nr_pieces < 2)
++		return 0;
++
++	depths = git__calloc(pb->nr_objects, sizeof(*depths));
++	GIT_ERROR_CHECK_ALLOC(depths);
++
++#define DEPTH_OF(po) depths[(po) - pb->object_list]
++
++	for (i = 0; i < len && !error; i++) {
++		git_pobject *po = all->list[i], *base = po->delta;
++
++		if (base && DEPTH_OF(base) >= all->depth) {
++			if ((error = git_server_wait__check(0, 0)) < 0)
++				break;
++
++			while (DEPTH_OF(base) > all->depth / 2)
++				base = base->delta;
++
++			error = change_base(pb, po, base);
++		}
++
++		DEPTH_OF(po) = po->delta ? DEPTH_OF(po->delta) + 1 : 0;
++	}
++
++#undef DEPTH_OF
++
++	git__free(depths);
++	return error;
++}
++
+ static int ll_find_deltas(git_packbuilder *pb, git_pobject **list,
+@@ -2224,11 +2319,9 @@ static int ll_find_deltas(git_packbuilder *pb, git_pobject **list,
+ 	if (threads > 1)
+-		return search_with_threads(&all, threads);
++		error = search_with_threads(&all, threads);
+ #endif
+ 
+-	GIT_UNUSED(threads);
+-
+-	while (!error && all.next < all.nr_pieces)
++	while (threads < 2 && !error && all.next < all.nr_pieces)
+ 		error = search_piece(&all, all.next++, true);
+ 
+-	return error;
++	return error ? error : mend_depths(&all, list_size);
+ }
+```
+
+### 155. odb_loose.c, util/filebuf.c and filebuf.h, util/futils.c and futils.h, win32/posix_w32.c and posix.h (an object is made where it stays)
+
+A new loose object was written as `objects/tmp_object_git2_<16 hex digits>`, closed, and put into its folder `objects/xx` by its
+name. All threads and programs that store objects make and remove names in that one folder and wait for each other there. On
+Windows, a virus scanner looks at the file when it is closed, and the renaming, which opens the file once more, waits for that.
+
+- **Where:** `loose_backend__write`, which knows the id from the start, makes the file in `objects/xx`. Only when that folder is not
+  there it is made, and then the file once more; before, two calls for each object asked for it. A stream (`loose_backend__writestream`)
+  learns the id at its end and begins in `objects` as before.
+- **The name** there is `tmp_obj_git2_<16 hex digits>`. Of what a stopped program leaves in `objects/xx`, `git prune` and `git gc`
+  2.56.1 remove `tmp_obj_*` when it is old enough; `tmp_object_git2_*` stays there for good, and they call it a bad file. (In
+  `objects` they remove both.)
+- **The last name** is given with one `rename` in the same folder, on Linux and macOS after the file is closed, as before. Before, it was a
+  link and an unlink.
+- **On Windows** the file is opened with the right to delete, too, and gets its last name while it is open
+  (`SetFileInformationByHandle`, `FileRenameInfo`), a stream's file as well. Only a file that has been flushed, or written out,
+  gets it then: what an error of the closing could cut off would have the name of an object already. This renaming never takes
+  the place of a file.
+- **The way back** is the old one, and what goes wrong there is what is told. When the file cannot be made in `objects/xx`, it
+  is made in `objects`, once. When Windows refuses the right to delete, the file is opened without it, and this open store does
+  not ask again. When it refuses the renaming, also because another program has stored the same object meanwhile, the file is
+  closed and renamed as before, which replaces that one.
+- `git_futils_mktmp` tries another name only when the name is taken. It tried 32 names whatever was wrong, on Windows for
+  50 ms each where the folder is refused.
+
+What is flushed, how, and when, the rights of the file (read-only) and those of a shared repository are as before.
+
+An object can be stored now where `objects/xx` can be written and `objects` cannot; Git does that too.
+
+Tests: `cargo test -p sgd_core --test native_objects_in_place --test close_errors --test native_flush_rules --test native_no_space`.
+
+```diff
+diff --git a/libgit2/src/libgit2/odb_loose.c b/libgit2/src/libgit2/odb_loose.c
+index 42ea5da6f..5c194700c 100644
+--- a/libgit2/src/libgit2/odb_loose.c
++++ b/libgit2/src/libgit2/odb_loose.c
+@@ -49,6 +49,9 @@ typedef struct loose_backend {
+ 	git_odb_backend_loose_options options;
+ 	size_t oid_hexsize;
+ 
++	/* Simple Git Desktop: README.md, patch 155. The disk doesn't let an open file be renamed */
++	git_atomic32 not_movable;
++
+ 	size_t objects_dirlen;
+ 	char objects_dir[GIT_FLEX_ARRAY];
+ } loose_backend;
+@@ -944,20 +947,51 @@ static int filebuf_flags(loose_backend *backend)
+ 	return flags;
+ }
+ 
+-/* Simple Git Desktop: README.md, patch 34 */
+-static int filebuf_open(git_filebuf *file, const char *path, loose_backend *backend)
++/* Simple Git Desktop: README.md, patches 34 and 155. `where`: 0 or GIT_FILEBUF_IN_PLACE */
++static int filebuf_open(git_filebuf *file, const char *path, loose_backend *backend, int where)
+ {
+ 	int libgit2 = (backend->options.flags & GIT_ODB_BACKEND_LOOSE_FSYNC) ||
+ 		git_repository__fsync_gitdir ? P_FSYNC_HOW_LIBGIT2 : 0;
++	int movable = git_atomic32_get(&backend->not_movable) ? 0 : GIT_FILEBUF_MOVABLE;
++	int error;
+ 
+-	if (git_filebuf_open(file, path, filebuf_flags(backend),
+-			backend->options.file_mode) < 0)
+-		return -1;
++	if ((error = git_filebuf_open(file, path, filebuf_flags(backend) | where | movable,
++			backend->options.file_mode)) < 0)
++		return error;
++
++	if (movable && !file->movable)
++		git_atomic32_set(&backend->not_movable, 1);
+ 
+ 	file->fsync_how = p_fsync_wanted(P_FSYNC_OBJECT, libgit2);
+ 	return 0;
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. Makes the file of an object in the
++ * folder where it stays. Of what a stopped program leaves there, `git gc` removes
++ * tmp_obj_* and nothing else.
++ */
++static int open_in_place(git_filebuf *file, const git_str *final_path, loose_backend *backend)
++{
++	git_str path = GIT_STR_INIT;
++	int error;
++
++	if ((error = git_str_set(&path, final_path->ptr,
++			final_path->size - (backend->oid_hexsize - 2))) < 0 ||
++	    (error = git_str_puts(&path, "tmp_obj")) < 0)
++		goto done;
++
++	error = filebuf_open(file, path.ptr, backend, GIT_FILEBUF_IN_PLACE);
++
++	/* (the first object of this folder) */
++	if (error == GIT_ENOTFOUND && (error = object_mkdir(final_path, backend)) == 0)
++		error = filebuf_open(file, path.ptr, backend, GIT_FILEBUF_IN_PLACE);
++
++done:
++	git_str_dispose(&path);
++	return error;
++}
++
+ static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backend *_backend, git_object_size_t length, git_object_t type)
+ {
+ 	loose_backend *backend;
+@@ -987,7 +1021,7 @@ static int loose_backend__writestream(git_odb_stream **stream_out, git_odb_backe
+ 	stream->stream.mode = GIT_STREAM_WRONLY;
+ 
+ 	if (git_str_joinpath(&tmp_path, backend->objects_dir, "tmp_object") < 0 ||
+-		filebuf_open(&stream->fbuf, tmp_path.ptr, backend) < 0 ||
++		filebuf_open(&stream->fbuf, tmp_path.ptr, backend, 0) < 0 ||
+ 		stream->stream.write((git_odb_stream *)stream, hdr, hdrlen) < 0)
+ 	{
+ 		git_filebuf_cleanup(&stream->fbuf);
+@@ -1194,7 +1228,8 @@ done:
+ static int loose_backend__write(git_odb_backend *_backend, const git_oid *oid, const void *data, size_t len, git_object_t type)
+ {
+ 	int error = 0;
+-	git_str final_path = GIT_STR_INIT;
++	bool is_in_place;
++	git_str final_path = GIT_STR_INIT, tmp_path = GIT_STR_INIT;
+ 	char header[MAX_HEADER_LEN];
+ 	size_t header_len;
+ 	git_filebuf fbuf = GIT_FILEBUF_INIT;
+@@ -1207,18 +1242,28 @@ static int loose_backend__write(git_odb_backend *_backend, const git_oid *oid, c
+ 		header, sizeof(header), len, type)) < 0)
+ 		goto cleanup;
+ 
+-	if (git_str_joinpath(&final_path, backend->objects_dir, "tmp_object") < 0 ||
+-		filebuf_open(&fbuf, final_path.ptr, backend) < 0)
+-	{
+-		error = -1;
++	/* Simple Git Desktop: README.md, patch 155 */
++	if ((error = object_file_name(&final_path, backend, oid)) < 0)
+ 		goto cleanup;
++
++	is_in_place = !open_in_place(&fbuf, &final_path, backend);
++
++	if (!is_in_place) {
++		/* (once more in the folder above, and what goes wrong there is told) */
++		git_error_clear();
++
++		if (git_str_joinpath(&tmp_path, backend->objects_dir, "tmp_object") < 0 ||
++			filebuf_open(&fbuf, tmp_path.ptr, backend, 0) < 0)
++		{
++			error = -1;
++			goto cleanup;
++		}
+ 	}
+ 
+ 	git_filebuf_write(&fbuf, header, header_len);
+ 	git_filebuf_write(&fbuf, data, len);
+ 
+-	if (object_file_name(&final_path, backend, oid) < 0 ||
+-		object_mkdir(&final_path, backend) < 0 ||
++	if ((!is_in_place && object_mkdir(&final_path, backend) < 0) ||
+ 		git_filebuf_commit_at(&fbuf, final_path.ptr) < 0)
+ 		error = -1;
+ 
+@@ -1226,6 +1271,7 @@ cleanup:
+ 	if (error < 0)
+ 		git_filebuf_cleanup(&fbuf);
+ 	git_str_dispose(&final_path);
++	git_str_dispose(&tmp_path);
+ 	return error;
+ }
+ 
+diff --git a/libgit2/src/util/filebuf.c b/libgit2/src/util/filebuf.c
+index 427cd8b7e..734265fb4 100644
+--- a/libgit2/src/util/filebuf.c
++++ b/libgit2/src/util/filebuf.c
+@@ -374,10 +374,16 @@ int git_filebuf_open_withsize(git_filebuf *file, const char *path, int flags, mo
+ 	if (flags & GIT_FILEBUF_TEMPORARY) {
+ 		git_str tmp_path = GIT_STR_INIT;
+ 
++		/* Simple Git Desktop: README.md, patch 155 */
++		file->in_place = !!(flags & GIT_FILEBUF_IN_PLACE);
++		file->movable = !!(flags & GIT_FILEBUF_MOVABLE);
++
+ 		/* Open the file as temporary for locking */
+-		file->fd = git_futils_mktmp(&tmp_path, path, mode);
++		file->fd = git_futils_mktmp_movable(&tmp_path, path, mode, &file->movable);
+ 
+ 		if (file->fd < 0) {
++			if (file->in_place && errno == ENOENT)
++				error = GIT_ENOTFOUND;
+ 			git_str_dispose(&tmp_path);
+ 			goto cleanup;
+ 		}
+@@ -449,7 +455,7 @@ int git_filebuf_commit_at(git_filebuf *file, const char *path)
+ 	git__free(file->path_original);
+ 	file->path_original = git__strdup(path);
+ 	GIT_ERROR_CHECK_ALLOC(file->path_original);
+-	file->plain_rename = false;
++	file->plain_rename = file->in_place;
+ 
+ 	return git_filebuf_commit(file);
+ }
+@@ -471,11 +477,22 @@ int git_filebuf_commit(git_filebuf *file)
+ 		goto on_error;
+ 	}
+ 
++#ifdef GIT_WIN32
++	/*
++	 * Simple Git Desktop: README.md, patch 155. Only what is flushed gets its last
++	 * name before it is closed: no error of the closing can cut it off then.
++	 */
++	if (file->movable && (file->fsync_how & P_FSYNC_HOW_FILE) &&
++	    !p_rename_open(file->fd, file->path_original))
++		file->did_rename = true;
++#endif
++
+ 	/* Simple Git Desktop: README.md, patch 127 (after the flush: when that fails, git_filebuf_cleanup closes the file) */
+ 	file->fd_is_open = false;
+ 
+ 	if (p_close(file->fd) < 0) {
+-		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'", file->path_lock);
++		git_error_set(GIT_ERROR_OS, "failed to close file at '%s'",
++			file->did_rename ? file->path_original : file->path_lock);
+ 		goto on_error;
+ 	}
+ 
+@@ -483,7 +500,7 @@ int git_filebuf_commit(git_filebuf *file)
+ 
+ #ifdef GIT_WIN32
+ 	/* (p_rename is one rename here) */
+-	if (p_rename(file->path_lock, file->path_original) < 0) {
++	if (!file->did_rename && p_rename(file->path_lock, file->path_original) < 0) {
+ #else
+ 	/* Simple Git Desktop: README.md, patch 28 */
+ 	if ((file->plain_rename ?
+diff --git a/libgit2/src/util/filebuf.h b/libgit2/src/util/filebuf.h
+index 34f3dfb0e..051174d3c 100644
+--- a/libgit2/src/util/filebuf.h
++++ b/libgit2/src/util/filebuf.h
+@@ -24,7 +24,14 @@
+ #define GIT_FILEBUF_TEMPORARY           (1 << 4)
+ #define GIT_FILEBUF_DO_NOT_BUFFER       (1 << 5)
+ #define GIT_FILEBUF_FSYNC               (1 << 6)
+-#define GIT_FILEBUF_DEFLATE_SHIFT       (7)
++/*
++ * Simple Git Desktop: README.md, patch 155. For a temporary file: it is made in the
++ * folder where it stays (GIT_ENOTFOUND when there is no such folder); and it gets
++ * its last name while it is still open, where the system can do that.
++ */
++#define GIT_FILEBUF_IN_PLACE            (1 << 7)
++#define GIT_FILEBUF_MOVABLE             (1 << 8)
++#define GIT_FILEBUF_DEFLATE_SHIFT       (9)
+ 
+ #define GIT_FILELOCK_EXTENSION ".lock\0"
+ #define GIT_FILELOCK_EXTLENGTH 6
+@@ -61,10 +68,12 @@ struct git_filebuf {
+ 	/*
+ 	 * Simple Git Desktop: put a lock file in place with one rename, as Git
+ 	 * does, not with a link and an unlink (README.md, patch 28). A file
+-	 * that's committed at another name (an object, a pack's index) keeps
+-	 * p_rename.
++	 * that's committed at another name (a pack's index) keeps p_rename.
+ 	 */
+ 	bool plain_rename;
++	/* Simple Git Desktop: README.md, patch 155 */
++	bool in_place;
++	bool movable;
+ 	int last_error;
+ };
+ 
+diff --git a/libgit2/src/util/futils.c b/libgit2/src/util/futils.c
+index c80322ad4..e9b9f6fbf 100644
+--- a/libgit2/src/util/futils.c
++++ b/libgit2/src/util/futils.c
+@@ -24,11 +24,41 @@ int git_futils_mkpath2file(const char *file_path, const mode_t mode)
+ }
+ 
+ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
++{
++	bool movable = false;
++
++	return git_futils_mktmp_movable(path_out, filename, mode, &movable);
++}
++
++/* Simple Git Desktop: README.md, patch 155 */
++static int make_new(const char *path, mode_t mode, bool *movable)
+ {
+ 	const int open_flags = O_RDWR | O_CREAT | O_EXCL | O_BINARY | O_CLOEXEC;
+-	unsigned int tries = 32;
++
++#ifdef GIT_WIN32
+ 	int fd;
+ 
++	if (*movable) {
++		if ((fd = p_creat_movable(path, mode)) >= 0 ||
++		    errno == EEXIST || errno == ENOENT)
++			return fd;
++
++		*movable = false;
++	}
++#else
++	*movable = false;
++#endif
++
++	/* Note that we open with O_CREAT | O_EXCL */
++	return p_open(path, open_flags, mode);
++}
++
++int git_futils_mktmp_movable(
++	git_str *path_out, const char *filename, mode_t mode, bool *movable)
++{
++	unsigned int tries = 32;
++	int fd, reason = 0;
++
+ 	while (tries--) {
+ 		uint64_t rand = git_rand_next();
+ 
+@@ -39,8 +69,7 @@ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
+ 		if (git_str_oom(path_out))
+ 			return -1;
+ 
+-		/* Note that we open with O_CREAT | O_EXCL */
+-		if ((fd = p_open(path_out->ptr, open_flags, mode)) >= 0) {
++		if ((fd = make_new(path_out->ptr, mode, movable)) >= 0) {
+ 			/* Simple Git Desktop: README.md, patch 41 */
+ 			if (p_made(fd, path_out->ptr) < 0) {
+ 				git_error_set(GIT_ERROR_OS,
+@@ -53,11 +82,18 @@ int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode)
+ 
+ 			return fd;
+ 		}
++
++		/* Simple Git Desktop: README.md, patch 155. Another name helps when this one is taken */
++		reason = errno;
++
++		if (reason != EEXIST && reason != EINTR)
++			break;
+ 	}
+ 
+ 	git_error_set(GIT_ERROR_OS,
+ 		"failed to create temporary file '%s'", path_out->ptr);
+ 	git_str_dispose(path_out);
++	errno = reason;
+ 	return -1;
+ }
+ 
+diff --git a/libgit2/src/util/futils.h b/libgit2/src/util/futils.h
+index 38894dafd..8058c8258 100644
+--- a/libgit2/src/util/futils.h
++++ b/libgit2/src/util/futils.h
+@@ -206,6 +206,15 @@ extern int git_futils_rmdir_r(const char *path, const char *base, uint32_t flags
+  */
+ extern int git_futils_mktmp(git_str *path_out, const char *filename, mode_t mode);
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. The same. Where `movable` is true, the
++ * file can get another name while it is open (p_rename_open, on Windows), and it
++ * is false afterwards where the system doesn't allow that. `errno` has the reason
++ * of a failure.
++ */
++extern int git_futils_mktmp_movable(
++	git_str *path_out, const char *filename, mode_t mode, bool *movable);
++
+ /**
+  * Move a file on the filesystem, create the
+  * destination path if it doesn't exist
+diff --git a/libgit2/src/util/win32/posix.h b/libgit2/src/util/win32/posix.h
+index 03fa2ac52..65d0c9556 100644
+--- a/libgit2/src/util/win32/posix.h
++++ b/libgit2/src/util/win32/posix.h
+@@ -17,6 +17,15 @@
+ extern unsigned long git_win32__createfile_sharemode;
+ extern int git_win32__retries;
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. For tests: they take MADE or RENAMED
++ * away, and DONE says that a file was renamed while it was open.
++ */
++#define GIT_WIN32_MOVABLE_MADE    (1 << 0)
++#define GIT_WIN32_MOVABLE_RENAMED (1 << 1)
++#define GIT_WIN32_MOVABLE_DONE    (1 << 2)
++extern volatile long git_win32__movable;
++
+ typedef SOCKET GIT_SOCKET;
+ 
+ #define p_lseek(f,n,w) _lseeki64(f, n, w)
+@@ -34,6 +43,10 @@ extern int p_link(const char *old, const char *new);
+ extern int p_unlink(const char *path);
+ extern int p_mkdir(const char *path, mode_t mode);
+ extern int p_fsync(int fd);
++
++/* Simple Git Desktop: README.md, patch 155 */
++extern int p_creat_movable(const char *path, mode_t mode);
++extern int p_rename_open(int fd, const char *to);
+ extern char *p_realpath(const char *orig_path, char *buffer);
+ 
+ extern int p_recv(GIT_SOCKET socket, void *buffer, size_t length, int flags);
+diff --git a/libgit2/src/util/win32/posix_w32.c b/libgit2/src/util/win32/posix_w32.c
+index 53f4364b3..b11fb0416 100644
+--- a/libgit2/src/util/win32/posix_w32.c
++++ b/libgit2/src/util/win32/posix_w32.c
+@@ -43,6 +43,7 @@
+ unsigned long git_win32__createfile_sharemode =
+  FILE_SHARE_READ | FILE_SHARE_WRITE;
+ int git_win32__retries = 10;
++volatile long git_win32__movable = GIT_WIN32_MOVABLE_MADE | GIT_WIN32_MOVABLE_RENAMED;
+ 
+ /*
+  * Simple Git Desktop: README.md, patch 126. How long this thread still waits
+@@ -615,6 +616,36 @@ int p_open(const char *path, int flags, ...)
+ 		0);
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. A new file with the right to give it
++ * another name while it is open (p_rename_open). It is tried once: whoever is
++ * refused makes the file with p_open, and that says the reason.
++ */
++int p_creat_movable(const char *path, mode_t mode)
++{
++	git_win32_path wpath;
++	struct open_opts opts = {0};
++	int fd;
++
++	if (git_win32_path_from_utf8(wpath, path) < 0)
++		return -1;
++
++	open_opts_from_posix(&opts, O_RDWR | O_CREAT | O_EXCL, mode);
++	opts.access |= DELETE;
++
++	if (!(git_win32__movable & GIT_WIN32_MOVABLE_MADE)) {
++		errno = EACCES;
++		return -1;
++	}
++
++	if ((fd = open_once(wpath, &opts)) == GIT_RETRY) {
++		set_errno();
++		return -1;
++	}
++
++	return fd;
++}
++
+ int p_creat(const char *path, mode_t mode)
+ {
+ 	return p_open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+@@ -965,6 +996,42 @@ int p_rename(const char *from, const char *to)
+ 	do_with_retries(rename_once(wfrom, wto), ensure_writable(wto));
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 155. Gives the open file, which
++ * p_creat_movable made, another name on the same drive. It never takes the place
++ * of a file. One try, and no error is told: whoever is refused closes the file and
++ * calls p_rename.
++ */
++int p_rename_open(int fd, const char *to)
++{
++	union {
++		FILE_RENAME_INFO info;
++		char room[sizeof(FILE_RENAME_INFO) + sizeof(git_win32_path)];
++	} place;
++	git_win32_path wto;
++	size_t len;
++
++	if (!(git_win32__movable & GIT_WIN32_MOVABLE_RENAMED) ||
++	    git_win32_path_from_utf8(wto, to) < 0)
++		return -1;
++
++	len = wcslen(wto) * sizeof(wchar_t);
++
++	memset(&place.info, 0, sizeof(place.info));
++	place.info.ReplaceIfExists = FALSE;
++	place.info.FileNameLength = (DWORD)len;
++	memcpy(place.info.FileName, wto, len + sizeof(wchar_t));
++
++	if (!SetFileInformationByHandle((HANDLE)_get_osfhandle(fd), FileRenameInfo,
++			&place, (DWORD)(sizeof(place.info) + len)))
++		return -1;
++
++	if (!(git_win32__movable & GIT_WIN32_MOVABLE_DONE))
++		InterlockedOr(&git_win32__movable, GIT_WIN32_MOVABLE_DONE);
++
++	return 0;
++}
++
+ int p_recv(GIT_SOCKET socket, void *buffer, size_t length, int flags)
+ {
+ 	if ((size_t)((int)length) != length)
+```
+
+### 157. transports/winhttp.c, streams/socket.c and socket.h (an accepted certificate is known before the first request)
+
+WinHTTP judges a certificate and sends the request in one call. With a certificate that the person has accepted and Windows doesn't
+trust, the first request was refused, `certificate_check` said yes, and the request went once more on another connection, as one for
+which the name, the date and the authority of the certificate do not count. Now the acceptance is known before the first request is sent:
+
+- **What is accepted is asked for before the first request of a session** (`hold_accepted`, `git_server_accepted__ask`). When the engine
+  names a certificate for this host, the session holds its SHA-256, and each of its requests begins as that second one did. A
+  session also holds what `certificate_check` has said yes to after Windows refused it. Without either, everything is as it was: Windows
+  judges first.
+- **Each connection of such a session is looked at before a request is sent there** (`winhttp_status`, `SENDING_REQUEST`). Another
+  certificate, or one that can't be read, and the request is closed: neither the address nor a header nor the body goes there.
+- **Another certificate at the first request: the operation begins again** (`begin_without_accepted`), once and in a new session, as if
+  none had been accepted. Windows judges, and the person is asked about it as about any other. The engine remembers that for this
+  host, port and certificate until the person accepts one there.
+- **Once the operation has gone by the accepted one, another ends it**, as before, with "the server presented another certificate than
+  the one that was accepted".
+- **What Windows refuses all the same** (a certificate that is not meant for a server, one that was revoked) stays refused, with the
+  message of patch 152: after one try where the certificate is known, else after two.
+
+Through a proxy it is the same: `SENDING_REQUEST` is said of the request inside the tunnel, not of the one for the tunnel. A redirect to
+another server is refused before this, and one from http to https is a new session, which asks again.
+
+Tests: `native_g2.rs` (`each_connection_shows_its_certificate_before_anything_is_sent`,
+`an_accepted_certificate_counts_at_the_first_connection`, `an_accepted_certificate_does_not_count_at_another_server`,
+`an_accepted_certificate_counts_behind_a_proxy_and_when_http_leads_to_https`),
+`native_recheck.rs` (`a_header_is_not_sent_to_a_server_with_another_certificate_than_the_accepted_one`) and `native_transport.rs`
+(`a_certificate_that_is_not_accepted_is_told_with_its_reason`), with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`; what the engine answers:
+the tests in `network_certificates.rs` and `network_wait.rs`.
+
+```diff
+diff --git a/libgit2/src/libgit2/streams/socket.c b/libgit2/src/libgit2/streams/socket.c
+index 3c1e720f..b3d7e05f 100644
+--- a/libgit2/src/libgit2/streams/socket.c
++++ b/libgit2/src/libgit2/streams/socket.c
+@@ -61,2 +61,15 @@ int git_server_wait__ask(int what, int value)
+ 
++/* Simple Git Desktop: README.md, patch 157 */
++static git_server_accepted_cb server_accepted_callback;
++
++void git_server_accepted_set_callback(git_server_accepted_cb callback)
++{
++	server_accepted_callback = callback;
++}
++
++bool git_server_accepted__ask(int what, const char *host, unsigned char *sha256)
++{
++	return server_accepted_callback && host && server_accepted_callback(what, host, sha256) == 1;
++}
++
+ int git_server_wait__check(uint64_t waited, int limit)
+diff --git a/libgit2/src/libgit2/streams/socket.h b/libgit2/src/libgit2/streams/socket.h
+index f4a6827a..fca3faaf 100644
+--- a/libgit2/src/libgit2/streams/socket.h
++++ b/libgit2/src/libgit2/streams/socket.h
+@@ -72,2 +72,22 @@ GIT_EXTERN(void) git_server_wait_set_callback(git_server_wait_cb callback);
+ extern bool git_server_wait__asks(void);
++
++/*
++ * Simple Git Desktop: README.md, patch 157. Which certificate of the server
++ * `host` has the person accepted? Asked on the thread of the operation, which
++ * is for one port. `sha256` has 32 bytes.
++ */
++enum {
++	/* Before the first request: 1 and its SHA-256, or 0 for none. */
++	GIT_SERVER_ACCEPTED_KNOWN = 0,
++	/* The server showed another one than `sha256`, and nothing was sent. 1 when
++	 * the operation may begin again without it, 0 when it has gone by it
++	 * before, and ends. */
++	GIT_SERVER_ACCEPTED_ANOTHER = 1
++};
++
++typedef int (*git_server_accepted_cb)(int what, const char *host, unsigned char *sha256);
++
++GIT_EXTERN(void) git_server_accepted_set_callback(git_server_accepted_cb callback);
++
++extern bool git_server_accepted__ask(int what, const char *host, unsigned char *sha256);
+ extern void git_server_wait__tell(int what);
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index a6af56d5..86967880 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -123,2 +123,8 @@ typedef enum {
+ 
++#define CERTIFICATE_HASH_SIZE 32
++
++#ifndef CERT_SHA256_HASH_PROP_ID
++# define CERT_SHA256_HASH_PROP_ID 107
++#endif
++
+ /*
+@@ -153,3 +159,3 @@ typedef struct {
+ 	/*
+-	 * The certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
++	 * The certificate accepted for this request so far (its SHA-256), kept until the request has been answered: WinHTTP
+ 	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, after WinHttpReceiveResponse, and
+@@ -157,3 +163,5 @@ typedef struct {
+ 	 */
+-	git_str accepted_certificate;
++	unsigned char accepted[CERTIFICATE_HASH_SIZE];
++	unsigned holds : 1, /* there is one */
++		eased : 1; /* no_check_cert_flags are set: that WinHTTP says nothing is no yes (README.md, patch 157) */
+ 	char buffer[EXCHANGE_BUFFER_SIZE];
+@@ -206,2 +214,11 @@ typedef struct {
+ 	HINTERNET connection;
++
++	/*
++	 * Simple Git Desktop: README.md, patch 157. The accepted certificate that
++	 * this session holds: the certificate of each connection is compared with
++	 * it before a request is sent there.
++	 */
++	unsigned char accepted[CERTIFICATE_HASH_SIZE];
++	bool holds;
++	bool asked; /* whether there is one was asked */
+ } winhttp_subtransport;
+@@ -379,4 +396,19 @@ static int acquire_fallback_cred(
+ 
++/* Simple Git Desktop: README.md, patch 157. (It touches nothing but the certificate: winhttp_status calls it, too.) */
++static bool certificate_hash(unsigned char *out, PCCERT_CONTEXT cert_ctx)
++{
++	DWORD size = CERTIFICATE_HASH_SIZE;
++
++	return CertGetCertificateContextProperty(cert_ctx, CERT_SHA256_HASH_PROP_ID, out, &size) &&
++		size == CERTIFICATE_HASH_SIZE;
++}
++
++static int another_certificate(void)
++{
++	git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
++	return GIT_ECERTIFICATE;
++}
++
+ /*
+- * Simple Git Desktop: `accepted` holds the server certificate that the check of this request accepted first (DER). After
++ * Simple Git Desktop: the exchange holds the server certificate that the check of this request accepted first. After
+  * WinHTTP reported a certificate error and the check accepted the certificate anyway, send_request switches the
+@@ -385,3 +417,3 @@ static int acquire_fallback_cred(
+  */
+-static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
++static int certificate_check(winhttp_stream *s, int valid)
+ {
+@@ -389,4 +421,6 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
+ 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
++	winhttp_exchange *x = s->exchange;
+ 	PCERT_CONTEXT cert_ctx;
+ 	DWORD cert_ctx_size = sizeof(cert_ctx);
++	unsigned char hash[CERTIFICATE_HASH_SIZE];
+ 	git_cert_x509 cert;
+@@ -422,8 +456,16 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
+ 
+-	if (accepted && accepted->size > 0 &&
+-	    (accepted->size != cert_ctx->cbCertEncoded ||
+-	     memcmp(accepted->ptr, cert_ctx->pbCertEncoded, accepted->size) != 0)) {
++	if (!certificate_hash(hash, cert_ctx)) {
++		git_error_set(GIT_ERROR_OS, "failed to get the checksum of the server's certificate");
+ 		CertFreeCertificateContext(cert_ctx);
+-		git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
+-		return GIT_ECERTIFICATE;
++		return -1;
++	}
++
++	if (x->holds && memcmp(x->accepted, hash, sizeof(hash)) != 0) {
++		CertFreeCertificateContext(cert_ctx);
++
++		/* Simple Git Desktop: this flag says, too, that nothing was sent: WinHTTP has refused the certificate */
++		if (!valid)
++			InterlockedExchange(&x->another_certificate, 1);
++
++		return another_certificate();
+ 	}
+@@ -434,2 +476,7 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
+ 	cert.len = cert_ctx->cbCertEncoded;
++
++	/* Simple Git Desktop: README.md, patch 157. With the flags, WinHTTP has said nothing of it. */
++	if (x->eased)
++		valid = 0;
++
+ 	error = t->owner->connect_opts.callbacks.certificate_check((git_cert *) &cert, valid, t->server.url.host, t->owner->connect_opts.callbacks.payload);
+@@ -439,5 +486,6 @@ static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
+ 
+-	if (error == 0 && accepted && accepted->size == 0 &&
+-	    git_str_set(accepted, (const char *)cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) < 0)
+-		error = -1;
++	if (error == 0) {
++		memcpy(x->accepted, hash, sizeof(hash));
++		x->holds = 1;
++	}
+ 
+@@ -457,3 +505,2 @@ static void winhttp_exchange_release(winhttp_exchange *x)
+ 	CloseHandle(x->completed);
+-	git_str_dispose(&x->accepted_certificate);
+ 	git__free(x);
+@@ -491,3 +538,2 @@ static int winhttp_exchange_new(winhttp_stream *s)
+ 	winhttp_exchange *x = git__calloc(1, sizeof(winhttp_exchange));
+-	git_str none = GIT_STR_INIT;
+ 	DWORD_PTR context = (DWORD_PTR)x;
+@@ -495,3 +541,2 @@ static int winhttp_exchange_new(winhttp_stream *s)
+ 	GIT_ERROR_CHECK_ALLOC(x);
+-	x->accepted_certificate = none;
+ 	x->owners = 1;
+@@ -1324,2 +1369,4 @@ static int winhttp_close_connection(winhttp_subtransport *t)
+ 
++	t->holds = false;
++	t->asked = false;
+ 	return ret;
+@@ -1385,2 +1432,3 @@ static void CALLBACK winhttp_status(
+ 			DWORD cert_ctx_size = sizeof(cert_ctx);
++			unsigned char hash[CERTIFICATE_HASH_SIZE];
+ 
+@@ -1392,12 +1440,14 @@ static void CALLBACK winhttp_status(
+ 			 * the accepted one, the request handle is closed here: no password, no header and no body reach that server.
+-			 * A proxy that has not opened TLS yet answers ERROR_WINHTTP_INCORRECT_HANDLE_STATE: nothing to compare
+-			 * then, and the check after the request stays.
++			 * The same when it can't be read (README.md, patch 157). Through a proxy this is said of the request itself,
++			 * inside the tunnel, not of the one for the tunnel.
+ 			 */
+-			if (x->accepted_certificate.size > 0 &&
+-			    WinHttpQueryOption(handle, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
+-			    cert_ctx) {
+-				int same = (x->accepted_certificate.size == cert_ctx->cbCertEncoded &&
+-					memcmp(x->accepted_certificate.ptr, cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) == 0);
+-
+-				CertFreeCertificateContext(cert_ctx);
++			if (x->holds) {
++				bool same = false;
++
++				if (WinHttpQueryOption(handle, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
++				    cert_ctx) {
++					same = certificate_hash(hash, cert_ctx) &&
++						memcmp(x->accepted, hash, sizeof(hash)) == 0;
++					CertFreeCertificateContext(cert_ctx);
++				}
+ 
+@@ -1665,6 +1715,69 @@ static int do_send_request(winhttp_stream *s, size_t len, bool chunked)
+ 
+-static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
++static int ease_certificate_checks(winhttp_stream *s)
++{
++	DWORD ignore_flags = no_check_cert_flags;
++
++	if (!WinHttpSetOption(s->request, WINHTTP_OPTION_SECURITY_FLAGS, &ignore_flags, sizeof(ignore_flags))) {
++		git_error_set(GIT_ERROR_OS, "failed to set security options");
++		return -1;
++	}
++
++	s->exchange->eased = 1;
++	return 0;
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 157. What the person has accepted for this
++ * server is asked once for a session, before its first request. With it, each
++ * request knows what to compare with before it is sent, so WinHTTP need not refuse
++ * the certificate first.
++ */
++static int hold_accepted(winhttp_stream *s)
++{
++	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
++	winhttp_exchange *x = s->exchange;
++
++	if (!t->owner->connect_opts.callbacks.certificate_check ||
++	    git__strcmp(t->server.url.scheme, "https") != 0)
++		return 0;
++
++	if (!t->asked) {
++		t->asked = true;
++		t->holds = git_server_accepted__ask(GIT_SERVER_ACCEPTED_KNOWN, t->server.url.host, t->accepted);
++	}
++
++	if (!t->holds)
++		return 0;
++
++	memcpy(x->accepted, t->accepted, sizeof(x->accepted));
++	x->holds = 1;
++	return ease_certificate_checks(s);
++}
++
++/*
++ * Simple Git Desktop: README.md, patch 157. The first request of the operation
++ * was not sent, as the server showed another certificate than the accepted one.
++ * It begins again in a new session, as if none had been accepted: WinHTTP judges
++ * the certificate, and the person is asked about it. 1 when it may, else 0.
++ */
++static int begin_without_accepted(winhttp_stream *s)
+ {
++	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
++
++	if (s->verb != get_verb || !t->holds || !s->exchange || !s->exchange->another_certificate ||
++	    !git_server_accepted__ask(GIT_SERVER_ACCEPTED_ANOTHER, t->server.url.host, t->accepted))
++		return 0;
++
++	git_error_clear();
++	winhttp_stream_close(s);
++	winhttp_close_connection(t);
++	return winhttp_connect(t) < 0 ? -1 : 1;
++}
++
++static int send_request_loop(winhttp_stream *s, size_t len, bool chunked)
++{
++	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
++	winhttp_exchange *x = s->exchange;
+ 	int request_failed = 1, error = -1, attempts = 0;
+-	DWORD ignore_flags, send_request_error = 0;
++	DWORD send_request_error = 0;
+ 
+@@ -1690,6 +1803,4 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 				default:
+-					if (s->exchange->another_certificate) {
+-						git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
+-						return GIT_ECERTIFICATE;
+-					}
++					if (x->another_certificate)
++						return another_certificate();
+ 
+@@ -1707,3 +1818,3 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 			git_error_clear();
+-			if ((error = certificate_check(s, cert_valid, accepted)) < 0) {
++			if ((error = certificate_check(s, cert_valid)) < 0) {
+ 				if (git_error_last()->klass == GIT_ERROR_NONE)
+@@ -1720,7 +1831,12 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 		if (!cert_valid) {
+-			ignore_flags = no_check_cert_flags;
+-			if (!WinHttpSetOption(s->request, WINHTTP_OPTION_SECURITY_FLAGS, &ignore_flags, sizeof(ignore_flags))) {
+-				git_error_set(GIT_ERROR_OS, "failed to set security options");
++			/* (refused although the flags are set: for a reason that they are not for, which stays) */
++			if (x->eased)
++				break;
++
++			if (ease_certificate_checks(s) < 0)
+ 				return -1;
+-			}
++
++			/* Simple Git Desktop: README.md, patch 157 (see hold_accepted) */
++			memcpy(t->accepted, x->accepted, sizeof(t->accepted));
++			t->holds = true;
+ 		}
+@@ -1740,3 +1856,3 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
+ 	/*
+-	 * Simple Git Desktop: README.md, patch 152. It failed each time, and
++	 * Simple Git Desktop: README.md, patch 152. It failed again, and
+ 	 * nothing was sent. Of a certificate that is accepted here, `error` is what
+@@ -1754,4 +1870,6 @@ static int send_request(winhttp_stream *s, size_t len, bool chunked)
+ {
+-	/* each request starts with no accepted certificate (its exchange is new); what it accepts stays until it has been answered */
+-	return send_request_loop(s, len, chunked, &s->exchange->accepted_certificate);
++	/* (its exchange is new; what it accepts stays until it has been answered) */
++	int error = hold_accepted(s);
++
++	return error < 0 ? error : send_request_loop(s, len, chunked);
+ }
+@@ -1978,3 +2096,8 @@ replay:
+ 			if ((error = send_question(s)) < 0) {
+-				if ((error = ask_again(s, error)) < 0)
++				int again = begin_without_accepted(s);
++
++				if (again < 0)
++					return again;
++
++				if (!again && (error = ask_again(s, error)) < 0)
+ 					return error;
+```
+
+### 158. transports/winhttp.c (a request goes on a connection of its own session, also where Windows has one store for all)
+
+Patch 148 gives each session connections of its own with option 195. A Windows that doesn't know it (Server 2022, for
+example) keeps the connections of all sessions together, and gives a request any one that fits. There the session looks itself:
+
+- **Which session has made a connection is written down** (`made_connections`), by the connection's port on this computer, at the first
+  request that WinHTTP makes it for. The note goes when the session ends.
+- **Each request is looked at before it is sent** (`winhttp_status`, `SENDING_REQUEST`; `connection_is_ours`): a new connection that no
+  other session has a note of is ours, and a kept one that this session has the note of. Any other is closed, and nothing is sent
+  there. That also holds when Windows doesn't tell the port. This look comes before the one at the certificate (patch 157).
+- **The request is begun again** (`send_request`), in the same session, with the same head. A connection that was closed is not
+  offered again, so there are as many tries as kept connections of others, and then WinHTTP makes a new one. After 64 tries the
+  operation ends with "the connections were taken by other operations"; the engine says that this request was not sent. A cancel
+  is asked for before each try.
+- **WinHTTP sends some requests once more by itself** while the answer is awaited: for a sign-in in several steps, or when a kept
+  connection had ended. When that would go on a connection of another session, a question is asked again in a new session, once
+  (`ask_again`, patch 132). A push is not. After an answer (`was_answered`; "not yet" is none) it ends with the words above, and has
+  changed nothing, as the server wanted a sign-in first: after an answer WinHTTP sends a request again by itself for a sign-in only
+  (not tried). Without an answer the session's own connection had ended: then it ends as a broken connection does, and may have
+  arrived.
+- **A new session has no connection of the old one there either**: patches 55, 132 and 148 count on that.
+
+A port number that comes back is no danger: when a note of another session is still there, the new connection counts as that one's and is
+closed, too, which costs a try. IPv4 and IPv6 count together.
+
+Not cured where the option is missing: when a transfer without a sign-in has ended, Windows keeps its connection open for 60 s
+(measured on Windows Server 2022), or until the next session is offered it and closes it. A server that takes one connection at a
+time has nobody else on it for so long; the app's own next transfer goes through. With a sign-in the connection ends with the
+transfer.
+
+Tests in `native_push_connection/one_connection.rs`, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`:
+`each_operation_has_connections_of_its_own`, which tells something about this patch on a Windows without the option only, and
+`a_server_that_takes_one_connection_at_a_time_is_enough`, which asks Windows for the option and expects the state above where it is
+refused.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/winhttp.c b/libgit2/src/libgit2/transports/winhttp.c
+index 86967880..afefb9ee 100644
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -125,2 +125,5 @@ typedef enum {
+ 
++/* How often one request is begun, at most, until it has a connection of its session (README.md, patch 158). */
++#define CONNECTION_TRIES 64
++
+ #ifndef CERT_SHA256_HASH_PROP_ID
+@@ -158,2 +161,14 @@ typedef struct {
+ 	volatile LONG another_certificate;
++
++	/*
++	 * README.md, patch 158: whose request this is, or 0 when Windows sees to it
++	 * that its connection is the session's own. A connection that WinHTTP makes
++	 * for it is `new_connection` until the request has gone there; one that is
++	 * not the session's gets nothing (`not_ours`). WinHTTP sends some requests
++	 * more than once by itself: `was_answered` is of the last time.
++	 */
++	LONG number;
++	volatile LONG new_connection;
++	volatile LONG not_ours;
++	volatile LONG was_answered;
+ 	/*
+@@ -223,2 +238,4 @@ typedef struct {
+ 	bool asked; /* whether there is one was asked */
++
++	LONG number; /* see winhttp_exchange */
+ } winhttp_subtransport;
+@@ -560,2 +577,3 @@ static int winhttp_exchange_new(winhttp_stream *s)
+ 	x->request = s->request;
++	x->number = OWNING_SUBTRANSPORT(s)->number;
+ 	s->exchange = x;
+@@ -609,2 +627,5 @@ static void winhttp_stream_close(winhttp_stream *s)
+  * certificate says so.
++ *
++ * And a request that WinHTTP was to send once more, on a connection that is not
++ * the session's, may be asked again whoever has made the first one (patch 158).
+  */
+@@ -616,3 +637,6 @@ static int winhttp_ended(winhttp_stream *s, DWORD code)
+ 
+-	s->was_closed = !s->exchange->connecting && (given_up || closed);
++	if (s->exchange->not_ours)
++		s->was_closed = (code != 0);
++	else
++		s->was_closed = !s->exchange->connecting && (given_up || closed);
+ 
+@@ -701,2 +725,3 @@ static int winhttp_begin(winhttp_stream *s)
+ 	ResetEvent(x->completed);
++	x->new_connection = 0;
+ 	x->error = 0;
+@@ -1167,2 +1192,9 @@ static int parse_unauthorized_response(
+ 
++/* Simple Git Desktop: README.md, patch 158 (the engine knows these words) */
++static int taken_by_others(void)
++{
++	git_error_set(GIT_ERROR_HTTP, "the connections were taken by other operations");
++	return -1;
++}
++
+ /*
+@@ -1171,3 +1203,3 @@ static int parse_unauthorized_response(
+  */
+-static int winhttp_failure(int error, const char *what, DWORD code)
++static int winhttp_failure(winhttp_stream *s, int error, const char *what, DWORD code)
+ {
+@@ -1177,2 +1209,18 @@ static int winhttp_failure(int error, const char *what, DWORD code)
+ 
++	/*
++	 * README.md, patch 158: WinHTTP was to send the request once more by itself,
++	 * on a connection that is not the session's. After an answer it does so for
++	 * a sign-in only, and whoever asks for one has taken nothing. Without one,
++	 * the session's own connection had ended, and what the server has got of
++	 * the request is as open as ever.
++	 */
++	if (s->exchange->not_ours && s->exchange->was_answered) {
++		if (s->is_push && !s->is_ask)
++			git_server_wait__tell(GIT_SERVER_WAIT_PUSH_NOTHING);
++
++		return taken_by_others();
++	} else if (s->exchange->not_ours) {
++		code = ERROR_WINHTTP_CONNECTION_ERROR;
++	}
++
+ 	if (code == ERROR_WINHTTP_TIMEOUT) {
+@@ -1220,3 +1268,3 @@ static int winhttp_write_failure(winhttp_stream *s, int error, const char *what,
+ 
+-	return winhttp_failure(error, what, code);
++	return winhttp_failure(s, error, what, code);
+ }
+@@ -1269,3 +1317,3 @@ static int push_buffer(winhttp_stream *s, size_t len, const char *what)
+ 	if (error == GIT_EUSER || code == ERROR_WINHTTP_TIMEOUT)
+-		return winhttp_failure(error, what, code);
++		return winhttp_failure(s, error, what, code);
+ 
+@@ -1274,3 +1322,3 @@ static int push_buffer(winhttp_stream *s, size_t len, const char *what)
+ 
+-	return winhttp_failure(-1, what, code);
++	return winhttp_failure(s, -1, what, code);
+ }
+@@ -1347,2 +1395,75 @@ static int write_chunk(winhttp_stream *s, const char *buffer, size_t len)
+ 
++/*
++ * Simple Git Desktop: README.md, patch 158. A Windows without option 195 has one
++ * store of kept connections for the whole program. Which session has made a
++ * connection is written down here, by the connection's port on this computer,
++ * until that session ends. (A session makes a few. Without room a new one is
++ * nobody's, and gets nothing.)
++ */
++static struct {
++	SRWLOCK lock;
++	size_t count;
++	struct {
++		LONG number;
++		USHORT port;
++	} all[1024];
++} made_connections = { SRWLOCK_INIT };
++
++static bool made_by(LONG number, USHORT port, bool is_new)
++{
++	size_t i = 0;
++	bool ours = false;
++
++	AcquireSRWLockExclusive(&made_connections.lock);
++
++	while (i < made_connections.count && made_connections.all[i].port != port)
++		i++;
++
++	if (i < made_connections.count) {
++		ours = (made_connections.all[i].number == number);
++	} else if (is_new && i < ARRAY_SIZE(made_connections.all)) {
++		made_connections.all[i].number = number;
++		made_connections.all[i].port = port;
++		made_connections.count++;
++		ours = true;
++	}
++
++	ReleaseSRWLockExclusive(&made_connections.lock);
++	return ours;
++}
++
++static void forget_connections(LONG number)
++{
++	size_t i = 0;
++
++	AcquireSRWLockExclusive(&made_connections.lock);
++
++	while (i < made_connections.count) {
++		if (made_connections.all[i].number == number)
++			made_connections.all[i] = made_connections.all[--made_connections.count];
++		else
++			i++;
++	}
++
++	ReleaseSRWLockExclusive(&made_connections.lock);
++}
++
++/* Asked right before a request is sent. What Windows doesn't tell the port of is not ours. */
++static bool connection_is_ours(winhttp_exchange *x, HINTERNET request)
++{
++	bool is_new = InterlockedExchange(&x->new_connection, 0) != 0;
++	WINHTTP_CONNECTION_INFO info;
++	DWORD size = sizeof(info);
++
++	memset(&info, 0, sizeof(info));
++	info.cbSize = sizeof(info);
++
++	/* (a request that was closed meanwhile makes no connection any more) */
++	if (!x->request || !WinHttpQueryOption(request, WINHTTP_OPTION_CONNECTION_INFO, &info, &size))
++		return false;
++
++	/* (it stands at the same place for IPv4 and IPv6) */
++	return made_by(x->number, ((struct sockaddr_in *)&info.LocalAddress)->sin_port, is_new);
++}
++
+ static int winhttp_close_connection(winhttp_subtransport *t)
+@@ -1369,2 +1490,7 @@ static int winhttp_close_connection(winhttp_subtransport *t)
+ 
++	if (t->number) {
++		forget_connections(t->number);
++		t->number = 0;
++	}
++
+ 	t->holds = false;
+@@ -1397,3 +1523,3 @@ static void set_secure_failure(DWORD status)
+ 
+-/* Simple Git Desktop: runs on WinHTTP's threads, so it touches the exchange only (see there). */
++/* Simple Git Desktop: runs on WinHTTP's threads, so it touches the exchange only (see there), and made_connections. */
+ static void CALLBACK winhttp_status(
+@@ -1411,4 +1537,5 @@ static void CALLBACK winhttp_status(
+ 
+-	/* (not these two, which are asked for since patch 132: the limits stay as they were) */
+-	if (code != WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE && code != WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED)
++	/* (not these three, which are asked for since patches 132 and 158: the limits stay as they were) */
++	if (code != WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE && code != WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED &&
++	    code != WINHTTP_CALLBACK_STATUS_INTERMEDIATE_RESPONSE)
+ 		InterlockedIncrement(&x->reports);
+@@ -1418,2 +1545,3 @@ static void CALLBACK winhttp_status(
+ 			InterlockedExchange(&x->connecting, 1);
++			InterlockedExchange(&x->new_connection, 1);
+ 			break;
+@@ -1421,4 +1549,11 @@ static void CALLBACK winhttp_status(
+ 		case WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED:
+-			if (info && *((DWORD *)info) > 0)
++			if (info && *((DWORD *)info) > 0) {
+ 				InterlockedExchange(&x->answer_began, 1);
++				InterlockedExchange(&x->was_answered, 1);
++			}
++			break;
++
++		case WINHTTP_CALLBACK_STATUS_INTERMEDIATE_RESPONSE:
++			/* ("not yet" is no answer) */
++			InterlockedExchange(&x->was_answered, 0);
+ 			break;
+@@ -1436,2 +1571,10 @@ static void CALLBACK winhttp_status(
+ 
++			if (x->number && !connection_is_ours(x, handle)) {
++				InterlockedExchange(&x->not_ours, 1);
++				winhttp_exchange_close(x);
++				break;
++			}
++
++			InterlockedExchange(&x->was_answered, 0);
++
+ 			/*
+@@ -1537,2 +1680,3 @@ static int winhttp_connect(
+ 	struct { ULONG on, idle, interval; } probes = { 1, 60000, 3000 };
++	static volatile LONG last_number;
+ 	/* Simple Git Desktop: README.md, patch 128. 1.2 is the oldest for all */
+@@ -1545,2 +1689,3 @@ static int winhttp_connect(
+ 	t->connection = NULL;
++	t->number = 0;
+ 
+@@ -1618,6 +1763,7 @@ static int winhttp_connect(
+ 	 * Simple Git Desktop: the connections of a session are its own, and are
+-	 * closed with it (README.md, patch 148). What does not know the option is
+-	 * as before.
++	 * closed with it (README.md, patch 148). What does not know the option
++	 * is asked for each connection instead (patch 158).
+ 	 */
+-	WinHttpSetOption(t->session, 195 /* WINHTTP_OPTION_DISABLE_GLOBAL_POOLING */, &own_connections, sizeof(own_connections));
++	if (!WinHttpSetOption(t->session, 195 /* WINHTTP_OPTION_DISABLE_GLOBAL_POOLING */, &own_connections, sizeof(own_connections)))
++		t->number = InterlockedIncrement(&last_number);
+ 
+@@ -1667,3 +1813,3 @@ static int winhttp_connect(
+ 				WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER |
+-				WINHTTP_CALLBACK_FLAG_RECEIVE_RESPONSE |
++				WINHTTP_CALLBACK_FLAG_RECEIVE_RESPONSE | WINHTTP_CALLBACK_FLAG_INTERMEDIATE_RESPONSE |
+ 				WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+@@ -1803,2 +1949,5 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked)
+ 				default:
++					if (x->not_ours)
++						return GIT_RETRY;
++
+ 					if (x->another_certificate)
+@@ -1806,3 +1955,3 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked)
+ 
+-					return winhttp_failure(error, "failed to send request", send_request_error);
++					return winhttp_failure(s, error, "failed to send request", send_request_error);
+ 			}
+@@ -1865,3 +2014,29 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked)
+ 
+-	return winhttp_failure(error, "failed to send request", send_request_error);
++	return winhttp_failure(s, error, "failed to send request", send_request_error);
++}
++
++/* Send Transfer-Encoding: chunked header */
++static int say_chunked(winhttp_stream *s)
++{
++	if (WinHttpAddRequestHeaders(s->request, transfer_encoding, (ULONG) -1L, WINHTTP_ADDREQ_FLAG_ADD))
++		return 0;
++
++	git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
++	return -1;
++}
++
++/* Simple Git Desktop: the same request once more, where nothing of the first one was sent. */
++static int begin_request_again(winhttp_stream *s, bool chunked)
++{
++	winhttp_exchange_close(s->exchange);
++	winhttp_exchange_release(s->exchange);
++	s->exchange = NULL;
++	s->request = NULL;
++	git__free(s->request_uri);
++	s->request_uri = NULL;
++
++	if (winhttp_stream_connect(s) < 0)
++		return -1;
++
++	return chunked ? say_chunked(s) : 0;
+ }
+@@ -1870,6 +2045,23 @@ static int send_request(winhttp_stream *s, size_t len, bool chunked)
+ {
+-	/* (its exchange is new; what it accepts stays until it has been answered) */
+-	int error = hold_accepted(s);
++	int error, tries = 0;
++
++	/*
++	 * Simple Git Desktop: README.md, patch 158. WinHTTP has offered a kept
++	 * connection that this session has not made. It was closed, and nothing was
++	 * sent. The next try is offered another one, and a new one after the last.
++	 */
++	do {
++		if (tries > 0 && (error = begin_request_again(s, chunked)) < 0)
++			return error;
+ 
+-	return error < 0 ? error : send_request_loop(s, len, chunked);
++		/* (its exchange is new; what it accepts stays until it has been answered) */
++		if ((error = hold_accepted(s)) < 0)
++			return error;
++
++		if ((error = send_request_loop(s, len, chunked)) != GIT_RETRY)
++			return error;
++	} while (++tries < CONNECTION_TRIES);
++
++	s->was_closed = 0;
++	return taken_by_others();
+ }
+@@ -2185,3 +2377,3 @@ replay:
+ 		    (error = s->is_push ? push_receive(s) : winhttp_receive_response(s)) < 0) {
+-			error = winhttp_failure(error, "failed to receive response", GetLastError());
++			error = winhttp_failure(s, error, "failed to receive response", GetLastError());
+ 
+@@ -2485,3 +2677,3 @@ received:
+ 	if ((error = winhttp_receive_some(s, buf_size)) < 0)
+-		return winhttp_failure(error, "failed to read data", GetLastError());
++		return winhttp_failure(s, error, "failed to read data", GetLastError());
+ 
+@@ -2630,11 +2822,4 @@ static int winhttp_stream_write_chunked(
+ 	if (!s->sent_request) {
+-		/* Send Transfer-Encoding: chunked header */
+-		if (!WinHttpAddRequestHeaders(s->request,
+-			transfer_encoding, (ULONG) -1L,
+-			WINHTTP_ADDREQ_FLAG_ADD)) {
+-			git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
+-			return -1;
+-		}
+-
+-		if ((error = send_request(s, 0, true)) < 0)
++		if ((error = say_chunked(s)) < 0 ||
++			(error = send_request(s, 0, true)) < 0)
+ 			return error;
+```
+
+### 159. index.c and index.h, odb.c and odb.h, lib.rs (an object that was just written is not opened for its entry)
+
+`git_index_add` asks for every entry whether its object is there and of the right type, and opens and reads the object for that. A
+staging stores the objects of all its files and then enters them, so each new object was opened once more. On Windows, where a virus
+scanner looks at a new file after it is closed, that opening waits until the scanner is done with it and with all before it.
+
+- `git_index__add_written` is `git_index_add` without this one question; both have one body. The names that are refused, by
+  `core.protectNTFS` and `core.protectHFS`, their words, a file in the place of a folder and what the index remembers of its trees:
+  all that is as before, because the index keeps its repository. (An index without one asks for no object either, but it doesn't
+  know these settings, nor the short name that Windows has given the repository's own folder.)
+- `git_odb__write_told` is `git_odb_write`, which also tells whether it has written the object. If it has not, a file of that name was
+  there, or a pack has it, and it was made young. Nobody has looked into it: after a crash such a file can be empty or full of
+  zeros. Only for an object that was written is the question left out; for one that was there it is asked as before. So a
+  damaged object still stops the staging, with the name of the file. Git 2.56.1 stages it without a word.
+- The caller (`crates/sgd_core/src/native_write/stored.rs` and `IndexTxn::stage_stored`) still looks for the name of a written object:
+  `git_odb_exists`, which asks for the attributes of the file and doesn't open it (`access`, on Windows `_waccess` with mode 0). More
+  isn't needed, because the store has just said that it wrote the object. When another program has taken the object away meanwhile,
+  `git_index_add` is asked and refuses it. Between the entry and the writing of the index such a program (`git gc --prune=now`) is not
+  noticed, as before.
+- Not left out: the question for what comes from a stream (a file of more than 256 MiB), and for files in conflict.
+
+In git2 these are `Index::add_written` and `Odb::write_told` (`third_party/git2/PATCHED.md`).
+
+Tests: `cargo test -p sgd_core --lib native_write::stored`, `cargo test -p sgd_core --test native_staging_objects --test
+native_large_contents --test index_edits_lint`.
+
+```diff
+diff --git a/lib.rs b/lib.rs
+index 9a0a780de..49ea92b22 100644
+--- a/lib.rs
++++ b/lib.rs
+@@ -3819,6 +3819,16 @@ extern "C" {
+         payload: *mut c_void,
+         written: *mut size_t,
+     ) -> c_int;
++    // Simple Git Desktop: defined in index.c and odb.c; see README.md, section 159.
++    pub fn git_index__add_written(index: *mut git_index, entry: *const git_index_entry) -> c_int;
++    pub fn git_odb__write_told(
++        is_written: *mut c_int,
++        out: *mut git_oid,
++        odb: *mut git_odb,
++        data: *const c_void,
++        len: size_t,
++        otype: git_object_t,
++    ) -> c_int;
+     // Simple Git Desktop: defined in index.c; see README.md, section 70.
+     pub fn git_index__read_buffer(index: *mut git_index, buffer: *const c_char, len: size_t) -> c_int;
+     pub fn git_index__set_path(index: *mut git_index, path: *const c_char, moved: c_int) -> c_int;
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index 280259ee7..20d2baf31 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -2172,7 +2172,8 @@ int git_index__fill(git_index *index, const git_vector *source_entries)
+ }
+ 
+ 
+-int git_index_add(git_index *index, const git_index_entry *source_entry)
++static int index_add(
++	git_index *index, const git_index_entry *source_entry, bool trust_id)
+ {
+ 	git_index_entry *entry = NULL;
+ 	int ret;
+@@ -2186,13 +2187,24 @@ int git_index_add(git_index *index, const git_index_entry *source_entry)
+ 	}
+ 
+ 	if ((ret = index_entry_dup(&entry, index, source_entry)) < 0 ||
+-		(ret = index_insert(index, &entry, 1, true, true, false)) < 0)
++		(ret = index_insert(index, &entry, 1, true, true, trust_id)) < 0)
+ 		return ret;
+ 
+ 	git_tree_cache_invalidate_path(index->tree, entry->path);
+ 	return 0;
+ }
+ 
++int git_index_add(git_index *index, const git_index_entry *source_entry)
++{
++	return index_add(index, source_entry, false);
++}
++
++/* Simple Git Desktop: README.md, patch 159 */
++int git_index__add_written(git_index *index, const git_index_entry *source_entry)
++{
++	return index_add(index, source_entry, true);
++}
++
+ int git_index_remove(git_index *index, const char *path, int stage)
+ {
+ 	int error;
+diff --git a/libgit2/src/libgit2/index.h b/libgit2/src/libgit2/index.h
+index b3086065d..8f0e5afb5 100644
+--- a/libgit2/src/libgit2/index.h
++++ b/libgit2/src/libgit2/index.h
+@@ -159,6 +159,13 @@ GIT_INLINE(unsigned char *) git_index__checksum(git_index *index)
+ /* If the path is conflicted, move it from the index to reuc. */
+ int git_index__conflict_to_reuc(git_index *index, const char *path);
+ 
++/*
++ * Simple Git Desktop: README.md, patch 159. git_index_add without its question
++ * whether the object is there: for a blob that the caller has just written
++ * (git_odb__write_told).
++ */
++extern int git_index__add_written(git_index *index, const git_index_entry *source_entry);
++
+ /* Copy the current entries vector *and* increment the index refcount.
+  * Call `git_index__release_snapshot` when done.
+  */
+diff --git a/libgit2/src/libgit2/odb.c b/libgit2/src/libgit2/odb.c
+index 76a0bb54b..db7406e3c 100644
+--- a/libgit2/src/libgit2/odb.c
++++ b/libgit2/src/libgit2/odb.c
+@@ -1575,12 +1575,28 @@ cleanup:
+ 
+ int git_odb_write(
+ 	git_oid *oid, git_odb *db, const void *data, size_t len, git_object_t type)
++{
++	int is_written;
++
++	return git_odb__write_told(&is_written, oid, db, data, len, type);
++}
++
++/* Simple Git Desktop: README.md, patch 159 */
++int git_odb__write_told(
++	int *is_written,
++	git_oid *oid,
++	git_odb *db,
++	const void *data,
++	size_t len,
++	git_object_t type)
+ {
+ 	git_object_id_options id_opts = GIT_OBJECT_ID_OPTIONS_INIT;
+ 	git_odb_stream *stream;
+ 	size_t i;
+ 	int error;
+ 
++	*is_written = 0;
++
+ 	id_opts.object_type = type;
+ 	id_opts.oid_type = db->options.oid_type;
+ 
+@@ -1614,6 +1630,8 @@ int git_odb_write(
+ 	}
+ 	git_mutex_unlock(&db->lock);
+ 
++	*is_written = !error;
++
+ 	if (!error || error == GIT_PASSTHROUGH)
+ 		return 0;
+ 
+@@ -1627,6 +1645,8 @@ int git_odb_write(
+ 	if ((error = stream->write(stream, data, len)) == 0)
+ 		error = stream->finalize_write(stream, oid);
+ 
++	*is_written = !error;
++
+ 	git_odb_stream_free(stream);
+ 	return error;
+ }
+diff --git a/libgit2/src/libgit2/odb.h b/libgit2/src/libgit2/odb.h
+index 4ec54d286..9701a7b68 100644
+--- a/libgit2/src/libgit2/odb.h
++++ b/libgit2/src/libgit2/odb.h
+@@ -147,6 +147,19 @@ int git_odb_backend_pack__read_nth_copy(git_rawobj *out, git_odb_backend *backen
+ /* freshen an entry in the object database */
+ int git_odb__freshen(git_odb *db, const git_oid *id);
+ 
++/*
++ * Simple Git Desktop: README.md, patch 159. git_odb_write, which also tells whether
++ * it has written the object. If not, a file of that name was there and was made
++ * young; nobody has looked into it.
++ */
++int git_odb__write_told(
++	int *is_written,
++	git_oid *oid,
++	git_odb *db,
++	const void *data,
++	size_t len,
++	git_object_t type);
++
+ /* fully free the object; internal method, DO NOT EXPORT */
+ void git_odb_object__free(void *object);
+ 
 ```
 
 ## Upgrading libgit2-sys

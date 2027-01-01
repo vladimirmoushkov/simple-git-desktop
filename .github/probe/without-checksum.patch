@@ -1,0 +1,1234 @@
+diff --git b/crates/sgd_core/src/cherry_pick.rs a/crates/sgd_core/src/cherry_pick.rs
+index 84dba932c..7f3bd02f9 100644
+--- b/crates/sgd_core/src/cherry_pick.rs
++++ a/crates/sgd_core/src/cherry_pick.rs
+@@ -4,19 +4,17 @@
+ //! way, a merge commit without a parent) leaves no sequencer state behind, so the checkout is as it was.
+ 
+ use crate::Git;
+-use crate::cancel::{Cancel, Cancelled, invalid_argument, is_cancelled};
++use crate::cancel::{Cancel, Cancelled, invalid_argument};
+ use crate::errors::{GitError, git_error, unsupported_error};
+ use crate::model::*;
+-use crate::native_write::abort::{Known, SKIP_PICK};
++use crate::native_write::declined;
+ use crate::native_write::stand::Stand;
+-use crate::native_write::{declined, interrupted_merge};
+ use crate::parse::{ensure_object_id, is_object_id, operation};
+ use crate::progress::Progress;
+ use crate::ref_store::{Pseudo, pseudo_bytes};
+ use crate::repository::require_worktree;
+ use crate::write_guard::WriteKind;
+ use anyhow::Result;
+-use std::cell::Cell;
+ use std::collections::HashMap;
+ use std::io::ErrorKind;
+ use std::path::Path;
+@@ -123,7 +121,7 @@ impl Git {
+     pub fn lost_with_pick(&self, location: &RepositoryLocation, seen: &CherryPickState) -> Result<LostWithPick> {
+         let lost = crate::native_write::pick::lost(self, location)?;
+         // (after the look: what was staged meanwhile is not what was seen)
+-        refuse_other_pick(&location.git_directory, Some(seen), Stand::is_there)?;
++        refuse_other_pick(&location.git_directory, Some(seen), true)?;
+         Ok(lost)
+     }
+ 
+@@ -167,14 +165,11 @@ impl Git {
+         progress: Option<&dyn Fn(Progress)>,
+         cancel: &Cancel,
+     ) -> Result<Vec<String>> {
+-        let done =
+-            self.in_write_lock_with_large_files(location, WriteKind::AbortCherryPick, cancel, progress, |round| {
+-                let seen = AsSeen::begin(location, seen, false)?;
+-                seen.speaks_first(require_worktree(location).and_then(|_| {
+-                    crate::native_write::pick::abort_cherry_pick(self, location, &seen, progress, cancel, round)
+-                }))
+-            });
+-        done.map_err(|error| declined::in_words(error, declined::PICK_ABORTED))
++        self.in_write_lock_with_large_files(location, WriteKind::AbortCherryPick, cancel, progress, |round| {
++            refuse_other_pick(&location.git_directory, seen, true)?;
++            require_worktree(location)?;
++            crate::native_write::pick::abort_cherry_pick(self, location, seen, progress, cancel, round)
++        })
+     }
+ 
+     fn sequencer_step(
+@@ -188,19 +183,14 @@ impl Git {
+     ) -> Result<CherryPickResult> {
+         let done = self.in_write_lock_with_large_files(location, write, cancel, progress, |round| {
+             require_worktree(location)?;
++            refuse_other_pick(&location.git_directory, seen, step == "--skip")?;
+             if step == "--skip" {
+-                // (of several commits: large files can be fetched for the next ones before the index lock is taken)
+-                let of_several = location.git_directory.join("sequencer").exists();
+-                let seen = AsSeen::begin(location, seen, of_several)?;
+-                seen.speaks_first(crate::native_write::pick::skip_cherry_pick(
+-                    self, location, &seen, progress, cancel, round,
+-                ))
++                crate::native_write::pick::skip_cherry_pick(self, location, seen, progress, cancel, round)
+             } else {
+-                refuse_other_pick(&location.git_directory, seen, |stand, at| Stand::head_of(at).is_head_of(stand))?;
+                 crate::native_write::pick::continue_cherry_pick(self, location, progress, cancel, round)
+             }
+         });
+-        done.map_err(of_the_step)
++        done.map_err(|error| declined::in_words(error, declined::PICK_ON))
+     }
+ 
+     /// The cherry-pick in progress in this checkout, or None. Reads the state files and the commits.
+@@ -378,21 +368,11 @@ impl SequencerFiles {
+     }
+ }
+ 
+-/// The words of a Continue or a Skip for what it can't do.
+-fn of_the_step(error: anyhow::Error) -> anyhow::Error {
+-    let is_way_back = crate::unsupported(&error).is_some_and(|said| said.operation == SKIP_PICK);
+-    declined::in_words(error, if is_way_back { declined::PICK_SKIPPED } else { declined::PICK_ON })
+-}
+-
+ /// Refuses to go on with, or to take back, another cherry-pick than the one `seen` shows: its commit would be made, or its
+ /// resolution thrown away, unseen. One that has ended is the step's own refusal, and of one that could not be read only
+-/// what `stands` asks is compared. `stands`: whether the checkout with this Git folder stands as it was seen. A step that loses
+-/// the resolution asks for all of it ([`Stand::is_there`]); before Continue the work is the person's to change.
+-fn refuse_other_pick(
+-    git_directory: &Path,
+-    seen: Option<&CherryPickState>,
+-    stands: impl FnOnce(&Stand, &Path) -> bool,
+-) -> Result<()> {
++/// HEAD and the work are compared. `throws_away`: the step loses the resolution, so that must be the one seen too
++/// (before Continue it is the person's to change).
++pub(crate) fn refuse_other_pick(git_directory: &Path, seen: Option<&CherryPickState>, throws_away: bool) -> Result<()> {
+     let Some(seen) = seen else { return Ok(()) };
+     let same_files = match seen.unread {
+         Some(_) => true,
+@@ -401,8 +381,7 @@ fn refuse_other_pick(
+             Some(files) => files.is(seen),
+         },
+     };
+-    let stand = Stand { head: seen.head.clone(), branch: seen.branch.clone(), work: seen.work.clone() };
+-    match same_files && stands(&stand, git_directory) {
++    match same_files && stands_as(git_directory, seen, throws_away) {
+         false => Err(git_error(OTHER_PICK, 1)),
+         true => Ok(()),
+     }
+@@ -416,53 +395,9 @@ pub(crate) fn is_other_pick(error: &anyhow::Error) -> bool {
+     error.downcast_ref::<GitError>().is_some_and(|error| error.message == OTHER_PICK)
+ }
+ 
+-/// The cherry-pick a person looks at who throws it away (Abort, Skip), and whether all of it was compared with the one that is
+-/// there. That happens once, under the index lock, where nothing gets in between. What costs little is asked before the lock too:
+-/// `CHERRY_PICK_HEAD`, the list and the start of the sequence, HEAD's commit and the branch. What is staged and the files in
+-/// conflict are not, but where something could change or end before the lock ([`AsSeen::begin`], [`AsSeen::refuse_other`]).
+-///
+-/// That another cherry-pick is there comes before every other refusal: a step that ends sooner has it asked then
+-/// ([`AsSeen::speaks_first`]).
+-pub(crate) struct AsSeen<'a> {
+-    git_directory: &'a Path,
+-    seen: Option<&'a CherryPickState>,
+-    is_compared: Cell<bool>,
+-}
+-
+-impl<'a> AsSeen<'a> {
+-    /// `all`: the step may do something before it asks under the lock.
+-    fn begin(location: &'a RepositoryLocation, seen: Option<&'a CherryPickState>, all: bool) -> Result<AsSeen<'a>> {
+-        let git_directory = location.git_directory.as_path();
+-        let this = AsSeen { git_directory, seen, is_compared: Cell::new(seen.is_none()) };
+-        // (a merge that was interrupted can be put back before the lock is taken: another index is there then)
+-        match all || interrupted_merge::is_noted(git_directory) {
+-            true => this.refuse_other()?,
+-            false => refuse_other_pick(git_directory, seen, |stand, at| Stand::head_of(at).is_head_of(stand))?,
+-        }
+-        Ok(this)
+-    }
+-
+-    /// Asks all of it without the index lock.
+-    pub(crate) fn refuse_other(&self) -> Result<()> {
+-        self.is_compared.set(true);
+-        refuse_other_pick(self.git_directory, self.seen, Stand::is_there)
+-    }
+-
+-    /// Asks all of it under the index lock.
+-    pub(crate) fn refuse_other_locked(&self, known: &Known<'_>) -> Result<()> {
+-        self.is_compared.set(true);
+-        refuse_other_pick(self.git_directory, self.seen, |stand, at| known.is_as(stand, at))
+-    }
+-
+-    /// What the step says (`done`). When it was refused before anything was changed and before all of it was compared, that is
+-    /// made up for here. A person who cancels asks for no reason and gets none, whatever happened meanwhile.
+-    fn speaks_first<T>(&self, done: Result<T>) -> Result<T> {
+-        debug_assert!(done.is_err() || self.is_compared.get(), "a cherry-pick was thrown away that nobody compared");
+-        if done.as_ref().is_err_and(|error| !is_cancelled(error)) && !self.is_compared.get() {
+-            self.refuse_other()?;
+-        }
+-        done
+-    }
++fn stands_as(git_directory: &Path, seen: &CherryPickState, throws_away: bool) -> bool {
++    let now = Stand::read(git_directory);
++    now.head == seen.head && now.branch == seen.branch && (!throws_away || now.work == seen.work)
+ }
+ 
+ /// Reads `CHERRY_PICK_HEAD` and the sequencer folder of `git_directory` (per worktree). None when no cherry-pick is in
+@@ -522,10 +457,6 @@ pub(crate) fn sequencer_files(git_directory: &Path) -> Result<Option<SequencerFi
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::index_tests::common;
+-    use crate::native_write::pick;
+-    use std::collections::BTreeMap;
+-    use std::path::PathBuf;
+ 
+     #[test]
+     fn options_become_arguments_in_the_order_the_app_shows_them() {
+@@ -559,228 +490,4 @@ mod tests {
+         assert!(sequencer_files(&git).unwrap().is_none(), "a revert sequence is not a cherry-pick");
+         let _ = std::fs::remove_dir_all(&root);
+     }
+-
+-    const STEPS: [&str; 2] = ["abort", "skip"];
+-
+-    /// `main` with a cherry-pick of `side` that stopped at a conflict in `a`; it has staged `c`. `several`: another commit follows.
+-    fn stopped_pick(sandbox: &common::Sandbox, is_sha256: bool, several: bool) -> PathBuf {
+-        let folder = sandbox.path(&["r"]);
+-        std::fs::create_dir_all(&folder).unwrap();
+-        let format = if is_sha256 { "--object-format=sha256" } else { "--object-format=sha1" };
+-        common::run(&folder, &["init", "-q", "--template=", "--initial-branch=main", format]);
+-        let commit = |files: &[(&str, &str)], message: &str| {
+-            for (name, text) in files {
+-                sandbox.write(&folder, name, text);
+-            }
+-            sandbox.commit(&folder, message)
+-        };
+-        commit(&[("a", "base\n"), ("k", "k\n")], "base");
+-        common::run(&folder, &["switch", "-q", "-c", "side"]);
+-        commit(&[("a", "side\n"), ("c", "c\n")], "side");
+-        commit(&[("k", "later\n")], "later");
+-        common::run(&folder, &["switch", "-q", "main"]);
+-        commit(&[("a", "main\n")], "main");
+-        common::run(&folder, &["branch", "-q", "other"]);
+-        let picks: &[&str] = if several { &["cherry-pick", "side^", "side"] } else { &["cherry-pick", "side^"] };
+-        assert!(!common::command().args(picks).current_dir(&folder).output().unwrap().status.success());
+-        folder
+-    }
+-
+-    fn copy(from: &Path, to: &Path) {
+-        std::fs::create_dir_all(to).unwrap();
+-        for item in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+-            match item.file_type().unwrap().is_dir() {
+-                true => copy(&item.path(), &to.join(item.file_name())),
+-                false => drop(std::fs::copy(item.path(), to.join(item.file_name())).unwrap()),
+-            }
+-        }
+-    }
+-
+-    /// What is in the folder, but for the objects, the times in the reflog and those in the index.
+-    fn contents(folder: &Path, at: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
+-        for item in std::fs::read_dir(at).unwrap().map(Result::unwrap) {
+-            let (path, name) = (item.path(), item.path().strip_prefix(folder).unwrap().to_path_buf());
+-            if item.file_type().unwrap().is_dir() {
+-                if name != Path::new(".git/objects") && name != Path::new(".git/logs") {
+-                    found.insert(name, b"a folder".to_vec());
+-                    contents(folder, &path, found);
+-                }
+-            } else if name == Path::new(".git/index")
+-                && let Ok(repo) = git2::Repository::open(folder)
+-                && let Ok(index) = crate::native_write::index_on_disk(&repo)
+-            {
+-                let entries = index.iter().map(|entry| {
+-                    format!(
+-                        "{} {:o} {} {}\n",
+-                        entry.id,
+-                        entry.mode,
+-                        entry.flags >> 12,
+-                        String::from_utf8_lossy(&entry.path)
+-                    )
+-                });
+-                found.insert(name, entries.collect::<String>().into_bytes());
+-            } else {
+-                found.insert(name, std::fs::read(&path).unwrap());
+-            }
+-        }
+-    }
+-
+-    /// As Abort and Skip did it before: all of the cherry-pick is compared at once, and the entries of the index by their digest.
+-    fn as_before(git: &Git, at: &RepositoryLocation, seen: &CherryPickState, step: &str) -> Result<()> {
+-        let write = if step == "skip" { WriteKind::SkipCherryPick } else { WriteKind::AbortCherryPick };
+-        let cancel = Cancel::new();
+-        let done = git.in_write_lock_with_large_files(at, write, &cancel, None, |round| {
+-            let compare = || -> Result<AsSeen<'_>> {
+-                refuse_other_pick(&at.git_directory, Some(seen), |stand, folder| Stand::read(folder) == *stand)?;
+-                Ok(AsSeen { git_directory: &at.git_directory, seen: Some(seen), is_compared: Cell::new(true) })
+-            };
+-            if step == "skip" {
+-                require_worktree(at)?;
+-                return pick::skip_cherry_pick(git, at, &compare()?, None, &cancel, round).map(drop);
+-            }
+-            let seen = compare()?;
+-            require_worktree(at)?;
+-            pick::abort_cherry_pick(git, at, &seen, None, &cancel, round).map(drop)
+-        });
+-        done.map_err(|error| match step {
+-            "skip" => of_the_step(error),
+-            _ => declined::in_words(error, declined::PICK_ABORTED),
+-        })
+-    }
+-
+-    type Wrong = (&'static str, fn(&Path));
+-
+-    /// What can be wrong with a cherry-pick that is given up. Those with a star: it is another one than the person looks at. Of two
+-    /// the first here is done first: Git makes some of them, and can't with an index that is broken or locked.
+-    const WRONGS: &[Wrong] = &[
+-        ("* another commit", |r| drop(common::run(r, &["update-ref", "refs/heads/main", "side"]))),
+-        ("* another branch", |r| std::fs::write(r.join(".git/HEAD"), "ref: refs/heads/other\n").unwrap()),
+-        ("* no branch", |r| {
+-            let id = common::run(r, &["rev-parse", "other"]);
+-            std::fs::write(r.join(".git/HEAD"), id).unwrap();
+-        }),
+-        ("* staged since", |r| {
+-            std::fs::write(r.join("new"), "new\n").unwrap();
+-            common::run(r, &["add", "new"]);
+-        }),
+-        ("* worked on", |r| std::fs::write(r.join("a"), "worked on\n").unwrap()),
+-        ("* deleted", |r| {
+-            if r.join("a").exists() {
+-                std::fs::remove_file(r.join("a")).unwrap()
+-            }
+-        }),
+-        ("* an index that cannot be read", |r| std::fs::write(r.join(".git/index"), "DIRC").unwrap()),
+-        ("* another pick", |r| {
+-            let id = common::run(r, &["rev-parse", "side"]);
+-            std::fs::write(r.join(".git/CHERRY_PICK_HEAD"), id).unwrap();
+-        }),
+-        ("no pick", |r| drop(std::fs::remove_file(r.join(".git/CHERRY_PICK_HEAD")))),
+-        ("a pick that names no commit", |r| std::fs::write(r.join(".git/CHERRY_PICK_HEAD"), "nothing\n").unwrap()),
+-        ("nothing", |_| ()),
+-        ("changed after it was staged", |r| std::fs::write(r.join("c"), "changed\n").unwrap()),
+-        ("a locked index", |r| std::fs::write(r.join(".git/index.lock"), "").unwrap()),
+-        ("a locked ORIG_HEAD", |r| std::fs::write(r.join(".git/ORIG_HEAD.lock"), "").unwrap()),
+-        ("a setting without a value", |r| {
+-            let file = r.join(".git/config");
+-            let text = std::fs::read_to_string(&file).unwrap();
+-            std::fs::write(file, format!("{text}[commit]\n\tcleanup\n")).unwrap();
+-        }),
+-        ("the note of a merge", |r| std::fs::write(r.join(".git/sgd-merging"), "damaged\n").unwrap()),
+-    ];
+-
+-    /// Those of a cherry-pick of several commits.
+-    const WRONGS_OF_SEVERAL: &[Wrong] = &[
+-        ("* another list", |r| {
+-            let file = r.join(".git/sequencer/todo");
+-            let text = std::fs::read_to_string(&file).unwrap();
+-            std::fs::write(file, format!("{text}{}", text.lines().last().unwrap())).unwrap();
+-        }),
+-        ("moved since", |r| std::fs::write(r.join(".git/sequencer/abort-safety"), format!("{:040}\n", 1)).unwrap()),
+-        ("no safety", |r| std::fs::write(r.join(".git/sequencer/abort-safety"), "nothing\n").unwrap()),
+-        ("options that cannot be read", |r| {
+-            let file = r.join(".git/sequencer/opts");
+-            let _ = std::fs::remove_file(&file);
+-            std::fs::create_dir_all(file).unwrap();
+-        }),
+-    ];
+-
+-    /// Each two things that are wrong at once: Abort and Skip say what they said when all was compared before anything else, and
+-    /// leave the same behind.
+-    #[test]
+-    fn of_two_things_that_are_wrong_the_same_one_is_said() {
+-        crate::network_stage::in_own_process(
+-            "cherry_pick::tests::of_two_things_that_are_wrong_the_same_one_is_said",
+-            || {
+-                let git = common::native(Vec::new());
+-                for (is_sha256, several) in [(false, false), (false, true), (true, false), (true, true)] {
+-                    let sandbox = common::Sandbox::new("two_wrongs");
+-                    let (kept, folder) = (stopped_pick(&sandbox, is_sha256, several), sandbox.path(&["again"]));
+-                    let mut wrongs = WRONGS.to_vec();
+-                    wrongs.extend(WRONGS_OF_SEVERAL.iter().filter(|_| several));
+-                    let mut said = BTreeMap::<String, usize>::new();
+-                    for (step, first, second) in STEPS
+-                        .iter()
+-                        .flat_map(|step| {
+-                            (0..wrongs.len())
+-                                .flat_map(move |first| (0..=first).map(move |second| (step, first, second)))
+-                        })
+-                        // (pairs with names of the one kind; each thing alone with both)
+-                        .filter(|(_, first, second)| !is_sha256 || first == second)
+-                    {
+-                        let label = format!(
+-                            "{step}, SHA-256 {is_sha256}, several {several}, {} and {}",
+-                            wrongs[first].0, wrongs[second].0
+-                        );
+-                        let [before, now] = [true, false].map(|is_before| {
+-                            if folder.exists() {
+-                                std::fs::remove_dir_all(&folder).unwrap();
+-                            }
+-                            copy(&kept, &folder);
+-                            let at = git.open(&folder).unwrap();
+-                            let seen = git.read_cherry_pick_state(&at).unwrap().unwrap();
+-                            assert!(seen.work.is_some(), "{label}");
+-                            wrongs[second].1(&folder);
+-                            if second != first {
+-                                wrongs[first].1(&folder);
+-                            }
+-                            let done = match (is_before, *step) {
+-                                (true, _) => as_before(&git, &at, &seen, step),
+-                                (_, "skip") => git.skip_cherry_pick_as_seen(&at, &seen, None, &Cancel::new()).map(drop),
+-                                _ => git.abort_cherry_pick_as_seen(&at, &seen, None, &Cancel::new()).map(drop),
+-                            };
+-                            let mut left = BTreeMap::new();
+-                            contents(&folder, &folder, &mut left);
+-                            (done.map_err(|error| format!("{error:#}")), left)
+-                        });
+-                        assert_eq!(now.0, before.0, "{label}");
+-                        assert_eq!(now.1, before.1, "{label}");
+-                        if first == second && wrongs[first].0.starts_with('*') {
+-                            assert_eq!(now.0.as_ref().unwrap_err(), OTHER_PICK, "{label}");
+-                        }
+-                        *said.entry(now.0.err().unwrap_or_default()).or_default() += 1;
+-                    }
+-                    assert!(said.contains_key("") && said.contains_key(OTHER_PICK) && said.len() >= 6, "{said:#?}");
+-                }
+-            },
+-        );
+-    }
+-
+-    /// The work is changed after the first look and before the index lock: a refusal says that first, a cancel says nothing of it.
+-    #[test]
+-    fn who_cancels_is_not_told_of_another_pick() {
+-        crate::network_stage::in_own_process("cherry_pick::tests::who_cancels_is_not_told_of_another_pick", || {
+-            let git = common::native(Vec::new());
+-            let sandbox = common::Sandbox::new("cancelled_between");
+-            let folder = stopped_pick(&sandbox, false, false);
+-            let at = git.open(&folder).unwrap();
+-            let seen = git.read_cherry_pick_state(&at).unwrap().unwrap();
+-            let begun = [(); 2].map(|()| AsSeen::begin(&at, Some(&seen), false).unwrap());
+-            sandbox.write(&folder, "a", "worked on\n");
+-            let [refused, cancelled] = &begun;
+-            let error = refused.speaks_first::<()>(Err(git_error("another refusal", 1))).unwrap_err();
+-            assert_eq!(error.to_string(), OTHER_PICK);
+-            let error = cancelled.speaks_first::<()>(Err(Cancelled.into())).unwrap_err();
+-            assert!(is_cancelled(&error), "{error:#}");
+-        });
+-    }
+ }
+diff --git b/crates/sgd_core/src/model.rs a/crates/sgd_core/src/model.rs
+index 08077ff75..7074f0e09 100644
+--- b/crates/sgd_core/src/model.rs
++++ a/crates/sgd_core/src/model.rs
+@@ -545,7 +545,7 @@ pub struct CherryPickState {
+     pub head: Option<String>,
+     pub branch: Option<String>,
+     /// Stands for what is staged and for the files in conflict as they were read: what Skip and Abort throw away.
+-    pub work: Option<crate::native_write::stand::Work>,
++    pub work: Option<String>,
+     /// Why the details cannot be read ("sequencer/todo cannot be read (...)"): a cherry-pick is in progress, and
+     /// nothing else here says anything. Only `read_cherry_pick_for_show` sets it.
+     pub unread: Option<String>,
+diff --git b/crates/sgd_core/src/native_write/abort.rs a/crates/sgd_core/src/native_write/abort.rs
+index b6a99a62e..8a4711574 100644
+--- b/crates/sgd_core/src/native_write/abort.rs
++++ a/crates/sgd_core/src/native_write/abort.rs
+@@ -4,7 +4,7 @@
+ //! Everything is decided under `index.lock` and before the first file changes. The files come first and the index after
+ //! them, and a stop in between can be repeated: the record of the first try says which files it wrote.
+ 
+-use super::checkout_guards::{Change, Leaf, exact_entry};
++use super::checkout_guards::{self, Change, exact_entry};
+ use super::config_text::with_notices;
+ use super::failpoint;
+ use super::guards::IndexView;
+@@ -16,7 +16,6 @@ use super::index_txn::{IndexTxn, Settings};
+ use super::integrate::{MERGE_WORDING, adopt_working_file};
+ use super::kept_trees;
+ use super::lfs_conflict;
+-use super::proved_trees::Stamp;
+ use super::refs::HeadState;
+ use super::sparse_move::{Border, Conflicts};
+ use super::staging::ConversionNames;
+@@ -135,47 +134,9 @@ fn is_folder(path: &Path) -> bool {
+ /// A path of the index as text; one that is none is refused by name.
+ fn text_of(bytes: &[u8], operation: &str) -> Result<String> {
+     std::str::from_utf8(bytes).map(str::to_string).map_err(|_| {
+-        let it = match operation {
+-            SKIP_PICK => "skip it",
+-            LOSE_PICK => "abort or skip it",
+-            _ => "abort it",
+-        };
+         unsupported_error(
+-            operation,
+-            format!(
+-                "the name of '{}' is not UTF-8 text. Nothing was changed. You can {it} with Git in a terminal",
+-                bytes.escape_ascii()
+-            ),
+-        )
+-    })
+-}
+-
+-/// [`text_of`] for a path that is `staged`. A file that somebody staged beside the merge or the pick gets another way out: Git
+-/// would delete it without a word.
+-fn staged_text_of(repo: &Repository, path: &[u8], staged: Leaf, operation: &str) -> Result<String> {
+-    let at = |name: &str| {
+-        let tree = repo.revparse_single(name).and_then(|object| object.peel_to_tree());
+-        tree.and_then(|tree| TreePaths::of(repo, tree.id())?.get(path)).ok()
+-    };
+-    text_of(path, operation).map_err(|error| {
+-        // (without `AUTO_MERGE` nothing says what the merge or the pick left: what the other side has is taken for it. Beside it that
+-        // side says nothing: it has no file that only this one ever had, and that somebody deleted)
+-        let left = at("AUTO_MERGE").map_or_else(|| vec![at("MERGE_HEAD"), at("CHERRY_PICK_HEAD")], |left| vec![Some(left)]);
+-        if at("HEAD") == Some(staged) || left.contains(&Some(staged)) {
+-            return error;
+-        }
+-        let again = match operation {
+-            SKIP_PICK => "skip it again",
+-            LOSE_PICK => "try again",
+-            _ => "abort again",
+-        };
+-        unsupported_error(
+-            operation,
+-            format!(
+-                "another program staged '{}', whose name is not UTF-8 text. Nothing was changed. Unstage it in that program, \
+-                 for example with `git restore --staged`, and {again}",
+-                path.escape_ascii()
+-            ),
++            operation.to_string(),
++            format!("the name of {} is not UTF-8 text; nothing was changed", bytes.escape_ascii()),
+         )
+     })
+ }
+@@ -302,22 +263,13 @@ pub(super) struct GoBack<'a> {
+ type Comparison = std::result::Result<Vec<Apart>, git2::Error>;
+ 
+ /// What is known under the index lock when a [`go_back`] asks whether it may go on.
+-pub(crate) struct Known<'a> {
++pub(super) struct Known<'a> {
+     found: &'a Comparison,
+     unmerged: &'a [Unmerged],
+-    /// What tells the index file as it was found.
+-    file: Option<Stamp>,
+     /// The index in which each file in conflict is what `git add` makes of it.
+     settled: &'a Index,
+ }
+ 
+-impl Known<'_> {
+-    /// Whether the checkout with the Git folder `git_dir` stands as in `seen`.
+-    pub(crate) fn is_as(&self, seen: &Stand, git_dir: &Path) -> bool {
+-        seen.is_there_locked(git_dir, self.file.as_ref(), self.unmerged.iter().map(|one| one.path.as_bytes()))
+-    }
+-}
+-
+ fn versions_in(found: &[Apart]) -> usize {
+     found.iter().map(|apart| apart.versions).sum()
+ }
+@@ -371,7 +323,7 @@ pub(super) fn go_back(
+     failpoint("abort:between").map_err(|e| fatal_io("nothing was changed", &e))?;
+     // Only now, with the files taken over: a file that is saved from here on is not what was taken over, which the proof below
+     // refuses.
+-    allowed(&Known { found: &found, unmerged: &unmerged, file: txn.stamp(), settled: &txn.index })?;
++    allowed(&Known { found: &found, unmerged: &unmerged, settled: &txn.index })?;
+     let settled = unmerged.iter().filter(|one| exact_entry(&txn.index, &one.path).is_some()).count();
+     // (an entry can take others with it: a file where the index has a folder)
+     if found.as_ref().is_ok_and(|found| entries - versions_in(found) + settled != txn.index.len()) {
+@@ -379,7 +331,7 @@ pub(super) fn go_back(
+     }
+     let mut changes = Vec::new();
+     for Apart { path, tree, index, versions } in found.map_err(|e| super::fatal(&e))? {
+-        let path = staged_text_of(&txn.repo, &path, index, how.operation)?;
++        let path = checkout_guards::text_of(path, how.operation)?;
+         let old =
+             if versions == 0 { index } else { exact_entry(&txn.index, &path).map(|entry| (entry.id, entry.mode)) };
+         if old != tree {
+@@ -527,7 +479,7 @@ pub(super) fn go_back(
+ 
+ // ----------------------------------------------------------------------------------------------- the abort of a merge
+ 
+-const MERGE: &str = "abort the merge";
++const MERGE: &str = "abort a merge";
+ 
+ /// `AUTO_MERGE` and `MERGE_HEAD` are written one right after the other (Git and this engine differ in which comes first).
+ /// Further apart than this, `AUTO_MERGE` is not taken as this merge's.
+@@ -558,7 +510,7 @@ fn commit_of(state: &HeadState) -> Result<Oid> {
+ }
+ 
+ /// The id of the tree in `AUTO_MERGE`, when it was written together with `head` (`MERGE_HEAD`, `CHERRY_PICK_HEAD`).
+-pub(super) fn tree_left(repo: &Repository, head: &str) -> Option<Oid> {
++fn tree_left(repo: &Repository, head: &str) -> Option<Oid> {
+     let git_dir = repo.path();
+     let written = |name: &str| std::fs::metadata(git_dir.join(name)).and_then(|meta| meta.modified()).ok();
+     let (merge, tree) = (written(head)?, written("AUTO_MERGE")?);
+@@ -739,7 +691,7 @@ fn lost_with_merge(
+         at.ok().and_then(|at| found[at].tree)
+     };
+     let mut lost = files.edited_in_conflict(unmerged, left.as_mut(), &mut { head })?;
+-    lost.extend(staged_lost(repo, found, left.as_mut(), MERGE)?);
++    lost.extend(staged_lost(found, left.as_mut(), MERGE)?);
+     lost.sort();
+     lost.dedup();
+     Ok(lost)
+@@ -747,16 +699,11 @@ fn lost_with_merge(
+ 
+ /// The staged files that are neither HEAD's nor what the merge or the pick `left`. No submodules. A path in conflict counts only in
+ /// a damaged index, where it has an ordinary entry as well.
+-fn staged_lost(
+-    repo: &Repository,
+-    found: &[Apart],
+-    mut left: Option<&mut TreePaths<'_>>,
+-    operation: &str,
+-) -> Result<Vec<String>> {
++fn staged_lost(found: &[Apart], mut left: Option<&mut TreePaths<'_>>, operation: &str) -> Result<Vec<String>> {
+     let mut lost = Vec::new();
+     for Apart { path, index, .. } in found.iter().filter(|apart| apart.index != apart.tree) {
+         let Some(staged) = index.filter(|(_, mode)| *mode != GITLINK) else { continue };
+-        let path = staged_text_of(repo, path, Some(staged), operation)?;
++        let path = text_of(path, operation)?;
+         if left.as_deref_mut().and_then(|tree| version_in(tree, &path)) != Some(staged) {
+             lost.push(path);
+         }
+@@ -781,8 +728,8 @@ pub(super) fn edited_lost_with_pick(git: &Git, repo: &Repository, index: &Index)
+         .find_commit(commit_of(&HeadState::read(repo)?)?)
+         .and_then(|commit| TreePaths::of(repo, commit.tree_id()))
+         .map_err(|e| super::fatal(&e))?;
+-    let files = Files::new(git, repo, index, &workdir, LOSE_PICK);
+-    let unmerged = unmerged_paths(index, LOSE_PICK)?;
++    let files = Files::new(git, repo, index, &workdir, PICK);
++    let unmerged = unmerged_paths(index, PICK)?;
+     let mut left = left_by_merge(repo, on_a_side(&unmerged), "CHERRY_PICK_HEAD");
+     files.edited_in_conflict(&unmerged, left.as_mut(), &mut |path| version_in(&mut head, path))
+ }
+@@ -792,14 +739,11 @@ pub(super) fn edited_lost_with_pick(git: &Git, repo: &Repository, index: &Index)
+ /// no such record (`CHERRY_PICK_HEAD`): there each staged file counts, also those of the commits picked before.
+ pub(super) fn staged_lost_with_pick(repo: &Repository, index: &mut Index) -> Result<Vec<String>> {
+     let found = apart_from_head(repo, index)?;
+-    let mut left = left_by_merge(repo, on_a_side(&unmerged_paths(index, LOSE_PICK)?), "CHERRY_PICK_HEAD");
+-    staged_lost(repo, &found, left.as_mut(), LOSE_PICK)
++    let mut left = left_by_merge(repo, on_a_side(&unmerged_paths(index, PICK)?), "CHERRY_PICK_HEAD");
++    staged_lost(&found, left.as_mut(), PICK)
+ }
+ 
+-pub(super) const ABORT_PICK: &str = "abort the cherry-pick";
+-pub(crate) const SKIP_PICK: &str = "skip this commit";
+-/// Asked before either of them.
+-pub(super) const LOSE_PICK: &str = "abort or skip the cherry-pick";
++const PICK: &str = "look at the cherry-pick in progress";
+ 
+ const AUTOSTASH: &str = "MERGE_AUTOSTASH";
+ 
+@@ -956,7 +900,7 @@ fn abort_merge(
+     let left = tree_left(&repo, "MERGE_HEAD");
+     let how = GoBack { git, location, operation: MERGE, label: "HEAD", target: head, left, progress, cancel, round };
+     let went = go_back(&how, &repo, &|known| {
+-        if seen.is_some_and(|seen| !seen.is_there(repo.path(), known)) {
++        if seen.is_some_and(|seen| !seen.is_there(repo.path())) {
+             return Err(git_error(
+                 "error: the merge in progress is not as it was when it was shown. Nothing was changed; look at the files \
+                  and abort the merge again.",
+@@ -1047,8 +991,8 @@ pub struct MergeToAbort {
+ }
+ 
+ impl MergeToAbort {
+-    fn is_there(&self, git_dir: &Path, known: &Known<'_>) -> bool {
+-        known.is_as(&self.stand, git_dir) && merge_heads_of(git_dir) == self.merge_heads
++    fn is_there(&self, git_dir: &Path) -> bool {
++        Stand::read(git_dir) == self.stand && merge_heads_of(git_dir) == self.merge_heads
+     }
+ }
+ 
+@@ -1090,11 +1034,6 @@ impl Git {
+     /// with what tells it from another merge. For [`Git::abort_merge_as_seen`].
+     pub fn merge_to_abort(&self, location: &RepositoryLocation) -> Result<MergeToAbort> {
+         // (before the count: what changes in between is then not what was seen)
+-        //
+-        // The count reads the index a second time, and has to: it asks the repository's own index, which is sorted without regard to
+-        // capitals where the file system has none (`core.ignorecase`). The digest goes by the order of the entries, and under the lock
+-        // it is made in the order of the file. Made of the count's index it would be another one where a name has capitals, and
+-        // the abort would be refused.
+         let (stand, merge_heads) = (Stand::read(&location.git_directory), merge_heads_of(&location.git_directory));
+         Ok(MergeToAbort { lost: self.count_lost_with_merge(location)?, stand, merge_heads })
+     }
+diff --git b/crates/sgd_core/src/native_write/declined.rs a/crates/sgd_core/src/native_write/declined.rs
+index 6d325d7ba..cb9b3568b 100644
+--- b/crates/sgd_core/src/native_write/declined.rs
++++ a/crates/sgd_core/src/native_write/declined.rs
+@@ -1,7 +1,6 @@
+ //! What the person reads when a merge, a cherry-pick or a stash apply is declined: what is not done, why, that nothing was
+ //! changed, and what they can do.
+ 
+-use super::abort::{ABORT_PICK, SKIP_PICK};
+ use super::merge_compute::LOOK_FOR_DAMAGE;
+ use crate::Unsupported;
+ 
+@@ -20,11 +19,6 @@ pub(crate) const PICK_SEVERAL: Words =
+     Words { operation: "cherry-pick these commits", way_out: "You can cherry-pick them with Git in a terminal" };
+ pub(crate) const PICK_ON: Words =
+     Words { operation: "continue this cherry-pick", way_out: "You can continue it with Git in a terminal" };
+-/// The way back of a Skip. What it can't do before and after that is said of the cherry-pick ([`PICK_ON`]).
+-pub(crate) const PICK_SKIPPED: Words =
+-    Words { operation: SKIP_PICK, way_out: "You can skip it with Git in a terminal" };
+-pub(crate) const PICK_ABORTED: Words =
+-    Words { operation: ABORT_PICK, way_out: "You can abort it with Git in a terminal" };
+ pub(crate) const APPLY: Words =
+     Words { operation: "apply this stash", way_out: "You can apply it with Git in a terminal" };
+ 
+diff --git b/crates/sgd_core/src/native_write/index_txn.rs a/crates/sgd_core/src/native_write/index_txn.rs
+index 13f840daf..5cf3a8e68 100644
+--- b/crates/sgd_core/src/native_write/index_txn.rs
++++ a/crates/sgd_core/src/native_write/index_txn.rs
+@@ -29,7 +29,6 @@
+ use super::capitals::Capitals;
+ use super::index_apart::Apart;
+ use super::marks::{self, mark};
+-use super::proved_trees::Stamp;
+ use super::stored::Stored;
+ use super::worktree_writer::{self, Applied, MadeList, Stopped, Token};
+ use crate::errors::unsupported_error;
+@@ -399,11 +398,6 @@ impl SeenIndex {
+         super::index_tree::is_known_as(repo, &self.index, tree)
+     }
+ 
+-    /// What tells the file these entries were read from. None without a file, and where nothing tells it.
+-    pub(super) fn stamp(&self, ids: Format) -> Option<Stamp> {
+-        Stamp::of(ids, self.bytes.as_ref()?)
+-    }
+-
+     /// Whether the index file of `repo` holds these bytes, every one of them. (Its size and its times would not do.)
+     pub(super) fn is_still_there(&self, repo: &Repository) -> bool {
+         self.bytes.as_ref().is_some_and(|bytes| holds_exactly(&repo.path().join("index"), bytes))
+@@ -1268,11 +1262,6 @@ impl IndexTxn {
+         let _: Result<(), Error> = done;
+     }
+ 
+-    /// What tells the index file that was read under the lock. None as with [`SeenIndex::stamp`].
+-    pub(super) fn stamp(&self) -> Option<Stamp> {
+-        Stamp::of(self.ids, self.before.as_ref()?)
+-    }
+-
+     /// What the index and `tree` do not have alike ([`super::index_apart::apart`]).
+     pub(super) fn apart_from(&mut self, tree: git2::Oid) -> Result<Vec<Apart>, Error> {
+         self.prove_trees()?;
+diff --git b/crates/sgd_core/src/native_write/interrupted_merge.rs a/crates/sgd_core/src/native_write/interrupted_merge.rs
+index 31c0d068f..d52279f53 100644
+--- b/crates/sgd_core/src/native_write/interrupted_merge.rs
++++ a/crates/sgd_core/src/native_write/interrupted_merge.rs
+@@ -662,11 +662,6 @@ fn remove(git_dir: &Path, bytes: &[u8]) -> Result<bool> {
+     }
+ }
+ 
+-/// Whether there is a note of a merge: [`before_write`] may change this checkout then.
+-pub(crate) fn is_noted(git_dir: &Path) -> bool {
+-    std::fs::symlink_metadata(super::resolved_folder(git_dir).join(NOTE)).is_ok()
+-}
+-
+ /// Called by every write that changes the index, the files or HEAD of this checkout, before its first change. An error
+ /// when an interrupted merge is there: it is in progress again then, or the person has to decide.
+ pub(crate) fn before_write(repo: &Repository, operation: &str) -> Result<()> {
+diff --git b/crates/sgd_core/src/native_write/pick.rs a/crates/sgd_core/src/native_write/pick.rs
+index 7c5119d25..14cd0e390 100644
+--- b/crates/sgd_core/src/native_write/pick.rs
++++ a/crates/sgd_core/src/native_write/pick.rs
+@@ -17,7 +17,7 @@
+ //! branch, several commits with `--no-commit`, a conflict with `--no-commit`, a merge commit among several, staged
+ //! changes with `--no-commit`, a `reference-transaction` hook, and the abort of a sequence after HEAD was moved.
+ 
+-use super::abort::{ABORT_PICK, GoBack, LOSE_PICK, SKIP_PICK, go_back, with_advice};
++use super::abort::{GoBack, go_back, with_advice};
+ use super::commit::{Cleanup, cleaned, git_path};
+ use super::config_text::with_notices;
+ use super::cut_off;
+@@ -35,12 +35,14 @@ use super::merge_state::{self, Labels};
+ use super::refs::{HeadState, subject};
+ use super::signing::{self, ChangedMeanwhile, NewCommit, NotSigned, Signer, Waiting};
+ use super::sparse_move::{self, Conflicts};
+-use crate::cherry_pick::{AsSeen, is_other_pick};
++use crate::cherry_pick::{is_other_pick, refuse_other_pick};
+ use crate::config_value::Choose as _;
+ use crate::errors::{git_error, unsupported_error};
+ use crate::lfs::bring;
+ use crate::lfs::fetch::Missing;
+-use crate::model::{CherryPickOptions, CherryPickResult, CherryPickStop, LostWithPick, RepositoryLocation};
++use crate::model::{
++    CherryPickOptions, CherryPickResult, CherryPickState, CherryPickStop, LostWithPick, RepositoryLocation,
++};
+ use crate::object_id::Format;
+ use crate::parse::is_object_id;
+ use crate::progress::Progress;
+@@ -114,7 +116,7 @@ struct Run<'a> {
+     /// The start of the sequence and what is still to pick, the commit in hand first (several commits only).
+     rest: Option<(Oid, Vec<Oid>)>,
+     /// What the person looked at who gives the pick up: only that is thrown away.
+-    seen: Option<&'a AsSeen<'a>>,
++    seen: Option<&'a CherryPickState>,
+ }
+ 
+ /// What became of the first pick of a list that is not in progress.
+@@ -1164,7 +1166,7 @@ pub(crate) fn continue_cherry_pick(
+ pub(crate) fn skip_cherry_pick(
+     git: &Git,
+     location: &RepositoryLocation,
+-    seen: &AsSeen<'_>,
++    seen: Option<&CherryPickState>,
+     progress: Option<&dyn Fn(Progress)>,
+     cancel: &Cancel,
+     round: bring::Round<'_>,
+@@ -1345,7 +1347,7 @@ fn no_way_back(git_dir: &Path, said: &str) -> anyhow::Error {
+ 
+ /// The commit that stopped is dropped. `seen`: what the person looked at, if it was shown.
+ struct Skip<'a> {
+-    seen: &'a AsSeen<'a>,
++    seen: Option<&'a CherryPickState>,
+ }
+ 
+ fn step(
+@@ -1383,7 +1385,7 @@ fn step(
+     };
+     let mut run = super::declined::before_any_change(Run::open(git, location, &options, progress, cancel, round))?;
+     run.continued = true;
+-    run.seen = skipped.map(|skipped| skipped.seen);
++    run.seen = skipped.and_then(|skipped| skipped.seen);
+     let before = run.head;
+     // (without it a later stop would write another start, and an abort then goes back to the wrong commit)
+     let original = if sequenced { Some(start_of_sequence(&run.repo, &git_dir)?) } else { None };
+@@ -1444,7 +1446,7 @@ fn step(
+     if stopped_on_pick || refused_pick {
+         if skip {
+             let gone = run.no_commit && run.staged_beside_conflicts()?;
+-            reset_merge(&mut run, before, SKIP_PICK).map_err(|error| {
++            reset_merge(&mut run, before).map_err(|error| {
+                 if error.downcast_ref::<crate::Unsupported>().is_some()
+                     || is_other_pick(&error)
+                     || super::partial_write(&error).is_some()
+@@ -1605,7 +1607,7 @@ fn sequencer_is_at_head(git_dir: &Path, head: Oid) -> Result<bool> {
+ pub(crate) fn abort_cherry_pick(
+     git: &Git,
+     location: &RepositoryLocation,
+-    seen: &AsSeen<'_>,
++    seen: Option<&CherryPickState>,
+     progress: Option<&dyn Fn(Progress)>,
+     cancel: &Cancel,
+     round: bring::Round<'_>,
+@@ -1626,7 +1628,7 @@ pub(crate) fn abort_cherry_pick(
+     }
+     let options = CherryPickOptions { record_origin: false, no_commit: false, mainline: None };
+     let mut run = super::declined::before_any_change(Run::open(git, location, &options, progress, cancel, round))?;
+-    run.seen = Some(seen);
++    run.seen = seen;
+     let target = if sequenced {
+         let original = start_of_sequence(&run.repo, &git_dir)?;
+         // Git stops, with the sequence kept, when the file is there and says nothing it can use
+@@ -1646,7 +1648,6 @@ pub(crate) fn abort_cherry_pick(
+         if safe != Some(run.head) {
+             // Git warns ("You seem to have moved HEAD. Not rewinding, check your HEAD!"), leaves the files and HEAD
+             // alone, removes the sequencer folder and succeeds: the pick is over, whatever the person committed stays
+-            seen.refuse_other()?;
+             let mut notices = vec![crate::cherry_pick::HEAD_MOVED.to_string()];
+             notices.extend(super::state_files::end_sequence(&git_dir, super::state_files::ABORT));
+             if on_pick.is_err() {
+@@ -1660,7 +1661,7 @@ pub(crate) fn abort_cherry_pick(
+     };
+     let was = run.head;
+     // a sequence ends with Git's `fatal: cherry-pick failed` when it cannot go back; a single pick's abort has no such line
+-    reset_merge(&mut run, target, ABORT_PICK).map_err(|error| match sequenced && !is_other_pick(&error) {
++    reset_merge(&mut run, target).map_err(|error| match sequenced && !is_other_pick(&error) {
+         true => with_advice(pick_failed(error)),
+         false => with_advice(error),
+     })?;
+@@ -1672,7 +1673,7 @@ pub(crate) fn abort_cherry_pick(
+ 
+ /// [`super::abort::staged_lost_with_pick`] and [`super::abort::edited_lost_with_pick`] for a checkout.
+ pub(crate) fn lost(git: &Git, location: &RepositoryLocation) -> Result<LostWithPick> {
+-    let repo = super::open_for_write(git, location, LOSE_PICK)?;
++    let repo = super::open_for_write(git, location, OP)?;
+     let _keeping = super::kept_trees::keep(&repo);
+     let mut index = repo.read_index().map_err(|e| super::fatal(&e))?;
+     Ok(LostWithPick {
+@@ -1706,24 +1707,24 @@ impl Run<'_> {
+ }
+ 
+ /// `git reset --merge <target>` ([`super::abort::go_back`]), and HEAD's branch moves to `target`. The reflog names
+-/// `target` as Git's `reset --merge <id>` does, and ORIG_HEAD is the old HEAD. `asked`: the abort or the skip, for a refusal.
+-fn reset_merge(run: &mut Run<'_>, target: Oid, asked: &str) -> Result<()> {
++/// `target` as Git's `reset --merge <id>` does, and ORIG_HEAD is the old HEAD.
++fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
+     let repo = &run.repo;
+     let label = target.to_string();
+     let how = GoBack {
+         git: run.git,
+         location: run.location,
+-        operation: asked,
++        operation: OP,
+         label: &label,
+         target,
+-        left: super::abort::tree_left(repo, "CHERRY_PICK_HEAD"),
++        left: None,
+         progress: run.progress,
+         cancel: run.cancel,
+         round: run.round,
+     };
+     super::state_files_free(repo.path(), "abort or skip the cherry-pick", &["ORIG_HEAD"])?;
+-    // (now nothing gets in between: a file saved from here on is not what was taken over)
+-    let went = go_back(&how, repo, &|known| run.seen.map_or(Ok(()), |seen| seen.refuse_other_locked(known)))?;
++    // (asked before, too; now nothing gets in between: a file saved from here on is not what was taken over)
++    let went = go_back(&how, repo, &|_| refuse_other_pick(repo.path(), run.seen, true))?;
+     run.notices.extend(went.notices.iter().cloned());
+     if went.rewritten {
+         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);
+diff --git b/crates/sgd_core/src/native_write/proved_trees.rs a/crates/sgd_core/src/native_write/proved_trees.rs
+index 712205120..169173426 100644
+--- b/crates/sgd_core/src/native_write/proved_trees.rs
++++ a/crates/sgd_core/src/native_write/proved_trees.rs
+@@ -18,17 +18,16 @@ const REPOSITORIES: usize = 16;
+ static PROVED: Mutex<Vec<(PathBuf, Stamp)>> = Mutex::new(Vec::new());
+ 
+ /// What tells an index file: the kind of its ids, its version and its checksum.
+-#[derive(Debug, Clone, PartialEq, Eq)]
+-pub(super) struct Stamp {
++#[derive(Clone, PartialEq, Eq)]
++struct Stamp {
+     ids: Format,
+     version: [u8; 4],
+     checksum: Vec<u8>,
+ }
+ 
+ impl Stamp {
+-    /// Of `bytes` that were read as an index without an error: the checksum was compared with them then. `None` for one of zeros
+-    /// (`index.skipHash`), which every index can have.
+-    pub(super) fn of(ids: Format, bytes: &[u8]) -> Option<Stamp> {
++    /// `None` for a checksum of zeros (`index.skipHash`), which every index can have.
++    fn of(ids: Format, bytes: &[u8]) -> Option<Stamp> {
+         let version = bytes.get(4..8)?.try_into().ok()?;
+         let checksum = &bytes[bytes.len().checked_sub(ids.raw_len()).filter(|end| *end >= 12)?..];
+         checksum.iter().any(|byte| *byte != 0).then(|| Stamp { ids, version, checksum: checksum.to_vec() })
+diff --git b/crates/sgd_core/src/native_write/stand.rs a/crates/sgd_core/src/native_write/stand.rs
+index 4c3592eb7..3a5e69341 100644
+--- b/crates/sgd_core/src/native_write/stand.rs
++++ a/crates/sgd_core/src/native_write/stand.rs
+@@ -2,50 +2,18 @@
+ //! after an abort and the same merge or pick again, on another commit or resolved otherwise: what a person looked at is
+ //! told from what is there now by HEAD, the branch and the work in the files as well.
+ 
+-use super::index_txn::SeenIndex;
+-use super::proved_trees::Stamp;
+ use crate::object_id::Format;
+ use git2::{Index, ObjectType, Oid, Repository};
+ use std::path::Path;
+ 
+-/// HEAD's commit, its branch (None when it is detached), and what the resolution in the files is.
++/// HEAD's commit, its branch (None when it is detached), and what the resolution in the files is ([`work_in`]).
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub(crate) struct Stand {
+     pub head: Option<String>,
+     pub branch: Option<String>,
+-    pub work: Option<Work>,
++    pub work: Option<String>,
+ }
+ 
+-/// What is staged and what the files in conflict hold: an abort throws both away. Equal are two that have these two alike.
+-///
+-/// Whether a checkout still stands so ([`Stand::is_there`]) is asked, one by one, of
+-/// - HEAD's commit and the branch, which are read again each time;
+-/// - path, stage, mode and id of each entry: the checksum `index` answers, or the digest `staged` where it does not;
+-/// - each file in conflict (`held`), which is read again each time.
+-///
+-/// What is in progress (`MERGE_HEAD`; `CHERRY_PICK_HEAD` and the list of the sequence) the caller reads again each time.
+-///
+-/// It is not asked of what else an index holds: the times and sizes, which `git status` writes anew, the marks of an entry
+-/// (assume-unchanged, skip-worktree, intent to add) and the extensions (conflicts that were resolved, trees). An abort asks nobody
+-/// about them. With the same checksum they are the same as well.
+-#[derive(Debug, Clone)]
+-pub struct Work {
+-    /// The digest of the entries.
+-    staged: Oid,
+-    /// The digest of what each file in conflict holds.
+-    held: Oid,
+-    /// The checksum of the very file whose entries these are. The same one says that the entries are the same, another one nothing.
+-    index: Option<Stamp>,
+-}
+-
+-impl PartialEq for Work {
+-    fn eq(&self, other: &Work) -> bool {
+-        self.staged == other.staged && self.held == other.held
+-    }
+-}
+-
+-impl Eq for Work {}
+-
+ impl Stand {
+     /// One read of the checkout with the Git folder `git_directory`. What cannot be read is None.
+     pub(crate) fn read(git_directory: &Path) -> Stand {
+@@ -62,46 +30,6 @@ impl Stand {
+         Stand { head: head.map(|id| id.to_string()), branch, work: None }
+     }
+ 
+-    /// Whether both have the same commit and the same branch.
+-    pub(crate) fn is_head_of(&self, other: &Stand) -> bool {
+-        self.head == other.head && self.branch == other.branch
+-    }
+-
+-    /// Whether the checkout with the Git folder `git_directory` stands so.
+-    pub(crate) fn is_there(&self, git_directory: &Path) -> bool {
+-        let Ok(repo) = Repository::open(git_directory) else { return *self == Stand::default() };
+-        let read = Format::of(&repo).ok().zip(SeenIndex::read(&repo, LOOK).ok());
+-        let known = read.and_then(|(ids, read)| Some((read.stamp(ids)?, in_conflict(read.index()).ok()?)));
+-        match &known {
+-            Some((stamp, paths)) => self.is_in(&repo, Some(stamp), paths.iter().map(Vec::as_slice)),
+-            None => self.is_in(&repo, None, std::iter::empty()),
+-        }
+-    }
+-
+-    /// The same under the index lock. `index` tells the file whose entries were read under it, `in_conflict` are the paths in
+-    /// conflict there.
+-    pub(super) fn is_there_locked<'p>(
+-        &self,
+-        git_directory: &Path,
+-        index: Option<&Stamp>,
+-        in_conflict: impl Iterator<Item = &'p [u8]>,
+-    ) -> bool {
+-        let Ok(repo) = Repository::open(git_directory) else { return *self == Stand::default() };
+-        self.is_in(&repo, index, in_conflict)
+-    }
+-
+-    fn is_in<'p>(&self, repo: &Repository, index: Option<&Stamp>, in_conflict: impl Iterator<Item = &'p [u8]>) -> bool {
+-        if !Stand::of_head(repo).is_head_of(self) {
+-            return false;
+-        }
+-        match &self.work {
+-            Some(seen) if index.is_some() && seen.index.as_ref() == index => {
+-                Format::of(repo).is_ok_and(|ids| held_in(repo, ids, in_conflict) == Some(seen.held))
+-            }
+-            seen => work_in(repo) == *seen,
+-        }
+-    }
+-
+     /// Without a look at the files.
+     pub(crate) fn head_of(git_directory: &Path) -> Stand {
+         Repository::open(git_directory).map(|repo| Stand::of_head(&repo)).unwrap_or_default()
+@@ -152,36 +80,21 @@ impl Digest {
+ /// A file in conflict that is bigger than this is told by its size and time instead of its content.
+ const READ_LIMIT: u64 = 16 * 1024 * 1024;
+ 
+-const LOOK: &str = "look at what is staged";
+-
+-/// One read of the index and of each file in conflict, and only while something is in progress.
+-fn work_in(repo: &Repository) -> Option<Work> {
++/// The digest of what is staged, and of the content of each file in conflict: an abort throws these away. One read of the
++/// index and of each file in conflict, and only while something is in progress.
++fn work_in(repo: &Repository) -> Option<String> {
+     let ids = Format::of(repo).ok()?;
+-    let read = SeenIndex::read(repo, LOOK).ok()?;
+-    let mut staged = Digest::new(ids);
+-    staged.add_entries(read.index()).ok()?;
+-    let held = held_in(repo, ids, in_conflict(read.index()).ok()?.iter().map(Vec::as_slice))?;
+-    Some(Work { staged: staged.end().ok()?, held, index: read.stamp(ids) })
+-}
+-
+-/// The paths in conflict, each of them once.
+-fn in_conflict(index: &Index) -> Result<Vec<Vec<u8>>, git2::Error> {
+-    let mut paths: Vec<Vec<u8>> = Vec::new();
+-    for entry in index.views()?.iter().filter(|entry| (entry.flags() >> 12) & 3 != 0) {
++    let index = ids.open_index(&repo.path().join("index")).ok()?;
++    let mut digest = Digest::new(ids);
++    digest.add_entries(&index).ok()?;
++    let workdir = repo.workdir()?;
++    let mut last = Vec::new();
++    for entry in index.iter().filter(|entry| (entry.flags >> 12) & 3 != 0) {
+         // (the stages of a path follow each other)
+-        if paths.last().is_none_or(|last| last != entry.path()) {
+-            paths.push(entry.path().to_vec());
++        if entry.path == last {
++            continue;
+         }
+-    }
+-    Ok(paths)
+-}
+-
+-/// The digest of what each of the files in conflict holds.
+-fn held_in<'p>(repo: &Repository, ids: Format, in_conflict: impl Iterator<Item = &'p [u8]>) -> Option<Oid> {
+-    let workdir = repo.workdir()?;
+-    let mut digest = Digest::new(ids);
+-    for path in in_conflict {
+-        let file = crate::paths::from_bytes(path).map(|name| workdir.join(name));
++        let file = crate::paths::from_bytes(&entry.path).map(|name| workdir.join(name));
+         let held = match file.as_ref().and_then(|file| std::fs::symlink_metadata(file).ok()) {
+             None => "gone".to_string(),
+             Some(meta) if meta.is_file() && meta.len() <= READ_LIMIT => {
+@@ -193,8 +106,9 @@ fn held_in<'p>(repo: &Repository, ids: Format, in_conflict: impl Iterator<Item =
+             Some(meta) => format!("{} {:?}", meta.len(), meta.modified().ok()),
+         };
+         digest.add(held.as_bytes()).ok()?;
++        last = entry.path;
+     }
+-    digest.end().ok()
++    digest.end().ok().map(|digest| digest.to_string())
+ }
+ 
+ #[cfg(test)]
+@@ -218,174 +132,4 @@ mod tests {
+             assert_ne!(of(None), of(Some(changed)), "{changed}");
+         }
+     }
+-
+-    const FILE: u32 = 0o100644;
+-
+-    fn repository(name: &str, ids: Format) -> (std::path::PathBuf, Repository) {
+-        let folder = std::env::temp_dir().join(format!("sgd-stand-{name}-{}", std::process::id()));
+-        let _ = std::fs::remove_dir_all(&folder);
+-        let mut options = git2::RepositoryInitOptions::new();
+-        options.object_format(ids.to_git2()).initial_head("main").unwrap();
+-        let repo = Repository::init_opts(&folder, &options).unwrap();
+-        (folder, repo)
+-    }
+-
+-    /// The index file with other entries. `has_sum`: with its checksum, or with the zeros of `index.skipHash`.
+-    fn index_with(repo: &Repository, ids: Format, has_sum: bool, edit: &dyn Fn(&mut Index)) {
+-        let file = repo.path().join("index");
+-        let mut index = ids.open_index(&file).unwrap();
+-        edit(&mut index);
+-        index.write().unwrap();
+-        if !has_sum {
+-            let mut bytes = std::fs::read(&file).unwrap();
+-            let end = bytes.len() - ids.raw_len();
+-            bytes[end..].fill(0);
+-            std::fs::write(&file, bytes).unwrap();
+-        }
+-    }
+-
+-    /// The checksum of the index answers as the digest of its entries does, with the index lock and without it, and only where it
+-    /// can: an index that was written anew is told by its entries, and so is one without a checksum.
+-    #[test]
+-    fn a_checkout_stands_as_it_was_seen_by_checksum_or_by_entries() {
+-        type Edit = Box<dyn Fn(&mut Index)>;
+-        // (what is done, whether it is the same for a person, and whether the index file is)
+-        type Step<'a> = (&'static str, bool, bool, Box<dyn Fn() + 'a>);
+-        for ids in [Format::Sha1, Format::Sha256] {
+-            for has_sum in [true, false] {
+-                let (folder, repo) = repository(&format!("{}-{has_sum}", ids.raw_len()), ids);
+-                let blobs = [repo.blob(b"one\n").unwrap(), repo.blob(b"two\n").unwrap()];
+-                let entry = move |path: &str, stage: u16, id: Oid| git2::IndexEntry {
+-                    ctime: git2::IndexTime::new(1, 0),
+-                    mtime: git2::IndexTime::new(1, 0),
+-                    dev: 0,
+-                    ino: 0,
+-                    mode: FILE,
+-                    uid: 0,
+-                    gid: 0,
+-                    file_size: 4,
+-                    id,
+-                    flags: stage << 12,
+-                    flags_extended: 0,
+-                    path: path.into(),
+-                };
+-                let who = git2::Signature::new("Test", "test@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+-                let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+-                let first = repo.commit(Some("refs/heads/main"), &who, &who, "first", &tree, &[]).unwrap();
+-                let second = repo.commit(None, &who, &who, "second", &tree, &[]).unwrap();
+-                repo.reference("refs/heads/other", first, true, "").unwrap();
+-                let begin = || {
+-                    index_with(&repo, ids, has_sum, &|index| {
+-                        index.clear().unwrap();
+-                        index.add(&entry("a", 0, blobs[0])).unwrap();
+-                        for path in ["c", "d"] {
+-                            (1..=3).for_each(|stage| index.add(&entry(path, stage, blobs[0])).unwrap());
+-                        }
+-                    });
+-                    for path in ["c", "d"] {
+-                        std::fs::write(folder.join(path), "half done\n").unwrap();
+-                    }
+-                    repo.reference("refs/heads/main", first, true, "").unwrap();
+-                    repo.set_head("refs/heads/main").unwrap();
+-                };
+-                let edited = |edit: Edit| -> Box<dyn Fn() + '_> {
+-                    let repo = &repo;
+-                    Box::new(move || index_with(repo, ids, has_sum, &*edit))
+-                };
+-                let marked = move |edit: &dyn Fn(&mut git2::IndexEntry)| {
+-                    let mut one = entry("a", 0, blobs[0]);
+-                    edit(&mut one);
+-                    one
+-                };
+-                let steps: Vec<Step<'_>> = vec![
+-                    ("nothing", true, true, Box::new(|| ())),
+-                    (
+-                        "looked at again",
+-                        true,
+-                        false,
+-                        edited(Box::new(move |index| {
+-                            index.add(&marked(&|one| one.mtime = git2::IndexTime::new(7, 0))).unwrap()
+-                        })),
+-                    ),
+-                    (
+-                        "marked",
+-                        true,
+-                        false,
+-                        edited(Box::new(move |index| index.add(&marked(&|one| one.flags |= 0x8000)).unwrap())),
+-                    ),
+-                    (
+-                        "staged",
+-                        false,
+-                        false,
+-                        edited(Box::new(move |index| index.add(&entry("a", 0, blobs[1])).unwrap())),
+-                    ),
+-                    (
+-                        "another mode",
+-                        false,
+-                        false,
+-                        edited(Box::new(move |index| index.add(&marked(&|one| one.mode = 0o100755)).unwrap())),
+-                    ),
+-                    (
+-                        "one more",
+-                        false,
+-                        false,
+-                        edited(Box::new(move |index| index.add(&entry("b", 0, blobs[0])).unwrap())),
+-                    ),
+-                    ("unstaged", false, false, edited(Box::new(|index| index.remove(Path::new("a"), 0).unwrap()))),
+-                    (
+-                        "resolved",
+-                        false,
+-                        false,
+-                        edited(Box::new(move |index| {
+-                            (1..=3).for_each(|stage| index.remove(Path::new("c"), stage).unwrap());
+-                            index.add(&entry("c", 0, blobs[0])).unwrap();
+-                        })),
+-                    ),
+-                    ("a side less", false, false, edited(Box::new(|index| index.remove(Path::new("d"), 3).unwrap()))),
+-                    ("worked on", false, true, Box::new(|| std::fs::write(folder.join("d"), "half DONE\n").unwrap())),
+-                    ("deleted", false, true, Box::new(|| std::fs::remove_file(folder.join("c")).unwrap())),
+-                    (
+-                        "another commit",
+-                        false,
+-                        true,
+-                        Box::new(|| repo.reference("refs/heads/main", second, true, "").map(drop).unwrap()),
+-                    ),
+-                    ("another branch", false, true, Box::new(|| repo.set_head("refs/heads/other").unwrap())),
+-                    ("no index", false, false, Box::new(|| std::fs::remove_file(repo.path().join("index")).unwrap())),
+-                    (
+-                        "no index that can be read",
+-                        false,
+-                        false,
+-                        Box::new(|| std::fs::write(repo.path().join("index"), "DIRC").unwrap()),
+-                    ),
+-                ];
+-                for (what, is_same, is_same_file, change) in &steps {
+-                    let label = format!("{ids:?}, checksum {has_sum}, {what}");
+-                    begin();
+-                    let seen = Stand::read(repo.path());
+-                    let work = seen.work.clone().unwrap();
+-                    assert_eq!(work.index.is_some(), has_sum, "{label}");
+-                    change();
+-                    assert_eq!(Stand::read(repo.path()) == seen, *is_same, "{label}: by its entries");
+-                    assert_eq!(seen.is_there(repo.path()), *is_same, "{label}");
+-                    let locked = |seen: &Stand| {
+-                        let read = SeenIndex::read(&repo, LOOK).ok();
+-                        let paths = read.as_ref().map_or(Vec::new(), |read| in_conflict(read.index()).unwrap());
+-                        let stamp = read.and_then(|read| read.stamp(ids));
+-                        seen.is_there_locked(repo.path(), stamp.as_ref(), paths.iter().map(Vec::as_slice))
+-                    };
+-                    assert_eq!(locked(&seen), *is_same, "{label}: under the lock");
+-                    // (a digest that no index has: only the checksum can say that these are the entries)
+-                    let no_digest = Stand { work: Some(Work { staged: ids.zero(), ..work }), ..seen };
+-                    let by_checksum = *is_same && *is_same_file && has_sum;
+-                    assert_eq!(
+-                        (no_digest.is_there(repo.path()), locked(&no_digest)),
+-                        (by_checksum, by_checksum),
+-                        "{label}"
+-                    );
+-                }
+-                let _ = std::fs::remove_dir_all(&folder);
+-            }
+-        }
+-    }
+ }

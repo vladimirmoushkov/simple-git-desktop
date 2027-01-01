@@ -59,6 +59,19 @@ int git_server_wait__ask(int what, int value)
 	return server_wait_callback ? server_wait_callback(what, value) : value;
 }
 
+/* Simple Git Desktop: README.md, patch 157 */
+static git_server_accepted_cb server_accepted_callback;
+
+void git_server_accepted_set_callback(git_server_accepted_cb callback)
+{
+	server_accepted_callback = callback;
+}
+
+bool git_server_accepted__ask(int what, const char *host, unsigned char *sha256)
+{
+	return server_accepted_callback && host && server_accepted_callback(what, host, sha256) == 1;
+}
+
 int git_server_wait__check(uint64_t waited, int limit)
 {
 	if (server_wait_callback &&

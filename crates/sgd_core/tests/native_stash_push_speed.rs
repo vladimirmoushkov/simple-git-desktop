@@ -6,11 +6,14 @@
 //! changed files (1,000), `SGD_SPEED_REPS` the turns (3), `SGD_SPEED_MAX` the largest ratio of ours to Git's that
 //! passes (1.5). Each result is an `EVIDENCE|speed stash-push ...` line.
 
+#[path = "cells_speed/mod.rs"]
+mod cells;
 #[path = "common/mod.rs"]
 mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use cells::{in_checkout, row_name, set_line_ends};
 use sgd_core::Cancel;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -29,9 +32,9 @@ fn build(dir: &Path, files: usize) {
     git_ok(dir, &["init", "-q", "--initial-branch=main"]);
     git_ok(dir, &["config", "user.name", COMMITTER.0]);
     git_ok(dir, &["config", "user.email", COMMITTER.1]);
-    git_ok(dir, &["config", "core.autocrlf", "false"]);
+    set_line_ends(dir);
     for file in 0..files {
-        write(dir, &path_of(file), &format!("file {file}\nthe quick brown fox jumps over the lazy dog\n"));
+        write(dir, &path_of(file), &in_checkout(format!("file {file}\nthe quick brown fox jumps over the lazy dog\n")));
     }
     git_ok(dir, &["add", "."]);
     git_dated_ok(dir, T0, &["commit", "-q", "-m", "first"]);
@@ -39,10 +42,14 @@ fn build(dir: &Path, files: usize) {
 
 fn change(dir: &Path, files: usize, turn: usize, fresh: usize) {
     for file in 0..files {
-        write(dir, &path_of(file), &format!("file {file} turn {turn}\nthe quick brown fox jumps over the lazy dog\n"));
+        write(
+            dir,
+            &path_of(file),
+            &in_checkout(format!("file {file} turn {turn}\nthe quick brown fox jumps over the lazy dog\n")),
+        );
     }
     for file in 0..fresh {
-        write(dir, &format!("fresh{turn}/d{}/n{file}.txt", file % 5), "fresh\n");
+        write(dir, &format!("fresh{turn}/d{}/n{file}.txt", file % 5), &in_checkout("fresh\n".to_string()));
     }
 }
 
@@ -85,7 +92,8 @@ fn pushing_a_stash_is_not_much_slower_than_git() {
         let ratio = o.as_secs_f64() / g.as_secs_f64();
         worst = worst.max(ratio);
         println!(
-            "EVIDENCE|speed stash-push {label} files={files} pairs={reps} git_ms={} ours_ms={} ratio={ratio:.2}{}",
+            "EVIDENCE|speed {} {label} files={files} pairs={reps} git_ms={} ours_ms={} ratio={ratio:.2}{}",
+            row_name("stash-push"),
             g.as_millis(),
             o.as_millis(),
             if reps < 9 { " (functional run, not a measurement)" } else { "" }

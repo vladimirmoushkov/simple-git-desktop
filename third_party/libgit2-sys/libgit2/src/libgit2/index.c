@@ -1322,6 +1322,29 @@ static int index_entry_alloc(git_index_entry **out, const char *path)
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 160. Whether Windows doesn't read `path`
+ * as the name of one file below a folder.
+ */
+static bool is_invalid_on_windows(const char *path)
+{
+#ifdef GIT_WIN32
+	const char *at;
+
+	if (path[0] == '\\' || (git__isalpha(path[0]) && path[1] == ':'))
+		return true;
+
+	for (at = strchr(path, '\\') ? strstr(path, "..") : NULL; at; at = strstr(at + 1, "..")) {
+		if ((at == path || at[-1] == '/' || at[-1] == '\\') &&
+		    (at[2] == '\0' || at[2] == '/' || at[2] == '\\'))
+			return true;
+	}
+#else
+	GIT_UNUSED(path);
+#endif
+	return false;
+}
+
 /* When `from_workdir` is true, we will validate the paths to avoid placing
  * paths that are invalid for the working directory on the current filesystem
  * (eg, on Windows, we will disallow `GIT~1`, `AUX`, `COM1`, etc).  This
@@ -1335,7 +1358,8 @@ static int index_entry_create(
 	struct stat *st,
 	bool from_workdir)
 {
-	unsigned int path_valid_flags = GIT_PATH_REJECT_INDEX_DEFAULTS;
+	/* README.md, patch 160: what is added can be read again */
+	unsigned int path_valid_flags = GIT_PATH_REJECT_INDEX_DEFAULTS | GIT_FS_PATH_REJECT_EMPTY_COMPONENT;
 	uint16_t mode = 0;
 
 	/* always reject placing `.git` in the index and directory traversal.
@@ -1347,7 +1371,7 @@ static int index_entry_create(
 	if (st)
 		mode = st->st_mode;
 
-	if (!git_path_is_valid(repo, path, mode, path_valid_flags)) {
+	if (is_invalid_on_windows(path) || !git_path_is_valid(repo, path, mode, path_valid_flags)) {
 		git_error_set(GIT_ERROR_INDEX, "invalid path: '%s'", path);
 		return -1;
 	}
@@ -1517,11 +1541,23 @@ static int index_entry_dup_read(
 	bool *in_order)
 {
 	const char *rest = src->path;
+	git_str name = GIT_STR_INIT_CONST(NULL, SIZE_MAX);
 
 	if (before)
 		rest += checked_before(in_order, before, src->path);
 
-	if (!git_path_is_valid(INDEX_OWNER(index), rest, 0, GIT_PATH_REJECT_INDEX_DEFAULTS)) {
+	/*
+	 * README.md, patch 160: no part is empty. Two kinds of index are refused
+	 * by their extension, which is read later: a sparse one, where a folder is
+	 * an entry that ends in a slash, and a split one, with entries without name.
+	 */
+	name.ptr = (char *)rest;
+	if (S_ISDIR(src->mode) && git__suffixcmp(rest, "/") == 0)
+		name.size = strlen(rest) - 1;
+
+	if (*src->path && (is_invalid_on_windows(src->path) ||
+	    !git_path_str_is_valid(INDEX_OWNER(index), &name, 0,
+		GIT_PATH_REJECT_INDEX_DEFAULTS | GIT_FS_PATH_REJECT_EMPTY_COMPONENT))) {
 		git_error_set(GIT_ERROR_INDEX, "invalid path: '%s'", src->path);
 		return -1;
 	}
@@ -2172,7 +2208,8 @@ int git_index__fill(git_index *index, const git_vector *source_entries)
 }
 
 
-int git_index_add(git_index *index, const git_index_entry *source_entry)
+static int index_add(
+	git_index *index, const git_index_entry *source_entry, bool trust_id)
 {
 	git_index_entry *entry = NULL;
 	int ret;
@@ -2186,11 +2223,22 @@ int git_index_add(git_index *index, const git_index_entry *source_entry)
 	}
 
 	if ((ret = index_entry_dup(&entry, index, source_entry)) < 0 ||
-		(ret = index_insert(index, &entry, 1, true, true, false)) < 0)
+		(ret = index_insert(index, &entry, 1, true, true, trust_id)) < 0)
 		return ret;
 
 	git_tree_cache_invalidate_path(index->tree, entry->path);
 	return 0;
+}
+
+int git_index_add(git_index *index, const git_index_entry *source_entry)
+{
+	return index_add(index, source_entry, false);
+}
+
+/* Simple Git Desktop: README.md, patch 159 */
+int git_index__add_written(git_index *index, const git_index_entry *source_entry)
+{
+	return index_add(index, source_entry, true);
 }
 
 int git_index_remove(git_index *index, const char *path, int stage)
@@ -3301,9 +3349,7 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
  */
 static git_hash_algorithm_t checksum_algorithm(const git_index *index)
 {
-	return index->oid_type == GIT_OID_SHA1 ?
-		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
-		git_oid_algorithm(index->oid_type);
+	return git_oid__checksum_algorithm(index->oid_type);
 }
 
 /*
@@ -3394,7 +3440,7 @@ static int parse_index_with(
 	const char *last = NULL;
 	const char *before = NULL;
 	const git_index_entry *previous = NULL;
-	bool ordered = true;
+	bool ordered = true, needs_extension = false;
 	const char *empty = "";
 
 #define seek_forward(_increase) { \
@@ -3441,6 +3487,7 @@ static int parse_index_with(
 			last = entry->path;
 		before = entry->path;
 		previous = entry;
+		needs_extension |= !*entry->path || S_ISDIR(entry->mode);
 
 		seek_forward(entry_size);
 	}
@@ -3459,6 +3506,12 @@ static int parse_index_with(
 		}
 
 		seek_forward(extension_size);
+	}
+
+	/* README.md, patch 160: it was no split and no sparse index */
+	if (needs_extension) {
+		error = index_error_invalid("invalid entry");
+		goto done;
 	}
 
 	if (buffer_size != checksum_size) {

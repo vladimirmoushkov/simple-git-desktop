@@ -290,6 +290,20 @@ impl Index {
     /// given 'source_entry', it will be replaced. Otherwise, the 'source_entry'
     /// will be added.
     pub fn add(&mut self, entry: &IndexEntry) -> Result<(), Error> {
+        self.add_by(entry, raw::git_index_add)
+    }
+
+    /// [`Index::add`] without its question whether the object is there. The caller has just written the object itself: see
+    /// [`Odb::write_told`](crate::Odb::write_told). Everything else is asked and done as there. Added by Simple Git Desktop.
+    pub fn add_written(&mut self, entry: &IndexEntry) -> Result<(), Error> {
+        self.add_by(entry, raw::git_index__add_written)
+    }
+
+    fn add_by(
+        &mut self,
+        entry: &IndexEntry,
+        add: unsafe extern "C" fn(*mut raw::git_index, *const raw::git_index_entry) -> libc::c_int,
+    ) -> Result<(), Error> {
         let path = CString::new(&entry.path[..])?;
 
         // libgit2 encodes the length of the path in the lower bits of the
@@ -323,10 +337,7 @@ impl Index {
                 nanoseconds: entry.ctime.nanoseconds(),
             },
         };
-        unsafe {
-            try_call!(raw::git_index_add(self.raw, &raw));
-        }
-        Ok(())
+        crate::call::c_try(unsafe { add(self.raw, &raw) }).map(|_| ())
     }
 
     /// Add or update an index entry from a buffer in memory
@@ -563,14 +574,28 @@ impl Index {
     /// [`git_index_stage_t`] for the values.
     ///
     /// [`git_index_stage_t`]: https://libgit2.org/docs/reference/main/index/git_index_stage_t.html
+    ///
+    /// Simple Git Desktop: the name is looked up as it is first, without the rules for a name that is added.
     pub fn get_path(&self, path: &Path, stage: i32) -> Option<IndexEntry> {
-        let path = path_to_repo_path(path).unwrap();
-        let ptr = unsafe { call!(raw::git_index_get_bypath(self.raw, path, stage as c_int)) };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(unsafe { Binding::from_raw(*ptr) })
-        }
+        let found = |name: &CStr| {
+            let ptr = unsafe { call!(raw::git_index_get_bypath(self.raw, name.as_ptr(), stage as c_int)) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { Binding::from_raw(*ptr) })
+            }
+        };
+        #[cfg(unix)]
+        let name = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+        #[cfg(windows)]
+        let name = path.to_str()?.as_bytes();
+        // (no entry has a zero byte in its name)
+        let name = CString::new(name).ok()?;
+        // (a path of Windows, with `\` between its parts, is asked for with `/`)
+        found(&name).or_else(|| match path_to_repo_path(path) {
+            Ok(other) if other != name => found(&other),
+            _ => None,
+        })
     }
 
     /// Does this index have conflicts?

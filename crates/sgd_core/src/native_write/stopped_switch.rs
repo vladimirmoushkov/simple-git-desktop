@@ -68,8 +68,8 @@ impl std::fmt::Display for StoppedSwitch {
             None => write!(
                 f,
                 "An earlier switch, pull or merge stopped halfway, and its record does not say which one it was. Files it \
-                 wrote are still in the working folder: {files}. Finish it first by running it again. Or discard the \
-                 changes of these files."
+                 wrote are still in the working folder: {files}. If it was a switch, switch to that branch again. Otherwise \
+                 move these files out of the repository's folder, then discard their changes."
             ),
         }
     }
@@ -177,7 +177,8 @@ pub(crate) fn refuse_another(git: &Git, repo: &Repository, name: &str, cancel: &
 }
 
 /// The refusal of a second try to go to `target`, which `error` is: with what can be done when files were changed since the
-/// first one stopped and it is not known whether that was on `target`'s text (after a kill).
+/// first one stopped and it is not known whether that was on `target`'s text (after a kill). Nothing can be discarded, committed
+/// or stashed until then, so none of it is advised, and not by Git's own words below either.
 pub(crate) fn explained(git: &Git, repo: &Repository, target: &str, error: anyhow::Error) -> anyhow::Error {
     let stopped = if error.is::<crate::GitError>() { find(git, repo, &Cancel::new()).ok().flatten() } else { None };
     explained_by(stopped.as_ref(), target, error)
@@ -191,11 +192,10 @@ pub(crate) fn explained_by(stopped: Option<&StoppedSwitch>, target: &str, error:
     match stopped {
         Some(stopped) if stopped.target.as_deref() == Some(target) => git_error(
             format!(
-                "The switch to '{target}' stopped halfway, and these files were changed since. Keep a copy of your \
-                 version of them, discard their changes, and switch to '{target}' again. Or go back to {}: your versions \
-                 stay as they are. Nothing was changed.\n\n{}",
+                "The switch to '{target}' stopped halfway, and these files were changed since. Move your versions out of \
+                 the repository's folder, then switch to '{target}' again or go back to {}. Nothing was changed.\n\n{}",
                 stopped.back_to(),
-                refusal.message
+                refusal.message.replace(&format!("{}\n", Wording::SWITCH.keep_advice), "")
             ),
             refusal.exit_code,
         ),

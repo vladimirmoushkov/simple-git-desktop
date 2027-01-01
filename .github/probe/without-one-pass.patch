@@ -1,0 +1,868 @@
+diff --git a/crates/sgd_core/src/native_write/abort.rs b/crates/sgd_core/src/native_write/abort.rs
+index dc652258f..b6a99a62e 100644
+--- a/crates/sgd_core/src/native_write/abort.rs
++++ b/crates/sgd_core/src/native_write/abort.rs
+@@ -13,7 +13,7 @@ use super::hooks::{HookSet, RefTransaction, Strength, end_auto_merge, end_pseudo
+ use super::identity;
+ use super::index_apart::{Apart, apart};
+ use super::index_txn::{IndexTxn, Settings};
+-use super::integrate::{MERGE_WORDING, adopt_stored, adopt_working_file};
++use super::integrate::{MERGE_WORDING, adopt_working_file};
+ use super::kept_trees;
+ use super::lfs_conflict;
+ use super::proved_trees::Stamp;
+@@ -21,7 +21,7 @@ use super::refs::HeadState;
+ use super::sparse_move::{Border, Conflicts};
+ use super::staging::ConversionNames;
+ use super::stand::Stand;
+-use super::takeover::{self, Stored, Taken};
++use super::takeover::{self, Taken};
+ use super::tree_paths::TreePaths;
+ use super::worktree_guard::{self, MoveRequest};
+ use super::worktree_writer::{self, GITLINK};
+@@ -248,14 +248,8 @@ fn settle(
+         takeover::store(&txn.repo, &txn.index, workdir, names, MERGE, paths, reading.cancel()).under(locked)
+     });
+     reading.check()?;
+-    let stored_at = |path: &str| taken.as_ref().and_then(|taken| taken.get(path));
+-    let stored: Vec<_> = unmerged.iter().filter_map(|one| Some((one.path.as_str(), stored_at(&one.path)?))).collect();
+-    let is_adopted = !has_other_above(unmerged, &stored) && adopt_stored(txn, &stored);
+     for (Unmerged { path, commit, .. }, may_be_large) in unmerged.iter().zip(may_be_large) {
+-        let stored = stored_at(path);
+-        if is_adopted && stored.is_some() {
+-            continue;
+-        }
++        let stored = taken.as_ref().and_then(|taken| taken.get(path));
+         adopt_working_file(txn, workdir, path, may_be_large, stored, names, reading)?;
+         if let Some(commit) = commit
+             && is_folder(&workdir.join(path))
+@@ -269,21 +263,6 @@ fn settle(
+     Ok(taken)
+ }
+ 
+-/// Whether something else in conflict has the name of a folder that one of the `stored` files is in, as a submodule can: of a file
+-/// and a folder of one name the one that is entered last stays in the index, so they are entered in the order of the paths.
+-fn has_other_above(unmerged: &[Unmerged], stored: &[(&str, &Stored)]) -> bool {
+-    if unmerged.len() == stored.len() {
+-        return false;
+-    }
+-    let files: HashSet<&str> = stored.iter().map(|(path, _)| *path).collect();
+-    let others = unmerged.iter().map(|one| one.path.as_str()).filter(|path| !files.contains(path));
+-    // (more is alike than for an index in which capitals count, and then the files are entered one by one)
+-    let others: HashSet<String> = others.map(str::to_ascii_lowercase).collect();
+-    stored
+-        .iter()
+-        .any(|(path, _)| path.match_indices('/').any(|(at, _)| others.contains(&path[..at].to_ascii_lowercase())))
+-}
+-
+ fn submodule_entry(path: &str, id: Oid) -> IndexEntry {
+     let never = IndexTime::new(0, 0);
+     IndexEntry {
+diff --git a/crates/sgd_core/src/native_write/integrate.rs b/crates/sgd_core/src/native_write/integrate.rs
+index 8d0b17db8..489bba5c8 100644
+--- a/crates/sgd_core/src/native_write/integrate.rs
++++ b/crates/sgd_core/src/native_write/integrate.rs
+@@ -20,7 +20,7 @@ use super::guards;
+ use super::head::HeadLock;
+ use super::hooks::{HookSet, RefTransaction, Strength};
+ use super::identity::{self, Ident, Role};
+-use super::index_txn::{IndexTxn, SeenIndex, Settings, file_is_executable, stat_entry};
++use super::index_txn::{IndexTxn, SeenIndex, file_is_executable, stat_entry};
+ use super::interrupted_merge::{Pending, Plan};
+ use super::kept_trees;
+ use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute_unless};
+@@ -521,31 +521,15 @@ fn enter_as_git_add(
+ }
+ 
+ /// The entry of a file whose content is in the store.
+-fn stored_entry(settings: Settings, path: &str, (id, meta): &Stored) -> IndexEntry {
++fn enter(txn: &mut IndexTxn, path: &str, (id, meta): &Stored) -> bool {
+     let mut entry = stat_entry(meta, *id);
+     let mode = if file_is_executable(meta) { 0o100755 } else { 0o100644 };
+-    entry.mode = crate::file_mode::staged(settings, None, mode);
++    entry.mode = crate::file_mode::staged(txn.settings, None, mode);
+     entry.path = path.as_bytes().to_vec();
+-    entry
+-}
+-
+-fn enter(txn: &mut IndexTxn, path: &str, stored: &Stored) -> bool {
+-    let entry = stored_entry(txn.settings, path, stored);
+     // (an index that belongs to a repository opens the object that was just found or written)
+     txn.without_repository(|index| index.add(&entry)).is_ok()
+ }
+ 
+-/// [`adopt_working_file`] for the files whose content is in the store, all of them at once: each single edit moves the end of the
+-/// list, which is long in a large folder. `files` are in the order of the index.
+-///
+-/// False, and nothing changed: [`adopt_working_file`] is to do it, file by file, and to say what is wrong.
+-pub(super) fn adopt_stored(txn: &mut IndexTxn, files: &[(&str, &Stored)]) -> bool {
+-    let entries: Vec<IndexEntry> =
+-        files.iter().map(|(path, stored)| stored_entry(txn.settings, path, stored)).collect();
+-    let paths: Vec<&[u8]> = files.iter().map(|(path, _)| path.as_bytes()).collect();
+-    txn.without_repository(|index| index.edit(&paths, &entries)).unwrap_or(false)
+-}
+-
+ /// The index as it was read for the question whether anything is staged, with the answer no: the proof of the move is made
+ /// with the same reading. Where the file is another one once it is locked, the question is asked again.
+ pub(super) struct NothingStaged {
+diff --git a/third_party/git2/PATCHED.md b/third_party/git2/PATCHED.md
+index e9911f674..401bb2262 100644
+--- a/third_party/git2/PATCHED.md
++++ b/third_party/git2/PATCHED.md
+@@ -59,8 +59,6 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
+   call the functions the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 70).
+ - `src/index.rs`: `Index::write_into` (new) writes the index and gives back the bytes of its file; it calls the function that the
+   patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 119).
+-- `src/index.rs`: `Index::edit` (new) takes out and enters many entries in one pass; it calls the function that the patched
+-  libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 156). `Index::add` and it fill libgit2's entry in one function.
+ - `src/index.rs`: `Index::views`, `IndexViews` and `IndexEntryView` (new) go over the entries of an index without a copy of
+   each path; `IndexEntryView::to_entry_without_path` copies the rest of an entry. They use `git_index_iterator_new` and its
+   companions, whose declarations are added to libgit2-sys's `lib.rs`; no C source changes for this.
+diff --git a/third_party/git2/src/index.rs b/third_party/git2/src/index.rs
+index 7c8063d03..a66bdea81 100644
+--- a/third_party/git2/src/index.rs
++++ b/third_party/git2/src/index.rs
+@@ -181,41 +181,6 @@ pub struct IndexEntry {
+     pub path: Vec<u8>,
+ }
+ 
+-/// `entry` as libgit2 has it, with the name in `path`, which has to outlive it.
+-fn raw_entry(entry: &IndexEntry, path: &CString) -> raw::git_index_entry {
+-    // libgit2 encodes the length of the path in the lower bits of the
+-    // `flags` entry, so mask those out and recalculate here to ensure we
+-    // don't corrupt anything.
+-    let mut flags = entry.flags & !raw::GIT_INDEX_ENTRY_NAMEMASK;
+-
+-    if entry.path.len() < raw::GIT_INDEX_ENTRY_NAMEMASK as usize {
+-        flags |= entry.path.len() as u16;
+-    } else {
+-        flags |= raw::GIT_INDEX_ENTRY_NAMEMASK;
+-    }
+-
+-    raw::git_index_entry {
+-        dev: entry.dev,
+-        ino: entry.ino,
+-        mode: entry.mode,
+-        uid: entry.uid,
+-        gid: entry.gid,
+-        file_size: entry.file_size,
+-        id: unsafe { *entry.id.raw() },
+-        flags,
+-        flags_extended: entry.flags_extended,
+-        path: path.as_ptr(),
+-        mtime: raw::git_index_time {
+-            seconds: entry.mtime.seconds(),
+-            nanoseconds: entry.mtime.nanoseconds(),
+-        },
+-        ctime: raw::git_index_time {
+-            seconds: entry.ctime.seconds(),
+-            nanoseconds: entry.ctime.nanoseconds(),
+-        },
+-    }
+-}
+-
+ impl Index {
+     /// Creates a new in-memory index.
+     ///
+@@ -340,34 +305,39 @@ impl Index {
+         add: unsafe extern "C" fn(*mut raw::git_index, *const raw::git_index_entry) -> libc::c_int,
+     ) -> Result<(), Error> {
+         let path = CString::new(&entry.path[..])?;
+-        let raw = raw_entry(entry, &path);
+-        crate::call::c_try(unsafe { add(self.raw, &raw) }).map(|_| ())
+-    }
+ 
+-    /// Takes the entries of the paths `gone` out, in all stages, and then enters `come` as [`Index::add`] does, in one pass.
+-    /// Both lists are in the order of this index (by the path, then by the stage), with nothing in them twice. A path of `gone`
+-    /// need not be in the index.
+-    ///
+-    /// False: single edits have to do it, as they would push other entries out (a file against a folder) or a name is there twice
+-    /// for this index. Then, and after an error, the index is as it was.
+-    ///
+-    /// Simple Git Desktop: see `third_party/libgit2-sys/README.md`, section 156.
+-    pub fn edit(&mut self, gone: &[&[u8]], come: &[IndexEntry]) -> Result<bool, Error> {
+-        let gone = gone.iter().map(|path| CString::new(*path)).collect::<Result<Vec<_>, _>>()?;
+-        let paths = come.iter().map(|entry| CString::new(&entry.path[..])).collect::<Result<Vec<_>, _>>()?;
+-        let entries: Vec<_> = come.iter().zip(&paths).map(|(entry, path)| raw_entry(entry, path)).collect();
+-        let gone: Vec<_> = gone.iter().map(|path| path.as_ptr()).collect();
+-        let come: Vec<*const raw::git_index_entry> = entries.iter().map(|entry| entry as *const _).collect();
+-        let left = unsafe {
+-            try_call!(raw::git_index__edit(
+-                self.raw,
+-                gone.as_ptr(),
+-                gone.len() as size_t,
+-                come.as_ptr(),
+-                come.len() as size_t
+-            ))
++        // libgit2 encodes the length of the path in the lower bits of the
++        // `flags` entry, so mask those out and recalculate here to ensure we
++        // don't corrupt anything.
++        let mut flags = entry.flags & !raw::GIT_INDEX_ENTRY_NAMEMASK;
++
++        if entry.path.len() < raw::GIT_INDEX_ENTRY_NAMEMASK as usize {
++            flags |= entry.path.len() as u16;
++        } else {
++            flags |= raw::GIT_INDEX_ENTRY_NAMEMASK;
++        }
++
++        let raw = raw::git_index_entry {
++            dev: entry.dev,
++            ino: entry.ino,
++            mode: entry.mode,
++            uid: entry.uid,
++            gid: entry.gid,
++            file_size: entry.file_size,
++            id: unsafe { *entry.id.raw() },
++            flags,
++            flags_extended: entry.flags_extended,
++            path: path.as_ptr(),
++            mtime: raw::git_index_time {
++                seconds: entry.mtime.seconds(),
++                nanoseconds: entry.mtime.nanoseconds(),
++            },
++            ctime: raw::git_index_time {
++                seconds: entry.ctime.seconds(),
++                nanoseconds: entry.ctime.nanoseconds(),
++            },
+         };
+-        Ok(left == 0)
++        crate::call::c_try(unsafe { add(self.raw, &raw) }).map(|_| ())
+     }
+ 
+     /// Add or update an index entry from a buffer in memory
+diff --git a/third_party/libgit2-sys/README.md b/third_party/libgit2-sys/README.md
+index 756e2e8e3..cdd75a267 100644
+--- a/third_party/libgit2-sys/README.md
++++ b/third_party/libgit2-sys/README.md
+@@ -37748,334 +37748,6 @@ index 53f4364b3..b11fb0416 100644
+  	if ((size_t)((int)length) != length)
+ ```
+ 
+-### 156. index.c and lib.rs (many entries go and come in one pass)
+-
+-Each entry that is taken out of an index or added moves the end of the list. Taking over a file in conflict does that four times
+-(three stages go, one entry comes), which an abort did for each file, in a large folder over its whole list.
+-
+-`git_index__edit` gets the paths that go, in all stages, and the entries that come, both in the order of the index. It is general;
+-the abort is the first that uses it.
+-
+-- **All or nothing.** The new list, the copies of the entries, the room in the map of the names and, while somebody goes through the
+-  entries, in the list of those that are freed later, are there before the first change. After that nothing can fail. Without
+-  memory, and for a list that is not in order, has something twice, or has a path or a mode that no entry may have, the index is as
+-  it was, and the caller gets the error.
+-- **What only single edits can do** is told by 1, and nothing is changed: an entry that comes and would push others out (a file
+-  against a folder of one name, in the index or among those that come), and names that are in the index twice for its own
+-  comparison (`core.ignoreCase`). The caller makes the whole list of edits one by one then.
+-- **As after single edits:** an entry that stays is the same one, and so is one that gets a new content; of an entry that is
+-  entered, the checks of `git_index_add` (path, as patch 160 has it, mode, and the object where the index belongs to a repository);
+-  each path that goes or comes makes the trees above it unknown (patch 59); exactly the entries that go leave the map (patch 103);
+-  the extensions stay as they are.
+-
+-git2 gets `Index::edit` (`third_party/git2/PATCHED.md`).
+-
+-Tests: `cargo test -p sgd_core --test native_index_names`. `edits_in_one_pass_leave_the_file_that_single_edits_leave` makes the
+-same edits in one pass and in two orders one by one, on random indexes of both formats, and wants the same bytes in the file;
+-`edits_in_one_pass_are_refused_whole` has a row for each refusal and one beside it that is none;
+-`without_memory_edits_in_one_pass_leave_the_index_as_it_was` refuses each piece of memory in turn;
+-`an_edit_in_one_pass_asks_for_the_objects_as_an_add_does`. The diff is on top of patches 80, 102, 103, 111, 159 and 160.
+-
+-```diff
+-diff --git a/lib.rs b/lib.rs
+-index 49ea92b22..779699062 100644
+---- a/lib.rs
+-+++ b/lib.rs
+-@@ -3819,6 +3819,14 @@ extern "C" {
+-         payload: *mut c_void,
+-         written: *mut size_t,
+-     ) -> c_int;
+-+    // Simple Git Desktop: defined in index.c; see README.md, section 156.
+-+    pub fn git_index__edit(
+-+        index: *mut git_index,
+-+        gone: *const *const c_char,
+-+        gone_length: size_t,
+-+        come: *const *const git_index_entry,
+-+        come_length: size_t,
+-+    ) -> c_int;
+-     // Simple Git Desktop: defined in index.c and odb.c; see README.md, section 159.
+-     pub fn git_index__add_written(index: *mut git_index, entry: *const git_index_entry) -> c_int;
+-     pub fn git_odb__write_told(
+-diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+-index c09c009fd..d7e6e4d45 100644
+---- a/libgit2/src/libgit2/index.c
+-+++ b/libgit2/src/libgit2/index.c
+-@@ -2257,6 +2257,273 @@ int git_index_remove(git_index *index, const char *path, int stage)
+- 	return error;
+- }
+- 
+-+/*
+-+ * Simple Git Desktop: README.md, patch 156. What `git_index__edit` has ready
+-+ * before it changes anything.
+-+ */
+-+struct index_edit {
+-+	git_vector gone;     /* the entries that go */
+-+	git_vector kept;     /* the others */
+-+	git_vector come;     /* copies of those that are entered */
+-+	git_vector existing; /* for each of these the entry that gets its content, or NULL */
+-+	git_vector entries;  /* the list as it's going to be */
+-+};
+-+
+-+static void edit_append(git_vector *to, const git_vector *from, size_t begin, size_t end)
+-+{
+-+	if (end > begin)
+-+		memcpy(to->contents + to->length, from->contents + begin, (end - begin) * sizeof(void *));
+-+
+-+	to->length += end - begin;
+-+}
+-+
+-+/* Whether an entry beside the one at `pos` counts as equal: names that differ in capitals only, or an odd file. */
+-+static bool is_doubled(const git_vector *entries, size_t pos)
+-+{
+-+	const git_index_entry *entry = entries->contents[pos];
+-+
+-+	return (pos > 0 && entries->_cmp(entries->contents[pos - 1], entry) == 0) ||
+-+		(pos + 1 < entries->length && entries->_cmp(entry, entries->contents[pos + 1]) == 0);
+-+}
+-+
+-+/*
+-+ * Whether one of `entries` is a file where `entry` has a folder or, from `pos`
+-+ * on, a file below the name of `entry`. In the first `checked` characters of
+-+ * its path there is no such folder.
+-+ */
+-+static bool is_in_the_way(
+-+	git_vector *entries,
+-+	git_vector_cmp search,
+-+	const git_index_entry *entry,
+-+	size_t pos,
+-+	size_t checked)
+-+{
+-+	const char *slash = entry->path + checked;
+-+	size_t length = strlen(entry->path), at;
+-+	int stage = GIT_INDEX_ENTRY_STAGE(entry);
+-+
+-+	for (; pos < entries->length; pos++) {
+-+		const struct entry_internal *other = entries->contents[pos];
+-+
+-+		if (other->pathlen <= length || memcmp(entry->path, other->path, length) != 0)
+-+			break;
+-+		if (other->path[length] == '/' && GIT_INDEX_ENTRY_STAGE(&other->entry) == stage)
+-+			return true;
+-+	}
+-+
+-+	for (; (slash = strchr(slash, '/')) != NULL; slash++) {
+-+		if (index_find_in_entries(&at, entries, search, entry->path, slash - entry->path, stage) == 0)
+-+			return true;
+-+	}
+-+
+-+	return false;
+-+}
+-+
+-+static int edit_take_out(struct index_edit *edit, git_index *index, const char *const *paths, size_t length)
+-+{
+-+	git_vector *entries = &index->entries;
+-+	size_t i, from = 0, pos;
+-+
+-+	for (i = 0; i < length; i++) {
+-+		if (!paths[i] || (i && index->entries_cmp_path(paths[i - 1], paths[i]) >= 0)) {
+-+			git_error_set(GIT_ERROR_INDEX, "the paths to remove are not in the order of the index");
+-+			return -1;
+-+		}
+-+
+-+		if (git_vector_bsearch2(&pos, entries, index->entries_search_path, paths[i]) < 0)
+-+			continue;
+-+
+-+		while (pos > from && index->entries_cmp_path(
+-+				((git_index_entry *)entries->contents[pos - 1])->path, paths[i]) == 0)
+-+			pos--;
+-+
+-+		edit_append(&edit->kept, entries, from, pos);
+-+
+-+		for (from = pos; from < entries->length; from++) {
+-+			git_index_entry *entry = entries->contents[from];
+-+
+-+			if (index->entries_cmp_path(entry->path, paths[i]) != 0)
+-+				break;
+-+			if (is_doubled(entries, from))
+-+				return 1;
+-+			if (git_vector_insert(&edit->gone, entry) < 0)
+-+				return -1;
+-+		}
+-+	}
+-+
+-+	edit_append(&edit->kept, entries, from, entries->length);
+-+	return 0;
+-+}
+-+
+-+static int edit_put_in(
+-+	struct index_edit *edit, git_index *index, const git_index_entry *const *come, size_t length)
+-+{
+-+	git_vector *kept = &edit->kept;
+-+	size_t i, from = 0, pos, checked;
+-+	bool is_there, in_order;
+-+
+-+	for (i = 0; i < length; i++) {
+-+		const git_index_entry *before = i ? come[i - 1] : NULL;
+-+		git_index_entry *entry;
+-+		int stage;
+-+
+-+		if (!come[i] || !come[i]->path || (before && kept->_cmp(before, come[i]) >= 0)) {
+-+			git_error_set(GIT_ERROR_INDEX, "the entries to add are not in the order of the index");
+-+			return -1;
+-+		}
+-+
+-+		if (!valid_filemode(come[i]->mode)) {
+-+			git_error_set(GIT_ERROR_INDEX, "invalid entry mode");
+-+			return -1;
+-+		}
+-+
+-+		/* (only a file that is read may have an entry without a name, see there) */
+-+		if (!*come[i]->path) {
+-+			git_error_set(GIT_ERROR_INDEX, "invalid path: '%s'", come[i]->path);
+-+			return -1;
+-+		}
+-+
+-+		if (index_entry_dup_read(&entry, index, come[i], before ? before->path : NULL, &in_order) < 0)
+-+			return -1;
+-+
+-+		/* (as `git_index_add` enters it) */
+-+		edit->come.contents[edit->come.length++] = entry;
+-+		index_entry_adjust_namemask(entry, ((struct entry_internal *)entry)->pathlen);
+-+		entry->flags_extended |= GIT_INDEX_ENTRY_UPTODATE;
+-+		entry->mode = git_index__create_mode(entry->mode);
+-+
+-+		if (INDEX_OWNER(index) && (entry->mode & GIT_FILEMODE_COMMIT) != GIT_FILEMODE_COMMIT &&
+-+		    !git_object__is_valid(INDEX_OWNER(index), &entry->id, git_object__type_from_filemode(entry->mode)))
+-+			return -1;
+-+
+-+		stage = GIT_INDEX_ENTRY_STAGE(entry);
+-+		is_there = !index_find_in_entries(&pos, kept, index->entries_search, entry->path, 0, stage);
+-+		checked = before && GIT_INDEX_ENTRY_STAGE(before) == stage ?
+-+			checked_before(&in_order, before->path, entry->path) : 0;
+-+
+-+		if ((is_there && is_doubled(kept, pos)) ||
+-+		    is_in_the_way(kept, index->entries_search, entry, pos, checked) ||
+-+		    is_in_the_way(&edit->come, index->entries_search, entry, edit->come.length, checked))
+-+			return 1;
+-+
+-+		edit_append(&edit->entries, kept, from, pos);
+-+		edit->entries.contents[edit->entries.length++] = is_there ? kept->contents[pos] : entry;
+-+		edit->existing.contents[edit->existing.length++] = is_there ? kept->contents[pos] : NULL;
+-+		from = pos + is_there;
+-+	}
+-+
+-+	edit_append(&edit->entries, kept, from, kept->length);
+-+	return 0;
+-+}
+-+
+-+/* The memory that is needed once the index is being changed. */
+-+static int edit_room(const struct index_edit *edit, git_index *index)
+-+{
+-+	git_index_entrymap *map = &index->entries_map;
+-+	size_t added = edit->entries.length - edit->kept.length, buckets;
+-+
+-+	if (git_atomic32_get(&index->readers) > 0 &&
+-+	    git_vector_size_hint(&index->deleted, index->deleted.length + edit->gone.length) < 0)
+-+		return -1;
+-+
+-+	if (!git_index__names_are_mapped(index) || map->n_occupied + added <= map->upper_bound)
+-+		return 0;
+-+
+-+	buckets = ((size_t)map->size + added) * 2;
+-+	return git_index_entrymap_resize(map, max(buckets, map->n_buckets));
+-+}
+-+
+-+/* Nothing in here can fail. */
+-+static void edit_commit(struct index_edit *edit, git_index *index)
+-+{
+-+	git_index_entry *entry;
+-+	size_t i;
+-+
+-+	git_vector_foreach(&edit->gone, i, entry) {
+-+		git_tree_cache_invalidate_path(index->tree, entry->path);
+-+
+-+		if (git_index__names_are_mapped(index))
+-+			git_index_entrymap_remove_entry(&index->entries_map, entry, NULL);
+-+
+-+		if (git_atomic32_get(&index->readers) > 0)
+-+			git_vector_insert(&index->deleted, entry);
+-+		else
+-+			index_entry_free(entry);
+-+	}
+-+
+-+	git_vector_foreach(&edit->come, i, entry) {
+-+		git_index_entry *existing = edit->existing.contents[i];
+-+
+-+		git_tree_cache_invalidate_path(index->tree, entry->path);
+-+
+-+		if (existing) {
+-+			git_tree_cache_invalidate_path(index->tree, existing->path);
+-+			index_entry_cpy(existing, entry);
+-+			memcpy((char *)existing->path, entry->path, strlen(entry->path));
+-+		} else {
+-+			name_put(index, entry);
+-+			edit->come.contents[i] = NULL;
+-+		}
+-+	}
+-+
+-+	git_vector_swap(&index->entries, &edit->entries);
+-+
+-+	if (edit->gone.length || edit->come.length)
+-+		index->dirty = 1;
+-+}
+-+
+-+/*
+-+ * Takes the entries of the paths `gone` out, in all stages, and then enters
+-+ * `come` as `git_index_add` does, in one pass. Both lists are in the order of
+-+ * the index, and nothing is in one of them twice. A path of `gone` need not be
+-+ * in the index.
+-+ *
+-+ * 1, and nothing is changed: single edits would push other entries out (a file
+-+ * against a folder), or a name is there twice for this index. That is for them
+-+ * to do. An error changes nothing either.
+-+ */
+-+int git_index__edit(
+-+	git_index *index,
+-+	const char *const *gone,
+-+	size_t gone_length,
+-+	const git_index_entry *const *come,
+-+	size_t come_length)
+-+{
+-+	struct index_edit edit = {{ 0 }};
+-+	git_index_entry *entry;
+-+	size_t i;
+-+	int error;
+-+
+-+	GIT_ASSERT_ARG(index);
+-+	GIT_ASSERT_ARG(gone || !gone_length);
+-+	GIT_ASSERT_ARG(come || !come_length);
+-+
+-+	git_vector_sort(&index->entries);
+-+
+-+	if ((error = git_vector_init(&edit.gone, gone_length, NULL)) < 0 ||
+-+	    (error = git_vector_init(&edit.kept, index->entries.length, index->entries._cmp)) < 0 ||
+-+	    (error = git_vector_init(&edit.come, come_length, index->entries._cmp)) < 0 ||
+-+	    (error = git_vector_init(&edit.existing, come_length, NULL)) < 0 ||
+-+	    (error = git_vector_init(&edit.entries, index->entries.length + come_length, index->entries._cmp)) < 0 ||
+-+	    (error = edit_take_out(&edit, index, gone, gone_length)) != 0 ||
+-+	    (error = edit_put_in(&edit, index, come, come_length)) != 0 ||
+-+	    (error = edit_room(&edit, index)) < 0)
+-+		goto done;
+-+
+-+	edit_commit(&edit, index);
+-+
+-+done:
+-+	git_vector_foreach(&edit.come, i, entry)
+-+		index_entry_free(entry);
+-+
+-+	git_vector_dispose(&edit.gone);
+-+	git_vector_dispose(&edit.kept);
+-+	git_vector_dispose(&edit.come);
+-+	git_vector_dispose(&edit.existing);
+-+	git_vector_dispose(&edit.entries);
+-+	return error;
+-+}
+-+
+- int git_index_remove_directory(git_index *index, const char *dir, int stage)
+- {
+- 	git_str pfx = GIT_STR_INIT;
+-```
+-
+ ### 157. transports/winhttp.c, streams/socket.c and socket.h (an accepted certificate is known before the first request)
+ 
+ WinHTTP judges a certificate and sends the request in one call. With a certificate that the person has accepted and Windows doesn't
+diff --git a/third_party/libgit2-sys/lib.rs b/third_party/libgit2-sys/lib.rs
+index 779699062..49ea92b22 100644
+--- a/third_party/libgit2-sys/lib.rs
++++ b/third_party/libgit2-sys/lib.rs
+@@ -3819,14 +3819,6 @@ extern "C" {
+         payload: *mut c_void,
+         written: *mut size_t,
+     ) -> c_int;
+-    // Simple Git Desktop: defined in index.c; see README.md, section 156.
+-    pub fn git_index__edit(
+-        index: *mut git_index,
+-        gone: *const *const c_char,
+-        gone_length: size_t,
+-        come: *const *const git_index_entry,
+-        come_length: size_t,
+-    ) -> c_int;
+     // Simple Git Desktop: defined in index.c and odb.c; see README.md, section 159.
+     pub fn git_index__add_written(index: *mut git_index, entry: *const git_index_entry) -> c_int;
+     pub fn git_odb__write_told(
+diff --git a/third_party/libgit2-sys/libgit2/src/libgit2/index.c b/third_party/libgit2-sys/libgit2/src/libgit2/index.c
+index d7e6e4d45..c09c009fd 100644
+--- a/third_party/libgit2-sys/libgit2/src/libgit2/index.c
++++ b/third_party/libgit2-sys/libgit2/src/libgit2/index.c
+@@ -2257,273 +2257,6 @@ int git_index_remove(git_index *index, const char *path, int stage)
+ 	return error;
+ }
+ 
+-/*
+- * Simple Git Desktop: README.md, patch 156. What `git_index__edit` has ready
+- * before it changes anything.
+- */
+-struct index_edit {
+-	git_vector gone;     /* the entries that go */
+-	git_vector kept;     /* the others */
+-	git_vector come;     /* copies of those that are entered */
+-	git_vector existing; /* for each of these the entry that gets its content, or NULL */
+-	git_vector entries;  /* the list as it's going to be */
+-};
+-
+-static void edit_append(git_vector *to, const git_vector *from, size_t begin, size_t end)
+-{
+-	if (end > begin)
+-		memcpy(to->contents + to->length, from->contents + begin, (end - begin) * sizeof(void *));
+-
+-	to->length += end - begin;
+-}
+-
+-/* Whether an entry beside the one at `pos` counts as equal: names that differ in capitals only, or an odd file. */
+-static bool is_doubled(const git_vector *entries, size_t pos)
+-{
+-	const git_index_entry *entry = entries->contents[pos];
+-
+-	return (pos > 0 && entries->_cmp(entries->contents[pos - 1], entry) == 0) ||
+-		(pos + 1 < entries->length && entries->_cmp(entry, entries->contents[pos + 1]) == 0);
+-}
+-
+-/*
+- * Whether one of `entries` is a file where `entry` has a folder or, from `pos`
+- * on, a file below the name of `entry`. In the first `checked` characters of
+- * its path there is no such folder.
+- */
+-static bool is_in_the_way(
+-	git_vector *entries,
+-	git_vector_cmp search,
+-	const git_index_entry *entry,
+-	size_t pos,
+-	size_t checked)
+-{
+-	const char *slash = entry->path + checked;
+-	size_t length = strlen(entry->path), at;
+-	int stage = GIT_INDEX_ENTRY_STAGE(entry);
+-
+-	for (; pos < entries->length; pos++) {
+-		const struct entry_internal *other = entries->contents[pos];
+-
+-		if (other->pathlen <= length || memcmp(entry->path, other->path, length) != 0)
+-			break;
+-		if (other->path[length] == '/' && GIT_INDEX_ENTRY_STAGE(&other->entry) == stage)
+-			return true;
+-	}
+-
+-	for (; (slash = strchr(slash, '/')) != NULL; slash++) {
+-		if (index_find_in_entries(&at, entries, search, entry->path, slash - entry->path, stage) == 0)
+-			return true;
+-	}
+-
+-	return false;
+-}
+-
+-static int edit_take_out(struct index_edit *edit, git_index *index, const char *const *paths, size_t length)
+-{
+-	git_vector *entries = &index->entries;
+-	size_t i, from = 0, pos;
+-
+-	for (i = 0; i < length; i++) {
+-		if (!paths[i] || (i && index->entries_cmp_path(paths[i - 1], paths[i]) >= 0)) {
+-			git_error_set(GIT_ERROR_INDEX, "the paths to remove are not in the order of the index");
+-			return -1;
+-		}
+-
+-		if (git_vector_bsearch2(&pos, entries, index->entries_search_path, paths[i]) < 0)
+-			continue;
+-
+-		while (pos > from && index->entries_cmp_path(
+-				((git_index_entry *)entries->contents[pos - 1])->path, paths[i]) == 0)
+-			pos--;
+-
+-		edit_append(&edit->kept, entries, from, pos);
+-
+-		for (from = pos; from < entries->length; from++) {
+-			git_index_entry *entry = entries->contents[from];
+-
+-			if (index->entries_cmp_path(entry->path, paths[i]) != 0)
+-				break;
+-			if (is_doubled(entries, from))
+-				return 1;
+-			if (git_vector_insert(&edit->gone, entry) < 0)
+-				return -1;
+-		}
+-	}
+-
+-	edit_append(&edit->kept, entries, from, entries->length);
+-	return 0;
+-}
+-
+-static int edit_put_in(
+-	struct index_edit *edit, git_index *index, const git_index_entry *const *come, size_t length)
+-{
+-	git_vector *kept = &edit->kept;
+-	size_t i, from = 0, pos, checked;
+-	bool is_there, in_order;
+-
+-	for (i = 0; i < length; i++) {
+-		const git_index_entry *before = i ? come[i - 1] : NULL;
+-		git_index_entry *entry;
+-		int stage;
+-
+-		if (!come[i] || !come[i]->path || (before && kept->_cmp(before, come[i]) >= 0)) {
+-			git_error_set(GIT_ERROR_INDEX, "the entries to add are not in the order of the index");
+-			return -1;
+-		}
+-
+-		if (!valid_filemode(come[i]->mode)) {
+-			git_error_set(GIT_ERROR_INDEX, "invalid entry mode");
+-			return -1;
+-		}
+-
+-		/* (only a file that is read may have an entry without a name, see there) */
+-		if (!*come[i]->path) {
+-			git_error_set(GIT_ERROR_INDEX, "invalid path: '%s'", come[i]->path);
+-			return -1;
+-		}
+-
+-		if (index_entry_dup_read(&entry, index, come[i], before ? before->path : NULL, &in_order) < 0)
+-			return -1;
+-
+-		/* (as `git_index_add` enters it) */
+-		edit->come.contents[edit->come.length++] = entry;
+-		index_entry_adjust_namemask(entry, ((struct entry_internal *)entry)->pathlen);
+-		entry->flags_extended |= GIT_INDEX_ENTRY_UPTODATE;
+-		entry->mode = git_index__create_mode(entry->mode);
+-
+-		if (INDEX_OWNER(index) && (entry->mode & GIT_FILEMODE_COMMIT) != GIT_FILEMODE_COMMIT &&
+-		    !git_object__is_valid(INDEX_OWNER(index), &entry->id, git_object__type_from_filemode(entry->mode)))
+-			return -1;
+-
+-		stage = GIT_INDEX_ENTRY_STAGE(entry);
+-		is_there = !index_find_in_entries(&pos, kept, index->entries_search, entry->path, 0, stage);
+-		checked = before && GIT_INDEX_ENTRY_STAGE(before) == stage ?
+-			checked_before(&in_order, before->path, entry->path) : 0;
+-
+-		if ((is_there && is_doubled(kept, pos)) ||
+-		    is_in_the_way(kept, index->entries_search, entry, pos, checked) ||
+-		    is_in_the_way(&edit->come, index->entries_search, entry, edit->come.length, checked))
+-			return 1;
+-
+-		edit_append(&edit->entries, kept, from, pos);
+-		edit->entries.contents[edit->entries.length++] = is_there ? kept->contents[pos] : entry;
+-		edit->existing.contents[edit->existing.length++] = is_there ? kept->contents[pos] : NULL;
+-		from = pos + is_there;
+-	}
+-
+-	edit_append(&edit->entries, kept, from, kept->length);
+-	return 0;
+-}
+-
+-/* The memory that is needed once the index is being changed. */
+-static int edit_room(const struct index_edit *edit, git_index *index)
+-{
+-	git_index_entrymap *map = &index->entries_map;
+-	size_t added = edit->entries.length - edit->kept.length, buckets;
+-
+-	if (git_atomic32_get(&index->readers) > 0 &&
+-	    git_vector_size_hint(&index->deleted, index->deleted.length + edit->gone.length) < 0)
+-		return -1;
+-
+-	if (!git_index__names_are_mapped(index) || map->n_occupied + added <= map->upper_bound)
+-		return 0;
+-
+-	buckets = ((size_t)map->size + added) * 2;
+-	return git_index_entrymap_resize(map, max(buckets, map->n_buckets));
+-}
+-
+-/* Nothing in here can fail. */
+-static void edit_commit(struct index_edit *edit, git_index *index)
+-{
+-	git_index_entry *entry;
+-	size_t i;
+-
+-	git_vector_foreach(&edit->gone, i, entry) {
+-		git_tree_cache_invalidate_path(index->tree, entry->path);
+-
+-		if (git_index__names_are_mapped(index))
+-			git_index_entrymap_remove_entry(&index->entries_map, entry, NULL);
+-
+-		if (git_atomic32_get(&index->readers) > 0)
+-			git_vector_insert(&index->deleted, entry);
+-		else
+-			index_entry_free(entry);
+-	}
+-
+-	git_vector_foreach(&edit->come, i, entry) {
+-		git_index_entry *existing = edit->existing.contents[i];
+-
+-		git_tree_cache_invalidate_path(index->tree, entry->path);
+-
+-		if (existing) {
+-			git_tree_cache_invalidate_path(index->tree, existing->path);
+-			index_entry_cpy(existing, entry);
+-			memcpy((char *)existing->path, entry->path, strlen(entry->path));
+-		} else {
+-			name_put(index, entry);
+-			edit->come.contents[i] = NULL;
+-		}
+-	}
+-
+-	git_vector_swap(&index->entries, &edit->entries);
+-
+-	if (edit->gone.length || edit->come.length)
+-		index->dirty = 1;
+-}
+-
+-/*
+- * Takes the entries of the paths `gone` out, in all stages, and then enters
+- * `come` as `git_index_add` does, in one pass. Both lists are in the order of
+- * the index, and nothing is in one of them twice. A path of `gone` need not be
+- * in the index.
+- *
+- * 1, and nothing is changed: single edits would push other entries out (a file
+- * against a folder), or a name is there twice for this index. That is for them
+- * to do. An error changes nothing either.
+- */
+-int git_index__edit(
+-	git_index *index,
+-	const char *const *gone,
+-	size_t gone_length,
+-	const git_index_entry *const *come,
+-	size_t come_length)
+-{
+-	struct index_edit edit = {{ 0 }};
+-	git_index_entry *entry;
+-	size_t i;
+-	int error;
+-
+-	GIT_ASSERT_ARG(index);
+-	GIT_ASSERT_ARG(gone || !gone_length);
+-	GIT_ASSERT_ARG(come || !come_length);
+-
+-	git_vector_sort(&index->entries);
+-
+-	if ((error = git_vector_init(&edit.gone, gone_length, NULL)) < 0 ||
+-	    (error = git_vector_init(&edit.kept, index->entries.length, index->entries._cmp)) < 0 ||
+-	    (error = git_vector_init(&edit.come, come_length, index->entries._cmp)) < 0 ||
+-	    (error = git_vector_init(&edit.existing, come_length, NULL)) < 0 ||
+-	    (error = git_vector_init(&edit.entries, index->entries.length + come_length, index->entries._cmp)) < 0 ||
+-	    (error = edit_take_out(&edit, index, gone, gone_length)) != 0 ||
+-	    (error = edit_put_in(&edit, index, come, come_length)) != 0 ||
+-	    (error = edit_room(&edit, index)) < 0)
+-		goto done;
+-
+-	edit_commit(&edit, index);
+-
+-done:
+-	git_vector_foreach(&edit.come, i, entry)
+-		index_entry_free(entry);
+-
+-	git_vector_dispose(&edit.gone);
+-	git_vector_dispose(&edit.kept);
+-	git_vector_dispose(&edit.come);
+-	git_vector_dispose(&edit.existing);
+-	git_vector_dispose(&edit.entries);
+-	return error;
+-}
+-
+ int git_index_remove_directory(git_index *index, const char *dir, int stage)
+ {
+ 	git_str pfx = GIT_STR_INIT;

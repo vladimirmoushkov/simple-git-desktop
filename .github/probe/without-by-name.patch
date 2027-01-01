@@ -1,0 +1,572 @@
+diff --git a/crates/sgd_core/src/native_write/worktree_guard.rs b/crates/sgd_core/src/native_write/worktree_guard.rs
+index 5fdc913fe..fd0e0404d 100644
+--- a/crates/sgd_core/src/native_write/worktree_guard.rs
++++ b/crates/sgd_core/src/native_write/worktree_guard.rs
+@@ -333,15 +333,11 @@ struct Asked<'a> {
+     changes: &'a [Change],
+     /// In small letters (ASCII). Made when a folder with many names comes.
+     names: OnceLock<HashSet<Vec<u8>>>,
+-    /// So many names are kept without a question.
+-    few: usize,
+-    /// So many names are read in the time that Windows takes to answer for one (see [`Disk::by_name`]).
+-    price: usize,
+ }
+ 
+ impl<'a> Asked<'a> {
+     fn of(changes: &'a [Change]) -> Asked<'a> {
+-        Asked { changes, names: OnceLock::new(), few: 4 * changes.len() + 1000, price: 100 }
++        Asked { changes, names: OnceLock::new() }
+     }
+ 
+     /// Whether a look can ask for `name`, or for one that differs from it only in capitals. `small` is room to work in.
+@@ -357,6 +353,11 @@ impl<'a> Asked<'a> {
+         names.contains(small.as_slice())
+     }
+ 
++    /// So many names are kept without a question.
++    fn few(&self) -> usize {
++        4 * self.changes.len() + 1000
++    }
++
+     /// Whether none of the names can open a file that is listed under another one, but for capitals: accents have several
+     /// spellings, and `LONGNA~1` can be the short name of a longer one.
+     fn are_plain(&self) -> bool {
+@@ -376,48 +377,10 @@ fn tells_capitals_apart(folder: &Path, name: &str) -> bool {
+         && std::fs::symlink_metadata(folder.join(name)).is_ok()
+ }
+ 
+-/// The last name of `path` as the disk spells it, without opening the file, or the number of the system's error.
+-#[cfg(windows)]
+-fn name_on_disk(path: &Path) -> Result<OsString, i32> {
+-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+-    use windows_sys::Win32::Storage::FileSystem::{
+-        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+-    };
+-    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+-    // SAFETY: a structure of plain numbers, for which zero is a value.
+-    let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+-    let to = std::ptr::from_mut(&mut found).cast();
+-    // SAFETY: the path ends with a zero, and `to` is the structure that is filled at this level.
+-    let handle =
+-        unsafe { FindFirstFileExW(path.as_ptr(), FindExInfoBasic, to, FindExSearchNameMatch, std::ptr::null(), 0) };
+-    if handle == INVALID_HANDLE_VALUE {
+-        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1));
+-    }
+-    // SAFETY: the handle was opened just now.
+-    unsafe { FindClose(handle) };
+-    let end = found.cFileName.iter().position(|unit| *unit == 0).unwrap_or(found.cFileName.len());
+-    Ok(OsString::from_wide(&found.cFileName[..end]))
+-}
+-
+-#[cfg(not(windows))]
+-fn name_on_disk(_: &Path) -> Result<OsString, i32> {
+-    Err(-1)
+-}
+-
+ enum Listed {
+     Missing,
+     Unreadable,
+     Folder(Listing),
+-    /// What the disk said of each name that it was asked for ([`Disk::by_name`]): whether it is there. Nothing is known
+-    /// of another.
+-    Asked(HashMap<String, bool>),
+-}
+-
+-/// What [`Disk::listing`] has for a name: the list, or whether it is there, as the disk said.
+-enum Known<'a> {
+-    Listing(&'a Listing),
+-    Asked(bool),
+ }
+ 
+ /// The folders that the threads of one look ahead have listed. Who needs a folder first lists it for all; the others wait
+@@ -427,18 +390,14 @@ enum Known<'a> {
+ /// lists the folder itself. The panic goes on in the calling thread when all are done. (A folder that is missing or cannot
+ /// be read is an answer like any other.)
+ #[derive(Default)]
+-struct SharedListings(Mutex<HashMap<Wanted, Arc<OnceLock<Arc<Listed>>>>>);
+-
+-/// A folder, and whether all of its names are wanted ([`Disk::list`]).
+-type Wanted = (PathBuf, bool);
++struct SharedListings(Mutex<HashMap<PathBuf, Arc<OnceLock<Arc<Listed>>>>>);
+ 
+ impl SharedListings {
+-    /// `whole`: see [`Disk::list`].
+-    fn get(&self, folder: &Path, whole: bool, list: impl FnOnce() -> Listed) -> Arc<Listed> {
++    fn get(&self, folder: &Path, list: impl FnOnce() -> Listed) -> Arc<Listed> {
+         // (the other folders are free while this one is read)
+         let place = {
+             let mut folders = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+-            Arc::clone(folders.entry((folder.to_path_buf(), whole)).or_default())
++            Arc::clone(folders.entry(folder.to_path_buf()).or_default())
+         };
+         Arc::clone(place.get_or_init(|| Arc::new(list())))
+     }
+@@ -495,9 +454,7 @@ impl<'a> Disk<'a> {
+     /// They are read to find a file that has the name in another spelling. A folder with very many is left after the first on
+     /// Linux, where it tells the spellings apart and nobody asks for other capitals: each name is looked at anyway. (To
+     /// read 100,000 names took 60 ms of a switch that changes 1,000 of them.)
+-    ///
+-    /// `whole`: every name is read and kept, however many there are.
+-    fn list(&self, folder: &Path, whole: bool) -> Listed {
++    fn list(&self, folder: &Path) -> Listed {
+         #[cfg(test)]
+         LISTED.lock().unwrap().push(folder.to_path_buf());
+         match std::fs::read_dir(folder) {
+@@ -506,11 +463,7 @@ impl<'a> Disk<'a> {
+                 let here = self.relative(folder);
+                 let (mut failed, mut tells_apart) = (false, false);
+                 let (mut are_many, mut small) = (false, Vec::new());
+-                let mut ask_at = None;
+-                for (read, entry) in entries.enumerate() {
+-                    if are_many && let Some(asked) = self.by_name(folder, &here, read, &mut ask_at) {
+-                        return Listed::Asked(asked);
+-                    }
++                for entry in entries {
+                     match entry {
+                         Ok(entry) => {
+                             let name = entry.file_name();
+@@ -533,7 +486,7 @@ impl<'a> Disk<'a> {
+                                 if !are_many || self.asked.has(&name, &mut small) {
+                                     names.insert(name);
+                                 }
+-                                if !whole && !are_many && names.len() > self.asked.few {
++                                if !are_many && names.len() > self.asked.few() {
+                                     are_many = true;
+                                     tells_apart = cfg!(target_os = "linux")
+                                         && !self.ignorecase
+@@ -565,80 +518,12 @@ impl<'a> Disk<'a> {
+         }
+     }
+ 
+-    /// Of a folder with very many names, `read` of which are read, those that a look can ask for, each asked of the
+-    /// disk by itself, and whether it is there. For Windows, where capitals don't count, so that the look at a name
+-    /// doesn't tell how the disk spells it. It begins when as many names are read as the questions cost (`ask_at`): it
+-    /// never takes more than twice as long as the list.
+-    ///
+-    /// The disk answers with the name as it spells it. Only that very name counts, and the answer that there is no such
+-    /// file. Whatever else it says, None: the list is read to its end. So it is with a name that Windows takes for a
+-    /// pattern or a device, or that can open a file with another one ([`Asked::are_plain`]), and with files of a
+-    /// stopped move, which the list hides.
+-    ///
+-    /// - A folder that may not be listed is refused as ever: the list is begun in every case, and has given its first
+-    ///   names here. An error further on in it is not met: of each name that is needed the system has said whether it
+-    ///   is there.
+-    /// - The names are those of the whole move, since the threads of a look ahead share what the first of them has
+-    ///   listed.
+-    /// - They are found by the folder's name whatever its capitals are: it can be listed in others than the paths have.
+-    fn by_name(
+-        &self,
+-        folder: &Path,
+-        here: &str,
+-        read: usize,
+-        ask_at: &mut Option<usize>,
+-    ) -> Option<HashMap<String, bool>> {
+-        if cfg!(not(windows)) || ask_at.is_some_and(|at| at != read) {
+-            return None;
+-        }
+-        let names = self.asked.changes.iter().filter_map(|change| {
+-            let below = match here {
+-                "." => Some(change.path.as_str()),
+-                _ => change.path.split_at_checked(here.len()).and_then(|(above, below)| {
+-                    above.eq_ignore_ascii_case(here).then(|| below.strip_prefix('/')).flatten()
+-                }),
+-            };
+-            below?.split('/').next()
+-        });
+-        let names: HashSet<&str> = names.collect();
+-        if ask_at.is_none() {
+-            let is_clear = |name: &&str| !path_rules::cannot_be_held(name, System::Windows);
+-            let can_ask = self.stale.is_empty() && self.asked.are_plain() && names.iter().all(is_clear);
+-            *ask_at = Some(if can_ask { read.max(names.len().saturating_mul(self.asked.price)) } else { usize::MAX });
+-        }
+-        if *ask_at != Some(read) {
+-            return None;
+-        }
+-        let answer = |name: &str| match name_on_disk(&folder.join(name)) {
+-            Ok(there) if there == *name => Some((name.to_string(), true)),
+-            // (ERROR_FILE_NOT_FOUND)
+-            Err(2) => Some((name.to_string(), false)),
+-            _ => None,
+-        };
+-        let answers = names.into_iter().map(answer).collect::<Option<_>>()?;
+-        #[cfg(test)]
+-        BY_NAME.lock().unwrap().push(folder.to_path_buf());
+-        Some(answers)
+-    }
+-
+-    /// [`Disk::list`], once for all threads of a look ahead.
+-    fn list_for_all(&self, folder: &Path, whole: bool) -> Arc<Listed> {
+-        match self.shared {
+-            Some(shared) => shared.get(folder, whole, || self.list(folder, whole)),
+-            None => Arc::new(self.list(folder, whole)),
+-        }
+-    }
+-
+-    /// What the folder's list knows of `part`, one of the names in it.
+-    fn listing(&mut self, folder: &Path, part: &str) -> Result<Option<Known<'_>>, String> {
++    fn listing(&mut self, folder: &Path) -> Result<Option<&Listing>, String> {
+         if !self.listings.contains_key(folder) {
+-            let listed = self.list_for_all(folder, false);
+-            self.listings.insert(folder.to_path_buf(), listed);
+-        }
+-        // (the disk wasn't asked for this name, whoever wants it: the folder is read after all)
+-        let is_known = |listed: &Listed| !matches!(listed, Listed::Asked(names) if !names.contains_key(part));
+-        if !self.listings.get(folder).is_some_and(|listed| is_known(listed)) {
+-            let listed = self.list_for_all(folder, true);
++            let listed = match self.shared {
++                Some(shared) => shared.get(folder, || self.list(folder)),
++                None => Arc::new(self.list(folder)),
++            };
+             self.listings.insert(folder.to_path_buf(), listed);
+         }
+         // (its name in words only for a refusal: this is asked for every part of every path)
+@@ -655,8 +540,7 @@ impl<'a> Disk<'a> {
+                 self.recorded = Some(name.clone());
+                 Err(name)
+             }
+-            Listed::Folder(listing) => Ok(Some(Known::Listing(listing))),
+-            Listed::Asked(names) => Ok(Some(Known::Asked(names[part]))),
++            Listed::Folder(listing) => Ok(Some(listing)),
+         }
+     }
+ 
+@@ -678,11 +562,10 @@ impl<'a> Disk<'a> {
+             let last = at + 1 == parts.len();
+             let ignorecase = self.ignorecase;
+             let mut listed_as = None;
+-            let exact = match self.listing(&current, part) {
++            let exact = match self.listing(&current) {
+                 Err(name) => return Look::Unreadable(name),
+                 Ok(None) => return Look::Missing,
+-                Ok(Some(Known::Asked(is_there))) => is_there,
+-                Ok(Some(Known::Listing(listing))) => {
++                Ok(Some(listing)) => {
+                     if listing.tells_apart || listing.names.contains(OsStr::new(part)) {
+                         true
+                     } else {
+@@ -3407,9 +3290,6 @@ mod change_time_tests {
+ /// The folders that were listed, in every test of this program: a test counts those below its own folder.
+ #[cfg(test)]
+ static LISTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+-/// Those of them whose names were asked one by one.
+-#[cfg(test)]
+-static BY_NAME: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+ 
+ #[cfg(test)]
+ mod look_ahead_tests {
+@@ -3570,289 +3450,6 @@ mod look_ahead_tests {
+         }
+     }
+ 
+-    #[cfg(windows)]
+-    fn disk<'a>(top: &'a Path, ignorecase: bool, stale: &'a HashSet<String>, asked: &'a Asked<'a>) -> Disk<'a> {
+-        Disk {
+-            workdir: top,
+-            ignorecase,
+-            composes: false,
+-            listings: HashMap::new(),
+-            shared: None,
+-            parts: HashMap::new(),
+-            unreadable: Vec::new(),
+-            recorded: None,
+-            stale,
+-            asked,
+-        }
+-    }
+-
+-    #[cfg(windows)]
+-    fn said(look: Look) -> String {
+-        match look {
+-            Look::Missing => "missing".to_string(),
+-            Look::Exact(looked) => {
+-                format!("{:?}, {} bytes", looked.seen.kind, looked.meta.map_or(0, |meta| meta.len()))
+-            }
+-            Look::OtherSpelling => "another spelling".to_string(),
+-            Look::CaseOnly(there) => format!("listed as {there}"),
+-            Look::FileAbove(there) => format!("below the file {there}"),
+-            Look::Linked(there) => format!("below the link {there}"),
+-            Look::Unreadable(there) => format!("{there} cannot be read"),
+-        }
+-    }
+-
+-    #[cfg(windows)]
+-    fn changes_of(paths: &[&str]) -> Vec<Change> {
+-        paths.iter().map(|path| Change { path: path.to_string(), old: None, new: None }).collect()
+-    }
+-
+-    /// How often names of folders of this test were asked of the disk one by one.
+-    #[cfg(windows)]
+-    fn asked_of(top: &Path) -> usize {
+-        BY_NAME.lock().unwrap().iter().filter(|folder| folder.starts_with(top)).count()
+-    }
+-
+-    /// What a look says of each of `paths`, by the whole list and with the names asked one by one, and whether they were.
+-    #[cfg(windows)]
+-    fn both_ways(
+-        top: &Path,
+-        paths: &[&str],
+-        ignorecase: bool,
+-        stale: &HashSet<String>,
+-        spellings: Option<&Spellings>,
+-    ) -> ([Vec<String>; 2], bool) {
+-        let (changes, before) = (changes_of(paths), asked_of(top));
+-        let answers = [(usize::MAX, usize::MAX), (0, 0)].map(|(few, price)| {
+-            let asked = Asked { few, price, ..Asked::of(&changes) };
+-            let mut disk = disk(top, ignorecase, stale, &asked);
+-            let answers = paths.iter().map(|path| said(disk.look_through(path, false, spellings))).collect();
+-            assert!(few == 0 || asked_of(top) == before, "the whole list was not read");
+-            answers
+-        });
+-        (answers, asked_of(top) > before)
+-    }
+-
+-    /// The disk has another spelling of the folder than the paths, and the index has both: the names are asked for in
+-    /// the folder that is there.
+-    #[cfg(windows)]
+-    #[test]
+-    fn names_are_asked_for_in_a_folder_that_is_listed_in_other_capitals() {
+-        let top = Folder::new();
+-        ["Top/Folder", "\u{c4}"]
+-            .iter()
+-            .for_each(|folder| top.with_files(folder, ["a.txt", "b.txt"].map(String::from).into_iter()));
+-        let folders = [("", "Top"), ("top/", "Folder")].map(|(above, name)| (above.into(), name.into()));
+-        let known = Spellings { folders: folders.into_iter().collect(), shared: HashSet::new() };
+-        for (paths, is_by_name) in [
+-            (&["Top/folder/a.txt", "Top/folder/b.txt", "Top/folder/gone"][..], true),
+-            (&["top/folder/a.txt", "top/FOLDER/b.txt"], true),
+-            (&["top/folder/A.txt"], false),
+-            // (a folder that the disk finds by a name with another accent's capital: its list is read, as ever)
+-            (&["\u{e4}/a.txt", "\u{e4}/b.txt"], false),
+-            (&["\u{c4}/a.txt", "Top/folder/a.txt"], true),
+-        ] {
+-            let ([list, ask], _) = both_ways(&top.0, paths, true, &HashSet::new(), Some(&known));
+-            assert_eq!(ask, list, "{paths:?}");
+-            assert_eq!(list[0] == "File, 1 bytes", is_by_name, "{paths:?}: {list:?}");
+-            let folder = BY_NAME.lock().unwrap().iter().any(|folder| *folder == top.0.join("Top/Folder"));
+-            assert!(folder || !is_by_name, "{paths:?}: the folder was listed");
+-        }
+-    }
+-
+-    /// A name that the disk was not asked for is not known, and the folder is read: it is never told as missing. (No
+-    /// caller looks for one now. It would be one of a later change, or of a folder whose name differs in more than
+-    /// ASCII capitals.)
+-    #[cfg(windows)]
+-    #[test]
+-    fn a_name_that_was_not_asked_for_is_looked_up_in_the_whole_list() {
+-        for first in [Some("d/a.txt"), None] {
+-            let top = Folder::new();
+-            top.with_files("d", ["a.txt", "b.txt", "c.txt"].map(String::from).into_iter());
+-            let (changes, stale) = (changes_of(&["d/a.txt"]), HashSet::new());
+-            let asked = Asked { few: 0, price: 0, ..Asked::of(&changes) };
+-            let mut disk = disk(&top.0, true, &stale, &asked);
+-            let mut look = |path: &str| said(disk.look(path, false));
+-            assert!(first.is_none_or(|path| look(path) == "File, 1 bytes"));
+-            assert_eq!(look("d/b.txt"), "File, 1 bytes", "{first:?}");
+-            assert_eq!(look("d/C.txt"), "listed as d/c.txt", "{first:?}");
+-            assert_eq!(look("d/gone.txt"), "missing", "{first:?}");
+-            assert_eq!(look("d/a.txt"), "File, 1 bytes", "{first:?}");
+-            // (the folder above and this one were asked, and this one was read then, once)
+-            assert_eq!(asked_of(&top.0), 2, "{first:?}");
+-            let read = LISTED.lock().unwrap().iter().filter(|folder| **folder == top.0.join("d")).count();
+-            assert_eq!(read, 2, "{first:?}");
+-        }
+-    }
+-
+-    /// The thread that comes first asks for the names of the whole move: the others take its list.
+-    #[cfg(windows)]
+-    #[test]
+-    fn the_names_that_were_asked_for_are_there_for_every_thread() {
+-        let top = Folder::new();
+-        top.with_files("d", ["a.txt", "b.txt", "C.txt"].map(String::from).into_iter());
+-        let paths = ["d/a.txt", "d/b.txt", "d/gone.txt"];
+-        let (changes, stale, shared) = (changes_of(&paths), HashSet::new(), SharedListings::default());
+-        let asked = Asked { few: 0, price: 0, ..Asked::of(&changes) };
+-        let answers = paths.map(|path| {
+-            let look = || said(Disk { shared: Some(&shared), ..disk(&top.0, true, &stale, &asked) }.look(path, false));
+-            std::thread::scope(|scope| scope.spawn(look).join().unwrap())
+-        });
+-        assert_eq!(answers, ["File, 1 bytes", "File, 1 bytes", "missing"]);
+-        // (the folder above, and this one, each once)
+-        assert_eq!(asked_of(&top.0), 2);
+-    }
+-
+-    /// A folder that may not be listed is refused, whatever the disk would say about one of its names. (A denied right
+-    /// does not stop every account; a handle that shares nothing does.)
+-    #[cfg(windows)]
+-    #[test]
+-    fn a_folder_that_cannot_be_listed_is_not_asked_for_a_name() {
+-        use std::os::windows::fs::OpenOptionsExt;
+-        let top = Folder::new();
+-        top.with_files("d", ["a.txt".to_string()].into_iter());
+-        // (to read it, and a folder: FILE_FLAG_BACKUP_SEMANTICS)
+-        let holder =
+-            std::fs::File::options().read(true).share_mode(0).custom_flags(0x0200_0000).open(top.0.join("d")).unwrap();
+-        let ([list, ask], _) = both_ways(&top.0, &["d/a.txt"], true, &HashSet::new(), None);
+-        let of_the_folder = BY_NAME.lock().unwrap().iter().any(|folder| *folder == top.0.join("d"));
+-        println!(
+-            "EVIDENCE|a folder that cannot be listed, asked for a name: {:?}",
+-            name_on_disk(&top.0.join("d/a.txt"))
+-        );
+-        drop(holder);
+-        assert_eq!((&list, of_the_folder), (&ask, false));
+-        assert_eq!(list, ["d cannot be read"]);
+-    }
+-
+-    /// In generated folders. One name that the disk spells otherwise, that is a pattern or a device to Windows, that
+-    /// ends with a dot or a space or has an accent, or a file of a stopped move, and the folder is listed.
+-    #[cfg(windows)]
+-    #[test]
+-    fn a_name_that_is_asked_of_the_disk_has_the_answer_of_the_list() {
+-        let top = Folder::new();
+-        let mut state = 1_u64;
+-        let mut upto = move |most: usize| {
+-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+-            (state >> 33) as usize % most
+-        };
+-        let plain = ["a", "b.txt", "a.txt", "long name of a file.text", "x-1", "folder", "under_score", "0"];
+-        let odd = [
+-            "a*",
+-            "?.txt",
+-            "a<",
+-            "a>",
+-            "a\"",
+-            "nul",
+-            "aux.txt",
+-            "a.",
+-            "a ",
+-            "a:b",
+-            "LONGNA~1",
+-            "\u{e9}.txt",
+-            "\u{c9}.TXT",
+-        ];
+-        let (mut by_name, mut listed) = (0, 0);
+-        for round in 0..300 {
+-            let folder = format!("d{round}");
+-            let spelled = |name: &str, upto: &mut dyn FnMut(usize) -> usize| match upto(12) {
+-                0 => name.to_ascii_uppercase(),
+-                _ => name.to_string(),
+-            };
+-            std::fs::create_dir(top.0.join(&folder)).unwrap();
+-            for name in plain.iter().chain(&odd[11..]) {
+-                let file = top.0.join(&folder).join(spelled(name, &mut upto));
+-                match (upto(3), *name) {
+-                    (0, _) => {}
+-                    (_, "folder") => std::fs::create_dir_all(file.join("below")).unwrap(),
+-                    (length, _) => std::fs::write(file, vec![b'x'; length]).unwrap(),
+-                }
+-            }
+-            let mut paths: Vec<String> = Vec::new();
+-            for _ in 0..1 + upto(8) {
+-                let name = spelled(plain[upto(plain.len())], &mut upto);
+-                let below = if name.eq_ignore_ascii_case("folder") || upto(8) == 0 { "/below" } else { "" };
+-                paths.push(format!("{folder}/{name}{below}"));
+-            }
+-            if upto(4) == 0 {
+-                paths.push(format!("{folder}/{}", odd[upto(odd.len())]));
+-            }
+-            let stale: HashSet<String> = paths.iter().filter(|_| upto(20) == 0).cloned().collect();
+-            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+-            for ignorecase in [true, false] {
+-                let ([list, ask], is_by_name) = both_ways(&top.0, &paths, ignorecase, &stale, None);
+-                assert_eq!(ask, list, "round {round}, ignorecase {ignorecase}: {paths:?}, stale {stale:?}");
+-                *(if is_by_name { &mut by_name } else { &mut listed }) += 1;
+-            }
+-        }
+-        println!("EVIDENCE|names asked of the disk: by name {by_name}, listed {listed}");
+-        assert!(by_name > 50 && listed > 50, "by name {by_name}, listed {listed}");
+-    }
+-
+-    /// A file that is asked for by its short name is there under another one, whatever that short name looks like.
+-    #[cfg(windows)]
+-    #[test]
+-    fn a_short_name_is_another_spelling() {
+-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+-        let top = Folder::new();
+-        top.with_files("d", ["a file with a long name.text", "b"].map(String::from).into_iter());
+-        let file = top.0.join("d").join("a file with a long name.text");
+-        let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+-        let mut short = vec![0_u16; 1024];
+-        // SAFETY: the path ends with a zero, and the length is that of the buffer.
+-        let length = unsafe {
+-            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(path.as_ptr(), short.as_mut_ptr(), 1024)
+-        };
+-        let short = PathBuf::from(OsString::from_wide(&short[..length as usize]));
+-        let name = short.file_name().unwrap().to_str().unwrap().to_string();
+-        assert_eq!(name_on_disk(&file), Ok("a file with a long name.text".into()));
+-        if name == "a file with a long name.text" {
+-            println!("EVIDENCE|not run: the disk of this machine keeps no short names");
+-            return;
+-        }
+-        println!("EVIDENCE|a short name of this machine: {name}");
+-        assert_eq!(name_on_disk(&top.0.join("d").join(&name)), Ok("a file with a long name.text".into()));
+-        let asked = format!("d/{name}");
+-        let ([list, ask], is_by_name) = both_ways(&top.0, &[&asked, "d/b"], true, &HashSet::new(), None);
+-        assert_eq!((ask, is_by_name), (list.clone(), false));
+-        assert_eq!(list[0], "another spelling");
+-    }
+-
+-    /// Windows can make capitals count in one folder, which can have two files then whose names differ in nothing else.
+-    #[cfg(windows)]
+-    #[test]
+-    fn in_a_folder_where_capitals_count_each_name_has_the_answer_of_the_list() {
+-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+-        use windows_sys::Win32::Storage::FileSystem::{FileCaseSensitiveInfo, SetFileInformationByHandle};
+-        let top = Folder::new();
+-        let folder = top.0.join("d");
+-        std::fs::create_dir(&folder).unwrap();
+-        // (to write its attributes, FILE_WRITE_ATTRIBUTES; it is a folder, FILE_FLAG_BACKUP_SEMANTICS)
+-        let open = std::fs::File::options().access_mode(0x100).custom_flags(0x0200_0000).open(&folder).unwrap();
+-        let on = 1_u32;
+-        // SAFETY: the handle is open for the length of the call, and the setting is one number of four bytes.
+-        let is_set = unsafe {
+-            let setting = std::ptr::from_ref(&on).cast();
+-            SetFileInformationByHandle(open.as_raw_handle(), FileCaseSensitiveInfo, setting, 4) != 0
+-        };
+-        drop(open);
+-        if !is_set {
+-            println!("EVIDENCE|not run: no folder of this machine can be told that capitals count");
+-            return;
+-        }
+-        for (length, name) in [(1, "a.txt"), (2, "A.txt"), (3, "b.txt"), (4, "C.TXT")] {
+-            std::fs::write(folder.join(name), vec![b'x'; length]).unwrap();
+-        }
+-        for paths in
+-            [&["d/a.txt", "d/A.txt", "d/b.txt"][..], &["d/A.TXT", "d/b.txt"], &["d/c.txt"], &["d/A.txt", "d/gone"]]
+-        {
+-            for ignorecase in [true, false] {
+-                let ([list, ask], is_by_name) = both_ways(&top.0, paths, ignorecase, &HashSet::new(), None);
+-                println!("EVIDENCE|capitals count, {paths:?}, ignorecase {ignorecase}: {list:?}, by name {is_by_name}");
+-                assert_eq!(ask, list, "{paths:?}, ignorecase {ignorecase}");
+-            }
+-        }
+-    }
+-
+     /// A folder that finds a file in other capitals has to be read to its end.
+     #[test]
+     fn a_folder_is_asked_whether_it_tells_capitals_apart() {
+@@ -3875,7 +3472,7 @@ mod look_ahead_tests {
+         let (answer, answered) = std::sync::mpsc::channel();
+         std::thread::scope(|scope| {
+             let first = scope.spawn(|| {
+-                shared.get(folder, false, || {
++                shared.get(folder, || {
+                     begun.send(()).unwrap();
+                     // (time for the other one to wait for this answer)
+                     std::thread::sleep(std::time::Duration::from_millis(100));
+@@ -3884,13 +3481,13 @@ mod look_ahead_tests {
+             });
+             waits.recv().unwrap();
+             let shared = &shared;
+-            scope.spawn(move || answer.send(shared.get(folder, false, || Listed::Missing)));
++            scope.spawn(move || answer.send(shared.get(folder, || Listed::Missing)));
+             let got = answered.recv_timeout(std::time::Duration::from_secs(20)).expect("nobody waits for ever");
+             assert!(matches!(*got, Listed::Missing));
+             assert!(first.join().is_err(), "fixture");
+         });
+         // and it is there for all who come later
+-        assert!(matches!(*shared.get(folder, false, || unreachable!("listed again")), Listed::Missing));
++        assert!(matches!(*shared.get(folder, || unreachable!("listed again")), Listed::Missing));
+     }
+ }
+ 

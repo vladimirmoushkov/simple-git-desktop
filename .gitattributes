@@ -1,5 +1,5 @@
 # Text is stored with LF. Scripts that run on Linux or macOS keep LF in every checkout.
-* text=auto
+* text=auto eol=lf
 *.sh text eol=lf
 packaging/linux/simple-git-desktop text eol=lf
 *.png binary

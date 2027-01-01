@@ -1,0 +1,13 @@
+diff --git a/crates/sgd_core/src/native_write/worktree_guard.rs b/crates/sgd_core/src/native_write/worktree_guard.rs
+index 5fdc913fe..d09fd2be4 100644
+--- a/crates/sgd_core/src/native_write/worktree_guard.rs
++++ b/crates/sgd_core/src/native_write/worktree_guard.rs
+@@ -341,7 +341,7 @@ struct Asked<'a> {
+ 
+ impl<'a> Asked<'a> {
+     fn of(changes: &'a [Change]) -> Asked<'a> {
+-        Asked { changes, names: OnceLock::new(), few: 4 * changes.len() + 1000, price: 100 }
++        Asked { changes, names: OnceLock::new(), few: 4 * changes.len() + 1000, price: std::env::var("SGD_PRICE").ok().and_then(|price| price.parse().ok()).unwrap_or(100) }
+     }
+ 
+     /// Whether a look can ask for `name`, or for one that differs from it only in capitals. `small` is room to work in.

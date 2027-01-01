@@ -1,0 +1,498 @@
+diff --git a/crates/sgd_core/src/cherry_pick.rs b/crates/sgd_core/src/cherry_pick.rs
+index 3c78a6906..22035fc6f 100644
+--- a/crates/sgd_core/src/cherry_pick.rs
++++ b/crates/sgd_core/src/cherry_pick.rs
+@@ -8,7 +8,7 @@ use crate::cancel::{Cancel, Cancelled, invalid_argument, is_cancelled};
+ use crate::errors::{GitError, git_error, unsupported_error};
+ use crate::model::*;
+ use crate::native_write::abort::{Known, SKIP_PICK};
+-use crate::native_write::stand::{Held, Stand};
++use crate::native_write::stand::Stand;
+ use crate::native_write::{declined, interrupted_merge};
+ use crate::parse::{ensure_object_id, is_object_id, operation};
+ use crate::progress::Progress;
+@@ -121,11 +121,9 @@ impl Git {
+     /// nothing changed, when anything was staged or a file in conflict was changed since `seen` was read. An error when the
+     /// cherry-pick stands elsewhere by now.
+     pub fn lost_with_pick(&self, location: &RepositoryLocation, seen: &CherryPickState) -> Result<LostWithPick> {
+-        let never = Cancel::new();
+-        let mut held = Held::new(&never);
+-        let lost = crate::native_write::pick::lost(self, location, &mut held)?;
++        let lost = crate::native_write::pick::lost(self, location)?;
+         // (after the look: what was staged meanwhile is not what was seen)
+-        refuse_other_pick(&location.git_directory, Some(seen), |stand, at| stand.is_there_with(at, &mut held))?;
++        refuse_other_pick(&location.git_directory, Some(seen), Stand::is_there)?;
+         Ok(lost)
+     }
+ 
+@@ -453,9 +451,7 @@ impl<'a> AsSeen<'a> {
+     /// Asks all of it under the index lock.
+     pub(crate) fn refuse_other_locked(&self, known: &Known<'_>) -> Result<()> {
+         self.is_compared.set(true);
+-        let refused = refuse_other_pick(self.git_directory, self.seen, |stand, at| known.is_as(stand, at));
+-        known.cancel.check()?;
+-        refused
++        refuse_other_pick(self.git_directory, self.seen, |stand, at| known.is_as(stand, at))
+     }
+ 
+     /// What the step says (`done`). When it was refused before anything was changed and before all of it was compared, that is
+diff --git a/crates/sgd_core/src/native_write/abort.rs b/crates/sgd_core/src/native_write/abort.rs
+index 33943e899..dc652258f 100644
+--- a/crates/sgd_core/src/native_write/abort.rs
++++ b/crates/sgd_core/src/native_write/abort.rs
+@@ -20,7 +20,7 @@ use super::proved_trees::Stamp;
+ use super::refs::HeadState;
+ use super::sparse_move::{Border, Conflicts};
+ use super::staging::ConversionNames;
+-use super::stand::{Held, Stand};
++use super::stand::Stand;
+ use super::takeover::{self, Stored, Taken};
+ use super::tree_paths::TreePaths;
+ use super::worktree_guard::{self, MoveRequest};
+@@ -330,14 +330,12 @@ pub(crate) struct Known<'a> {
+     file: Option<Stamp>,
+     /// The index in which each file in conflict is what `git add` makes of it.
+     settled: &'a Index,
+-    pub cancel: &'a Cancel,
+ }
+ 
+ impl Known<'_> {
+-    /// Whether the checkout with the Git folder `git_dir` stands as in `seen`. Who cancels it gets any answer.
++    /// Whether the checkout with the Git folder `git_dir` stands as in `seen`.
+     pub(crate) fn is_as(&self, seen: &Stand, git_dir: &Path) -> bool {
+-        let in_conflict = self.unmerged.iter().map(|one| one.path.as_bytes());
+-        seen.is_there_locked(git_dir, self.file.as_ref(), in_conflict, self.cancel)
++        seen.is_there_locked(git_dir, self.file.as_ref(), self.unmerged.iter().map(|one| one.path.as_bytes()))
+     }
+ }
+ 
+@@ -394,8 +392,7 @@ pub(super) fn go_back(
+     failpoint("abort:between").map_err(|e| fatal_io("nothing was changed", &e))?;
+     // Only now, with the files taken over: a file that is saved from here on is not what was taken over, which the proof below
+     // refuses.
+-    let file = txn.stamp();
+-    allowed(&Known { found: &found, unmerged: &unmerged, file, settled: &txn.index, cancel: how.cancel })?;
++    allowed(&Known { found: &found, unmerged: &unmerged, file: txn.stamp(), settled: &txn.index })?;
+     let settled = unmerged.iter().filter(|one| exact_entry(&txn.index, &one.path).is_some()).count();
+     // (an entry can take others with it: a file where the index has a folder)
+     if found.as_ref().is_ok_and(|found| entries - versions_in(found) + settled != txn.index.len()) {
+@@ -678,14 +675,12 @@ struct Files<'a> {
+     /// nor looked at when it is one of the versions: who saves it from then on has another file than the one that was taken over,
+     /// which the proof of the move refuses.
+     settled: Option<&'a Index>,
+-    /// What was read already: a file that is in it is not read again to ask whether it has the very bytes of a version.
+-    read: Option<&'a Held<'a>>,
+ }
+ 
+ impl<'a> Files<'a> {
+     fn new(git: &'a Git, repo: &'a Repository, index: &'a Index, workdir: &'a Path, operation: &'a str) -> Files<'a> {
+         let settings = Settings::read(repo);
+-        Files { git, repo, index, settings, workdir, operation, names: OnceCell::new(), settled: None, read: None }
++        Files { git, repo, index, settings, workdir, operation, names: OnceCell::new(), settled: None }
+     }
+ 
+     fn holds(&self, path: &str, (id, mode): Version) -> bool {
+@@ -701,8 +696,7 @@ impl<'a> Files<'a> {
+             let bytes = crate::paths::name_bytes(target.as_os_str());
+             return bytes.and_then(|bytes| ids.hash(ObjectType::Blob, &bytes).ok()) == Some(id);
+         }
+-        let bytes = || ids.hash_file(ObjectType::Blob, &file).ok();
+-        self.read.and_then(|read| read.id(path)).or_else(bytes) == Some(id)
++        ids.hash_file(ObjectType::Blob, &file).is_ok_and(|found| found == id)
+             || lfs_conflict::is_content_of(self.repo, &file, id, &Reading::new(&Cancel::new()))
+             || self.converted(path, &file, id).is_some_and(|found| found == id)
+     }
+@@ -755,13 +749,12 @@ fn lost_with_merge(
+     repo: &Repository,
+     index: &Index,
+     settled: Option<&Index>,
+-    read: Option<&Held>,
+     unmerged: &[Unmerged],
+     found: &[Apart],
+ ) -> Result<Vec<String>> {
+     let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
+     let mut left = left_by_merge(repo, on_a_side(unmerged), "MERGE_HEAD");
+-    let files = Files { settled, read, ..Files::new(git, repo, index, &workdir, MERGE) };
++    let files = Files { settled, ..Files::new(git, repo, index, &workdir, MERGE) };
+     let head = |path: &str| {
+         let at = found.binary_search_by(|apart| apart.path.as_slice().cmp(path.as_bytes()));
+         at.ok().and_then(|at| found[at].tree)
+@@ -802,21 +795,15 @@ fn apart_from_head(repo: &Repository, index: &mut Index) -> Result<Vec<Apart>> {
+ }
+ 
+ /// The files in conflict that Skip and Abort of the cherry-pick in progress throw away although somebody worked on them, in
+-/// the order of the index: as with a merge ([`lost_with_merge`]). `held`: what was read of them, now if not before.
+-pub(super) fn edited_lost_with_pick(
+-    git: &Git,
+-    repo: &Repository,
+-    index: &Index,
+-    held: &mut Held,
+-) -> Result<Vec<String>> {
++/// the order of the index: as with a merge ([`lost_with_merge`]).
++pub(super) fn edited_lost_with_pick(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<String>> {
+     let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
+     let mut head = repo
+         .find_commit(commit_of(&HeadState::read(repo)?)?)
+         .and_then(|commit| TreePaths::of(repo, commit.tree_id()))
+         .map_err(|e| super::fatal(&e))?;
++    let files = Files::new(git, repo, index, &workdir, LOSE_PICK);
+     let unmerged = unmerged_paths(index, LOSE_PICK)?;
+-    held.read(repo, unmerged.iter().map(|one| one.path.as_bytes()));
+-    let files = Files { read: Some(held), ..Files::new(git, repo, index, &workdir, LOSE_PICK) };
+     let mut left = left_by_merge(repo, on_a_side(&unmerged), "CHERRY_PICK_HEAD");
+     files.edited_in_conflict(&unmerged, left.as_mut(), &mut |path| version_in(&mut head, path))
+ }
+@@ -990,9 +977,7 @@ fn abort_merge(
+     let left = tree_left(&repo, "MERGE_HEAD");
+     let how = GoBack { git, location, operation: MERGE, label: "HEAD", target: head, left, progress, cancel, round };
+     let went = go_back(&how, &repo, &|known| {
+-        let is_another = seen.is_some_and(|seen| !seen.is_there(repo.path(), known));
+-        cancel.check()?;
+-        if is_another {
++        if seen.is_some_and(|seen| !seen.is_there(repo.path(), known)) {
+             return Err(git_error(
+                 "error: the merge in progress is not as it was when it was shown. Nothing was changed; look at the files \
+                  and abort the merge again.",
+@@ -1002,7 +987,7 @@ fn abort_merge(
+         let as_found = has_attribute_file(known.unmerged).then(|| super::index_on_disk(&repo)).transpose()?;
+         let (index, settled) = (as_found.as_ref().unwrap_or(known.settled), Some(known.settled));
+         let found = known.found.as_ref().map_err(super::fatal)?;
+-        let mut more = lost_with_merge(git, &repo, index, settled, None, known.unmerged, found)?;
++        let mut more = lost_with_merge(git, &repo, index, settled, known.unmerged, found)?;
+         more.retain(|path| !confirmed.contains(path));
+         if more.is_empty() {
+             return Ok(());
+@@ -1097,16 +1082,12 @@ impl Git {
+     /// change, is neither what the merge made nor what HEAD has. To be shown before [`Git::abort_merge`], and handed to it.
+     /// An error when no merge is in progress, and when it cannot be told.
+     pub fn count_lost_with_merge(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+-        self.count_lost_having(location, &Held::new(&Cancel::new()))
+-    }
+-
+-    fn count_lost_having(&self, location: &RepositoryLocation, held: &Held) -> Result<Vec<String>> {
+         let repo = super::open_for_write(self, location, MERGE)?;
+         must_be_merging(repo.path())?;
+         let _keeping = kept_trees::keep(&repo);
+         let mut index = repo.read_index().map_err(|e| super::fatal(&e))?;
+         let found = apart_from_head(&repo, &mut index)?;
+-        lost_with_merge(self, &repo, &index, None, Some(held), &unmerged_paths(&index, MERGE)?, &found)
++        lost_with_merge(self, &repo, &index, None, &unmerged_paths(&index, MERGE)?, &found)
+     }
+ 
+     /// `git merge --abort`: the files and the index go back to HEAD, and the changes that `--autostash` put aside come back.
+@@ -1135,10 +1116,8 @@ impl Git {
+         // capitals where the file system has none (`core.ignorecase`). The digest goes by the order of the entries, and under the lock
+         // it is made in the order of the file. Made of the count's index it would be another one where a name has capitals, and
+         // the abort would be refused.
+-        let (never, git_directory) = (Cancel::new(), &location.git_directory);
+-        let mut held = Held::new(&never);
+-        let (stand, merge_heads) = (Stand::read_with(git_directory, &mut held), merge_heads_of(git_directory));
+-        Ok(MergeToAbort { lost: self.count_lost_having(location, &held)?, stand, merge_heads })
++        let (stand, merge_heads) = (Stand::read(&location.git_directory), merge_heads_of(&location.git_directory));
++        Ok(MergeToAbort { lost: self.count_lost_with_merge(location)?, stand, merge_heads })
+     }
+ 
+     /// [`Git::abort_merge`] for a person who agreed to lose `seen.lost`: refused, with nothing changed, when HEAD, the
+diff --git a/crates/sgd_core/src/native_write/pick.rs b/crates/sgd_core/src/native_write/pick.rs
+index 29f2a089a..7c5119d25 100644
+--- a/crates/sgd_core/src/native_write/pick.rs
++++ b/crates/sgd_core/src/native_write/pick.rs
+@@ -35,7 +35,6 @@ use super::merge_state::{self, Labels};
+ use super::refs::{HeadState, subject};
+ use super::signing::{self, ChangedMeanwhile, NewCommit, NotSigned, Signer, Waiting};
+ use super::sparse_move::{self, Conflicts};
+-use super::stand::Held;
+ use crate::cherry_pick::{AsSeen, is_other_pick};
+ use crate::config_value::Choose as _;
+ use crate::errors::{git_error, unsupported_error};
+@@ -1672,13 +1671,13 @@ pub(crate) fn abort_cherry_pick(
+ }
+ 
+ /// [`super::abort::staged_lost_with_pick`] and [`super::abort::edited_lost_with_pick`] for a checkout.
+-pub(crate) fn lost(git: &Git, location: &RepositoryLocation, held: &mut Held) -> Result<LostWithPick> {
++pub(crate) fn lost(git: &Git, location: &RepositoryLocation) -> Result<LostWithPick> {
+     let repo = super::open_for_write(git, location, LOSE_PICK)?;
+     let _keeping = super::kept_trees::keep(&repo);
+     let mut index = repo.read_index().map_err(|e| super::fatal(&e))?;
+     Ok(LostWithPick {
+         staged: super::abort::staged_lost_with_pick(&repo, &mut index)?,
+-        in_conflict: super::abort::edited_lost_with_pick(git, &repo, &index, held)?,
++        in_conflict: super::abort::edited_lost_with_pick(git, &repo, &index)?,
+     })
+ }
+ 
+diff --git a/crates/sgd_core/src/native_write/stand.rs b/crates/sgd_core/src/native_write/stand.rs
+index 645df1f41..4c3592eb7 100644
+--- a/crates/sgd_core/src/native_write/stand.rs
++++ b/crates/sgd_core/src/native_write/stand.rs
+@@ -4,13 +4,9 @@
+ 
+ use super::index_txn::SeenIndex;
+ use super::proved_trees::Stamp;
+-use super::worktree_writer::parallel;
+-use crate::cancel::Cancel;
+ use crate::object_id::Format;
+ use git2::{Index, ObjectType, Oid, Repository};
+-use std::collections::HashMap;
+ use std::path::Path;
+-use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ /// HEAD's commit, its branch (None when it is detached), and what the resolution in the files is.
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+@@ -53,13 +49,8 @@ impl Eq for Work {}
+ impl Stand {
+     /// One read of the checkout with the Git folder `git_directory`. What cannot be read is None.
+     pub(crate) fn read(git_directory: &Path) -> Stand {
+-        Stand::read_with(git_directory, &mut Held::new(&Cancel::new()))
+-    }
+-
+-    /// The same for who asks about the files in conflict as well: `held` has what they hold.
+-    pub(super) fn read_with(git_directory: &Path, held: &mut Held) -> Stand {
+         let Ok(repo) = Repository::open(git_directory) else { return Stand::default() };
+-        Stand { work: work_in(&repo, held), ..Stand::of_head(&repo) }
++        Stand { work: work_in(&repo), ..Stand::of_head(&repo) }
+     }
+ 
+     fn of_head(repo: &Repository) -> Stand {
+@@ -78,48 +69,36 @@ impl Stand {
+ 
+     /// Whether the checkout with the Git folder `git_directory` stands so.
+     pub(crate) fn is_there(&self, git_directory: &Path) -> bool {
+-        self.is_there_with(git_directory, &mut Held::new(&Cancel::new()))
+-    }
+-
+-    /// The same; a file in conflict that `held` has is not read again.
+-    pub(crate) fn is_there_with(&self, git_directory: &Path, held: &mut Held) -> bool {
+         let Ok(repo) = Repository::open(git_directory) else { return *self == Stand::default() };
+         let read = Format::of(&repo).ok().zip(SeenIndex::read(&repo, LOOK).ok());
+         let known = read.and_then(|(ids, read)| Some((read.stamp(ids)?, in_conflict(read.index()).ok()?)));
+         match &known {
+-            Some((stamp, paths)) => self.is_in(&repo, Some(stamp), paths.iter().map(Vec::as_slice), held),
+-            None => self.is_in(&repo, None, std::iter::empty(), held),
++            Some((stamp, paths)) => self.is_in(&repo, Some(stamp), paths.iter().map(Vec::as_slice)),
++            None => self.is_in(&repo, None, std::iter::empty()),
+         }
+     }
+ 
+     /// The same under the index lock. `index` tells the file whose entries were read under it, `in_conflict` are the paths in
+-    /// conflict there. Who cancels it gets any answer.
++    /// conflict there.
+     pub(super) fn is_there_locked<'p>(
+         &self,
+         git_directory: &Path,
+         index: Option<&Stamp>,
+         in_conflict: impl Iterator<Item = &'p [u8]>,
+-        cancel: &Cancel,
+     ) -> bool {
+         let Ok(repo) = Repository::open(git_directory) else { return *self == Stand::default() };
+-        self.is_in(&repo, index, in_conflict, &mut Held::new(cancel))
++        self.is_in(&repo, index, in_conflict)
+     }
+ 
+-    fn is_in<'p>(
+-        &self,
+-        repo: &Repository,
+-        index: Option<&Stamp>,
+-        in_conflict: impl Iterator<Item = &'p [u8]>,
+-        held: &mut Held,
+-    ) -> bool {
++    fn is_in<'p>(&self, repo: &Repository, index: Option<&Stamp>, in_conflict: impl Iterator<Item = &'p [u8]>) -> bool {
+         if !Stand::of_head(repo).is_head_of(self) {
+             return false;
+         }
+         match &self.work {
+             Some(seen) if index.is_some() && seen.index.as_ref() == index => {
+-                held.digest(repo, in_conflict) == Some(seen.held)
++                Format::of(repo).is_ok_and(|ids| held_in(repo, ids, in_conflict) == Some(seen.held))
+             }
+-            seen => work_in(repo, held) == *seen,
++            seen => work_in(repo) == *seen,
+         }
+     }
+ 
+@@ -176,12 +155,12 @@ const READ_LIMIT: u64 = 16 * 1024 * 1024;
+ const LOOK: &str = "look at what is staged";
+ 
+ /// One read of the index and of each file in conflict, and only while something is in progress.
+-fn work_in(repo: &Repository, held: &mut Held) -> Option<Work> {
++fn work_in(repo: &Repository) -> Option<Work> {
+     let ids = Format::of(repo).ok()?;
+     let read = SeenIndex::read(repo, LOOK).ok()?;
+     let mut staged = Digest::new(ids);
+     staged.add_entries(read.index()).ok()?;
+-    let held = held.digest(repo, in_conflict(read.index()).ok()?.iter().map(Vec::as_slice))?;
++    let held = held_in(repo, ids, in_conflict(read.index()).ok()?.iter().map(Vec::as_slice))?;
+     Some(Work { staged: staged.end().ok()?, held, index: read.stamp(ids) })
+ }
+ 
+@@ -197,84 +176,25 @@ fn in_conflict(index: &Index) -> Result<Vec<Vec<u8>>, git2::Error> {
+     Ok(paths)
+ }
+ 
+-/// What files in conflict hold, each read once. What is lost with a file and how it stood when that was asked come from the
+-/// same bytes, so a change in between can't get past both: the abort finds the file otherwise than it was asked about.
+-pub(crate) struct Held<'c> {
+-    files: HashMap<Vec<u8>, Holds>,
+-    cancel: &'c Cancel,
+-}
+-
+-enum Holds {
+-    Bytes(Oid),
+-    /// No plain file, a great one, or none that can be read: what is told of it instead.
+-    Other(String),
+-}
+-
+-impl<'c> Held<'c> {
+-    pub(crate) fn new(cancel: &'c Cancel) -> Held<'c> {
+-        Held { files: HashMap::new(), cancel }
+-    }
+-
+-    /// The id of the bytes of `path`, when it was read as a plain file.
+-    pub(super) fn id(&self, path: &str) -> Option<Oid> {
+-        match self.files.get(path.as_bytes()) {
+-            Some(Holds::Bytes(id)) => Some(*id),
+-            _ => None,
+-        }
+-    }
+-
+-    /// Reads the files of `paths` that were not read yet, on as many threads as they pay for. Each thread holds one content,
+-    /// and a file that is not read into memory as a whole has its turn after the others, alone. None: it was cancelled, or
+-    /// there is no working folder.
+-    pub(super) fn read<'p>(&mut self, repo: &Repository, paths: impl Iterator<Item = &'p [u8]>) -> Option<()> {
+-        let (ids, workdir) = (Format::of(repo).ok()?, repo.workdir()?);
+-        let missing: Vec<&[u8]> = paths.filter(|path| !self.files.contains_key(*path)).collect();
+-        let (stop, cancel) = (AtomicBool::new(false), self.cancel);
+-        let looks = parallel(&missing, &stop, |path| {
+-            if cancel.is_cancelled() {
+-                stop.store(true, Ordering::Relaxed);
+-                return None;
+-            }
+-            look_at(ids, workdir, path, crate::plain_file::HELD)
+-        });
+-        for (path, look) in missing.into_iter().zip(looks) {
+-            if cancel.is_cancelled() {
+-                return None;
+-            }
+-            let holds = look?.or_else(|| look_at(ids, workdir, path, READ_LIMIT))?;
+-            self.files.insert(path.to_vec(), holds);
+-        }
+-        Some(())
+-    }
+-
+-    /// The digest of what each of the files in conflict holds.
+-    fn digest<'p>(&mut self, repo: &Repository, in_conflict: impl Iterator<Item = &'p [u8]>) -> Option<Oid> {
+-        let paths: Vec<&[u8]> = in_conflict.collect();
+-        self.read(repo, paths.iter().copied())?;
+-        let mut digest = Digest::new(Format::of(repo).ok()?);
+-        for path in paths {
+-            match self.files.get(path)? {
+-                Holds::Bytes(id) => digest.add(id.to_string().as_bytes()).ok()?,
+-                Holds::Other(what) => digest.add(what.as_bytes()).ok()?,
++/// The digest of what each of the files in conflict holds.
++fn held_in<'p>(repo: &Repository, ids: Format, in_conflict: impl Iterator<Item = &'p [u8]>) -> Option<Oid> {
++    let workdir = repo.workdir()?;
++    let mut digest = Digest::new(ids);
++    for path in in_conflict {
++        let file = crate::paths::from_bytes(path).map(|name| workdir.join(name));
++        let held = match file.as_ref().and_then(|file| std::fs::symlink_metadata(file).ok()) {
++            None => "gone".to_string(),
++            Some(meta) if meta.is_file() && meta.len() <= READ_LIMIT => {
++                match file.and_then(|file| ids.hash_file(ObjectType::Blob, &file).ok()) {
++                    Some(id) => id.to_string(),
++                    None => "unread".to_string(),
++                }
+             }
+-        }
+-        digest.end().ok()
+-    }
+-}
+-
+-/// None: a file between `most` and [`READ_LIMIT`] bytes, which is left to its turn.
+-fn look_at(ids: Format, workdir: &Path, path: &[u8], most: u64) -> Option<Holds> {
+-    let file = crate::paths::from_bytes(path).map(|name| workdir.join(name));
+-    let Some((file, meta)) = file.and_then(|file| std::fs::symlink_metadata(&file).ok().map(|meta| (file, meta)))
+-    else {
+-        return Some(Holds::Other("gone".to_string()));
+-    };
+-    if !meta.is_file() || meta.len() > READ_LIMIT {
+-        return Some(Holds::Other(format!("{} {:?}", meta.len(), meta.modified().ok())));
++            Some(meta) => format!("{} {:?}", meta.len(), meta.modified().ok()),
++        };
++        digest.add(held.as_bytes()).ok()?;
+     }
+-    let read =
+-        || ids.hash_file(ObjectType::Blob, &file).map_or_else(|_| Holds::Other("unread".to_string()), Holds::Bytes);
+-    (meta.len() <= most).then(read)
++    digest.end().ok()
+ }
+ 
+ #[cfg(test)]
+@@ -299,54 +219,6 @@ mod tests {
+         }
+     }
+ 
+-    /// One digest whatever the number of threads, made of what each file holds: each in its place, a great one by its size
+-    /// and time.
+-    #[test]
+-    fn several_threads_say_of_the_files_what_one_says() {
+-        use crate::native_write::worktree_writer::set_workers;
+-        const MIB: u64 = 1024 * 1024;
+-        let ids = Format::Sha1;
+-        let (folder, repo) = repository("threads", ids);
+-        let mut paths: Vec<String> = (0..40).map(|number| format!("{number}")).collect();
+-        paths.iter().for_each(|path| std::fs::write(folder.join(path), path).unwrap());
+-        for (path, length) in [("its turn", 9 * MIB), ("great", 17 * MIB), ("empty", 0)] {
+-            std::fs::File::create(folder.join(path)).unwrap().set_len(length).unwrap();
+-        }
+-        std::fs::create_dir(folder.join("folder")).unwrap();
+-        for (at, path) in ["its turn", "gone", "empty", "great", "folder"].into_iter().enumerate() {
+-            paths.insert(at * 7, path.to_string());
+-        }
+-        let mut expected = Digest::new(ids);
+-        for path in &paths {
+-            let told = match std::fs::symlink_metadata(folder.join(path)) {
+-                Err(_) => "gone".to_string(),
+-                Ok(meta) if meta.is_dir() || path == "great" => format!("{} {:?}", meta.len(), meta.modified().ok()),
+-                Ok(_) => ids.hash(ObjectType::Blob, &std::fs::read(folder.join(path)).unwrap()).unwrap().to_string(),
+-            };
+-            expected.add(told.as_bytes()).unwrap();
+-        }
+-        let expected = expected.end().unwrap();
+-        let all = || paths.iter().map(String::as_bytes);
+-        let (never, cancelled) = (Cancel::new(), Cancel::new());
+-        cancelled.cancel();
+-        for workers in [Some(1), Some(2), Some(4), None] {
+-            set_workers(workers);
+-            assert_eq!(Held::new(&cancelled).digest(&repo, all()), None, "{workers:?}");
+-            let mut held = Held::new(&never);
+-            assert_eq!(held.digest(&repo, all()), Some(expected), "{workers:?}");
+-            let has_id = |path: &str| held.id(path).is_some();
+-            assert_eq!(["7", "its turn", "empty"].map(has_id), [true; 3], "{workers:?}");
+-            assert_eq!(["great", "gone", "folder", "unknown"].map(has_id), [false; 4], "{workers:?}");
+-            // (what was read is not read again)
+-            std::fs::write(folder.join("7"), "another").unwrap();
+-            assert_eq!(held.digest(&repo, all()), Some(expected), "{workers:?}");
+-            assert_ne!(Held::new(&never).digest(&repo, all()), Some(expected), "{workers:?}");
+-            std::fs::write(folder.join("7"), "7").unwrap();
+-        }
+-        set_workers(None);
+-        let _ = std::fs::remove_dir_all(&folder);
+-    }
+-
+     const FILE: u32 = 0o100644;
+ 
+     fn repository(name: &str, ids: Format) -> (std::path::PathBuf, Repository) {
+@@ -500,12 +372,7 @@ mod tests {
+                         let read = SeenIndex::read(&repo, LOOK).ok();
+                         let paths = read.as_ref().map_or(Vec::new(), |read| in_conflict(read.index()).unwrap());
+                         let stamp = read.and_then(|read| read.stamp(ids));
+-                        seen.is_there_locked(
+-                            repo.path(),
+-                            stamp.as_ref(),
+-                            paths.iter().map(Vec::as_slice),
+-                            &Cancel::new(),
+-                        )
++                        seen.is_there_locked(repo.path(), stamp.as_ref(), paths.iter().map(Vec::as_slice))
+                     };
+                     assert_eq!(locked(&seen), *is_same, "{label}: under the lock");
+                     // (a digest that no index has: only the checksum can say that these are the entries)

@@ -194,6 +194,8 @@ static int unsupported_auth(const char *server_type, unsigned int schemetypes)
 {
 	if (schemetypes & (GIT_HTTP_AUTH_NTLM | GIT_HTTP_AUTH_NEGOTIATE))
 		git_error_set(GIT_ERROR_HTTP, "%s requires a Windows or Kerberos sign-in that we do not support", server_type);
+	else if (schemetypes & GIT_HTTP_AUTH_DIGEST)
+		git_error_set(GIT_ERROR_HTTP, "%s requires a sign-in with Digest that we do not support", server_type);
 	else
 		git_error_set(GIT_ERROR_HTTP, "%s requires authentication that we do not support", server_type);
 

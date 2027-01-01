@@ -43,6 +43,7 @@ use super::guards::{self, FilterCheck, IndexView};
 use super::index_txn::{PushedOut, Settings};
 use super::path_rules::{self, System};
 use super::sparse_move::Border;
+use super::takeover::Taken;
 use super::worktree_lfs;
 use super::worktree_writer::{
     self as writer, GITLINK, Job, Kind, Looked, Prepared, Replace, SYMLINK, Seen, Token, can_replace, look_once,
@@ -302,7 +303,10 @@ pub fn untracked_overwritten(paths: &[String], wording: &Wording) -> anyhow::Err
 }
 
 struct Listing {
+    /// Those that [`Asked`] has, when there are many.
     names: HashSet<OsString>,
+    /// It was not read to its end, because a look at a name itself has the same answer here (see [`Disk::list`]).
+    tells_apart: bool,
     folded: OnceLock<HashMap<String, String>>,
 }
 
@@ -321,6 +325,56 @@ impl Listing {
             folded
         })
     }
+}
+
+/// The names that the paths of a move have in them. A folder can have very many others, which are not kept: nobody asks for
+/// them.
+struct Asked<'a> {
+    changes: &'a [Change],
+    /// In small letters (ASCII). Made when a folder with many names comes.
+    names: OnceLock<HashSet<Vec<u8>>>,
+}
+
+impl<'a> Asked<'a> {
+    fn of(changes: &'a [Change]) -> Asked<'a> {
+        Asked { changes, names: OnceLock::new() }
+    }
+
+    /// Whether a look can ask for `name`, or for one that differs from it only in capitals. `small` is room to work in.
+    fn has(&self, name: &OsStr, small: &mut Vec<u8>) -> bool {
+        let names = self.names.get_or_init(|| {
+            let parts = self.changes.iter().flat_map(|change| change.path.split('/'));
+            parts.map(|part| part.to_ascii_lowercase().into_bytes()).collect()
+        });
+        // (one that is not text is no part of a path here)
+        let Some(name) = name.to_str() else { return false };
+        small.clear();
+        small.extend(name.bytes().map(|byte| byte.to_ascii_lowercase()));
+        names.contains(small.as_slice())
+    }
+
+    /// So many names are kept without a question.
+    fn few(&self) -> usize {
+        4 * self.changes.len() + 1000
+    }
+
+    /// Whether none of the names can open a file that is listed under another one, but for capitals: accents have several
+    /// spellings, and `LONGNA~1` can be the short name of a longer one.
+    fn are_plain(&self) -> bool {
+        self.changes.iter().all(|change| change.path.bytes().all(|byte| byte.is_ascii() && byte != b'~'))
+    }
+}
+
+/// Whether `folder` holds `name` and does not find it in other capitals. (Asked of the folder itself: on Linux it can be the
+/// setting of one folder.)
+fn tells_capitals_apart(folder: &Path, name: &str) -> bool {
+    let swap =
+        |byte: char| if byte.is_ascii_lowercase() { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() };
+    let other: String = name.chars().map(swap).collect();
+    // (the name itself last: a file that went meanwhile says nothing)
+    name != other
+        && std::fs::symlink_metadata(folder.join(other)).is_err_and(|error| crate::not_there::is_absent(&error))
+        && std::fs::symlink_metadata(folder.join(name)).is_ok()
 }
 
 enum Listed {
@@ -365,6 +419,7 @@ struct Disk<'a> {
     recorded: Option<String>,
     /// Exact paths of temporary files of an earlier stopped move (hidden from the comparison).
     stale: &'a HashSet<String>,
+    asked: &'a Asked<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -395,6 +450,10 @@ enum Look {
 
 impl<'a> Disk<'a> {
     /// The names in `folder`, as the disk has them now.
+    ///
+    /// They are read to find a file that has the name in another spelling. A folder with very many is left after the first on
+    /// Linux, where it tells the spellings apart and nobody asks for other capitals: each name is looked at anyway. (To
+    /// read 100,000 names took 60 ms of a switch that changes 1,000 of them.)
     fn list(&self, folder: &Path) -> Listed {
         #[cfg(test)]
         LISTED.lock().unwrap().push(folder.to_path_buf());
@@ -402,7 +461,8 @@ impl<'a> Disk<'a> {
             Ok(entries) => {
                 let mut names = HashSet::new();
                 let here = self.relative(folder);
-                let mut failed = false;
+                let (mut failed, mut tells_apart) = (false, false);
+                let (mut are_many, mut small) = (false, Vec::new());
                 for entry in entries {
                     match entry {
                         Ok(entry) => {
@@ -422,13 +482,36 @@ impl<'a> Disk<'a> {
                                     .to_str()
                                     .filter(|name| !name.is_ascii())
                                     .map(|name| crate::same_names::listed(folder, name, self.composes).into_owned());
-                                names.insert(counts.map_or(name, OsString::from));
+                                let name = counts.map_or(name, OsString::from);
+                                if !are_many || self.asked.has(&name, &mut small) {
+                                    names.insert(name);
+                                }
+                                if !are_many && names.len() > self.asked.few() {
+                                    are_many = true;
+                                    tells_apart = cfg!(target_os = "linux")
+                                        && !self.ignorecase
+                                        && self.stale.is_empty()
+                                        && self.asked.are_plain()
+                                        && names
+                                            .iter()
+                                            .filter_map(|name| name.to_str())
+                                            .filter(|name| name.bytes().any(|byte| byte.is_ascii_alphabetic()))
+                                            .take(3)
+                                            .any(|name| tells_capitals_apart(folder, name));
+                                    if tells_apart {
+                                        break;
+                                    }
+                                    names.retain(|name| self.asked.has(name, &mut small));
+                                }
                             }
                         }
                         Err(_) => failed = true,
                     }
                 }
-                if failed { Listed::Unreadable } else { Listed::Folder(Listing { names, folded: OnceLock::new() }) }
+                match failed {
+                    true => Listed::Unreadable,
+                    false => Listed::Folder(Listing { names, tells_apart, folded: OnceLock::new() }),
+                }
             }
             Err(error) if crate::not_there::is_absent(&error) => Listed::Missing,
             Err(_) => Listed::Unreadable,
@@ -483,7 +566,7 @@ impl<'a> Disk<'a> {
                 Err(name) => return Look::Unreadable(name),
                 Ok(None) => return Look::Missing,
                 Ok(Some(listing)) => {
-                    if listing.names.contains(OsStr::new(part)) {
+                    if listing.tells_apart || listing.names.contains(OsStr::new(part)) {
                         true
                     } else {
                         if ignorecase && let Some(actual) = listing.folded().get(&part.to_ascii_lowercase()) {
@@ -515,7 +598,7 @@ impl<'a> Disk<'a> {
                 let looked = look_once(&next, replacing);
                 return match looked.seen.kind {
                     Kind::Missing => Look::Missing,
-                    // a name in the listing that cannot be looked at is not "not there"
+                    // a name that cannot be looked at is not "not there"
                     Kind::Unreadable => Look::Unreadable(self.relative(&next)),
                     _ => Look::Exact(looked),
                 };
@@ -683,7 +766,7 @@ fn prelook<'a, S>(
     }
     let order: Vec<usize> = groups.into_iter().flat_map(|(_, positions)| positions).collect();
     let stop = AtomicBool::new(false);
-    let shared = SharedListings::default();
+    let (shared, asked) = (SharedListings::default(), Asked::of(changes));
     let answers = writer::parallel_chunked(
         &order,
         &stop,
@@ -697,6 +780,7 @@ fn prelook<'a, S>(
             unreadable: Vec::new(),
             recorded: None,
             stale,
+            asked: &asked,
         },
         |disk, &position| {
             let change = &changes[position];
@@ -914,7 +998,9 @@ fn stat_check(
     // set again (tests/native_same_second_edit.rs). Whatever does not speak against it makes the content decide.
     let before_the_index = i64::from(entry.mtime.0.max(entry.ctime.0)) < index_time;
     let same_times = now.mtime == entry.mtime && now.ctime == entry.ctime;
-    if before_the_index && same_times && change_time_vouches(path, meta) { Stat::Same } else { Stat::Racy }
+    // (the change time of the look belongs to `looked`: one open gave both)
+    let changed = looked.and(seen.stamp).map(|(time, _)| time);
+    if before_the_index && same_times && change_time_vouches(path, meta, changed) { Stat::Same } else { Stat::Racy }
 }
 
 /// Whether the equal times above mean an unchanged file: only when its change time is its modification time too. A write moves
@@ -922,22 +1008,25 @@ fn stat_check(
 /// an edit perhaps. The change time of the index does not settle it: a clock of file times stands still for some milliseconds,
 /// or a whole second on some file systems (then nothing vouches), and the index has the creation time on Windows.
 #[cfg(unix)]
-fn change_time_vouches(_: &Path, meta: &std::fs::Metadata) -> bool {
+fn change_time_vouches(_: &Path, meta: &std::fs::Metadata, _: Option<i64>) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.ctime_nsec() != 0 && (meta.ctime(), meta.ctime_nsec()) == (meta.mtime(), meta.mtime_nsec())
 }
 
-/// The same; the file has to be opened for its change time.
+/// The same. A file has to be open to tell its change time: `changed` is what the open that gave `meta` read, and only without it
+/// the file is opened once more. An edit since then is the writer's to find, whose own look has another change time
+/// (test `an_edit_after_the_first_look_is_seen_by_the_writer`).
 #[cfg(windows)]
-fn change_time_vouches(path: &Path, meta: &std::fs::Metadata) -> bool {
+fn change_time_vouches(path: &Path, meta: &std::fs::Metadata, changed: Option<i64>) -> bool {
     use std::os::windows::fs::MetadataExt;
     const SECOND: u64 = 10_000_000; // (in the file system's 100 ns)
     let modified = meta.last_write_time();
-    !modified.is_multiple_of(SECOND) && crate::native_lfs::change_stamp(path, meta) == Some(i128::from(modified))
+    let changed = changed.map(i128::from).or_else(|| crate::native_lfs::change_stamp(path, meta));
+    !modified.is_multiple_of(SECOND) && changed == Some(i128::from(modified))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn change_time_vouches(_: &Path, _: &std::fs::Metadata) -> bool {
+fn change_time_vouches(_: &Path, _: &std::fs::Metadata, _: Option<i64>) -> bool {
     false
 }
 
@@ -1042,6 +1131,8 @@ const SMALL: u64 = 64 * 1024;
 /// 4 GiB and more without its high bits.
 fn small_content(file: &Path, buffer: &mut Vec<u8>) -> Option<usize> {
     use std::io::{ErrorKind, Read};
+    #[cfg(test)]
+    beside_tests::READ.fetch_add(1, Ordering::Relaxed);
     buffer.resize(HEADER + SMALL as usize + 1, 0);
     let mut file = std::fs::File::open(file).ok()?;
     let mut end = HEADER;
@@ -1269,6 +1360,21 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     prove_move_with(request, repo, index, None, None)
 }
 
+/// Waits for a look at the blobs of the index that is proved, and gives those that may be pointers of Git LFS: every other one of a
+/// file there is none. None: nothing is known.
+pub(crate) type MayBePointers<'a> = &'a dyn Fn() -> Option<HashSet<Oid>>;
+
+/// [`prove_move`] beside a look at the blobs. A file that looks unchanged is read only to learn whether its blob, which may be a
+/// pointer, has to be asked for (`holds_its_blob`); here only the files of such blobs are read.
+pub(crate) fn prove_move_beside(
+    request: &MoveRequest<'_>,
+    repo: &Repository,
+    index: &Index,
+    pointers: MayBePointers<'_>,
+) -> Result<Token> {
+    prove(request, repo, index, None, None, Some(pointers), None)
+}
+
 /// [`prove_move`] in a sparse checkout, where files also go and come because of the patterns.
 pub(crate) fn prove_move_across(
     request: &MoveRequest<'_>,
@@ -1288,6 +1394,29 @@ pub(crate) fn prove_move_with(
     index: &Index,
     attributes: Option<&dyn IndexBlobs>,
     border: Option<&Border>,
+) -> Result<Token> {
+    prove(request, repo, index, attributes, border, None, None)
+}
+
+/// [`prove_move_across`] for an abort, which stored just now what is in the files in conflict: `taken`.
+pub(super) fn prove_move_of_taken(
+    request: &MoveRequest<'_>,
+    repo: &Repository,
+    index: &Index,
+    border: Option<&Border>,
+    taken: Option<&Taken>,
+) -> Result<Token> {
+    prove(request, repo, index, None, border, None, taken)
+}
+
+fn prove(
+    request: &MoveRequest<'_>,
+    repo: &Repository,
+    index: &Index,
+    attributes: Option<&dyn IndexBlobs>,
+    border: Option<&Border>,
+    pointers: Option<MayBePointers<'_>>,
+    taken: Option<&Taken>,
 ) -> Result<Token> {
     let operation = request.operation;
     // what happens to files; without a border it is all that the target changes
@@ -1350,6 +1479,7 @@ pub(crate) fn prove_move_with(
     };
     let stale: HashSet<String> = writer::record_temps(&git_dir).into_iter().collect();
     let composes = crate::same_names::composes(&config);
+    let asked = Asked::of(changes);
     let mut disk = Disk {
         workdir,
         ignorecase: settings.ignorecase,
@@ -1360,6 +1490,7 @@ pub(crate) fn prove_move_with(
         unreadable: Vec::new(),
         recorded: None,
         stale: &stale,
+        asked: &asked,
     };
     // staged changes the move would overwrite: they are found here but refused together with the files changed in the
     // working folder, as Git does (the loop below leaves these paths alone)
@@ -1466,6 +1597,7 @@ pub(crate) fn prove_move_with(
     };
     // the disk looked at ahead of the loop, by several threads, for a long list of paths
     let mut spellings: Option<Spellings> = None;
+    super::marks::mark("proof: rules read");
     let mut ahead = prelook(&gate, changes, workdir, (settings.ignorecase, composes), &stale);
 
     for (position, change) in changes.iter().enumerate() {
@@ -1794,6 +1926,11 @@ pub(crate) fn prove_move_with(
             found.modified.push(path.to_string());
         }
     }
+    super::marks::mark("proof: names looked at");
+    #[cfg(test)]
+    if let Some(hook) = change_time_tests::AFTER_THE_LOOK.take() {
+        hook();
+    }
     found.unreadable.extend(std::mem::take(&mut disk.unreadable));
     if found.has_limits() {
         return Err(refusal(operation, &request.wording, workdir, found));
@@ -1855,6 +1992,7 @@ pub(crate) fn prove_move_with(
         guards::refuse_named(operation, &unconverted)?;
     }
 
+    super::marks::mark("proof: conversions known");
     // rule 2: the files that are replaced or removed show unchanged (stat first, content when the stat is not enough)
     let index_time = std::fs::metadata(git_dir.join("index"))
         .and_then(|m| m.modified())
@@ -1869,15 +2007,20 @@ pub(crate) fn prove_move_with(
         })
         .collect();
     let stop = AtomicBool::new(false);
-    let stats = parallel_with(&candidates, &stop, Vec::new, |buffer, (at, entry)| {
+    let is_read_now = pointers.is_none();
+    let mut stats = parallel_with(&candidates, &stop, Vec::new, |buffer, (at, entry)| {
+        let path = jobs[*at].path.as_str();
+        let look = looked_at.get(path).and_then(|(meta, _)| meta.as_ref());
+        // (stored just now by an abort, and nobody has written to it since: see `Taken`)
+        let taken = taken.zip(look).filter(|(taken, look)| taken.has(path, entry.id, look));
         let checked = stat_check(
-            &workdir.join(&jobs[*at].path),
-            looked_at.get(jobs[*at].path.as_str()).and_then(|(meta, _)| meta.as_ref()),
+            &workdir.join(path),
+            look,
             entry,
             &jobs[*at].seen,
             settings.filemode,
             settings.symlinks,
-            index_time,
+            taken.and_then(|(taken, look)| taken.second_of_the_lock(look)).unwrap_or(index_time),
         );
         // Marked assume-unchanged or skip-worktree: stat data that differ make it changed, whatever it holds, so the
         // move is refused before it can write over the file, as `git checkout` refuses it (test
@@ -1886,11 +2029,30 @@ pub(crate) fn prove_move_with(
         // The same size and times say that Git takes it for unchanged, not that its content is anywhere else. Nothing in the
         // repository tells for certain that no file has a content of Git LFS: its folder, its setting and the rule can be gone
         // (tests/native_lfs_switch.rs, `the_only_copy_is_stored_also_when_nothing_else_tells_of_git_lfs`)
-        let in_git = !matches!(stat, Stat::Same)
-            || entry.mode == SYMLINK
-            || holds_its_blob(&workdir.join(&jobs[*at].path), entry, buffer);
+        let in_git = match stat {
+            Stat::Same if entry.mode != SYMLINK && taken.is_none() => {
+                is_read_now.then(|| holds_its_blob(&workdir.join(path), entry, buffer))
+            }
+            _ => Some(true),
+        };
         (stat, in_git)
     });
+    if let Some(pointers) = pointers {
+        let known = pointers();
+        let may_be_one = |id: &Oid| known.as_ref().is_none_or(|known| known.contains(id));
+        let unread: Vec<usize> = (0..candidates.len())
+            .filter(|&at| matches!(stats[at], Some((Stat::Same, None))) && may_be_one(&candidates[at].1.id))
+            .collect();
+        let read = parallel_with(&unread, &stop, Vec::new, |buffer, &at| {
+            let (job, entry) = &candidates[at];
+            holds_its_blob(&workdir.join(&jobs[*job].path), entry, buffer)
+        });
+        for (at, holds) in unread.into_iter().zip(read) {
+            if let Some((_, in_git)) = &mut stats[at] {
+                *in_git = Some(holds.unwrap_or(false));
+            }
+        }
+    }
     let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let mut hashed: Vec<(usize, Entry, Plan)> = Vec::new();
     // files that Git LFS compares with a pointer; a content that goes has to be in the store
@@ -1898,7 +2060,8 @@ pub(crate) fn prove_move_with(
     for ((at, entry), stat) in candidates.iter().zip(stats) {
         match stat {
             Some((Stat::Same, in_git)) => {
-                if !in_git && worktree_lfs::is_pointer(&odb, entry.id) {
+                // (None: its blob was asked for already, and is none)
+                if in_git == Some(false) && worktree_lfs::is_pointer(&odb, entry.id) {
                     let resolved =
                         leaving.resolve(&jobs[*at].path, now).map_err(|d| guards::undecided(operation, &d))?;
                     let plan = converter.plan(&worktree_lfs::without_lfs(resolved, lfs_is_ours).0);
@@ -2116,6 +2279,7 @@ pub(crate) fn prove_move_with(
         return Err(refusal(operation, &request.wording, workdir, found));
     }
 
+    super::marks::mark("proof: files compared");
     // rule 7: everything the move needs is there, and every file it replaces or removes can be
     let mut absent: Vec<(String, Oid)> = Vec::new();
     let wanted: Vec<(usize, Oid)> = jobs
@@ -2203,6 +2367,7 @@ pub(crate) fn prove_move_with(
         ));
     }
 
+    super::marks::mark("proof: objects found");
     // Git LFS last: its contents are read, and those that only a file that goes has are put into the store
     if !written_lfs.is_empty() || !going.is_empty() {
         worktree_lfs::settle(
@@ -2236,7 +2401,7 @@ pub(crate) fn prove_move_with(
         root_identity: super::lock_owner::file_identity(workdir),
         first_checkout: false,
         cancel: request.reading.cancel().clone(),
-        index_goes: false,
+        leaves_the_index: false,
         notices,
         operation: operation.to_string(),
         told: writer::Told::Other,
@@ -2261,6 +2426,21 @@ fn forbidden_names(repo: &Repository, changes: &[Change]) -> Vec<(String, &'stat
             .find_map(|side| path_rules::refuse_path_with(&change.path, side.1, System::here(), protect))
     };
     changes.iter().filter_map(|change| Some((change.path.clone(), problem(change)?))).collect()
+}
+
+/// Whether the writer's own lock refuses a name of `changes` while Git's rules, as the configuration has them, let every
+/// name through (`core.protectNTFS` is off).
+pub(crate) fn only_the_writer_refuses(repo: &Repository, changes: &[Change]) -> bool {
+    let locked = |change: &Change| {
+        path_rules::alias_problem(&change.path).is_some() || !path_rules::only_plain_components(&change.path)
+    };
+    changes.iter().any(locked) && forbidden_names(repo, changes).is_empty()
+}
+
+/// Whether a name of `changes` is Git's own folder on Windows, by any of its spellings there (`GIT~1` is the short name
+/// of `.git`). No route of a clone's files writes such a tree, whatever `core.protectNTFS` says: Git cannot either.
+pub(crate) fn names_gits_folder_on_windows(changes: &[Change]) -> bool {
+    cfg!(windows) && changes.iter().any(|change| change.path.split(['/', '\\']).any(path_rules::is_dot_git_anywhere))
 }
 
 /// The paths of the move that Windows cannot create in `workdir` (`core.longpaths` is not on).
@@ -2491,7 +2671,7 @@ pub(crate) fn prove_first_checkout(
         root_identity,
         first_checkout: true,
         cancel: lfs.map(|reading| reading.cancel().clone()).unwrap_or_default(),
-        index_goes: false,
+        leaves_the_index: false,
         notices: Vec::new(),
         operation: operation.to_string(),
         told: writer::Told::Other,
@@ -2719,6 +2899,167 @@ mod small_content_tests {
 }
 
 #[cfg(test)]
+mod beside_tests {
+    use super::*;
+    use crate::index_tests::common::{self, Sandbox, run};
+    use crate::lfs::only_here;
+    use crate::native_write::Objects;
+
+    /// How many files were read to compare them with their blobs, on all threads.
+    pub(super) static READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn a_proof_beside_a_look_at_every_blob_says_the_same_of_each_file() {
+        crate::network_stage::in_own_process(
+            "native_write::worktree_guard::beside_tests::a_proof_beside_a_look_at_every_blob_says_the_same_of_each_file",
+            both_ways,
+        );
+    }
+
+    fn pointer(oid: &str, size: usize) -> String {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n")
+    }
+
+    fn both_ways() {
+        let sandbox = Sandbox::new("beside");
+        let repo = sandbox.init("repo");
+        let write = |name: &str, bytes: &[u8]| drop(sandbox.write_bytes(&repo, name, bytes));
+        let large = vec![b'x'; SMALL as usize + 1];
+        write("large.big", &large);
+        let small_one = pointer("5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03", 6); // (of "hello\n")
+        let large_one = pointer(&crate::native_lfs::sha256(&repo.join("large.big"), &|| false).unwrap(), large.len());
+        // (the name; whether it goes; whether its content is put into the store of Git LFS)
+        let mut files = vec![
+            ("plain.txt", true, false),
+            ("line-ends.txt", true, false),
+            ("large.txt", true, false),
+            ("empty.txt", true, false),
+            ("content.bin", true, true),
+            ("large.big", true, true),
+            ("pointer.bin", true, false),
+            ("pointer-with-cr.bin", true, false),
+            ("other-content.bin", false, false),
+            ("assumed.txt", true, false),
+            ("assumed-edited.txt", false, false),
+            ("written-again.txt", true, false),
+            ("pointer-again.bin", true, false),
+            ("edited.txt", false, false),
+            ("edited-content.bin", false, false),
+            ("set-back.txt", false, false),
+            ("gone.txt", true, false),
+        ];
+        for (name, ..) in files.iter().filter(|(name, ..)| name.ends_with(".txt")) {
+            write(name, format!("{name}\n").as_bytes());
+        }
+        write("line-ends.txt", b"one\r\ntwo\r\n");
+        write("large.txt", &large);
+        write("empty.txt", b"");
+        for (name, text) in
+            [("content.bin", "hello\n"), ("edited-content.bin", "hello\n"), ("other-content.bin", "other\n")]
+        {
+            write(name, text.as_bytes());
+        }
+        write("pointer.bin", small_one.as_bytes());
+        write("pointer-again.bin", small_one.as_bytes());
+        write("pointer-with-cr.bin", small_one.replace('\n', "\r\n").as_bytes());
+        let links = [("link", "plain.txt"), ("link-like-a-pointer", small_one.as_str())];
+        let links = if cfg!(unix) { &links[..] } else { &[] };
+        #[cfg(unix)]
+        for (name, target) in links {
+            std::os::unix::fs::symlink(target, repo.join(name)).unwrap();
+        }
+        files.extend(links.iter().map(|(name, _)| (*name, true, false)));
+        // (rules that are gone afterwards: the files stay unchanged for Git)
+        let rules = repo.join(".git/info/attributes");
+        std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        std::fs::write(&rules, "*.bin filter=small\n*.big filter=large\nline-ends.txt text\n").unwrap();
+        let small = format!("filter.small.clean=printf '{}'", small_one.replace('\n', "\\n"));
+        let large = format!("filter.large.clean=printf '{}'", large_one.replace('\n', "\\n"));
+        let git = |args: &[&str]| run(&repo, &[&["-c", &small, "-c", &large], args].concat());
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "one"]);
+        git(&["update-index", "--assume-unchanged", "assumed.txt", "assumed-edited.txt"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        git(&["update-index", "-q", "--refresh", "--force-write-index"]);
+        std::fs::remove_file(&rules).unwrap();
+        let modified = std::fs::metadata(repo.join("set-back.txt")).unwrap().modified().unwrap();
+        for (name, text) in [
+            ("assumed-edited.txt", "own text\n"),
+            ("written-again.txt", "written-again.txt\n"),
+            ("pointer-again.bin", &small_one),
+            ("edited.txt", "own text\n"),
+            ("edited-content.bin", "own text\n"),
+            ("set-back.txt", "SET-BACK.txt\n"),
+        ] {
+            write(name, text.as_bytes());
+        }
+        std::fs::File::options().write(true).open(repo.join("set-back.txt")).unwrap().set_modified(modified).unwrap();
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+
+        let engine = common::native([]);
+        let location = engine.open(&repo).unwrap();
+        let opened = Repository::open(&repo).unwrap();
+        let index = opened.index().unwrap();
+        let tracked = only_here::tracked(&index);
+        let blobs = only_here::ask(&Objects::of(&opened), &tracked).unwrap().may_be_pointers();
+        assert_eq!(blobs.len(), 2);
+        let store = repo.join(".git/lfs/objects");
+        // what a proof says of these files, what it stored, and how many of them it read to compare them with their blobs
+        let ask = |names: &[&str], pointers: Option<MayBePointers<'_>>| {
+            let _ = std::fs::remove_dir_all(&store);
+            let old = |name: &&str| {
+                let entry = index.get_path(Path::new(name), 0).unwrap();
+                Change { path: name.to_string(), old: Some((entry.id, entry.mode)), new: None }
+            };
+            let changes: Vec<Change> = names.iter().map(old).collect();
+            let request = MoveRequest {
+                git: &engine,
+                location: &location,
+                operation: "remove a worktree",
+                wording: Wording { whole_folder: false, ..Wording::REMOVE_WORKTREE },
+                changes: &changes,
+                reading: Reading::new(&crate::Cancel::new()),
+            };
+            let before = READ.load(Ordering::Relaxed);
+            let said = prove(&request, &opened, &index, None, None, pointers, None);
+            let read = READ.load(Ordering::Relaxed) - before;
+            let said = said.map(|token| token.files_seen()).map_err(|error| format!("{error:#}"));
+            let mut stored: Vec<String> = Vec::new();
+            for one in std::fs::read_dir(&store).into_iter().flatten().flatten() {
+                for two in std::fs::read_dir(one.path()).into_iter().flatten().flatten() {
+                    let names = std::fs::read_dir(two.path()).into_iter().flatten().flatten();
+                    stored.extend(names.map(|file| file.file_name().into_string().unwrap()));
+                }
+            }
+            stored.sort();
+            ((said, stored), read)
+        };
+        let known = || Some(blobs.clone());
+        let unknown = || None;
+        for (name, goes, is_stored) in &files {
+            let (today, _) = ask(&[*name], None);
+            assert_eq!((today.0.is_ok(), !today.1.is_empty()), (*goes, *is_stored), "{name}: {today:?}");
+            assert_eq!(ask(&[*name], Some(&known)).0, today, "{name}");
+            assert_eq!(ask(&[*name], Some(&unknown)).0, today, "{name}, not known");
+        }
+        // all of them at once, and all that go
+        let all: Vec<&str> = files.iter().map(|(name, ..)| *name).collect();
+        let going: Vec<&str> = files.iter().filter(|(_, goes, _)| *goes).map(|(name, ..)| *name).collect();
+        for names in [all, going] {
+            let (today, read) = ask(&names, None);
+            let (beside, read_beside) = ask(&names, Some(&known));
+            assert_eq!(beside, today, "{names:?}");
+            assert_eq!(ask(&names, Some(&unknown)), (today, read), "{names:?}, not known");
+            // (the unchanged ones among those whose blob is a pointer)
+            let small: HashSet<&str> =
+                ["content.bin", "pointer.bin", "pointer-with-cr.bin", "other-content.bin"].into_iter().collect();
+            assert_eq!(read_beside, names.iter().filter(|name| small.contains(*name)).count(), "{names:?}");
+            assert!(read > read_beside, "{names:?}: {read}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod change_time_tests {
     use super::*;
 
@@ -2747,7 +3088,7 @@ mod change_time_tests {
         let count = |what: &str| {
             let differ = |n: &i32| {
                 let file = repo.join(format!("f{n}.txt"));
-                !change_time_vouches(&file, &std::fs::symlink_metadata(&file).unwrap())
+                !change_time_vouches(&file, &std::fs::symlink_metadata(&file).unwrap(), None)
             };
             println!("EVIDENCE|change time|{what}: {} of 200 differ", (0..200).filter(differ).count());
         };
@@ -2783,13 +3124,118 @@ mod change_time_tests {
         std::fs::write(&file, "one").unwrap();
         let fresh = std::fs::symlink_metadata(&file).unwrap();
         let old = fresh.modified().unwrap();
-        println!("EVIDENCE|a file just written is trusted: {}", change_time_vouches(&file, &fresh));
+        println!("EVIDENCE|a file just written is trusted: {}", change_time_vouches(&file, &fresh, None));
         std::thread::sleep(std::time::Duration::from_millis(60));
         std::fs::write(&file, "two").unwrap();
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
         let edited = std::fs::symlink_metadata(&file).unwrap();
         assert_eq!((edited.len(), edited.modified().unwrap()), (fresh.len(), old), "fixture");
-        assert!(!change_time_vouches(&file, &edited));
+        assert!(!change_time_vouches(&file, &edited, None));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    thread_local! {
+        /// Runs once, when a proof on this thread has looked at the names and has not asked for their times yet.
+        pub(super) static AFTER_THE_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn an_edit_after_the_first_look_is_seen_by_the_writer() {
+        crate::network_stage::in_own_process(
+            "native_write::worktree_guard::change_time_tests::an_edit_after_the_first_look_is_seen_by_the_writer",
+            edit_after_the_first_look,
+        );
+    }
+
+    /// The edit has the size of the file, and its modification time is put back: only the change time tells of it.
+    fn edit_after_the_first_look() {
+        use crate::index_tests::common::{self, Sandbox, run};
+        let sandbox = Sandbox::new("first_look");
+        let repo = sandbox.init("repo");
+        run(&repo, &["config", "core.autocrlf", "false"]);
+        for (branch, text) in [("main", "one\n"), ("other", "two\n")] {
+            if branch == "other" {
+                run(&repo, &["switch", "--quiet", "-c", "other"]);
+            }
+            for name in ["f.txt", "g.txt"] {
+                sandbox.write(&repo, name, text);
+            }
+            sandbox.commit(&repo, branch);
+        }
+        run(&repo, &["switch", "--quiet", "main"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        run(&repo, &["update-index", "-q", "--refresh", "--force-write-index"]);
+        let file = repo.join("f.txt");
+        let (is_edited, edited) = (std::rc::Rc::new(std::cell::Cell::new(false)), file.clone());
+        let done = is_edited.clone();
+        AFTER_THE_LOOK.set(Some(Box::new(move || {
+            let before = std::fs::metadata(&edited).unwrap().modified().unwrap();
+            std::fs::write(&edited, "own\n").unwrap();
+            std::fs::File::options().write(true).open(&edited).unwrap().set_modified(before).unwrap();
+            done.set(true);
+        })));
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        let said = crate::native_write::switch_branch_with_notices(&git, &location, "other", &crate::Cancel::new());
+        AFTER_THE_LOOK.set(None);
+        let said = format!("{said:?}");
+        assert!(is_edited.get(), "nothing was edited: {said}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "own\n", "{said}");
+        assert!(said.contains("f.txt"), "{said}");
+    }
+
+    /// A link has times of its own, and those of what it leads to do not count.
+    #[test]
+    fn a_link_is_judged_by_its_own_change_time() {
+        let folder = std::env::temp_dir().join(format!("simplegit-link-time-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (link, target) = (folder.join("link"), folder.join("target"));
+        std::fs::write(&target, "one").unwrap();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink("target", &link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file("target", &link);
+        #[cfg(not(any(unix, windows)))]
+        let made: std::io::Result<()> = Err(std::io::ErrorKind::Unsupported.into());
+        if let Err(error) = made {
+            eprintln!("NOT RUN: a link and its change time: no link can be made here ({error})");
+            std::fs::remove_dir_all(&folder).unwrap();
+            return;
+        }
+        let verdict = || {
+            let looked = look_once(&link, true);
+            let (changed, _) = looked.seen.stamp.expect("a change time");
+            change_time_vouches(&link, &looked.meta.expect("metadata"), Some(changed))
+        };
+        let before = verdict();
+        println!("EVIDENCE|a link just made is trusted: {before}");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::fs::write(&target, "another text").unwrap();
+        assert_eq!(verdict(), before, "the target was written, not the link");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The look has the change time already: another program that keeps the file from being read changes nothing.
+    #[cfg(windows)]
+    #[test]
+    fn the_first_look_tells_the_change_time_without_another_open() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let folder = std::env::temp_dir().join(format!("simplegit-look-time-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("f.txt");
+        std::fs::write(&file, "one").unwrap();
+        // (others may write and delete it, not read it)
+        let holder = std::fs::OpenOptions::new().read(true).share_mode(2 | 4).open(&file).unwrap();
+        let looked = look_once(&file, true);
+        let ((changed, _), meta) = (looked.seen.stamp.expect("a change time"), looked.meta.expect("metadata"));
+        assert_eq!(crate::native_lfs::change_stamp(&file, &meta), None, "fixture: it cannot be read");
+        assert!(!change_time_vouches(&file, &meta, None));
+        let is_one_time = u64::try_from(changed) == Ok(meta.last_write_time());
+        println!("EVIDENCE|a file just written has one time: {is_one_time}");
+        assert_eq!(change_time_vouches(&file, &meta, Some(changed)), is_one_time);
+        drop(holder);
+        assert_eq!(crate::native_lfs::change_stamp(&file, &meta), Some(i128::from(changed)));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
@@ -2886,6 +3332,89 @@ mod look_ahead_tests {
         top.with_files("d", ["a.txt", "A.txt", "b.txt"].map(String::from).into_iter());
         let (answers, _) = top.look(&vec!["d/a.TXT".to_string(); 2000], true);
         assert!(answers.iter().all(|(look, _)| matches!(look, Look::CaseOnly(there) if there == "d/A.txt")));
+    }
+
+    /// The others were kept too: in a folder of 100,000 files that took a fifth of a switch between branches that differ in
+    /// 1,000 of them. The answers are those of a folder with few names, which are all kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn of_many_names_those_that_are_asked_for_are_kept() {
+        let (few, many) = (Folder::new(), Folder::new());
+        let wanted = ["a.txt", "B.txt", "b.TXT", "c.txt", "\u{e9}.txt"].map(String::from);
+        few.with_files("d", wanted.clone().into_iter());
+        many.with_files("d", (0..3000).map(|n| format!("other{n}.txt")).chain(wanted));
+        for top in [&few, &many] {
+            std::os::unix::fs::symlink("nowhere", top.0.join("d/link")).unwrap();
+        }
+        let paths = ["d/a.txt", "d/A.TXT", "d/b.txt", "d/c.txt", "d/gone", "d/a.txt/x", "d/link/x", "D/c.txt", "d"];
+        let accents = ["d/\u{e9}.txt", "d/\u{c9}.txt"];
+        let said = |look| match look {
+            Look::Missing => "missing".to_string(),
+            Look::Exact(looked) => format!("{:?}", looked.seen.kind),
+            Look::CaseOnly(there) => format!("listed as {there}"),
+            Look::FileAbove(there) => format!("below the file {there}"),
+            Look::Linked(there) => format!("below the link {there}"),
+            _ => "another answer".to_string(),
+        };
+        for (ignorecase, with_accents) in [(false, false), (false, true), (true, false), (true, true)] {
+            let asked_for: Vec<&str> = paths.into_iter().chain(accents.into_iter().filter(|_| with_accents)).collect();
+            let change = |path: &&str| Change { path: path.to_string(), old: None, new: None };
+            let changes: Vec<Change> = asked_for.iter().map(change).collect();
+            let (asked, stale) = (Asked::of(&changes), HashSet::new());
+            let answers = [&few, &many].map(|top| {
+                let mut disk = Disk {
+                    workdir: &top.0,
+                    ignorecase,
+                    composes: false,
+                    listings: HashMap::new(),
+                    shared: None,
+                    parts: HashMap::new(),
+                    unreadable: Vec::new(),
+                    recorded: None,
+                    stale: &stale,
+                    asked: &asked,
+                };
+                let answers: Vec<String> = asked_for.iter().map(|path| said(disk.look(path, false))).collect();
+                let Some(Listed::Folder(listing)) = disk.listings.get(&top.0.join("d")).map(Arc::as_ref) else {
+                    panic!("not listed")
+                };
+                (answers, listing.names.len(), listing.tells_apart)
+            });
+            let what = format!("ignorecase {ignorecase}, accents {with_accents}");
+            assert_eq!(answers[0].0, answers[1].0, "{what}");
+            // (a name with an accent can have two spellings, and other capitals are found only in the whole list)
+            assert_eq!([answers[0].2, answers[1].2], [false, !ignorecase && !with_accents], "{what}");
+            let kept = if with_accents { 6 } else { 5 };
+            assert!(answers[1].2 || answers[1].1 == kept, "{what}: {} names", answers[1].1);
+            let other = |name: &str| if ignorecase { format!("listed as {name}") } else { "missing".to_string() };
+            let expected = [
+                "File".to_string(),
+                other("d/a.txt"),
+                other("d/B.txt"),
+                "File".to_string(),
+                "missing".to_string(),
+                "below the file d/a.txt".to_string(),
+                "below the link d/link".to_string(),
+                other("d"),
+                "Dir".to_string(),
+            ];
+            assert_eq!(answers[1].0[..9], expected, "{what}");
+            assert!(!with_accents || answers[1].0[9..] == ["File", "missing"], "{what}: {:?}", answers[1].0);
+        }
+    }
+
+    /// A folder that finds a file in other capitals has to be read to its end.
+    #[test]
+    fn a_folder_is_asked_whether_it_tells_capitals_apart() {
+        let top = Folder::new();
+        top.with_files("d", ["a.txt", "12.3"].map(String::from).into_iter());
+        let folder = top.0.join("d");
+        assert_eq!(tells_capitals_apart(&folder, "a.txt"), !folder.join("A.TXT").exists());
+        // (without a letter, a file that is gone, and one that is there in both)
+        assert!(!tells_capitals_apart(&folder, "12.3"));
+        assert!(!tells_capitals_apart(&folder, "gone.txt"));
+        std::fs::write(folder.join("A.TXT"), "x").unwrap();
+        assert!(!tells_capitals_apart(&folder, "a.txt"));
     }
 
     #[test]

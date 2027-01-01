@@ -1,14 +1,19 @@
 //! How long `Git::commit` takes next to `git commit -m`, with files already staged: 10 staged of 1,000 tracked files,
-//! 10 of 10,000 and 1,000 of 10,000. There is no hook and no signing.
+//! 10 of 10,000 and 1,000 of 10,000; with 1,000 and 10,000 new files in new folders; and the first commit of a repository.
+//! There is no hook and no signing.
 //!
 //! The app has no amend (`native_write::commit` says so), so there is no amend cell.
 //!
-//! Timed: `git commit -q -m <message>` (one process; the automatic maintenance Git starts after a commit is part of
-//! it, as it was for the app) against `Git::commit`. Not timed: writing and staging the files (by Git, in both copies)
-//! and the comparison, which holds the same commit ids, index, status, files and reflogs in both copies. See
-//! `cells_speed/mod.rs` for the pairs and the variables.
+//! Timed: `git commit -q -m <message>` (one process; Git's automatic maintenance is off in the tests' settings) against
+//! `Git::commit`. Not timed: writing and staging the files (by Git, in both copies) and the comparison, which holds the
+//! same commit ids, index, status, files and reflogs in both copies. See `cells_speed/mod.rs` for the pairs and the
+//! variables.
 //!
-//! Run with `cargo test --test commit_speed -- --ignored --nocapture`. Result lines: `EVIDENCE|speed commit|...`.
+//! New files have other names in every pair: with the same names the trees of their folders would be in the repository
+//! already, and the commit would have nothing to write.
+//!
+//! Run with `cargo test --test commit_speed -- --ignored --nocapture`. Result lines: `EVIDENCE|speed commit|...` and
+//! `EVIDENCE|speed commit-first|...`.
 
 #[path = "cells_speed/mod.rs"]
 mod cells;
@@ -21,8 +26,19 @@ use cells::*;
 use sgd_core::{Cancel, Git, RepositoryLocation};
 use support::*;
 
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    /// Tracked files that were changed.
+    Changed,
+    /// New files on top of a repository.
+    New,
+    /// New files in a repository without a commit.
+    First,
+}
+
 struct Commit {
     twins: Twins,
+    what: What,
     staged: usize,
     engine: Option<(Git, RepositoryLocation)>,
 }
@@ -34,7 +50,10 @@ fn time(pair: usize) -> i64 {
 impl Case for Commit {
     fn prepare(&mut self, pair: usize) {
         self.twins.both(|dir| {
-            change(dir, 0..self.staged, pair + 1);
+            match self.what {
+                What::Changed => change(dir, 0..self.staged, pair + 1),
+                What::New | What::First => write_new(dir, self.staged, pair),
+            }
             git_ok(dir, &["add", "-A"]);
         });
         self.engine = Some((native_dated(time(pair)), location(&self.twins.ours)));
@@ -49,9 +68,20 @@ impl Case for Commit {
         git.commit(location, &format!("change {pair}"), None, None, &Cancel::new()).expect("the commit");
     }
 
-    fn check(&mut self, _pair: usize) {
+    fn check(&mut self, pair: usize) {
         self.twins.assert_same("commit");
         assert!(git_ok(&self.twins.ours, &["status", "--porcelain"]).trim().is_empty());
+        self.twins.both(|dir| match self.what {
+            What::Changed => {}
+            What::New => {
+                git_dated_ok(dir, time(pair), &["reset", "-q", "--hard", "HEAD^"]);
+            }
+            What::First => {
+                git_dated_ok(dir, time(pair), &["update-ref", "-d", "refs/heads/main"]);
+                std::fs::remove_file(git_dir(dir).join("index")).unwrap();
+                remove_new(dir, self.staged);
+            }
+        });
     }
 
     fn finish(&mut self) {
@@ -64,8 +94,26 @@ impl Case for Commit {
 fn committing_against_git() {
     let mut ratios = Vec::new();
     for (files, staged) in sizes(&[(1_000, 10), (10_000, 10), (10_000, 1_000)]) {
-        let mut case = Commit { twins: Twins::repository("cell_commit", files, 100), staged, engine: None };
+        let twins = Twins::repository("cell_commit", files, 100);
+        let mut case = Commit { twins, what: What::Changed, staged, engine: None };
         ratios.push(measure("commit", &format!("files={files} staged={staged}"), &mut case));
+    }
+    verdict(&ratios);
+}
+
+#[test]
+#[ignore = "a measurement, not a check: run it with --ignored"]
+fn committing_new_files_against_git() {
+    let mut ratios = Vec::new();
+    for (files, staged) in sizes(&[(1_000, 1_000), (10_000, 1_000), (10_000, 10_000)]) {
+        let twins = Twins::repository("cell_commit_new", files, 100);
+        let mut case = Commit { twins, what: What::New, staged, engine: None };
+        ratios.push(measure("commit", &format!("files={files} new={staged}"), &mut case));
+    }
+    for (files, _) in sizes(&[(1_000, 1_000), (10_000, 10_000)]) {
+        let twins = Twins::new("cell_commit_first", empty_repository);
+        let mut case = Commit { twins, what: What::First, staged: files, engine: None };
+        ratios.push(measure("commit-first", &format!("files={files}"), &mut case));
     }
     verdict(&ratios);
 }

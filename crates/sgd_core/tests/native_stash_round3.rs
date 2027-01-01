@@ -275,6 +275,44 @@ fn s3_applying_a_staged_state_leaves_orig_head_at_head() {
     apply_pair("a pop with a staged state", &|d| stashed(d, &staged_edit, false), true);
 }
 
+/// Nothing in the index is about untracked files, so the file stays as it is, with what only Git writes into it (here its
+/// notes on untracked files). A stash that brings anything else changes it, as Git does.
+#[test]
+fn untracked_files_that_come_back_leave_the_index_as_it_is() {
+    let index = |dir: &Path| std::fs::read(dir.join(".git/index")).unwrap();
+    let notes = |dir: &Path| index(dir).windows(4).any(|window| window == b"UNTR");
+    for (label, with_a_change, folder) in [("untracked", false, "new"), ("untracked_and_changed", true, "sub")] {
+        let setup = |dir: &Path| {
+            stashed(
+                dir,
+                &|dir| {
+                    write(dir, &format!("{folder}/n.txt"), "new\n");
+                    write(dir, "top.txt", "new\n");
+                    if with_a_change {
+                        write(dir, "a.txt", "one\ntwo\nfour\n");
+                    }
+                },
+                true,
+            );
+            git_ok(dir, &["update-index", "--force-untracked-cache"]);
+            git_ok(dir, &["status", "--porcelain"]);
+            assert!(notes(dir), "fixture: Git notes the untracked files");
+        };
+        let s = sides(&format!("rvs_alone_{label}"), &setup);
+        let before = index(&s.native);
+        let entry = first(&s.native);
+        native_dated(T0 + 900).apply_stash(&location(&s.native), &entry, false, &Cancel::new()).unwrap();
+        assert_eq!(index(&s.native) == before, !with_a_change, "{label}");
+        git_dated_ok(&s.command, T0 + 900, &["stash", "apply", "-q", "--index"]);
+        let state = |dir: &Path| {
+            let entries = git_ok(dir, &["ls-files", "--stage"]);
+            (git_ok(dir, &["status", "--porcelain", "--untracked-files=all"]), entries)
+        };
+        assert_eq!(state(&s.native), state(&s.command), "{label}");
+        assert!(!s.native.join(".git/index.lock").exists());
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------------- S4
 
 /// S4: with `core.logAllRefUpdates=false` an existing HEAD log still gets Git's "reset: moving to HEAD" line.

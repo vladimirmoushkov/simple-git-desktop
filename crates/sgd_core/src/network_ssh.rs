@@ -1190,6 +1190,12 @@ pub(crate) fn fingerprint(key: &[u8]) -> String {
     format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(key)))
 }
 
+/// The SHA-256 in what [`fingerprint`] has made.
+// id-lint: the digest of a key or a certificate
+pub(crate) fn hash_in(fingerprint: &str) -> Option<[u8; 32]> {
+    STANDARD_NO_PAD.decode(fingerprint.strip_prefix("SHA256:")?).ok()?.try_into().ok()
+}
+
 /// The key type written at the start of a key in wire format.
 pub(crate) fn key_type_of(key: &[u8]) -> Option<String> {
     let length = u32::from_be_bytes(key.get(..4)?.try_into().ok()?) as usize;

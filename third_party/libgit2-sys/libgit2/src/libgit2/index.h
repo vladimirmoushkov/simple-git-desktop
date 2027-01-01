@@ -159,6 +159,13 @@ GIT_INLINE(unsigned char *) git_index__checksum(git_index *index)
 /* If the path is conflicted, move it from the index to reuc. */
 int git_index__conflict_to_reuc(git_index *index, const char *path);
 
+/*
+ * Simple Git Desktop: README.md, patch 159. git_index_add without its question
+ * whether the object is there: for a blob that the caller has just written
+ * (git_odb__write_told).
+ */
+extern int git_index__add_written(git_index *index, const git_index_entry *source_entry);
+
 /* Copy the current entries vector *and* increment the index refcount.
  * Call `git_index__release_snapshot` when done.
  */

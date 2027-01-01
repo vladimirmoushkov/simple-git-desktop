@@ -31,11 +31,19 @@ mod at_its_end;
 #[cfg(not(windows))]
 #[path = "native_push_connection/closes.rs"]
 mod closes;
+#[path = "native_push_connection/cut_off.rs"]
+mod cut_off;
+#[path = "native_push_connection/facts.rs"]
+mod facts;
+#[path = "native_push_connection/kinds.rs"]
+mod kinds;
 #[path = "native_push_connection/last_part.rs"]
 mod last_part;
 #[cfg(not(windows))]
 #[path = "native_push_connection/once_more.rs"]
 mod once_more;
+#[path = "native_push_connection/one_connection.rs"]
+mod one_connection;
 #[path = "native_push_connection/refused.rs"]
 mod refused;
 #[path = "native_push_connection/sign_in.rs"]

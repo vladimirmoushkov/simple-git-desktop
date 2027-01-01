@@ -218,6 +218,27 @@ typedef int GIT_CALLBACK(git_packbuilder_foreach_cb)(void *buf, size_t size, voi
 GIT_EXTERN(int) git_packbuilder_foreach(git_packbuilder *pb, git_packbuilder_foreach_cb cb, void *payload);
 
 /**
+ * Simple Git Desktop: an object in the list of a packbuilder, with what the
+ * list knows of it. Anything but 0 ends the listing.
+ */
+typedef int GIT_CALLBACK(git_packbuilder_object_cb)(
+	const git_oid *id,
+	git_object_t type,
+	size_t size,
+	void *payload);
+
+/**
+ * Simple Git Desktop: tell each object in the list of the packbuilder. No
+ * object is read.
+ *
+ * @param pb the packbuilder
+ * @param cb the callback to call with each object
+ * @param payload the payload for the callback
+ * @return 0, or what the callback returned when that wasn't 0
+ */
+GIT_EXTERN(int) git_packbuilder_foreach_object(git_packbuilder *pb, git_packbuilder_object_cb cb, void *payload);
+
+/**
  * Get the total number of objects the packbuilder will write out
  *
  * @param pb the packbuilder

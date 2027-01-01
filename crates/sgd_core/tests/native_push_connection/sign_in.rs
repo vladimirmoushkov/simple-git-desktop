@@ -89,7 +89,7 @@ impl Place {
     }
 
     /// `whole`, `ask` (4 bytes) or `chunked`, `+` with a sign-in, and the status.
-    fn story(&self) -> String {
+    pub(super) fn story(&self) -> String {
         let one = |sent: &Sent| {
             let kind = match sent.size.as_str() {
                 "4" => "ask",
@@ -219,8 +219,15 @@ fn a_push_that_is_not_allowed_is_refused() {
             let place = Place::with_size(&format!("forbidden-{name}"), secure, options, size);
             place.sign_in(PASSWORD);
             let error = place.push().unwrap_err();
-            is_no_push(&place, &error);
             let said = format!("{error:#}");
+            // (Windows drops an answer that has come when the connection is reset. If WinHTTP was given all of the push before, a 403
+            // to the small request doesn't say that the push was refused, and it is told as open.)
+            if cfg!(windows) && name == "unread" && size != Size::Large && push_unsure(&error).is_some() {
+                println!("EVIDENCE|push requests|403 is lost, {size:?}, https {secure}|{}|{said}", place.story());
+                assert!(!place.arrived());
+                continue;
+            }
+            is_no_push(&place, &error);
             // (Windows drops an answer that has come when the connection is reset, so in the middle of a pack the reason can be
             // lost there; what `is_no_push` asks for stays)
             if cfg!(windows) && name == "in-the-pack" {
@@ -273,7 +280,12 @@ fn only_a_request_with_the_pack_can_have_arrived() {
                 assert!(pushed.is_ok(), "{pushed:?}");
             }
             assert!(place.arrived());
-            assert_eq!(posts, 1);
+            // (WinHTTP's client asks once with the small request whether a sign-in was wanted, as there was none: `cut_off`. This
+            // server drops that, too, and a small request that got no answer goes once more, on a new connection, as before a large
+            // push.)
+            let small = place.sent().iter().filter(|sent| sent.size == "4").count();
+            assert_eq!(posts - small, 1);
+            assert!(small == 0 || (cfg!(windows) && small <= 2), "the small request may go twice: {small}");
         }
     });
 }

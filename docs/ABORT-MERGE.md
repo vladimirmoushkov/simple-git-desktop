@@ -48,6 +48,8 @@ Refused by name, with nothing changed: a sparse checkout where a link stands in 
 - A file in conflict that is neither what the merge left (`AUTO_MERGE`) nor what HEAD has.
 - A staged file that is neither what the merge staged nor what HEAD has.
 
+What a file in conflict holds goes into the object store before the file is replaced, as `git add` would store it. A file that is still what the merge left has nothing of the person's in it: its object is there from the merge, and does not get a new time. (Git stores nothing in an abort.)
+
 Content is compared as `git add` would read it, so converted line ends are no difference. A deleted file and a submodule do not count: the file is in HEAD, and the folder is not touched. A file that was edited after it was staged is not in the count either, because it stops the abort.
 
 `AUTO_MERGE` can have been replaced from outside. It is not used when it cannot be read, when it was written more than 10 seconds before or after `MERGE_HEAD`, or when it has no entry for a file in conflict. Then every file in conflict and every staged file that is not HEAD's counts. What stays open: an `AUTO_MERGE` that another program writes within those 10 seconds, with an entry for every file in conflict, is believed. A file that equals it is then not counted.

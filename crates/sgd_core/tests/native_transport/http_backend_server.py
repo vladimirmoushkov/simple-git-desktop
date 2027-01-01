@@ -38,7 +38,9 @@ How a push may be refused (native_push_connection/sign_in.rs): --push-status STA
 before its body is read, and the connection is closed (401: only without a sign-in); --refuse-in-pack STATUS the same after
 100 KB of a push in chunks. --refuse-at BYTES is how much of the body is read before either of them (below zero: all),
 --refuse-late SECONDS how long they wait then, --refuse-cut BYTES how much of the answer comes; --small-window keeps the client
-from sending more than is read. --refuse-fetch STATUS is the same for the question for objects. --stray-status STATUS sends a second
+from sending more than is read. --refuse-hard: the connection is reset with the answer, which Windows drops then if nobody has read
+it; --refuse-lost: it is reset instead of an answer. Neither holds for the small request. --asks-after-push: Git gets
+the first push, its connection is reset instead of an answer, and from then on a sign-in is wanted. --refuse-fetch STATUS is the same for the question for objects. --stray-status STATUS sends a second
 answer a moment after the list. --slow-push SECONDS waits before the answer. --answer-first sends "go on" and the head of a
 success before it reads a push in chunks, --answer-late SECONDS waits before that. --pack-status STATUS is the answer to a push, but not to the small request before it; --push-type TYPE says
 what Git's answer to one is. `.pushes` has a line `PORT SIZE AUTH STATUS SHA1` for each request with a push, SIZE
@@ -50,6 +52,21 @@ end of the connection is theirs; `cut-length`, `cut-chunk` and `cut-close` leave
 chunks, and without either. --end-of list|rest: only these.
 For native_push_connection/at_its_end.rs: --behind FILE, --behind-to list|post|401|301. --trailers sends answers in chunks, with two
 fields after the last one. --list-status STATUS answers the list without a body, and --question-text BYTES gives a 401 one.
+--list-type TYPE and --objects-type TYPE say what the list, and the answer with objects, is.
+--distance MS: the server is so far away, there and back.
+--one HOW: the server takes one connection at a time. Another one is `closed` at once, stays `mute` (it gets no answer, nor TLS), or waits
+in the `queue` until the one before it has ended. `.came` and `.ended` have a line for each connection that came, and ended.
+--two-steps: a sign-in with NTLM, which needs the same connection for its two steps, and counts for that connection. (Any
+password is taken: the client's part is what is tested.)
+--by-operation: the header X-Operation says how its transfer is asked for a sign-in, by its beginning: `basic`, `ntlm` (as above),
+`digest`, or anything else for not at all. With `digest` the connection ends with each question, and a question is for one method;
+with `kept` in the name the connection stays, and with `all` a question is for every request. With `each` the connection ends with
+each answer that is no question, so that NTLM begins again with the next request. `.story` has a line for each answer: PORT OPERATION
+METHOD SIZE SIGN-IN STATUS, SIGN-IN being the kind and nothing of its content.
+--hold-at WHAT:N, WHAT being `question` (a 401), `GET` or `POST`: the Nth of a transfer whose X-Operation has `held` in it waits until
+there is a file `go` in the root. `.held` has a line when it waits. --then HOW is what comes then: `end`, the connection is closed
+without an answer, or `not-yet 103 Early Hints`, the request is read, that is said, and nothing more; with `taken 103 Early Hints`
+Git gets the request, too, as with --drop-push.
 """
 import argparse
 import base64
@@ -58,6 +75,7 @@ import io
 import json
 import os
 import re
+import select
 import socket
 import struct
 import time
@@ -68,6 +86,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 from urllib.parse import unquote, urlsplit
+from urllib.request import parse_http_list, parse_keqv_list
 
 ARGS = None
 REWRITES = []
@@ -89,6 +108,15 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def setup(self):
+        if ARGS.one and ARGS.tls_cert and not ARGS.distance:
+            self.request.do_handshake()
+        if ARGS.distance:
+            # the way there and back, for the connection and for TLS: each connection by itself, so that several can begin at once
+            time.sleep(ARGS.distance / 1000)
+            if ARGS.tls_cert:
+                select.select([self.request], [], [])
+                time.sleep(ARGS.distance / 1000)
+                self.request.do_handshake()
         super().setup()
         if ARGS.reset:
             # the end of the connection is a reset, and not the end TLS has
@@ -163,8 +191,77 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._hang_up()
 
+    # (of this connection: --two-steps)
+    signed_in = False
+
+    def _two_steps(self):
+        """Which message of NTLM the request has (1 or 3), or 0; and the first one."""
+        scheme, _, message = self.headers.get("Authorization", "").partition(" ")
+        message = base64.b64decode(message) if scheme == "NTLM" else b""
+        return (message[8], message) if message.startswith(b"NTLMSSP\0") else (0, message)
+
+    def _digest(self):
+        """Whether the sign-in with Digest (RFC 7616, MD5) is right, and whether it answers a question for this method."""
+        scheme, _, text = self.headers.get("Authorization", "").partition(" ")
+        said = parse_keqv_list(parse_http_list(text)) if scheme == "Digest" else {}
+        if said.get("username") != ARGS.user:
+            return False, False
+
+        def md5(*parts):
+            return hashlib.md5(":".join(parts).encode(), usedforsecurity=False).hexdigest()
+
+        middle = [said[name] for name in (("nonce", "nc", "cnonce", "qop") if "qop" in said else ("nonce",))]
+        wanted = md5(md5(ARGS.user, said["realm"], ARGS.password), *middle, md5(self.command, said["uri"]))
+        return said["response"] == wanted, self._named("all") or said["nonce"].startswith(self.command)
+
+    def _kind(self):
+        """How this request is asked for a sign-in, if at all."""
+        if ARGS.by_operation:
+            return self.headers.get("X-Operation", "").partition("-")[0]
+        return "ntlm" if ARGS.two_steps else "basic" if ARGS.user else ""
+
+    def _named(self, word):
+        """Whether the operation has this word in its name."""
+        return word in self.headers.get("X-Operation", "").split("-")
+
+    # (--hold-at: how many came)
+    came = 0
+
+    # (of this request: what comes of it, --then)
+    then = ""
+
+    def _hold(self, what):
+        """Waits where this one is to wait. What is to come of it then."""
+        wanted, _, nth = (ARGS.hold_at or "").partition(":")
+        operation = self.headers.get("X-Operation", "")
+        if what != wanted or "held" not in operation:
+            return ""
+        with LOG_LOCK:
+            Handler.came += 1
+            number = Handler.came
+        if number != int(nth):
+            return ""
+        log(operation, ".held")
+        until = time.monotonic() + 40
+        while not os.path.exists(os.path.join(ARGS.root, "go")) and time.monotonic() < until:
+            time.sleep(0.005)
+        return ARGS.then or ""
+
+    def _not_yet(self):
+        """All that comes is that there is no answer yet."""
+        self.wfile.write(f"HTTP/1.1 {self.then.partition(' ')[2]}\r\n\r\n".encode())
+        self._hang_up()
+
+    account = None
+
     def _authorized(self):
-        if not ARGS.user:
+        kind = self._kind()
+        if kind == "ntlm":
+            self.signed_in = self.signed_in or self._two_steps()[0] == 3
+            return self.signed_in
+        if kind == "digest":
+            return all(self._digest())
+        if kind != "basic" or (ARGS.asks_after_push and not Handler.has_taken):
             return True
         header = self.headers.get("Authorization", "")
         if not header.startswith("Basic "):
@@ -181,8 +278,26 @@ class Handler(BaseHTTPRequestHandler):
         self.account = user
         return True
 
-    # (how many pushes came: for what happens to the first ones only)
+    def _question(self):
+        if self._kind() == "digest":
+            stale = ", stale=true" if self._digest()[0] else ""
+            return f'Digest realm="sgd test", qop="auth", algorithm=MD5, nonce="{self.command}{time.monotonic_ns()}"{stale}'
+        if self._kind() != "ntlm":
+            return 'Basic realm="sgd test"'
+        step, message = self._two_steps()
+        if step != 1:
+            return "NTLM"
+        # [MS-NLMP] 2.2.1.2: the flags are the client's, with a target and what is said of it, and without OEM names
+        name = "SGD".encode("utf-16-le")
+        info = b"".join(struct.pack("<HH", kind, len(name)) + name for kind in (2, 1)) + bytes(4)
+        flags = (struct.unpack_from("<I", message, 12)[0] | 0x00820001) & ~0x00000002
+        answer = b"NTLMSSP\0" + struct.pack("<IHHII", 2, len(name), len(name), 56, flags) + b"01234567" + bytes(8)
+        answer += struct.pack("<HHIBBHBBBB", len(info), len(info), 56 + len(name), 6, 1, 7600, 0, 0, 0, 15) + name + info
+        return "NTLM " + base64.b64encode(answer).decode()
+
+    # (how many pushes came: for what happens to the first ones only; and --asks-after-push)
     pushes = 0
+    has_taken = False
     # (of this connection, and how many connections were closed on a request)
     requests = 0
     hung_up = 0
@@ -210,6 +325,11 @@ class Handler(BaseHTTPRequestHandler):
         return "auth" if self.headers.get("Authorization") else "anon"
 
     def send_response(self, status, message=None):
+        if ARGS.by_operation:
+            kind = (self.headers.get("Authorization") or "-").split(" ")[0]
+            kind += str(self._two_steps()[0]) if kind == "NTLM" else ""
+            size = self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding") or "0"
+            log(f"{self.client_address[1]} {self.headers.get('X-Operation', '-')} {self.command} {size} {kind} {status}", ".story")
         if ARGS.interim:
             lines = ["HTTP/1.1 " + ARGS.interim[0], *ARGS.interim[1:], "", ""]
             for _ in range(ARGS.interim_times if ARGS.interim_every else 1):
@@ -235,6 +355,11 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def _reset(self):
+        """The connection ends at once when this request is done with."""
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.close_connection = True
+
     def _refuse(self, status, at=0):
         """Answers, and closes the connection, when `at` bytes of the body are read."""
         at = at if ARGS.refuse_at is None else ARGS.refuse_at
@@ -245,6 +370,10 @@ class Handler(BaseHTTPRequestHandler):
         time.sleep(ARGS.refuse_late)
         if self.path.endswith("/git-receive-pack"):
             self._push(status)
+        if (ARGS.refuse_hard or ARGS.refuse_lost) and self.headers.get("Content-Length") != "4":
+            self._reset()
+            if ARGS.refuse_lost:
+                return
         if ARGS.refuse_cut:
             head = f"HTTP/1.1 {status} {self.responses[status][0]}\r\nContent-Length: 0\r\n"
             self.wfile.write(head.encode()[:ARGS.refuse_cut])
@@ -262,6 +391,7 @@ class Handler(BaseHTTPRequestHandler):
         self.begun, self.chunks = time.monotonic(), 0
         self.connection.settimeout(None)
         log(f"{self.client_address[1]} {self.command}", ".served")
+        time.sleep(ARGS.distance / 1000)
         if ARGS.close_silently or ARGS.reset:
             self.close_connection = True
         if ARGS.reset == "request":
@@ -270,6 +400,10 @@ class Handler(BaseHTTPRequestHandler):
         own = [f"{name}: {value}" for name, value in self.headers.items() if name.lower().startswith("x-")]
         if own:
             log(", ".join(own), ".own")
+            log(f"{self.client_address[1]} {', '.join(own)}", ".whose")
+        self.then = self._hold(self.command)
+        if self.then == "end":
+            return self._hang_up()
         counts = ARGS.hang_up_on == self.command and (self.headers.get("Authorization") or not ARGS.hang_up_signed)
         if counts and ARGS.hang_up_then_silent and Handler.hung_up:
             time.sleep(3600)
@@ -336,6 +470,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST" and parts.path.endswith("/git-upload-pack"):
             # what the client says it has, one request a line
             log(" ".join(have.decode() for have in re.findall(rb"have ([0-9a-f]{40,64})\n", body)), ".haves")
+        if self.then.startswith("not-yet"):
+            return self._not_yet()
         if push and len(body) > 4:
             with LOG_LOCK:
                 Handler.pushes += 1
@@ -373,8 +509,11 @@ class Handler(BaseHTTPRequestHandler):
             log(f"{self.command} {self.path} 401 {authed}")
             if push:
                 self._push(401, body)
+            self._hold("question")
             self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="sgd test"')
+            self.send_header("WWW-Authenticate", self._question())
+            if self._kind() == "digest" and not self._named("kept"):
+                self.send_header("Connection", "close")
             if ARGS.endless_question and self.command == "POST":
                 self.send_header("Content-Length", "100")
                 self.end_headers()
@@ -400,6 +539,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST":
             log(f"{parts.path} body={len(body)} chunks={self.chunks} received in {asked - self.begun:.3f} s, "
                 f"answered by Git in {time.monotonic() - asked:.3f} s", ".uploads")
+        if self.then.startswith("taken"):
+            return self._not_yet()
+        if ARGS.asks_after_push and push and len(body) > 4 and not Handler.has_taken:
+            Handler.has_taken = True
+            self._push(0, body)
+            return self._reset()
         if ARGS.drop_push and parts.path.endswith("/git-receive-pack"):
             if push:
                 self._push(0, body)
@@ -439,11 +584,13 @@ class Handler(BaseHTTPRequestHandler):
         for name, value in headers:
             if push and len(body) > 4 and ARGS.push_type and name.lower() == "content-type":
                 value = ARGS.push_type
+            if name.lower() == "content-type" and not push:
+                value = (ARGS.list_type if self.command == "GET" else ARGS.objects_type) or value
             self.send_header(name, value)
         if ARGS.end and (ARGS.end_of != "rest" if self.command == "GET" else ARGS.end_of != "list" and len(body) > 4):
             return self._end(payload)
         self.send_header("Content-Length", str(len(payload)))
-        if ARGS.say_close:
+        if ARGS.say_close or (ARGS.by_operation and self._named("each")):
             self.send_header("Connection", "close")
         if ARGS.http_1_0:
             self.send_header("Connection", "keep-alive")
@@ -573,6 +720,34 @@ def watch_parent():
 
 
 class Server(ThreadingHTTPServer):
+    # (--one: the ports of the connections that are open, and the others)
+    open = set()
+    others = []
+
+    def process_request(self, request, client_address):
+        log(f"{client_address[1]}", ".came")
+        if ARGS.one == "queue":
+            return self.process_request_thread(request, client_address)
+        # (the end of the one before may be on its way)
+        for _ in range(20):
+            if not (ARGS.one and self.open):
+                break
+            time.sleep(0.01)
+        else:
+            if ARGS.one == "mute":
+                return self.others.append(request)
+            log(f"{client_address[1]}", ".ended")
+            return request.close()
+        self.open.add(client_address[1])
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.open.discard(client_address[1])
+            log(f"{client_address[1]}", ".ended")
+
     def server_bind(self):
         if ARGS.small_window:
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
@@ -621,6 +796,9 @@ def main():
     p.add_argument("--hang-up-saying", choices=["nonsense", "half"])
     p.add_argument("--reset", choices=["connection", "request", "answer"])
     p.add_argument("--refuse-unread", type=int)
+    p.add_argument("--refuse-hard", action="store_true")
+    p.add_argument("--refuse-lost", action="store_true")
+    p.add_argument("--asks-after-push", action="store_true")
     p.add_argument("--refuse-in-pack", type=int)
     p.add_argument("--refuse-at", type=int)
     p.add_argument("--refuse-late", type=float, default=0)
@@ -644,6 +822,14 @@ def main():
     p.add_argument("--list-status", type=int)
     p.add_argument("--trailers", action="store_true")
     p.add_argument("--question-text", type=int, default=0)
+    p.add_argument("--two-steps", action="store_true")
+    p.add_argument("--by-operation", action="store_true")
+    p.add_argument("--hold-at")
+    p.add_argument("--then")
+    p.add_argument("--list-type")
+    p.add_argument("--objects-type")
+    p.add_argument("--distance", type=float, default=0)
+    p.add_argument("--one", choices=["closed", "mute", "queue"])
     p.add_argument("--redirect-from")
     p.add_argument("--redirect-to")
     p.add_argument("--redirect-host", help="absolute origin for the Location header, e.g. http://127.0.0.1:1234")
@@ -670,7 +856,8 @@ def main():
             context.set_ciphers("ALL:@SECLEVEL=0")
             only = ssl.TLSVersion["TLSv" + ARGS.tls_version.replace(".", "_").removesuffix("_0")]
             context.minimum_version = context.maximum_version = only
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.socket = context.wrap_socket(server.socket, server_side=True,
+                                             do_handshake_on_connect=not (ARGS.distance or ARGS.one))
     print(f"READY {server.server_address[1]}", flush=True)
     try:
         server.serve_forever()

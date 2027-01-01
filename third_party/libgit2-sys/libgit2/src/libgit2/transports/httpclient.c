@@ -30,6 +30,8 @@ static git_http_auth_scheme auth_schemes[] = {
 	{ GIT_HTTP_AUTH_NEGOTIATE, "Negotiate", GIT_CREDENTIAL_DEFAULT, git_http_auth_negotiate },
 	{ GIT_HTTP_AUTH_NTLM, "NTLM", GIT_CREDENTIAL_USERPASS_PLAINTEXT, git_http_auth_ntlm },
 	{ GIT_HTTP_AUTH_BASIC, "Basic", GIT_CREDENTIAL_USERPASS_PLAINTEXT, git_http_auth_basic },
+	/* Simple Git Desktop: only to say what was asked for */
+	{ GIT_HTTP_AUTH_DIGEST, "Digest", GIT_CREDENTIAL_USERPASS_PLAINTEXT, git_http_auth_dummy },
 };
 
 /*
@@ -215,6 +217,69 @@ static void keep_retry_after(git_http_response *response, git_str *value)
 	response->retry_after[value->size] = '\0';
 }
 
+/* Simple Git Desktop: no more challenges of one answer are kept; no server has as many */
+#define MOST_CHALLENGES 64
+
+/*
+ * Simple Git Desktop: where the next challenge of a header line begins, or NULL.
+ * One line may hold several. Commas stand between them and between the
+ * parameters of each, where a "=" follows the name (RFC 9110, 11.6.1). What
+ * stands in quotes is no challenge, also when they never end.
+ */
+static const char *next_challenge(const char *at)
+{
+	bool quoted = false;
+
+	for (; *at; at++) {
+		if (quoted && *at == '\\' && at[1]) {
+			at++;
+		} else if (*at == '"') {
+			quoted = !quoted;
+		} else if (*at == ',' && !quoted) {
+			const char *name = at + 1 + strspn(at + 1, " \t,");
+			const char *end = name + strcspn(name, " \t,=\"");
+
+			if (end > name && end[strspn(end, " \t")] != '=')
+				return name;
+
+			/* (each byte is read once or twice, however many commas there are) */
+			at = name - 1;
+		}
+	}
+
+	return NULL;
+}
+
+/* Each challenge of a line by itself: upstream read the first one only. */
+static int add_challenges(git_vector *challenges, const char *line)
+{
+	const char *next;
+
+	for (; line && git_vector_length(challenges) < MOST_CHALLENGES; line = next) {
+		size_t len;
+		char *dup;
+
+		next = next_challenge(line);
+		len = next ? (size_t)(next - line) : strlen(line);
+
+		while (next && len && strchr(" \t,", line[len - 1]))
+			len--;
+
+		if (!len)
+			continue;
+
+		dup = git__strndup(line, len);
+		GIT_ERROR_CHECK_ALLOC(dup);
+
+		if (git_vector_insert(challenges, dup) < 0) {
+			git__free(dup);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
 static int on_header_complete(git_http_parser *parser)
 {
 	http_parser_context *ctx = (http_parser_context *) parser->data;
@@ -255,16 +320,10 @@ static int on_header_complete(git_http_parser *parser)
 	           !strcasecmp("chunked", value->ptr)) {
 			ctx->response->chunked = 1;
 	} else if (!strcasecmp("Proxy-Authenticate", git_str_cstr(name))) {
-		char *dup = git__strndup(value->ptr, value->size);
-		GIT_ERROR_CHECK_ALLOC(dup);
-
-		if (git_vector_insert(&client->proxy.auth_challenges, dup) < 0)
+		if (add_challenges(&client->proxy.auth_challenges, value->ptr) < 0)
 			return -1;
 	} else if (!strcasecmp("WWW-Authenticate", name->ptr)) {
-		char *dup = git__strndup(value->ptr, value->size);
-		GIT_ERROR_CHECK_ALLOC(dup);
-
-		if (git_vector_insert(&client->server.auth_challenges, dup) < 0)
+		if (add_challenges(&client->server.auth_challenges, value->ptr) < 0)
 			return -1;
 	} else if (!strcasecmp("Location", name->ptr)) {
 		if (response->location) {

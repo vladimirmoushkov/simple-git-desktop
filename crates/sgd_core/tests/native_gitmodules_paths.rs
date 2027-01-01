@@ -4,7 +4,7 @@
 mod common;
 
 use common::Sandbox;
-use sgd_core::{Cancel, Change, Git};
+use sgd_core::{Cancel, Change, Git, SubmoduleCheckout};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -101,6 +101,16 @@ fn every_way(case: &Case, submodule: &str) {
         Err(error) => format!("{error:#}"),
     };
     line("status", self::git(global, work, &["status"]).0, status);
+    // (what changed inside the submodule is a question of its own)
+    let checkout = SubmoduleCheckout {
+        path: submodule.to_string(),
+        directory: work.join(submodule),
+        git_directory: work.join(submodule).join(".git"),
+        stamp: String::new(),
+    };
+    let inside = engine.count_changes_inside(&checkout, 10, &Cancel::new());
+    let inside = inside.map_or_else(|error| format!("{error:#}"), |count| format!("{count} inside"));
+    line("inside", self::git(global, work, &["status", "--porcelain"]).0, inside);
     let list = engine.list_submodules(&location).map(|list| list.len());
     line("submodule list", self::git(global, work, &["submodule", "status"]).0, format!("{list:?}"));
     line("history's files", true, said(engine.commit_files(&location, "HEAD", None)));
@@ -258,8 +268,8 @@ fn every_path_and_every_depth_gives_an_answer() {
         }
         // What is too deep to be read is said, not passed over.
         if case == "deep" {
-            let status = stdout.lines().find(|line| line.contains("WAY status:")).unwrap_or_default();
-            assert!(status.contains("nested more than") || status.contains("[\"s\"]"), "{status}");
+            let inside = stdout.lines().find(|line| line.contains("WAY inside:")).unwrap_or_default();
+            assert!(inside.contains("nested more than") || inside.contains("1 inside"), "{inside}");
         }
     }
     assert!(failures.is_empty(), "{} of {} cases failed:\n{}", failures.len(), cases.len(), failures.join("\n"));

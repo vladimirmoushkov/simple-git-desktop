@@ -1322,6 +1322,29 @@ static int index_entry_alloc(git_index_entry **out, const char *path)
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 160. Whether Windows doesn't read `path`
+ * as the name of one file below a folder.
+ */
+static bool is_invalid_on_windows(const char *path)
+{
+#ifdef GIT_WIN32
+	const char *at;
+
+	if (path[0] == '\\' || (git__isalpha(path[0]) && path[1] == ':'))
+		return true;
+
+	for (at = strchr(path, '\\') ? strstr(path, "..") : NULL; at; at = strstr(at + 1, "..")) {
+		if ((at == path || at[-1] == '/' || at[-1] == '\\') &&
+		    (at[2] == '\0' || at[2] == '/' || at[2] == '\\'))
+			return true;
+	}
+#else
+	GIT_UNUSED(path);
+#endif
+	return false;
+}
+
 /* When `from_workdir` is true, we will validate the paths to avoid placing
  * paths that are invalid for the working directory on the current filesystem
  * (eg, on Windows, we will disallow `GIT~1`, `AUX`, `COM1`, etc).  This
@@ -1335,7 +1358,8 @@ static int index_entry_create(
 	struct stat *st,
 	bool from_workdir)
 {
-	unsigned int path_valid_flags = GIT_PATH_REJECT_INDEX_DEFAULTS;
+	/* README.md, patch 160: what is added can be read again */
+	unsigned int path_valid_flags = GIT_PATH_REJECT_INDEX_DEFAULTS | GIT_FS_PATH_REJECT_EMPTY_COMPONENT;
 	uint16_t mode = 0;
 
 	/* always reject placing `.git` in the index and directory traversal.
@@ -1347,7 +1371,7 @@ static int index_entry_create(
 	if (st)
 		mode = st->st_mode;
 
-	if (!git_path_is_valid(repo, path, mode, path_valid_flags)) {
+	if (is_invalid_on_windows(path) || !git_path_is_valid(repo, path, mode, path_valid_flags)) {
 		git_error_set(GIT_ERROR_INDEX, "invalid path: '%s'", path);
 		return -1;
 	}
@@ -1517,11 +1541,23 @@ static int index_entry_dup_read(
 	bool *in_order)
 {
 	const char *rest = src->path;
+	git_str name = GIT_STR_INIT_CONST(NULL, SIZE_MAX);
 
 	if (before)
 		rest += checked_before(in_order, before, src->path);
 
-	if (!git_path_is_valid(INDEX_OWNER(index), rest, 0, GIT_PATH_REJECT_INDEX_DEFAULTS)) {
+	/*
+	 * README.md, patch 160: no part is empty. Two kinds of index are refused
+	 * by their extension, which is read later: a sparse one, where a folder is
+	 * an entry that ends in a slash, and a split one, with entries without name.
+	 */
+	name.ptr = (char *)rest;
+	if (S_ISDIR(src->mode) && git__suffixcmp(rest, "/") == 0)
+		name.size = strlen(rest) - 1;
+
+	if (*src->path && (is_invalid_on_windows(src->path) ||
+	    !git_path_str_is_valid(INDEX_OWNER(index), &name, 0,
+		GIT_PATH_REJECT_INDEX_DEFAULTS | GIT_FS_PATH_REJECT_EMPTY_COMPONENT))) {
 		git_error_set(GIT_ERROR_INDEX, "invalid path: '%s'", src->path);
 		return -1;
 	}
@@ -2172,7 +2208,8 @@ int git_index__fill(git_index *index, const git_vector *source_entries)
 }
 
 
-int git_index_add(git_index *index, const git_index_entry *source_entry)
+static int index_add(
+	git_index *index, const git_index_entry *source_entry, bool trust_id)
 {
 	git_index_entry *entry = NULL;
 	int ret;
@@ -2186,11 +2223,22 @@ int git_index_add(git_index *index, const git_index_entry *source_entry)
 	}
 
 	if ((ret = index_entry_dup(&entry, index, source_entry)) < 0 ||
-		(ret = index_insert(index, &entry, 1, true, true, false)) < 0)
+		(ret = index_insert(index, &entry, 1, true, true, trust_id)) < 0)
 		return ret;
 
 	git_tree_cache_invalidate_path(index->tree, entry->path);
 	return 0;
+}
+
+int git_index_add(git_index *index, const git_index_entry *source_entry)
+{
+	return index_add(index, source_entry, false);
+}
+
+/* Simple Git Desktop: README.md, patch 159 */
+int git_index__add_written(git_index *index, const git_index_entry *source_entry)
+{
+	return index_add(index, source_entry, true);
 }
 
 int git_index_remove(git_index *index, const char *path, int stage)
@@ -2206,6 +2254,273 @@ int git_index_remove(git_index *index, const char *path, int stage)
 		error = index_remove_entry(index, position);
 	}
 
+	return error;
+}
+
+/*
+ * Simple Git Desktop: README.md, patch 156. What `git_index__edit` has ready
+ * before it changes anything.
+ */
+struct index_edit {
+	git_vector gone;     /* the entries that go */
+	git_vector kept;     /* the others */
+	git_vector come;     /* copies of those that are entered */
+	git_vector existing; /* for each of these the entry that gets its content, or NULL */
+	git_vector entries;  /* the list as it's going to be */
+};
+
+static void edit_append(git_vector *to, const git_vector *from, size_t begin, size_t end)
+{
+	if (end > begin)
+		memcpy(to->contents + to->length, from->contents + begin, (end - begin) * sizeof(void *));
+
+	to->length += end - begin;
+}
+
+/* Whether an entry beside the one at `pos` counts as equal: names that differ in capitals only, or an odd file. */
+static bool is_doubled(const git_vector *entries, size_t pos)
+{
+	const git_index_entry *entry = entries->contents[pos];
+
+	return (pos > 0 && entries->_cmp(entries->contents[pos - 1], entry) == 0) ||
+		(pos + 1 < entries->length && entries->_cmp(entry, entries->contents[pos + 1]) == 0);
+}
+
+/*
+ * Whether one of `entries` is a file where `entry` has a folder or, from `pos`
+ * on, a file below the name of `entry`. In the first `checked` characters of
+ * its path there is no such folder.
+ */
+static bool is_in_the_way(
+	git_vector *entries,
+	git_vector_cmp search,
+	const git_index_entry *entry,
+	size_t pos,
+	size_t checked)
+{
+	const char *slash = entry->path + checked;
+	size_t length = strlen(entry->path), at;
+	int stage = GIT_INDEX_ENTRY_STAGE(entry);
+
+	for (; pos < entries->length; pos++) {
+		const struct entry_internal *other = entries->contents[pos];
+
+		if (other->pathlen <= length || memcmp(entry->path, other->path, length) != 0)
+			break;
+		if (other->path[length] == '/' && GIT_INDEX_ENTRY_STAGE(&other->entry) == stage)
+			return true;
+	}
+
+	for (; (slash = strchr(slash, '/')) != NULL; slash++) {
+		if (index_find_in_entries(&at, entries, search, entry->path, slash - entry->path, stage) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+static int edit_take_out(struct index_edit *edit, git_index *index, const char *const *paths, size_t length)
+{
+	git_vector *entries = &index->entries;
+	size_t i, from = 0, pos;
+
+	for (i = 0; i < length; i++) {
+		if (!paths[i] || (i && index->entries_cmp_path(paths[i - 1], paths[i]) >= 0)) {
+			git_error_set(GIT_ERROR_INDEX, "the paths to remove are not in the order of the index");
+			return -1;
+		}
+
+		if (git_vector_bsearch2(&pos, entries, index->entries_search_path, paths[i]) < 0)
+			continue;
+
+		while (pos > from && index->entries_cmp_path(
+				((git_index_entry *)entries->contents[pos - 1])->path, paths[i]) == 0)
+			pos--;
+
+		edit_append(&edit->kept, entries, from, pos);
+
+		for (from = pos; from < entries->length; from++) {
+			git_index_entry *entry = entries->contents[from];
+
+			if (index->entries_cmp_path(entry->path, paths[i]) != 0)
+				break;
+			if (is_doubled(entries, from))
+				return 1;
+			if (git_vector_insert(&edit->gone, entry) < 0)
+				return -1;
+		}
+	}
+
+	edit_append(&edit->kept, entries, from, entries->length);
+	return 0;
+}
+
+static int edit_put_in(
+	struct index_edit *edit, git_index *index, const git_index_entry *const *come, size_t length)
+{
+	git_vector *kept = &edit->kept;
+	size_t i, from = 0, pos, checked;
+	bool is_there, in_order;
+
+	for (i = 0; i < length; i++) {
+		const git_index_entry *before = i ? come[i - 1] : NULL;
+		git_index_entry *entry;
+		int stage;
+
+		if (!come[i] || !come[i]->path || (before && kept->_cmp(before, come[i]) >= 0)) {
+			git_error_set(GIT_ERROR_INDEX, "the entries to add are not in the order of the index");
+			return -1;
+		}
+
+		if (!valid_filemode(come[i]->mode)) {
+			git_error_set(GIT_ERROR_INDEX, "invalid entry mode");
+			return -1;
+		}
+
+		/* (only a file that is read may have an entry without a name, see there) */
+		if (!*come[i]->path) {
+			git_error_set(GIT_ERROR_INDEX, "invalid path: '%s'", come[i]->path);
+			return -1;
+		}
+
+		if (index_entry_dup_read(&entry, index, come[i], before ? before->path : NULL, &in_order) < 0)
+			return -1;
+
+		/* (as `git_index_add` enters it) */
+		edit->come.contents[edit->come.length++] = entry;
+		index_entry_adjust_namemask(entry, ((struct entry_internal *)entry)->pathlen);
+		entry->flags_extended |= GIT_INDEX_ENTRY_UPTODATE;
+		entry->mode = git_index__create_mode(entry->mode);
+
+		if (INDEX_OWNER(index) && (entry->mode & GIT_FILEMODE_COMMIT) != GIT_FILEMODE_COMMIT &&
+		    !git_object__is_valid(INDEX_OWNER(index), &entry->id, git_object__type_from_filemode(entry->mode)))
+			return -1;
+
+		stage = GIT_INDEX_ENTRY_STAGE(entry);
+		is_there = !index_find_in_entries(&pos, kept, index->entries_search, entry->path, 0, stage);
+		checked = before && GIT_INDEX_ENTRY_STAGE(before) == stage ?
+			checked_before(&in_order, before->path, entry->path) : 0;
+
+		if ((is_there && is_doubled(kept, pos)) ||
+		    is_in_the_way(kept, index->entries_search, entry, pos, checked) ||
+		    is_in_the_way(&edit->come, index->entries_search, entry, edit->come.length, checked))
+			return 1;
+
+		edit_append(&edit->entries, kept, from, pos);
+		edit->entries.contents[edit->entries.length++] = is_there ? kept->contents[pos] : entry;
+		edit->existing.contents[edit->existing.length++] = is_there ? kept->contents[pos] : NULL;
+		from = pos + is_there;
+	}
+
+	edit_append(&edit->entries, kept, from, kept->length);
+	return 0;
+}
+
+/* The memory that is needed once the index is being changed. */
+static int edit_room(const struct index_edit *edit, git_index *index)
+{
+	git_index_entrymap *map = &index->entries_map;
+	size_t added = edit->entries.length - edit->kept.length, buckets;
+
+	if (git_atomic32_get(&index->readers) > 0 &&
+	    git_vector_size_hint(&index->deleted, index->deleted.length + edit->gone.length) < 0)
+		return -1;
+
+	if (!git_index__names_are_mapped(index) || map->n_occupied + added <= map->upper_bound)
+		return 0;
+
+	buckets = ((size_t)map->size + added) * 2;
+	return git_index_entrymap_resize(map, max(buckets, map->n_buckets));
+}
+
+/* Nothing in here can fail. */
+static void edit_commit(struct index_edit *edit, git_index *index)
+{
+	git_index_entry *entry;
+	size_t i;
+
+	git_vector_foreach(&edit->gone, i, entry) {
+		git_tree_cache_invalidate_path(index->tree, entry->path);
+
+		if (git_index__names_are_mapped(index))
+			git_index_entrymap_remove_entry(&index->entries_map, entry, NULL);
+
+		if (git_atomic32_get(&index->readers) > 0)
+			git_vector_insert(&index->deleted, entry);
+		else
+			index_entry_free(entry);
+	}
+
+	git_vector_foreach(&edit->come, i, entry) {
+		git_index_entry *existing = edit->existing.contents[i];
+
+		git_tree_cache_invalidate_path(index->tree, entry->path);
+
+		if (existing) {
+			git_tree_cache_invalidate_path(index->tree, existing->path);
+			index_entry_cpy(existing, entry);
+			memcpy((char *)existing->path, entry->path, strlen(entry->path));
+		} else {
+			name_put(index, entry);
+			edit->come.contents[i] = NULL;
+		}
+	}
+
+	git_vector_swap(&index->entries, &edit->entries);
+
+	if (edit->gone.length || edit->come.length)
+		index->dirty = 1;
+}
+
+/*
+ * Takes the entries of the paths `gone` out, in all stages, and then enters
+ * `come` as `git_index_add` does, in one pass. Both lists are in the order of
+ * the index, and nothing is in one of them twice. A path of `gone` need not be
+ * in the index.
+ *
+ * 1, and nothing is changed: single edits would push other entries out (a file
+ * against a folder), or a name is there twice for this index. That is for them
+ * to do. An error changes nothing either.
+ */
+int git_index__edit(
+	git_index *index,
+	const char *const *gone,
+	size_t gone_length,
+	const git_index_entry *const *come,
+	size_t come_length)
+{
+	struct index_edit edit = {{ 0 }};
+	git_index_entry *entry;
+	size_t i;
+	int error;
+
+	GIT_ASSERT_ARG(index);
+	GIT_ASSERT_ARG(gone || !gone_length);
+	GIT_ASSERT_ARG(come || !come_length);
+
+	git_vector_sort(&index->entries);
+
+	if ((error = git_vector_init(&edit.gone, gone_length, NULL)) < 0 ||
+	    (error = git_vector_init(&edit.kept, index->entries.length, index->entries._cmp)) < 0 ||
+	    (error = git_vector_init(&edit.come, come_length, index->entries._cmp)) < 0 ||
+	    (error = git_vector_init(&edit.existing, come_length, NULL)) < 0 ||
+	    (error = git_vector_init(&edit.entries, index->entries.length + come_length, index->entries._cmp)) < 0 ||
+	    (error = edit_take_out(&edit, index, gone, gone_length)) != 0 ||
+	    (error = edit_put_in(&edit, index, come, come_length)) != 0 ||
+	    (error = edit_room(&edit, index)) < 0)
+		goto done;
+
+	edit_commit(&edit, index);
+
+done:
+	git_vector_foreach(&edit.come, i, entry)
+		index_entry_free(entry);
+
+	git_vector_dispose(&edit.gone);
+	git_vector_dispose(&edit.kept);
+	git_vector_dispose(&edit.come);
+	git_vector_dispose(&edit.existing);
+	git_vector_dispose(&edit.entries);
 	return error;
 }
 
@@ -3301,9 +3616,7 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
  */
 static git_hash_algorithm_t checksum_algorithm(const git_index *index)
 {
-	return index->oid_type == GIT_OID_SHA1 ?
-		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
-		git_oid_algorithm(index->oid_type);
+	return git_oid__checksum_algorithm(index->oid_type);
 }
 
 /*
@@ -3394,7 +3707,7 @@ static int parse_index_with(
 	const char *last = NULL;
 	const char *before = NULL;
 	const git_index_entry *previous = NULL;
-	bool ordered = true;
+	bool ordered = true, needs_extension = false;
 	const char *empty = "";
 
 #define seek_forward(_increase) { \
@@ -3441,6 +3754,7 @@ static int parse_index_with(
 			last = entry->path;
 		before = entry->path;
 		previous = entry;
+		needs_extension |= !*entry->path || S_ISDIR(entry->mode);
 
 		seek_forward(entry_size);
 	}
@@ -3459,6 +3773,12 @@ static int parse_index_with(
 		}
 
 		seek_forward(extension_size);
+	}
+
+	/* README.md, patch 160: it was no split and no sparse index */
+	if (needs_extension) {
+		error = index_error_invalid("invalid entry");
+		goto done;
 	}
 
 	if (buffer_size != checksum_size) {

@@ -18,16 +18,17 @@ const REPOSITORIES: usize = 16;
 static PROVED: Mutex<Vec<(PathBuf, Stamp)>> = Mutex::new(Vec::new());
 
 /// What tells an index file: the kind of its ids, its version and its checksum.
-#[derive(Clone, PartialEq, Eq)]
-struct Stamp {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Stamp {
     ids: Format,
     version: [u8; 4],
     checksum: Vec<u8>,
 }
 
 impl Stamp {
-    /// `None` for a checksum of zeros (`index.skipHash`), which every index can have.
-    fn of(ids: Format, bytes: &[u8]) -> Option<Stamp> {
+    /// Of `bytes` that were read as an index without an error: the checksum was compared with them then. `None` for one of zeros
+    /// (`index.skipHash`), which every index can have.
+    pub(super) fn of(ids: Format, bytes: &[u8]) -> Option<Stamp> {
         let version = bytes.get(4..8)?.try_into().ok()?;
         let checksum = &bytes[bytes.len().checked_sub(ids.raw_len()).filter(|end| *end >= 12)?..];
         checksum.iter().any(|byte| *byte != 0).then(|| Stamp { ids, version, checksum: checksum.to_vec() })

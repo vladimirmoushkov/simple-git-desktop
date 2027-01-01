@@ -43,6 +43,7 @@ use super::guards::{self, FilterCheck, IndexView};
 use super::index_txn::{PushedOut, Settings};
 use super::path_rules::{self, System};
 use super::sparse_move::Border;
+use super::takeover::Taken;
 use super::worktree_lfs;
 use super::worktree_writer::{
     self as writer, GITLINK, Job, Kind, Looked, Prepared, Replace, SYMLINK, Seen, Token, can_replace, look_once,
@@ -166,7 +167,7 @@ impl Wording {
     /// The way back from a switch that stopped halfway.
     pub const WAY_BACK: Wording = Wording {
         verb: "the way back",
-        keep_advice: "Keep a copy of them, discard their changes, and go back again.",
+        keep_advice: "Please move them out of the repository's folder before you go back.",
         move_advice: "Please move or remove them before you go back.",
         spelling_advice: RENAME_IT,
         during: "the switch was being taken back",
@@ -302,7 +303,10 @@ pub fn untracked_overwritten(paths: &[String], wording: &Wording) -> anyhow::Err
 }
 
 struct Listing {
+    /// Those that [`Asked`] has, when there are many.
     names: HashSet<OsString>,
+    /// It was not read to its end, because a look at a name itself has the same answer here (see [`Disk::list`]).
+    tells_apart: bool,
     folded: OnceLock<HashMap<String, String>>,
 }
 
@@ -323,10 +327,121 @@ impl Listing {
     }
 }
 
+/// The names that the paths of a move have in them. A folder can have very many others, which are not kept: nobody asks for
+/// them.
+struct Asked<'a> {
+    changes: &'a [Change],
+    /// In small letters (ASCII). Made when a folder with many names comes.
+    names: OnceLock<HashSet<Vec<u8>>>,
+    /// So many names are kept without a question.
+    few: usize,
+    /// So many names are read in the time that Windows takes to answer for one (see [`Disk::by_name`]).
+    price: usize,
+    /// Whether a folder says that capitals don't count in it (the same).
+    ignores_capitals: fn(&Path) -> bool,
+}
+
+impl<'a> Asked<'a> {
+    fn of(changes: &'a [Change]) -> Asked<'a> {
+        let few = 4 * changes.len() + 1000;
+        Asked { changes, names: OnceLock::new(), few, price: 40, ignores_capitals }
+    }
+
+    /// Whether a look can ask for `name`, or for one that differs from it only in capitals. `small` is room to work in.
+    fn has(&self, name: &OsStr, small: &mut Vec<u8>) -> bool {
+        let names = self.names.get_or_init(|| {
+            let parts = self.changes.iter().flat_map(|change| change.path.split('/'));
+            parts.map(|part| part.to_ascii_lowercase().into_bytes()).collect()
+        });
+        // (one that is not text is no part of a path here)
+        let Some(name) = name.to_str() else { return false };
+        small.clear();
+        small.extend(name.bytes().map(|byte| byte.to_ascii_lowercase()));
+        names.contains(small.as_slice())
+    }
+
+    /// Whether none of the names can open a file that is listed under another one, but for capitals: accents have several
+    /// spellings, and `LONGNA~1` can be the short name of a longer one.
+    fn are_plain(&self) -> bool {
+        self.changes.iter().all(|change| change.path.bytes().all(|byte| byte.is_ascii() && byte != b'~'))
+    }
+}
+
+/// Whether `folder` holds `name` and does not find it in other capitals. (Asked of the folder itself: on Linux it can be the
+/// setting of one folder.)
+fn tells_capitals_apart(folder: &Path, name: &str) -> bool {
+    let swap =
+        |byte: char| if byte.is_ascii_lowercase() { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() };
+    let other: String = name.chars().map(swap).collect();
+    // (the name itself last: a file that went meanwhile says nothing)
+    name != other
+        && std::fs::symlink_metadata(folder.join(other)).is_err_and(|error| crate::not_there::is_absent(&error))
+        && std::fs::symlink_metadata(folder.join(name)).is_ok()
+}
+
+/// The last name of `path` as the disk spells it, without opening the file, or the number of the system's error.
+#[cfg(windows)]
+fn name_on_disk(path: &Path) -> Result<OsString, i32> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+    };
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a structure of plain numbers, for which zero is a value.
+    let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let to = std::ptr::from_mut(&mut found).cast();
+    // SAFETY: the path ends with a zero, and `to` is the structure that is filled at this level.
+    let handle =
+        unsafe { FindFirstFileExW(path.as_ptr(), FindExInfoBasic, to, FindExSearchNameMatch, std::ptr::null(), 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1));
+    }
+    // SAFETY: the handle was opened just now.
+    unsafe { FindClose(handle) };
+    let end = found.cFileName.iter().position(|unit| *unit == 0).unwrap_or(found.cFileName.len());
+    Ok(OsString::from_wide(&found.cFileName[..end]))
+}
+
+/// Whether `folder`, the path by which it was listed, says of itself that capitals don't count in it. An older Windows and
+/// some file systems don't say it. (Nobody is kept from the folder meanwhile: the open shares everything.)
+#[cfg(windows)]
+fn ignores_capitals(folder: &Path) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FileCaseSensitiveInfo, GetFileInformationByHandleEx};
+    // (for its attributes only, FILE_READ_ATTRIBUTES; it is a folder, FILE_FLAG_BACKUP_SEMANTICS)
+    let open = std::fs::File::options().access_mode(0x80).custom_flags(0x0200_0000).open(folder);
+    let Ok(open) = open else { return false };
+    let mut flags = u32::MAX;
+    let to = std::ptr::from_mut(&mut flags).cast();
+    // SAFETY: the handle is open for the length of the call, and the answer is one number of four bytes.
+    let said = unsafe { GetFileInformationByHandleEx(open.as_raw_handle(), FileCaseSensitiveInfo, to, 4) };
+    said != 0 && flags & 1 == 0
+}
+
+#[cfg(not(windows))]
+fn name_on_disk(_: &Path) -> Result<OsString, i32> {
+    Err(-1)
+}
+
+#[cfg(not(windows))]
+fn ignores_capitals(_: &Path) -> bool {
+    false
+}
+
 enum Listed {
     Missing,
     Unreadable,
     Folder(Listing),
+    /// What the disk said of each name that it was asked for ([`Disk::by_name`]): whether it is there. Nothing is known
+    /// of another.
+    Asked(HashMap<String, bool>),
+}
+
+/// What [`Disk::listing`] has for a name: the list, or whether it is there, as the disk said.
+enum Known<'a> {
+    Listing(&'a Listing),
+    Asked(bool),
 }
 
 /// The folders that the threads of one look ahead have listed. Who needs a folder first lists it for all; the others wait
@@ -336,14 +451,18 @@ enum Listed {
 /// lists the folder itself. The panic goes on in the calling thread when all are done. (A folder that is missing or cannot
 /// be read is an answer like any other.)
 #[derive(Default)]
-struct SharedListings(Mutex<HashMap<PathBuf, Arc<OnceLock<Arc<Listed>>>>>);
+struct SharedListings(Mutex<HashMap<Wanted, Arc<OnceLock<Arc<Listed>>>>>);
+
+/// A folder, and whether all of its names are wanted ([`Disk::list`]).
+type Wanted = (PathBuf, bool);
 
 impl SharedListings {
-    fn get(&self, folder: &Path, list: impl FnOnce() -> Listed) -> Arc<Listed> {
+    /// `whole`: see [`Disk::list`].
+    fn get(&self, folder: &Path, whole: bool, list: impl FnOnce() -> Listed) -> Arc<Listed> {
         // (the other folders are free while this one is read)
         let place = {
             let mut folders = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(folders.entry(folder.to_path_buf()).or_default())
+            Arc::clone(folders.entry((folder.to_path_buf(), whole)).or_default())
         };
         Arc::clone(place.get_or_init(|| Arc::new(list())))
     }
@@ -365,6 +484,7 @@ struct Disk<'a> {
     recorded: Option<String>,
     /// Exact paths of temporary files of an earlier stopped move (hidden from the comparison).
     stale: &'a HashSet<String>,
+    asked: &'a Asked<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -395,15 +515,26 @@ enum Look {
 
 impl<'a> Disk<'a> {
     /// The names in `folder`, as the disk has them now.
-    fn list(&self, folder: &Path) -> Listed {
+    ///
+    /// They are read to find a file that has the name in another spelling. A folder with very many is left after the first on
+    /// Linux, where it tells the spellings apart and nobody asks for other capitals: each name is looked at anyway. (To
+    /// read 100,000 names took 60 ms of a switch that changes 1,000 of them.)
+    ///
+    /// `whole`: every name is read and kept, however many there are.
+    fn list(&self, folder: &Path, whole: bool) -> Listed {
         #[cfg(test)]
         LISTED.lock().unwrap().push(folder.to_path_buf());
         match std::fs::read_dir(folder) {
             Ok(entries) => {
                 let mut names = HashSet::new();
                 let here = self.relative(folder);
-                let mut failed = false;
-                for entry in entries {
+                let (mut failed, mut tells_apart) = (false, false);
+                let (mut are_many, mut small) = (false, Vec::new());
+                let mut ask_at = None;
+                for (read, entry) in entries.enumerate() {
+                    if are_many && let Some(asked) = self.by_name(folder, &here, read, &mut ask_at) {
+                        return Listed::Asked(asked);
+                    }
                     match entry {
                         Ok(entry) => {
                             let name = entry.file_name();
@@ -422,25 +553,120 @@ impl<'a> Disk<'a> {
                                     .to_str()
                                     .filter(|name| !name.is_ascii())
                                     .map(|name| crate::same_names::listed(folder, name, self.composes).into_owned());
-                                names.insert(counts.map_or(name, OsString::from));
+                                let name = counts.map_or(name, OsString::from);
+                                if !are_many || self.asked.has(&name, &mut small) {
+                                    names.insert(name);
+                                }
+                                if !whole && !are_many && names.len() > self.asked.few {
+                                    are_many = true;
+                                    tells_apart = cfg!(target_os = "linux")
+                                        && !self.ignorecase
+                                        && self.stale.is_empty()
+                                        && self.asked.are_plain()
+                                        && names
+                                            .iter()
+                                            .filter_map(|name| name.to_str())
+                                            .filter(|name| name.bytes().any(|byte| byte.is_ascii_alphabetic()))
+                                            .take(3)
+                                            .any(|name| tells_capitals_apart(folder, name));
+                                    if tells_apart {
+                                        break;
+                                    }
+                                    names.retain(|name| self.asked.has(name, &mut small));
+                                }
                             }
                         }
                         Err(_) => failed = true,
                     }
                 }
-                if failed { Listed::Unreadable } else { Listed::Folder(Listing { names, folded: OnceLock::new() }) }
+                match failed {
+                    true => Listed::Unreadable,
+                    false => Listed::Folder(Listing { names, tells_apart, folded: OnceLock::new() }),
+                }
             }
             Err(error) if crate::not_there::is_absent(&error) => Listed::Missing,
             Err(_) => Listed::Unreadable,
         }
     }
 
-    fn listing(&mut self, folder: &Path) -> Result<Option<&Listing>, String> {
-        if !self.listings.contains_key(folder) {
-            let listed = match self.shared {
-                Some(shared) => shared.get(folder, || self.list(folder)),
-                None => Arc::new(self.list(folder)),
+    /// Of a folder with very many names, `read` of which are read, those that a look can ask for, each asked of the
+    /// disk by itself, and whether it is there. For Windows, where capitals don't count, so that the look at a name
+    /// doesn't tell how the disk spells it. It begins when as many names are read as the questions cost (`ask_at`): it
+    /// never takes more than twice as long as the list.
+    ///
+    /// The disk answers with the name as it spells it. Only that very name counts, and the answer that there is no such
+    /// file, where the folder says that capitals don't count in it: in one where they do, the disk doesn't tell of a file
+    /// whose name differs only in them. Whatever else it says, None: the list is read to its end. So it is with a name
+    /// that Windows takes for a pattern or a device, or that can open a file with another one ([`Asked::are_plain`]), and
+    /// with files of a stopped move, which the list hides.
+    ///
+    /// - A folder that may not be listed is refused as ever: the list is begun in every case, and has given its first
+    ///   names here. An error further on in it is not met: of each name that is needed the system has said whether it
+    ///   is there.
+    /// - The names are those of the whole move, since the threads of a look ahead share what the first of them has
+    ///   listed.
+    /// - They are found by the folder's name whatever its capitals are: it can be listed in others than the paths have.
+    fn by_name(
+        &self,
+        folder: &Path,
+        here: &str,
+        read: usize,
+        ask_at: &mut Option<usize>,
+    ) -> Option<HashMap<String, bool>> {
+        if cfg!(not(windows)) || ask_at.is_some_and(|at| at != read) {
+            return None;
+        }
+        let names = self.asked.changes.iter().filter_map(|change| {
+            let below = match here {
+                "." => Some(change.path.as_str()),
+                _ => change.path.split_at_checked(here.len()).and_then(|(above, below)| {
+                    above.eq_ignore_ascii_case(here).then(|| below.strip_prefix('/')).flatten()
+                }),
             };
+            below?.split('/').next()
+        });
+        let names: HashSet<&str> = names.collect();
+        if ask_at.is_none() {
+            let is_clear = |name: &&str| !path_rules::cannot_be_held(name, System::Windows);
+            let can_ask = self.stale.is_empty() && self.asked.are_plain() && names.iter().all(is_clear);
+            *ask_at = Some(if can_ask { read.max(names.len().saturating_mul(self.asked.price)) } else { usize::MAX });
+        }
+        if *ask_at != Some(read) {
+            return None;
+        }
+        let answer = |name: &str| match name_on_disk(&folder.join(name)) {
+            Ok(there) if there == *name => Some((name.to_string(), true)),
+            // (ERROR_FILE_NOT_FOUND)
+            Err(2) => Some((name.to_string(), false)),
+            _ => None,
+        };
+        let answers = names.into_iter().map(answer).collect::<Option<HashMap<_, _>>>()?;
+        if answers.values().any(|is_there| !is_there) && !(self.asked.ignores_capitals)(folder) {
+            return None;
+        }
+        #[cfg(test)]
+        BY_NAME.lock().unwrap().push(folder.to_path_buf());
+        Some(answers)
+    }
+
+    /// [`Disk::list`], once for all threads of a look ahead.
+    fn list_for_all(&self, folder: &Path, whole: bool) -> Arc<Listed> {
+        match self.shared {
+            Some(shared) => shared.get(folder, whole, || self.list(folder, whole)),
+            None => Arc::new(self.list(folder, whole)),
+        }
+    }
+
+    /// What the folder's list knows of `part`, one of the names in it.
+    fn listing(&mut self, folder: &Path, part: &str) -> Result<Option<Known<'_>>, String> {
+        if !self.listings.contains_key(folder) {
+            let listed = self.list_for_all(folder, false);
+            self.listings.insert(folder.to_path_buf(), listed);
+        }
+        // (the disk wasn't asked for this name, whoever wants it: the folder is read after all)
+        let is_known = |listed: &Listed| !matches!(listed, Listed::Asked(names) if !names.contains_key(part));
+        if !self.listings.get(folder).is_some_and(|listed| is_known(listed)) {
+            let listed = self.list_for_all(folder, true);
             self.listings.insert(folder.to_path_buf(), listed);
         }
         // (its name in words only for a refusal: this is asked for every part of every path)
@@ -457,7 +683,8 @@ impl<'a> Disk<'a> {
                 self.recorded = Some(name.clone());
                 Err(name)
             }
-            Listed::Folder(listing) => Ok(Some(listing)),
+            Listed::Folder(listing) => Ok(Some(Known::Listing(listing))),
+            Listed::Asked(names) => Ok(Some(Known::Asked(names[part]))),
         }
     }
 
@@ -479,11 +706,12 @@ impl<'a> Disk<'a> {
             let last = at + 1 == parts.len();
             let ignorecase = self.ignorecase;
             let mut listed_as = None;
-            let exact = match self.listing(&current) {
+            let exact = match self.listing(&current, part) {
                 Err(name) => return Look::Unreadable(name),
                 Ok(None) => return Look::Missing,
-                Ok(Some(listing)) => {
-                    if listing.names.contains(OsStr::new(part)) {
+                Ok(Some(Known::Asked(is_there))) => is_there,
+                Ok(Some(Known::Listing(listing))) => {
+                    if listing.tells_apart || listing.names.contains(OsStr::new(part)) {
                         true
                     } else {
                         if ignorecase && let Some(actual) = listing.folded().get(&part.to_ascii_lowercase()) {
@@ -515,7 +743,7 @@ impl<'a> Disk<'a> {
                 let looked = look_once(&next, replacing);
                 return match looked.seen.kind {
                     Kind::Missing => Look::Missing,
-                    // a name in the listing that cannot be looked at is not "not there"
+                    // a name that cannot be looked at is not "not there"
                     Kind::Unreadable => Look::Unreadable(self.relative(&next)),
                     _ => Look::Exact(looked),
                 };
@@ -683,7 +911,7 @@ fn prelook<'a, S>(
     }
     let order: Vec<usize> = groups.into_iter().flat_map(|(_, positions)| positions).collect();
     let stop = AtomicBool::new(false);
-    let shared = SharedListings::default();
+    let (shared, asked) = (SharedListings::default(), Asked::of(changes));
     let answers = writer::parallel_chunked(
         &order,
         &stop,
@@ -697,6 +925,7 @@ fn prelook<'a, S>(
             unreadable: Vec::new(),
             recorded: None,
             stale,
+            asked: &asked,
         },
         |disk, &position| {
             let change = &changes[position];
@@ -914,7 +1143,9 @@ fn stat_check(
     // set again (tests/native_same_second_edit.rs). Whatever does not speak against it makes the content decide.
     let before_the_index = i64::from(entry.mtime.0.max(entry.ctime.0)) < index_time;
     let same_times = now.mtime == entry.mtime && now.ctime == entry.ctime;
-    if before_the_index && same_times && change_time_vouches(path, meta) { Stat::Same } else { Stat::Racy }
+    // (the change time of the look belongs to `looked`: one open gave both)
+    let changed = looked.and(seen.stamp).map(|(time, _)| time);
+    if before_the_index && same_times && change_time_vouches(path, meta, changed) { Stat::Same } else { Stat::Racy }
 }
 
 /// Whether the equal times above mean an unchanged file: only when its change time is its modification time too. A write moves
@@ -922,22 +1153,25 @@ fn stat_check(
 /// an edit perhaps. The change time of the index does not settle it: a clock of file times stands still for some milliseconds,
 /// or a whole second on some file systems (then nothing vouches), and the index has the creation time on Windows.
 #[cfg(unix)]
-fn change_time_vouches(_: &Path, meta: &std::fs::Metadata) -> bool {
+fn change_time_vouches(_: &Path, meta: &std::fs::Metadata, _: Option<i64>) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.ctime_nsec() != 0 && (meta.ctime(), meta.ctime_nsec()) == (meta.mtime(), meta.mtime_nsec())
 }
 
-/// The same; the file has to be opened for its change time.
+/// The same. A file has to be open to tell its change time: `changed` is what the open that gave `meta` read, and only without it
+/// the file is opened once more. An edit since then is the writer's to find, whose own look has another change time
+/// (test `an_edit_after_the_first_look_is_seen_by_the_writer`).
 #[cfg(windows)]
-fn change_time_vouches(path: &Path, meta: &std::fs::Metadata) -> bool {
+fn change_time_vouches(path: &Path, meta: &std::fs::Metadata, changed: Option<i64>) -> bool {
     use std::os::windows::fs::MetadataExt;
     const SECOND: u64 = 10_000_000; // (in the file system's 100 ns)
     let modified = meta.last_write_time();
-    !modified.is_multiple_of(SECOND) && crate::native_lfs::change_stamp(path, meta) == Some(i128::from(modified))
+    let changed = changed.map(i128::from).or_else(|| crate::native_lfs::change_stamp(path, meta));
+    !modified.is_multiple_of(SECOND) && changed == Some(i128::from(modified))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn change_time_vouches(_: &Path, _: &std::fs::Metadata) -> bool {
+fn change_time_vouches(_: &Path, _: &std::fs::Metadata, _: Option<i64>) -> bool {
     false
 }
 
@@ -1003,10 +1237,35 @@ pub(super) fn content_id(
     ids.hash(git2::ObjectType::Blob, &converted).map_err(|e| e.message().to_string())
 }
 
+/// From this size on, a file that size and times call unchanged is not read before it is known that its blob may be a pointer
+/// of Git LFS ([`worktree_lfs::may_be_pointers`]). A smaller one is compared with its blob at once: libgit2 follows a packed
+/// object through its deltas for its size alone, one thread at a time, which takes longer than to read so small a file.
+/// Not so on Windows, where opening a file is dear, with and without a virus scanner.
+const BLOBS_ASKED_FROM: u64 = if cfg!(windows) { 0 } else { 4 * 1024 };
+
+#[cfg(test)]
+thread_local! {
+    /// A test sets this on its own thread, to go the way of another system.
+    static ASKED_FROM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`BLOBS_ASKED_FROM`], or what `SIMPLE_GIT_DESKTOP_BLOBS_ASKED_FROM` says: with 0 the whole suites go the way of Windows on
+/// any system.
+fn blobs_asked_from() -> u64 {
+    #[cfg(test)]
+    if let Some(from) = ASKED_FROM.get() {
+        return from;
+    }
+    static FROM_ENV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| {
+        let from = std::env::var("SIMPLE_GIT_DESKTOP_BLOBS_ASKED_FROM").ok();
+        from.and_then(|text| text.parse().ok()).unwrap_or(BLOBS_ASKED_FROM)
+    })
+}
+
 /// The working file is the blob of its entry, byte for byte or but for the CRs of its line ends, so whatever is in it is
-/// in Git too. `false` says nothing. Asked of files of the size of most sources, and before the object itself is: libgit2
-/// follows a packed object through its deltas for its size alone, one thread at a time, which takes longer than this.
-/// (Two contents made to have one id are no danger here: neither is the person's.) `buffer` is the thread's own.
+/// in Git too. `false` says nothing. (Two contents made to have one id are no danger here: neither is the person's.) `buffer`
+/// is the thread's own.
 fn holds_its_blob(file: &Path, entry: &Entry, buffer: &mut Vec<u8>) -> bool {
     if u64::from(entry.size) > SMALL {
         return false;
@@ -1042,6 +1301,8 @@ const SMALL: u64 = 64 * 1024;
 /// 4 GiB and more without its high bits.
 fn small_content(file: &Path, buffer: &mut Vec<u8>) -> Option<usize> {
     use std::io::{ErrorKind, Read};
+    #[cfg(test)]
+    beside_tests::READ.fetch_add(1, Ordering::Relaxed);
     buffer.resize(HEADER + SMALL as usize + 1, 0);
     let mut file = std::fs::File::open(file).ok()?;
     let mut end = HEADER;
@@ -1269,6 +1530,21 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     prove_move_with(request, repo, index, None, None)
 }
 
+/// Waits for a look at the blobs of the index that is proved, and gives those that may be pointers of Git LFS: every other one of a
+/// file there is none. None: nothing is known.
+pub(crate) type MayBePointers<'a> = &'a dyn Fn() -> Option<HashSet<Oid>>;
+
+/// [`prove_move`] beside a look at the blobs. A file that looks unchanged is read only to learn whether its blob, which may be a
+/// pointer, has to be asked for (`holds_its_blob`); here only the files of such blobs are read.
+pub(crate) fn prove_move_beside(
+    request: &MoveRequest<'_>,
+    repo: &Repository,
+    index: &Index,
+    pointers: MayBePointers<'_>,
+) -> Result<Token> {
+    prove(request, repo, index, None, None, Some(pointers), None)
+}
+
 /// [`prove_move`] in a sparse checkout, where files also go and come because of the patterns.
 pub(crate) fn prove_move_across(
     request: &MoveRequest<'_>,
@@ -1288,6 +1564,29 @@ pub(crate) fn prove_move_with(
     index: &Index,
     attributes: Option<&dyn IndexBlobs>,
     border: Option<&Border>,
+) -> Result<Token> {
+    prove(request, repo, index, attributes, border, None, None)
+}
+
+/// [`prove_move_across`] for an abort, which stored just now what is in the files in conflict: `taken`.
+pub(super) fn prove_move_of_taken(
+    request: &MoveRequest<'_>,
+    repo: &Repository,
+    index: &Index,
+    border: Option<&Border>,
+    taken: Option<&Taken>,
+) -> Result<Token> {
+    prove(request, repo, index, None, border, None, taken)
+}
+
+fn prove(
+    request: &MoveRequest<'_>,
+    repo: &Repository,
+    index: &Index,
+    attributes: Option<&dyn IndexBlobs>,
+    border: Option<&Border>,
+    pointers: Option<MayBePointers<'_>>,
+    taken: Option<&Taken>,
 ) -> Result<Token> {
     let operation = request.operation;
     // what happens to files; without a border it is all that the target changes
@@ -1350,6 +1649,7 @@ pub(crate) fn prove_move_with(
     };
     let stale: HashSet<String> = writer::record_temps(&git_dir).into_iter().collect();
     let composes = crate::same_names::composes(&config);
+    let asked = Asked::of(changes);
     let mut disk = Disk {
         workdir,
         ignorecase: settings.ignorecase,
@@ -1360,6 +1660,7 @@ pub(crate) fn prove_move_with(
         unreadable: Vec::new(),
         recorded: None,
         stale: &stale,
+        asked: &asked,
     };
     // staged changes the move would overwrite: they are found here but refused together with the files changed in the
     // working folder, as Git does (the loop below leaves these paths alone)
@@ -1466,6 +1767,7 @@ pub(crate) fn prove_move_with(
     };
     // the disk looked at ahead of the loop, by several threads, for a long list of paths
     let mut spellings: Option<Spellings> = None;
+    super::marks::mark("proof: rules read");
     let mut ahead = prelook(&gate, changes, workdir, (settings.ignorecase, composes), &stale);
 
     for (position, change) in changes.iter().enumerate() {
@@ -1579,12 +1881,16 @@ pub(crate) fn prove_move_with(
             Look::FileAbove(_) if may_stay(path) => continue,
             Look::FileAbove(file) => {
                 // a file where a folder is needed: fine when the move removes that file (rule 2 judges it). A tracked file or
-                // a submodule that was in the folder has changed for Git, also when the move removes it
-                if change.old.is_some() {
+                // a submodule that was in the folder has changed for Git, also when the move removes it. But where the folder is to
+                // become that very file, Git names the file, and so its own job judges it (a try that stopped may have written it)
+                let becomes_it = change.new.is_none()
+                    && change.old.is_some_and(|(_, mode)| mode != GITLINK)
+                    && added_files.contains(file.as_str());
+                if change.old.is_some() && !becomes_it {
                     found.modified.push(path.to_string());
                     continue;
                 }
-                if !removed.contains(file.as_str()) {
+                if !becomes_it && !removed.contains(file.as_str()) {
                     found.unknown.push(file);
                     continue;
                 }
@@ -1794,6 +2100,11 @@ pub(crate) fn prove_move_with(
             found.modified.push(path.to_string());
         }
     }
+    super::marks::mark("proof: names looked at");
+    #[cfg(test)]
+    if let Some(hook) = change_time_tests::AFTER_THE_LOOK.take() {
+        hook();
+    }
     found.unreadable.extend(std::mem::take(&mut disk.unreadable));
     if found.has_limits() {
         return Err(refusal(operation, &request.wording, workdir, found));
@@ -1855,6 +2166,7 @@ pub(crate) fn prove_move_with(
         guards::refuse_named(operation, &unconverted)?;
     }
 
+    super::marks::mark("proof: conversions known");
     // rule 2: the files that are replaced or removed show unchanged (stat first, content when the stat is not enough)
     let index_time = std::fs::metadata(git_dir.join("index"))
         .and_then(|m| m.modified())
@@ -1869,15 +2181,20 @@ pub(crate) fn prove_move_with(
         })
         .collect();
     let stop = AtomicBool::new(false);
-    let stats = parallel_with(&candidates, &stop, Vec::new, |buffer, (at, entry)| {
+    let asked_from = if pointers.is_some() { 0 } else { blobs_asked_from() };
+    let mut stats = parallel_with(&candidates, &stop, Vec::new, |buffer, (at, entry)| {
+        let path = jobs[*at].path.as_str();
+        let look = looked_at.get(path).and_then(|(meta, _)| meta.as_ref());
+        // (stored just now by an abort, and nobody has written to it since: see `Taken`)
+        let taken = taken.zip(look).filter(|(taken, look)| taken.has(path, entry.id, look));
         let checked = stat_check(
-            &workdir.join(&jobs[*at].path),
-            looked_at.get(jobs[*at].path.as_str()).and_then(|(meta, _)| meta.as_ref()),
+            &workdir.join(path),
+            look,
             entry,
             &jobs[*at].seen,
             settings.filemode,
             settings.symlinks,
-            index_time,
+            taken.and_then(|(taken, look)| taken.second_of_the_lock(look)).unwrap_or(index_time),
         );
         // Marked assume-unchanged or skip-worktree: stat data that differ make it changed, whatever it holds, so the
         // move is refused before it can write over the file, as `git checkout` refuses it (test
@@ -1886,11 +2203,37 @@ pub(crate) fn prove_move_with(
         // The same size and times say that Git takes it for unchanged, not that its content is anywhere else. Nothing in the
         // repository tells for certain that no file has a content of Git LFS: its folder, its setting and the rule can be gone
         // (tests/native_lfs_switch.rs, `the_only_copy_is_stored_also_when_nothing_else_tells_of_git_lfs`)
-        let in_git = !matches!(stat, Stat::Same)
-            || entry.mode == SYMLINK
-            || holds_its_blob(&workdir.join(&jobs[*at].path), entry, buffer);
+        let in_git = match stat {
+            Stat::Same if entry.mode != SYMLINK && taken.is_none() => {
+                let is_read_now = u64::from(entry.size) < asked_from;
+                is_read_now.then(|| holds_its_blob(&workdir.join(path), entry, buffer))
+            }
+            _ => Some(true),
+        };
         (stat, in_git)
     });
+    let unsettled: Vec<usize> =
+        (0..candidates.len()).filter(|&at| matches!(stats[at], Some((Stat::Same, None)))).collect();
+    if !unsettled.is_empty() {
+        let known = match pointers {
+            Some(pointers) => pointers(),
+            None => {
+                let ids: Vec<Oid> = unsettled.iter().map(|&at| candidates[at].1.id).collect();
+                Some(worktree_lfs::may_be_pointers(repo, &ids, &stop))
+            }
+        };
+        let may_be_one = |id: &Oid| known.as_ref().is_none_or(|known| known.contains(id));
+        let unread: Vec<usize> = unsettled.into_iter().filter(|&at| may_be_one(&candidates[at].1.id)).collect();
+        let read = parallel_with(&unread, &stop, Vec::new, |buffer, &at| {
+            let (job, entry) = &candidates[at];
+            holds_its_blob(&workdir.join(&jobs[*job].path), entry, buffer)
+        });
+        for (at, holds) in unread.into_iter().zip(read) {
+            if let Some((_, in_git)) = &mut stats[at] {
+                *in_git = Some(holds.unwrap_or(false));
+            }
+        }
+    }
     let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let mut hashed: Vec<(usize, Entry, Plan)> = Vec::new();
     // files that Git LFS compares with a pointer; a content that goes has to be in the store
@@ -1898,7 +2241,8 @@ pub(crate) fn prove_move_with(
     for ((at, entry), stat) in candidates.iter().zip(stats) {
         match stat {
             Some((Stat::Same, in_git)) => {
-                if !in_git && worktree_lfs::is_pointer(&odb, entry.id) {
+                // (None: its blob was asked for already, and is none)
+                if in_git == Some(false) && worktree_lfs::is_pointer(&odb, entry.id) {
                     let resolved =
                         leaving.resolve(&jobs[*at].path, now).map_err(|d| guards::undecided(operation, &d))?;
                     let plan = converter.plan(&worktree_lfs::without_lfs(resolved, lfs_is_ours).0);
@@ -2116,6 +2460,7 @@ pub(crate) fn prove_move_with(
         return Err(refusal(operation, &request.wording, workdir, found));
     }
 
+    super::marks::mark("proof: files compared");
     // rule 7: everything the move needs is there, and every file it replaces or removes can be
     let mut absent: Vec<(String, Oid)> = Vec::new();
     let wanted: Vec<(usize, Oid)> = jobs
@@ -2203,6 +2548,7 @@ pub(crate) fn prove_move_with(
         ));
     }
 
+    super::marks::mark("proof: objects found");
     // Git LFS last: its contents are read, and those that only a file that goes has are put into the store
     if !written_lfs.is_empty() || !going.is_empty() {
         worktree_lfs::settle(
@@ -2236,7 +2582,7 @@ pub(crate) fn prove_move_with(
         root_identity: super::lock_owner::file_identity(workdir),
         first_checkout: false,
         cancel: request.reading.cancel().clone(),
-        index_goes: false,
+        leaves_the_index: false,
         notices,
         operation: operation.to_string(),
         told: writer::Told::Other,
@@ -2261,6 +2607,21 @@ fn forbidden_names(repo: &Repository, changes: &[Change]) -> Vec<(String, &'stat
             .find_map(|side| path_rules::refuse_path_with(&change.path, side.1, System::here(), protect))
     };
     changes.iter().filter_map(|change| Some((change.path.clone(), problem(change)?))).collect()
+}
+
+/// Whether the writer's own lock refuses a name of `changes` while Git's rules, as the configuration has them, let every
+/// name through (`core.protectNTFS` is off).
+pub(crate) fn only_the_writer_refuses(repo: &Repository, changes: &[Change]) -> bool {
+    let locked = |change: &Change| {
+        path_rules::alias_problem(&change.path).is_some() || !path_rules::only_plain_components(&change.path)
+    };
+    changes.iter().any(locked) && forbidden_names(repo, changes).is_empty()
+}
+
+/// Whether a name of `changes` is Git's own folder on Windows, by any of its spellings there (`GIT~1` is the short name
+/// of `.git`). No route of a clone's files writes such a tree, whatever `core.protectNTFS` says: Git cannot either.
+pub(crate) fn names_gits_folder_on_windows(changes: &[Change]) -> bool {
+    cfg!(windows) && changes.iter().any(|change| change.path.split(['/', '\\']).any(path_rules::is_dot_git_anywhere))
 }
 
 /// The paths of the move that Windows cannot create in `workdir` (`core.longpaths` is not on).
@@ -2491,7 +2852,7 @@ pub(crate) fn prove_first_checkout(
         root_identity,
         first_checkout: true,
         cancel: lfs.map(|reading| reading.cancel().clone()).unwrap_or_default(),
-        index_goes: false,
+        leaves_the_index: false,
         notices: Vec::new(),
         operation: operation.to_string(),
         told: writer::Told::Other,
@@ -2719,6 +3080,178 @@ mod small_content_tests {
 }
 
 #[cfg(test)]
+mod beside_tests {
+    use super::*;
+    use crate::index_tests::common::{self, Sandbox, run};
+    use crate::lfs::only_here;
+    use crate::native_write::Objects;
+
+    /// How many files were read to compare them with their blobs, on all threads.
+    pub(super) static READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn a_proof_beside_a_look_at_every_blob_says_the_same_of_each_file() {
+        crate::network_stage::in_own_process(
+            "native_write::worktree_guard::beside_tests::a_proof_beside_a_look_at_every_blob_says_the_same_of_each_file",
+            both_ways,
+        );
+    }
+
+    fn pointer(oid: &str, size: usize) -> String {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n")
+    }
+
+    fn both_ways() {
+        let sandbox = Sandbox::new("beside");
+        let repo = sandbox.init("repo");
+        let write = |name: &str, bytes: &[u8]| drop(sandbox.write_bytes(&repo, name, bytes));
+        let large = vec![b'x'; SMALL as usize + 1];
+        write("large.big", &large);
+        let small_one = pointer("5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03", 6); // (of "hello\n")
+        let large_one = pointer(&crate::native_lfs::sha256(&repo.join("large.big"), &|| false).unwrap(), large.len());
+        // (the name; whether it goes; whether its content is put into the store of Git LFS)
+        let mut files = vec![
+            ("plain.txt", true, false),
+            ("line-ends.txt", true, false),
+            ("large.txt", true, false),
+            ("empty.txt", true, false),
+            ("content.bin", true, true),
+            ("large.big", true, true),
+            ("pointer.bin", true, false),
+            ("pointer-with-cr.bin", true, false),
+            ("other-content.bin", false, false),
+            ("assumed.txt", true, false),
+            ("assumed-edited.txt", false, false),
+            ("written-again.txt", true, false),
+            ("pointer-again.bin", true, false),
+            ("edited.txt", false, false),
+            ("edited-content.bin", false, false),
+            ("set-back.txt", false, false),
+            ("gone.txt", true, false),
+        ];
+        for (name, ..) in files.iter().filter(|(name, ..)| name.ends_with(".txt")) {
+            write(name, format!("{name}\n").as_bytes());
+        }
+        write("line-ends.txt", b"one\r\ntwo\r\n");
+        write("large.txt", &large);
+        write("empty.txt", b"");
+        for (name, text) in
+            [("content.bin", "hello\n"), ("edited-content.bin", "hello\n"), ("other-content.bin", "other\n")]
+        {
+            write(name, text.as_bytes());
+        }
+        write("pointer.bin", small_one.as_bytes());
+        write("pointer-again.bin", small_one.as_bytes());
+        write("pointer-with-cr.bin", small_one.replace('\n', "\r\n").as_bytes());
+        let links = [("link", "plain.txt"), ("link-like-a-pointer", small_one.as_str())];
+        let links = if cfg!(unix) { &links[..] } else { &[] };
+        #[cfg(unix)]
+        for (name, target) in links {
+            std::os::unix::fs::symlink(target, repo.join(name)).unwrap();
+        }
+        files.extend(links.iter().map(|(name, _)| (*name, true, false)));
+        // (rules that are gone afterwards: the files stay unchanged for Git)
+        let rules = repo.join(".git/info/attributes");
+        std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        std::fs::write(&rules, "*.bin filter=small\n*.big filter=large\nline-ends.txt text\n").unwrap();
+        let small = format!("filter.small.clean=printf '{}'", small_one.replace('\n', "\\n"));
+        let large = format!("filter.large.clean=printf '{}'", large_one.replace('\n', "\\n"));
+        let git = |args: &[&str]| run(&repo, &[&["-c", &small, "-c", &large], args].concat());
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "one"]);
+        git(&["update-index", "--assume-unchanged", "assumed.txt", "assumed-edited.txt"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        git(&["update-index", "-q", "--refresh", "--force-write-index"]);
+        // (of a small object with a file of its own it is not asked whether it is a pointer: the working file is read)
+        git(&["gc", "--quiet"]);
+        std::fs::remove_file(&rules).unwrap();
+        let modified = std::fs::metadata(repo.join("set-back.txt")).unwrap().modified().unwrap();
+        for (name, text) in [
+            ("assumed-edited.txt", "own text\n"),
+            ("written-again.txt", "written-again.txt\n"),
+            ("pointer-again.bin", &small_one),
+            ("edited.txt", "own text\n"),
+            ("edited-content.bin", "own text\n"),
+            ("set-back.txt", "SET-BACK.txt\n"),
+        ] {
+            write(name, text.as_bytes());
+        }
+        std::fs::File::options().write(true).open(repo.join("set-back.txt")).unwrap().set_modified(modified).unwrap();
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+
+        let engine = common::native([]);
+        let location = engine.open(&repo).unwrap();
+        let opened = Repository::open(&repo).unwrap();
+        let index = opened.index().unwrap();
+        let tracked = only_here::tracked(&index);
+        let blobs = only_here::ask(&Objects::of(&opened), &tracked).unwrap().may_be_pointers();
+        assert_eq!(blobs.len(), 2);
+        let store = repo.join(".git/lfs/objects");
+        // what a proof says of these files, what it stored, and how many of them it read to compare them with their blobs
+        let ask = |names: &[&str], pointers: Option<MayBePointers<'_>>| {
+            let _ = std::fs::remove_dir_all(&store);
+            let old = |name: &&str| {
+                let entry = index.get_path(Path::new(name), 0).unwrap();
+                Change { path: name.to_string(), old: Some((entry.id, entry.mode)), new: None }
+            };
+            let changes: Vec<Change> = names.iter().map(old).collect();
+            let request = MoveRequest {
+                git: &engine,
+                location: &location,
+                operation: "remove a worktree",
+                wording: Wording { whole_folder: false, ..Wording::REMOVE_WORKTREE },
+                changes: &changes,
+                reading: Reading::new(&crate::Cancel::new()),
+            };
+            let before = READ.load(Ordering::Relaxed);
+            let said = prove(&request, &opened, &index, None, None, pointers, None);
+            let read = READ.load(Ordering::Relaxed) - before;
+            let said = said.map(|token| token.files_seen()).map_err(|error| format!("{error:#}"));
+            let mut stored: Vec<String> = Vec::new();
+            for one in std::fs::read_dir(&store).into_iter().flatten().flatten() {
+                for two in std::fs::read_dir(one.path()).into_iter().flatten().flatten() {
+                    let names = std::fs::read_dir(two.path()).into_iter().flatten().flatten();
+                    stored.extend(names.map(|file| file.file_name().into_string().unwrap()));
+                }
+            }
+            stored.sort();
+            ((said, stored), read)
+        };
+        let known = || Some(blobs.clone());
+        let unknown = || None;
+        for (name, goes, is_stored) in &files {
+            // (each is read that looks unchanged and is not large)
+            ASKED_FROM.set(Some(u64::MAX));
+            let (today, _) = ask(&[*name], None);
+            assert_eq!((today.0.is_ok(), !today.1.is_empty()), (*goes, *is_stored), "{name}: {today:?}");
+            assert_eq!(ask(&[*name], Some(&known)).0, today, "{name}");
+            assert_eq!(ask(&[*name], Some(&unknown)).0, today, "{name}, not known");
+            for from in [0, 10, BLOBS_ASKED_FROM] {
+                ASKED_FROM.set(Some(from));
+                assert_eq!(ask(&[*name], None).0, today, "{name}, its blob asked from {from} bytes on");
+            }
+        }
+        // all of them at once, and all that go
+        let all: Vec<&str> = files.iter().map(|(name, ..)| *name).collect();
+        let going: Vec<&str> = files.iter().filter(|(_, goes, _)| *goes).map(|(name, ..)| *name).collect();
+        for names in [all, going] {
+            ASKED_FROM.set(Some(u64::MAX));
+            let (today, read) = ask(&names, None);
+            let (beside, read_beside) = ask(&names, Some(&known));
+            assert_eq!(beside, today, "{names:?}");
+            assert_eq!(ask(&names, Some(&unknown)), (today.clone(), read), "{names:?}, not known");
+            // (the unchanged ones among those whose blob is a pointer)
+            let small: HashSet<&str> =
+                ["content.bin", "pointer.bin", "pointer-with-cr.bin", "other-content.bin"].into_iter().collect();
+            assert_eq!(read_beside, names.iter().filter(|name| small.contains(*name)).count(), "{names:?}");
+            assert!(read > read_beside, "{names:?}: {read}");
+            ASKED_FROM.set(Some(0));
+            assert_eq!(ask(&names, None), (today, read_beside), "{names:?}: asked first, no other file is read either");
+        }
+    }
+}
+
+#[cfg(test)]
 mod change_time_tests {
     use super::*;
 
@@ -2747,7 +3280,7 @@ mod change_time_tests {
         let count = |what: &str| {
             let differ = |n: &i32| {
                 let file = repo.join(format!("f{n}.txt"));
-                !change_time_vouches(&file, &std::fs::symlink_metadata(&file).unwrap())
+                !change_time_vouches(&file, &std::fs::symlink_metadata(&file).unwrap(), None)
             };
             println!("EVIDENCE|change time|{what}: {} of 200 differ", (0..200).filter(differ).count());
         };
@@ -2783,13 +3316,118 @@ mod change_time_tests {
         std::fs::write(&file, "one").unwrap();
         let fresh = std::fs::symlink_metadata(&file).unwrap();
         let old = fresh.modified().unwrap();
-        println!("EVIDENCE|a file just written is trusted: {}", change_time_vouches(&file, &fresh));
+        println!("EVIDENCE|a file just written is trusted: {}", change_time_vouches(&file, &fresh, None));
         std::thread::sleep(std::time::Duration::from_millis(60));
         std::fs::write(&file, "two").unwrap();
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
         let edited = std::fs::symlink_metadata(&file).unwrap();
         assert_eq!((edited.len(), edited.modified().unwrap()), (fresh.len(), old), "fixture");
-        assert!(!change_time_vouches(&file, &edited));
+        assert!(!change_time_vouches(&file, &edited, None));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    thread_local! {
+        /// Runs once, when a proof on this thread has looked at the names and has not asked for their times yet.
+        pub(super) static AFTER_THE_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn an_edit_after_the_first_look_is_seen_by_the_writer() {
+        crate::network_stage::in_own_process(
+            "native_write::worktree_guard::change_time_tests::an_edit_after_the_first_look_is_seen_by_the_writer",
+            edit_after_the_first_look,
+        );
+    }
+
+    /// The edit has the size of the file, and its modification time is put back: only the change time tells of it.
+    fn edit_after_the_first_look() {
+        use crate::index_tests::common::{self, Sandbox, run};
+        let sandbox = Sandbox::new("first_look");
+        let repo = sandbox.init("repo");
+        run(&repo, &["config", "core.autocrlf", "false"]);
+        for (branch, text) in [("main", "one\n"), ("other", "two\n")] {
+            if branch == "other" {
+                run(&repo, &["switch", "--quiet", "-c", "other"]);
+            }
+            for name in ["f.txt", "g.txt"] {
+                sandbox.write(&repo, name, text);
+            }
+            sandbox.commit(&repo, branch);
+        }
+        run(&repo, &["switch", "--quiet", "main"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        run(&repo, &["update-index", "-q", "--refresh", "--force-write-index"]);
+        let file = repo.join("f.txt");
+        let (is_edited, edited) = (std::rc::Rc::new(std::cell::Cell::new(false)), file.clone());
+        let done = is_edited.clone();
+        AFTER_THE_LOOK.set(Some(Box::new(move || {
+            let before = std::fs::metadata(&edited).unwrap().modified().unwrap();
+            std::fs::write(&edited, "own\n").unwrap();
+            std::fs::File::options().write(true).open(&edited).unwrap().set_modified(before).unwrap();
+            done.set(true);
+        })));
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        let said = crate::native_write::switch_branch_with_notices(&git, &location, "other", &crate::Cancel::new());
+        AFTER_THE_LOOK.set(None);
+        let said = format!("{said:?}");
+        assert!(is_edited.get(), "nothing was edited: {said}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "own\n", "{said}");
+        assert!(said.contains("f.txt"), "{said}");
+    }
+
+    /// A link has times of its own, and those of what it leads to do not count.
+    #[test]
+    fn a_link_is_judged_by_its_own_change_time() {
+        let folder = std::env::temp_dir().join(format!("simplegit-link-time-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (link, target) = (folder.join("link"), folder.join("target"));
+        std::fs::write(&target, "one").unwrap();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink("target", &link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file("target", &link);
+        #[cfg(not(any(unix, windows)))]
+        let made: std::io::Result<()> = Err(std::io::ErrorKind::Unsupported.into());
+        if let Err(error) = made {
+            eprintln!("NOT RUN: a link and its change time: no link can be made here ({error})");
+            std::fs::remove_dir_all(&folder).unwrap();
+            return;
+        }
+        let verdict = || {
+            let looked = look_once(&link, true);
+            let (changed, _) = looked.seen.stamp.expect("a change time");
+            change_time_vouches(&link, &looked.meta.expect("metadata"), Some(changed))
+        };
+        let before = verdict();
+        println!("EVIDENCE|a link just made is trusted: {before}");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::fs::write(&target, "another text").unwrap();
+        assert_eq!(verdict(), before, "the target was written, not the link");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The look has the change time already: another program that keeps the file from being read changes nothing.
+    #[cfg(windows)]
+    #[test]
+    fn the_first_look_tells_the_change_time_without_another_open() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let folder = std::env::temp_dir().join(format!("simplegit-look-time-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("f.txt");
+        std::fs::write(&file, "one").unwrap();
+        // (others may write and delete it, not read it)
+        let holder = std::fs::OpenOptions::new().read(true).share_mode(2 | 4).open(&file).unwrap();
+        let looked = look_once(&file, true);
+        let ((changed, _), meta) = (looked.seen.stamp.expect("a change time"), looked.meta.expect("metadata"));
+        assert_eq!(crate::native_lfs::change_stamp(&file, &meta), None, "fixture: it cannot be read");
+        assert!(!change_time_vouches(&file, &meta, None));
+        let is_one_time = u64::try_from(changed) == Ok(meta.last_write_time());
+        println!("EVIDENCE|a file just written has one time: {is_one_time}");
+        assert_eq!(change_time_vouches(&file, &meta, Some(changed)), is_one_time);
+        drop(holder);
+        assert_eq!(crate::native_lfs::change_stamp(&file, &meta), Some(i128::from(changed)));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
@@ -2797,6 +3435,9 @@ mod change_time_tests {
 /// The folders that were listed, in every test of this program: a test counts those below its own folder.
 #[cfg(test)]
 static LISTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Those of them whose names were asked one by one.
+#[cfg(test)]
+static BY_NAME: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 mod look_ahead_tests {
@@ -2888,6 +3529,401 @@ mod look_ahead_tests {
         assert!(answers.iter().all(|(look, _)| matches!(look, Look::CaseOnly(there) if there == "d/A.txt")));
     }
 
+    /// The others were kept too: in a folder of 100,000 files that took a fifth of a switch between branches that differ in
+    /// 1,000 of them. The answers are those of a folder with few names, which are all kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn of_many_names_those_that_are_asked_for_are_kept() {
+        let (few, many) = (Folder::new(), Folder::new());
+        let wanted = ["a.txt", "B.txt", "b.TXT", "c.txt", "\u{e9}.txt"].map(String::from);
+        few.with_files("d", wanted.clone().into_iter());
+        many.with_files("d", (0..3000).map(|n| format!("other{n}.txt")).chain(wanted));
+        for top in [&few, &many] {
+            std::os::unix::fs::symlink("nowhere", top.0.join("d/link")).unwrap();
+        }
+        let paths = ["d/a.txt", "d/A.TXT", "d/b.txt", "d/c.txt", "d/gone", "d/a.txt/x", "d/link/x", "D/c.txt", "d"];
+        let accents = ["d/\u{e9}.txt", "d/\u{c9}.txt"];
+        let said = |look| match look {
+            Look::Missing => "missing".to_string(),
+            Look::Exact(looked) => format!("{:?}", looked.seen.kind),
+            Look::CaseOnly(there) => format!("listed as {there}"),
+            Look::FileAbove(there) => format!("below the file {there}"),
+            Look::Linked(there) => format!("below the link {there}"),
+            _ => "another answer".to_string(),
+        };
+        for (ignorecase, with_accents) in [(false, false), (false, true), (true, false), (true, true)] {
+            let asked_for: Vec<&str> = paths.into_iter().chain(accents.into_iter().filter(|_| with_accents)).collect();
+            let change = |path: &&str| Change { path: path.to_string(), old: None, new: None };
+            let changes: Vec<Change> = asked_for.iter().map(change).collect();
+            let (asked, stale) = (Asked::of(&changes), HashSet::new());
+            let answers = [&few, &many].map(|top| {
+                let mut disk = Disk {
+                    workdir: &top.0,
+                    ignorecase,
+                    composes: false,
+                    listings: HashMap::new(),
+                    shared: None,
+                    parts: HashMap::new(),
+                    unreadable: Vec::new(),
+                    recorded: None,
+                    stale: &stale,
+                    asked: &asked,
+                };
+                let answers: Vec<String> = asked_for.iter().map(|path| said(disk.look(path, false))).collect();
+                let Some(Listed::Folder(listing)) = disk.listings.get(&top.0.join("d")).map(Arc::as_ref) else {
+                    panic!("not listed")
+                };
+                (answers, listing.names.len(), listing.tells_apart)
+            });
+            let what = format!("ignorecase {ignorecase}, accents {with_accents}");
+            assert_eq!(answers[0].0, answers[1].0, "{what}");
+            // (a name with an accent can have two spellings, and other capitals are found only in the whole list)
+            assert_eq!([answers[0].2, answers[1].2], [false, !ignorecase && !with_accents], "{what}");
+            let kept = if with_accents { 6 } else { 5 };
+            assert!(answers[1].2 || answers[1].1 == kept, "{what}: {} names", answers[1].1);
+            let other = |name: &str| if ignorecase { format!("listed as {name}") } else { "missing".to_string() };
+            let expected = [
+                "File".to_string(),
+                other("d/a.txt"),
+                other("d/B.txt"),
+                "File".to_string(),
+                "missing".to_string(),
+                "below the file d/a.txt".to_string(),
+                "below the link d/link".to_string(),
+                other("d"),
+                "Dir".to_string(),
+            ];
+            assert_eq!(answers[1].0[..9], expected, "{what}");
+            assert!(!with_accents || answers[1].0[9..] == ["File", "missing"], "{what}: {:?}", answers[1].0);
+        }
+    }
+
+    #[cfg(windows)]
+    fn disk<'a>(top: &'a Path, ignorecase: bool, stale: &'a HashSet<String>, asked: &'a Asked<'a>) -> Disk<'a> {
+        Disk {
+            workdir: top,
+            ignorecase,
+            composes: false,
+            listings: HashMap::new(),
+            shared: None,
+            parts: HashMap::new(),
+            unreadable: Vec::new(),
+            recorded: None,
+            stale,
+            asked,
+        }
+    }
+
+    #[cfg(windows)]
+    fn said(look: Look) -> String {
+        match look {
+            Look::Missing => "missing".to_string(),
+            Look::Exact(looked) => {
+                // (only a look for a move that replaces the file has its metadata)
+                let length = looked.meta.map_or("unknown".to_string(), |meta| meta.len().to_string());
+                format!("{:?}, {length} bytes", looked.seen.kind)
+            }
+            Look::OtherSpelling => "another spelling".to_string(),
+            Look::CaseOnly(there) => format!("listed as {there}"),
+            Look::FileAbove(there) => format!("below the file {there}"),
+            Look::Linked(there) => format!("below the link {there}"),
+            Look::Unreadable(there) => format!("{there} cannot be read"),
+        }
+    }
+
+    #[cfg(windows)]
+    fn changes_of(paths: &[&str]) -> Vec<Change> {
+        paths.iter().map(|path| Change { path: path.to_string(), old: None, new: None }).collect()
+    }
+
+    /// How often names of folders of this test were asked of the disk one by one.
+    #[cfg(windows)]
+    fn asked_of(top: &Path) -> usize {
+        BY_NAME.lock().unwrap().iter().filter(|folder| folder.starts_with(top)).count()
+    }
+
+    /// What a look says of each of `paths`, by the whole list and with the names asked one by one, and whether they were.
+    #[cfg(windows)]
+    fn both_ways(
+        top: &Path,
+        paths: &[&str],
+        ignorecase: bool,
+        stale: &HashSet<String>,
+        spellings: Option<&Spellings>,
+    ) -> ([Vec<String>; 2], bool) {
+        let (changes, before) = (changes_of(paths), asked_of(top));
+        let answers = [(usize::MAX, usize::MAX), (0, 0)].map(|(few, price)| {
+            let asked = Asked { few, price, ..Asked::of(&changes) };
+            let mut disk = disk(top, ignorecase, stale, &asked);
+            let answers = paths.iter().map(|path| said(disk.look_through(path, true, spellings))).collect();
+            assert!(few == 0 || asked_of(top) == before, "the whole list was not read");
+            answers
+        });
+        (answers, asked_of(top) > before)
+    }
+
+    /// The disk has another spelling of the folder than the paths, and the index has both: the names are asked for in
+    /// the folder that is there.
+    #[cfg(windows)]
+    #[test]
+    fn names_are_asked_for_in_a_folder_that_is_listed_in_other_capitals() {
+        let top = Folder::new();
+        ["Top/Folder", "\u{c4}"]
+            .iter()
+            .for_each(|folder| top.with_files(folder, ["a.txt", "b.txt"].map(String::from).into_iter()));
+        let folders = [("", "Top"), ("top/", "Folder")].map(|(above, name)| (above.into(), name.into()));
+        let known = Spellings { folders: folders.into_iter().collect(), shared: HashSet::new() };
+        for (paths, is_by_name) in [
+            (&["Top/folder/a.txt", "Top/folder/b.txt", "Top/folder/gone"][..], true),
+            (&["top/folder/a.txt", "top/FOLDER/b.txt"], true),
+            (&["top/folder/A.txt"], false),
+            // (a folder that the disk finds by a name with another accent's capital: its list is read, as ever)
+            (&["\u{e4}/a.txt", "\u{e4}/b.txt"], false),
+            (&["\u{c4}/a.txt", "Top/folder/a.txt"], true),
+        ] {
+            let ([list, ask], _) = both_ways(&top.0, paths, true, &HashSet::new(), Some(&known));
+            assert_eq!(ask, list, "{paths:?}");
+            assert_eq!(list[0] == "File, 1 bytes", is_by_name, "{paths:?}: {list:?}");
+            let folder = BY_NAME.lock().unwrap().iter().any(|folder| *folder == top.0.join("Top/Folder"));
+            assert!(folder || !is_by_name, "{paths:?}: the folder was listed");
+        }
+    }
+
+    /// A name that the disk was not asked for is not known, and the folder is read: it is never told as missing. (No
+    /// caller looks for one now. It would be one of a later change, or of a folder whose name differs in more than
+    /// ASCII capitals.)
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_was_not_asked_for_is_looked_up_in_the_whole_list() {
+        for first in [Some("d/a.txt"), None] {
+            let top = Folder::new();
+            top.with_files("d", ["a.txt", "b.txt", "c.txt"].map(String::from).into_iter());
+            let (changes, stale) = (changes_of(&["d/a.txt"]), HashSet::new());
+            let asked = Asked { few: 0, price: 0, ..Asked::of(&changes) };
+            let mut disk = disk(&top.0, true, &stale, &asked);
+            let mut look = |path: &str| said(disk.look(path, true));
+            assert!(first.is_none_or(|path| look(path) == "File, 1 bytes"));
+            assert_eq!(look("d/b.txt"), "File, 1 bytes", "{first:?}");
+            assert_eq!(look("d/C.txt"), "listed as d/c.txt", "{first:?}");
+            assert_eq!(look("d/gone.txt"), "missing", "{first:?}");
+            assert_eq!(look("d/a.txt"), "File, 1 bytes", "{first:?}");
+            // (the folder above and this one were asked, and this one was read then, once)
+            assert_eq!(asked_of(&top.0), 2, "{first:?}");
+            let read = LISTED.lock().unwrap().iter().filter(|folder| **folder == top.0.join("d")).count();
+            assert_eq!(read, 2, "{first:?}");
+        }
+    }
+
+    /// Where the folder doesn't say whether capitals count, "there is no such file" is no answer: it is listed.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_does_not_say_whether_capitals_count_is_listed_for_a_missing_name() {
+        let top = Folder::new();
+        top.with_files("d", ["a.txt", "b.txt"].map(String::from).into_iter());
+        let stale = HashSet::new();
+        for (paths, says, is_by_name) in [
+            (["d/a.txt", "d/b.txt"], false, true),
+            (["d/a.txt", "d/gone"], false, false),
+            (["d/a.txt", "d/gone"], true, true),
+        ] {
+            let (changes, before) = (changes_of(&paths), asked_of(&top.0.join("d")));
+            let ignores_capitals: fn(&Path) -> bool = if says { super::ignores_capitals } else { |_| false };
+            let asked = Asked { few: 0, price: 0, ignores_capitals, ..Asked::of(&changes) };
+            let mut disk = disk(&top.0, true, &stale, &asked);
+            let answers = paths.map(|path| said(disk.look(path, true)));
+            let second = if paths[1] == "d/gone" { "missing" } else { "File, 1 bytes" };
+            assert_eq!(answers, ["File, 1 bytes", second], "{paths:?}, {says}");
+            assert_eq!(asked_of(&top.0.join("d")) > before, is_by_name, "{paths:?}, {says}");
+        }
+    }
+
+    /// The thread that comes first asks for the names of the whole move: the others take its list.
+    #[cfg(windows)]
+    #[test]
+    fn the_names_that_were_asked_for_are_there_for_every_thread() {
+        let top = Folder::new();
+        top.with_files("d", ["a.txt", "b.txt", "C.txt"].map(String::from).into_iter());
+        let paths = ["d/a.txt", "d/b.txt", "d/gone.txt"];
+        let (changes, stale, shared) = (changes_of(&paths), HashSet::new(), SharedListings::default());
+        let asked = Asked { few: 0, price: 0, ..Asked::of(&changes) };
+        let answers = paths.map(|path| {
+            let look = || said(Disk { shared: Some(&shared), ..disk(&top.0, true, &stale, &asked) }.look(path, true));
+            std::thread::scope(|scope| scope.spawn(look).join().unwrap())
+        });
+        assert_eq!(answers, ["File, 1 bytes", "File, 1 bytes", "missing"]);
+        // (the folder above, and this one, each once)
+        assert_eq!(asked_of(&top.0), 2);
+    }
+
+    /// A folder that may not be listed is refused, whatever the disk would say about one of its names. (A denied right
+    /// does not stop every account; a handle that shares nothing does.)
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_not_asked_for_a_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let top = Folder::new();
+        top.with_files("d", ["a.txt".to_string()].into_iter());
+        // (to read it, and a folder: FILE_FLAG_BACKUP_SEMANTICS)
+        let holder =
+            std::fs::File::options().read(true).share_mode(0).custom_flags(0x0200_0000).open(top.0.join("d")).unwrap();
+        let ([list, ask], _) = both_ways(&top.0, &["d/a.txt"], true, &HashSet::new(), None);
+        let of_the_folder = BY_NAME.lock().unwrap().iter().any(|folder| *folder == top.0.join("d"));
+        println!(
+            "EVIDENCE|a folder that cannot be listed, asked for a name: {:?}",
+            name_on_disk(&top.0.join("d/a.txt"))
+        );
+        drop(holder);
+        assert_eq!((&list, of_the_folder), (&ask, false));
+        assert_eq!(list, ["d cannot be read"]);
+    }
+
+    /// In generated folders. One name that the disk spells otherwise, that is a pattern or a device to Windows, that
+    /// ends with a dot or a space or has an accent, or a file of a stopped move, and the folder is listed.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_is_asked_of_the_disk_has_the_answer_of_the_list() {
+        let top = Folder::new();
+        let mut state = 1_u64;
+        let mut upto = move |most: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % most
+        };
+        let plain = ["a", "b.txt", "a.txt", "long name of a file.text", "x-1", "folder", "under_score", "0"];
+        let odd = [
+            "a*",
+            "?.txt",
+            "a<",
+            "a>",
+            "a\"",
+            "nul",
+            "aux.txt",
+            "a.",
+            "a ",
+            "a:b",
+            "LONGNA~1",
+            "\u{e9}.txt",
+            "\u{c9}.TXT",
+        ];
+        let (mut by_name, mut listed) = (0, 0);
+        for round in 0..300 {
+            let folder = format!("d{round}");
+            let spelled = |name: &str, upto: &mut dyn FnMut(usize) -> usize| match upto(12) {
+                0 => name.to_ascii_uppercase(),
+                _ => name.to_string(),
+            };
+            std::fs::create_dir(top.0.join(&folder)).unwrap();
+            for name in plain.iter().chain(&odd[11..]) {
+                let file = top.0.join(&folder).join(spelled(name, &mut upto));
+                match (upto(3), *name) {
+                    (0, _) => {}
+                    (_, "folder") => std::fs::create_dir_all(file.join("below")).unwrap(),
+                    (length, _) => std::fs::write(file, vec![b'x'; length]).unwrap(),
+                }
+            }
+            let mut paths: Vec<String> = Vec::new();
+            for _ in 0..1 + upto(8) {
+                let name = spelled(plain[upto(plain.len())], &mut upto);
+                let below = if name.eq_ignore_ascii_case("folder") || upto(8) == 0 { "/below" } else { "" };
+                paths.push(format!("{folder}/{name}{below}"));
+            }
+            if upto(4) == 0 {
+                paths.push(format!("{folder}/{}", odd[upto(odd.len())]));
+            }
+            let stale: HashSet<String> = paths.iter().filter(|_| upto(20) == 0).cloned().collect();
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            for ignorecase in [true, false] {
+                let ([list, ask], is_by_name) = both_ways(&top.0, &paths, ignorecase, &stale, None);
+                assert_eq!(ask, list, "round {round}, ignorecase {ignorecase}: {paths:?}, stale {stale:?}");
+                *(if is_by_name { &mut by_name } else { &mut listed }) += 1;
+            }
+        }
+        println!("EVIDENCE|names asked of the disk: by name {by_name}, listed {listed}");
+        assert!(by_name > 50 && listed > 50, "by name {by_name}, listed {listed}");
+    }
+
+    /// A file that is asked for by its short name is there under another one, whatever that short name looks like.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_name_is_another_spelling() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let top = Folder::new();
+        top.with_files("d", ["a file with a long name.text", "b"].map(String::from).into_iter());
+        let file = top.0.join("d").join("a file with a long name.text");
+        let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+        let mut short = vec![0_u16; 1024];
+        // SAFETY: the path ends with a zero, and the length is that of the buffer.
+        let length = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(path.as_ptr(), short.as_mut_ptr(), 1024)
+        };
+        let short = PathBuf::from(OsString::from_wide(&short[..length as usize]));
+        let name = short.file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(name_on_disk(&file), Ok("a file with a long name.text".into()));
+        if name == "a file with a long name.text" {
+            println!("EVIDENCE|not run: the disk of this machine keeps no short names");
+            return;
+        }
+        println!("EVIDENCE|a short name of this machine: {name}");
+        assert_eq!(name_on_disk(&top.0.join("d").join(&name)), Ok("a file with a long name.text".into()));
+        let asked = format!("d/{name}");
+        let ([list, ask], is_by_name) = both_ways(&top.0, &[&asked, "d/b"], true, &HashSet::new(), None);
+        assert_eq!((ask, is_by_name), (list.clone(), false));
+        assert_eq!(list[0], "another spelling");
+    }
+
+    /// Windows can make capitals count in one folder, which can have two files then whose names differ in nothing else.
+    #[cfg(windows)]
+    #[test]
+    fn in_a_folder_where_capitals_count_each_name_has_the_answer_of_the_list() {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{FileCaseSensitiveInfo, SetFileInformationByHandle};
+        let top = Folder::new();
+        let folder = top.0.join("d");
+        std::fs::create_dir(&folder).unwrap();
+        // (to write its attributes, FILE_WRITE_ATTRIBUTES; it is a folder, FILE_FLAG_BACKUP_SEMANTICS)
+        let open = std::fs::File::options().access_mode(0x100).custom_flags(0x0200_0000).open(&folder).unwrap();
+        let on = 1_u32;
+        // SAFETY: the handle is open for the length of the call, and the setting is one number of four bytes.
+        let is_set = unsafe {
+            let setting = std::ptr::from_ref(&on).cast();
+            SetFileInformationByHandle(open.as_raw_handle(), FileCaseSensitiveInfo, setting, 4) != 0
+        };
+        drop(open);
+        if !is_set {
+            println!("EVIDENCE|not run: no folder of this machine can be told that capitals count");
+            return;
+        }
+        for (length, name) in [(1, "a.txt"), (2, "A.txt"), (3, "b.txt"), (4, "C.TXT")] {
+            std::fs::write(folder.join(name), vec![b'x'; length]).unwrap();
+        }
+        for paths in
+            [&["d/a.txt", "d/A.txt", "d/b.txt"][..], &["d/A.TXT", "d/b.txt"], &["d/c.txt"], &["d/A.txt", "d/gone"]]
+        {
+            for ignorecase in [true, false] {
+                let ([list, ask], is_by_name) = both_ways(&top.0, paths, ignorecase, &HashSet::new(), None);
+                println!("EVIDENCE|capitals count, {paths:?}, ignorecase {ignorecase}: {list:?}, by name {is_by_name}");
+                assert_eq!(ask, list, "{paths:?}, ignorecase {ignorecase}");
+            }
+        }
+        let [exact, other, gone] = ["a.txt", "A.TXT", "gone"].map(|name| name_on_disk(&folder.join(name)));
+        println!("EVIDENCE|capitals count, the disk is asked for a.txt: {exact:?}, A.TXT: {other:?}, gone: {gone:?}");
+        assert_eq!((exact, gone), (Ok("a.txt".into()), Err(2)));
+        assert!(!ignores_capitals(&folder) && ignores_capitals(&top.0), "what the folders say of themselves");
+    }
+
+    /// A folder that finds a file in other capitals has to be read to its end.
+    #[test]
+    fn a_folder_is_asked_whether_it_tells_capitals_apart() {
+        let top = Folder::new();
+        top.with_files("d", ["a.txt", "12.3"].map(String::from).into_iter());
+        let folder = top.0.join("d");
+        assert_eq!(tells_capitals_apart(&folder, "a.txt"), !folder.join("A.TXT").exists());
+        // (without a letter, a file that is gone, and one that is there in both)
+        assert!(!tells_capitals_apart(&folder, "12.3"));
+        assert!(!tells_capitals_apart(&folder, "gone.txt"));
+        std::fs::write(folder.join("A.TXT"), "x").unwrap();
+        assert!(!tells_capitals_apart(&folder, "a.txt"));
+    }
+
     #[test]
     fn a_thread_that_panics_while_it_lists_leaves_the_folder_to_the_next() {
         let shared = SharedListings::default();
@@ -2896,7 +3932,7 @@ mod look_ahead_tests {
         let (answer, answered) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let first = scope.spawn(|| {
-                shared.get(folder, || {
+                shared.get(folder, false, || {
                     begun.send(()).unwrap();
                     // (time for the other one to wait for this answer)
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2905,13 +3941,13 @@ mod look_ahead_tests {
             });
             waits.recv().unwrap();
             let shared = &shared;
-            scope.spawn(move || answer.send(shared.get(folder, || Listed::Missing)));
+            scope.spawn(move || answer.send(shared.get(folder, false, || Listed::Missing)));
             let got = answered.recv_timeout(std::time::Duration::from_secs(20)).expect("nobody waits for ever");
             assert!(matches!(*got, Listed::Missing));
             assert!(first.join().is_err(), "fixture");
         });
         // and it is there for all who come later
-        assert!(matches!(*shared.get(folder, || unreachable!("listed again")), Listed::Missing));
+        assert!(matches!(*shared.get(folder, false, || unreachable!("listed again")), Listed::Missing));
     }
 }
 

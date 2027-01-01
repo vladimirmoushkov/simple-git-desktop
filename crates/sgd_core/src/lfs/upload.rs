@@ -113,11 +113,19 @@ impl Uploads {
         repo: &Repository,
         config: &Config,
         pushes: &Pushes<'_>,
+        objects: &git2::PushObjects<'_>,
         cancel: &Cancel,
     ) -> Result<()> {
         let lfsconfig = lfsconfig_of(repo, pushes.tip);
         let own = lfsconfig.as_ref().ok().and_then(|text| text.as_deref());
         let may_verify_locks = settings::may_verify_locks(config, own);
+        // (locks are looked at by the paths, which the list of the push does not have)
+        if !may_verify_locks
+            && !self.verifies_locks.get()
+            && outgoing::none_listed(repo, pushes.remote, pushes.updates, objects, cancel)?
+        {
+            return Ok(());
+        }
         // (nothing but the pointers of the new commits is read, and mostly there are none)
         let (mut files, changed) = outgoing::pointers(repo, pushes.remote, pushes.updates, may_verify_locks, cancel)?;
         files.retain(|file| !self.settled.borrow().contains(&file.pointer.oid));

@@ -630,6 +630,77 @@ fn undo_gives_the_bytes_back_that_a_conversion_would_change() {
     }
 }
 
+/// A file with CR LF whose content the copy has with LF is not stored a second time: Undo makes its bytes from the copy,
+/// whatever the rules of line ends are by then.
+#[test]
+fn undo_gives_the_bytes_back_after_the_rules_of_line_ends_changed() {
+    let sb = Sandbox::new("discard_rules");
+    let dir = sb.path("engine");
+    fixture(&dir);
+    git_ok(&dir, &["config", "core.autocrlf", "true"]);
+    let written = "one\r\nchanged\r\r\n\r\nno end\r";
+    write(&dir, "a.txt", written);
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &["a.txt"]).unwrap();
+    git_ok(&dir, &["config", "core.autocrlf", "false"]);
+    write(&dir, ".gitattributes", "a.txt text eol=crlf\n");
+    git.undo_discard(&location(&dir), &done, None, &Cancel::new()).unwrap();
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), written.as_bytes());
+}
+
+/// A file that another program makes at the name between the last look and the write of the bytes it had is theirs: it
+/// stays, and Undo says so.
+#[test]
+fn a_file_made_while_undo_writes_the_bytes_stays_and_is_named() {
+    let (_sb, dir) = case("made-at-the-name");
+    git_ok(&dir, &["config", "core.autocrlf", "true"]);
+    // (the writer gives this file CR LF, and it had none: Undo writes the bytes it had itself)
+    write(&dir, "a.txt", "one\nchanged\n");
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &["a.txt"]).unwrap();
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = reached.clone();
+    let at = dir.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |step| {
+        if step == "undo:name" {
+            seen.store(true, std::sync::atomic::Ordering::Relaxed);
+            write(&at, "a.txt", "another program's\n");
+        }
+        None
+    })));
+    let notices = git.undo_discard(&location(&dir), &done, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let notices = notices.unwrap();
+    assert!(reached.load(std::sync::atomic::Ordering::Relaxed), "Undo wrote no bytes of its own");
+    assert_eq!(read(&dir, "a.txt"), "another program's\n");
+    assert!(notices.iter().any(|notice| notice.starts_with("a.txt changed while")), "{notices:?}");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.iter().all(|name| !name.to_string_lossy().contains("sgd")), "{left:?}");
+}
+
+/// The old file is gone before its name is taken: where that fails, Undo says so, and where the content is.
+#[test]
+fn an_undo_that_cannot_take_the_name_says_that_the_file_is_gone() {
+    let (_sb, dir) = case("name-not-taken");
+    git_ok(&dir, &["config", "core.autocrlf", "true"]);
+    write(&dir, "a.txt", "one\nchanged\n");
+    let git = engine();
+    let done = discard(&git, &dir, DiscardList::Unstaged, &["a.txt"]).unwrap();
+    sgd_core::native_write::set_failpoint(Some(Box::new(|step| (step == "undo:name").then_some(false))));
+    let notices = git.undo_discard(&location(&dir), &done, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let notices = notices.unwrap();
+    assert!(!dir.join("a.txt").exists());
+    let said = notices.iter().find(|notice| notice.starts_with("a.txt could not be written as it was"));
+    assert!(
+        said.is_some_and(|said| said.contains("is gone from the folder") && said.contains("stash list")),
+        "{notices:?}"
+    );
+    assert_eq!(git_ok(&dir, &["show", "stash@{0}:a.txt"]), "one\nchanged\n");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.iter().all(|name| !name.to_string_lossy().contains("sgd")), "{left:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn undo_gives_the_permissions_back() {

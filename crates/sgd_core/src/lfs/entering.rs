@@ -54,7 +54,14 @@ pub(crate) struct Entering<'a> {
     /// What the copies under way still need.
     needed: AtomicU64,
     arrived: Mutex<Arrived>,
+    /// Held while a small content is put into the store, where [`ONE_AT_A_TIME`] says so.
+    turn: Mutex<()>,
 }
+
+/// Threads that put many small contents into the store wait for each other on Windows, as each makes a file in one and the same
+/// folder, flushes it and gives it its name: 1,000 files of 4 KB took four threads four times as long as one. They are still read
+/// on several.
+const ONE_AT_A_TIME: bool = cfg!(windows);
 
 /// What a file is like now: the same before and after it was read, or somebody wrote to it.
 #[derive(PartialEq)]
@@ -143,7 +150,14 @@ impl<'a> Entering<'a> {
         }
         let store = Store::of(repo.commondir());
         waiting::sweep(&store, SystemTime::now());
-        Ok(Entering { operation, store, reading, needed: AtomicU64::new(0), arrived: Mutex::default() })
+        Ok(Entering {
+            operation,
+            store,
+            reading,
+            needed: AtomicU64::new(0),
+            arrived: Mutex::default(),
+            turn: Mutex::default(),
+        })
     }
 
     /// Takes in the plain files `paths` of `workdir`, in the order of the answer. When it returns, every object is on the
@@ -247,8 +261,9 @@ impl<'a> Entering<'a> {
     ) -> std::io::Result<Option<Vec<u8>>> {
         let mut file = plain_file::open(full)?;
         let stop = || self.reading.is_cancelled();
+        let (mut content, mut _turn) = (Vec::new(), None);
         let waiting = if size <= HELD {
-            let mut content = Vec::with_capacity(size as usize + 1);
+            content.reserve_exact(size as usize + 1);
             // (one byte more tells a file that grew)
             file.by_ref().take(HELD + 1).read_to_end(&mut content)?;
             failpoint("lfs:entered")?;
@@ -262,6 +277,7 @@ impl<'a> Entering<'a> {
             if self.is_there(&pointer, &mut &content[..], &stop)? {
                 return Ok(Some(pointer::text(&pointer.oid, pointer.size).into_bytes()));
             }
+            _turn = ONE_AT_A_TIME.then(|| self.turn.lock().unwrap_or_else(PoisonError::into_inner));
             let room = self.room(size)?;
             Waiting::copy(&self.store, &content[..], &stop, &|now| {
                 room.is_written(now, size);
@@ -280,17 +296,15 @@ impl<'a> Entering<'a> {
             waiting
         };
         let pointer = waiting.pointer();
-        let mut copy = plain_file::open(waiting.path())?;
-        if !self.is_there(&pointer, &mut copy, &stop)? {
-            // (Windows removes and renames no open file)
-            drop(copy);
+        let is_there = match &content[..] {
+            [] => self.is_there(&pointer, &mut plain_file::open(waiting.path())?, &stop)?,
+            mut content => self.is_there(&pointer, &mut content, &stop)?,
+        };
+        if !is_there {
             let path = waiting.into_object(&self.store)?;
-            self.reading.is_placed(&path);
-            if let Some(seen) = seen(&path) {
+            if let Some(seen) = self.reading.is_placed(&path) {
                 self.arrived().objects.insert(path, seen);
             }
-        } else {
-            drop(copy);
         }
         Ok(Some(pointer::text(&pointer.oid, pointer.size).into_bytes()))
     }

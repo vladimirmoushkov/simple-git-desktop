@@ -1,0 +1,13 @@
+diff --git a/crates/sgd_core/src/native_write/worktree_guard.rs b/crates/sgd_core/src/native_write/worktree_guard.rs
+index 294fd77b6..a30385a75 100644
+--- a/crates/sgd_core/src/native_write/worktree_guard.rs
++++ b/crates/sgd_core/src/native_write/worktree_guard.rs
+@@ -641,7 +641,7 @@ impl<'a> Disk<'a> {
+             _ => None,
+         };
+         let answers = names.into_iter().map(answer).collect::<Option<HashMap<_, _>>>()?;
+-        if answers.values().any(|is_there| !is_there) && !(self.asked.ignores_capitals)(folder) {
++        if answers.values().any(|is_there| !is_there) && false {
+             return None;
+         }
+         #[cfg(test)]

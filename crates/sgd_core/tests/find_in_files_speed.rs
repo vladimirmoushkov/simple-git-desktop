@@ -1,7 +1,8 @@
 //! How long "Find in files" takes, in repositories of 1,000 and 10,000 files: in the files of the checkout and in an old
-//! commit (50 commits back). The words match one line of every file.
+//! commit (50 commits back). The words match one line of every tenth file.
 //!
-//! `git grep -n --column -z -F` against `Git::grep`, with no limit on the lines told.
+//! `git grep -n --column -z -i -F` against `Git::grep` as the page of the app opens: small and capital letters are the same,
+//! and at most 5,000 lines are told, which these words don't reach.
 //!
 //! Timed: the one Git process against the one engine call. Not timed: building the repository, making the engine
 //! instance and comparing the files, lines and columns found. Both only read, so they share one copy. See
@@ -24,7 +25,8 @@ use sgd_core::{
 use std::path::PathBuf;
 use support::*;
 
-const WORDS: &str = "line 3: the quick";
+/// (the number of a file ends with 7)
+const WORDS: &str = "7 version 0 line 3: the quick";
 
 /// A matching line: file, line, column.
 type Found = (String, u64, u64);
@@ -50,7 +52,7 @@ impl Case for Search {
     }
 
     fn git(&mut self, _pair: usize) {
-        let mut args = vec!["grep", "-n", "--column", "-z", "--color=never", "-F", "-e", WORDS];
+        let mut args = vec!["grep", "-n", "--column", "-z", "--color=never", "-i", "-F", "-e", WORDS];
         args.extend(self.commit.as_deref());
         self.printed = git_read(&self.repo, T0, &args, None);
     }
@@ -60,14 +62,14 @@ impl Case for Search {
         let request = GrepRequest {
             pattern: WORDS.to_string(),
             kind: PatternKind::Plain,
-            ignore_case: false,
+            ignore_case: true,
             whole_words: false,
             place: match &self.commit {
                 Some(id) => GrepPlace::Commit(id.clone()),
                 None => GrepPlace::Checkout { new_files: false },
             },
             paths: Vec::new(),
-            limits: GrepLimits { lines: usize::MAX, lines_per_file: usize::MAX, line_bytes: usize::MAX },
+            limits: GrepLimits::default(),
         };
         let mut told = Vec::new();
         git.grep(location, &request, &Cancel::new(), &mut |file| told.push(file)).expect("search");
@@ -102,12 +104,16 @@ impl Case for Search {
 #[ignore = "a measurement, not a check: run it with --ignored"]
 fn finding_in_files_against_git() {
     let mut ratios = Vec::new();
-    for (files, _) in sizes(&[(1_000, 0), (10_000, 0)]) {
+    // (each file is read)
+    for (files, _) in sizes(&[(1_000, 1_000), (10_000, 10_000)]) {
         let sandbox = Sandbox::new("cell_find");
         let repo = sandbox.path("repo");
         build_repository(&repo, files, 50);
         let old = git_ok(&repo, &["rev-parse", "HEAD~50"]).trim().to_string();
         for (place, commit) in [("checkout", None), ("old-commit", Some(old.clone()))] {
+            if commit.is_some() && has_crlf() {
+                continue; // (no file of the checkout is read)
+            }
             let mut search = Search {
                 repo: repo.clone(),
                 commit,
@@ -117,7 +123,7 @@ fn finding_in_files_against_git() {
                 told: Vec::new(),
                 ours: Vec::new(),
             };
-            ratios.push(measure("find-in-files", &format!("files={files} place={place}"), &mut search));
+            ratios.push(measure("find-in-files", &format!("files={files} place={place} as-in-app"), &mut search));
         }
     }
     verdict(&ratios);

@@ -100,7 +100,7 @@ fn reads_after_a_count_are_not_slower_than_git() {
     let label = if std::env::var("SGD_M1_SMALL").is_ok() { "1k" } else { "large" };
     let n = reps();
     let head = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
-    let names = ["count", "page", "pending", "refresh"];
+    let names = ["count", "page commits=200", "pending", "refresh"];
     let mut ours: Vec<Vec<Duration>> = vec![Vec::new(); 4];
     let mut theirs: Vec<Vec<Duration>> = vec![Vec::new(); 4];
     let run_ours = |ours: &mut Vec<Vec<Duration>>| {
@@ -108,7 +108,7 @@ fn reads_after_a_count_are_not_slower_than_git() {
         let location = git.open(&dir).expect("open");
         let (_, t) = timed(|| git.count_commits(&location, &head).expect("count"));
         ours[0].push(t);
-        let (_, t) = timed(|| git.history_page(&location, &head, 0, 50).expect("page"));
+        let (_, t) = timed(|| git.history_page(&location, &head, 0, 200).expect("page"));
         ours[1].push(t);
         let (_, t) = timed(|| git.read_pending_tip(&location, &head, true, &Cancel::new()).expect("pending"));
         ours[2].push(t);
@@ -119,7 +119,7 @@ fn reads_after_a_count_are_not_slower_than_git() {
         theirs[0].push(baseline_git(&dir, &["rev-list", "--count", &head, "--"]));
         theirs[1].push(baseline_git(
             &dir,
-            &["log", "--max-count=51", "-z", "--format=%H%x00%P%x00%an%x00%aI%x00%s", &head, "--"],
+            &["log", "--max-count=201", "-z", "--format=%H%x00%P%x00%an%x00%aI%x00%s", &head, "--"],
         ));
         theirs[2].push(baseline_git(
             &dir,
